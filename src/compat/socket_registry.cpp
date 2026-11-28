@@ -474,8 +474,13 @@ void shutdown_record(
         ag1_observer = std::move(record->ag1_observer);
         if (ag1_observer) ag1_observer->close(); // atomic-only invalidation under X
         if (record->peer_setup_fixture) {
-            *record->peer_setup_fixture = {};
-            record->peer_setup_fixture->gone = true;
+            auto& observation = *record->peer_setup_fixture;
+            // A proof-only child closes immediately after verified M3.
+            observation = {
+                .gone = true,
+                .private_m3_verified = observation.private_m3_verified,
+                .private_changed_m1_refused = observation.private_changed_m1_refused,
+            };
         }
 #endif
         protocol_socket_id = record->protocol_socket_id;
