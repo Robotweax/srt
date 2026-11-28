@@ -6850,10 +6850,16 @@ void require_ag1_rows(SRTSOCKET group, std::initializer_list<SRTSOCKET> expected
     }
 }
 
+struct IncumbentContribution {
+    UdpSocket udp;
+    IpEndpoint listener;
+    Fa2Bytes wire;
+};
+
 robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     LiveAg1Listener& listener, Fa2Binding expected = {},
     const robotweax_srt_private_ag1_snapshot_v1* incumbent = nullptr, bool deny = false,
-    bool expire = false, bool overlap = false)
+    bool expire = false, bool overlap = false, IncumbentContribution* continued = nullptr)
 {
     const bool create = incumbent == nullptr;
     {
@@ -7012,6 +7018,28 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     std::array<char, 1500> contributed {};
     REQUIRE_EQ(srt_recvmsg2(group, contributed.data(), contributed.size(), nullptr), SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), incumbent ? SRT_EASYNCRCV : SRT_EINVSOCK);
+    if (incumbent) {
+        const auto held_view = compat::GroupRegistry::instance().live_group_view(group);
+        REQUIRE(held_view);
+        SRT_TRACEBSTATS held_statistics {};
+        REQUIRE_EQ(srt_bstats(group, &held_statistics, 0), 0);
+        REQUIRE_EQ(held_statistics.pktRecvUniqueTotal, 1);
+        if (continued) {
+            REQUIRE(continued->udp.send_to(continued->wire, continued->listener));
+            SRT_EPOLL_EVENT pending {};
+            REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &pending, 1, 800), 1);
+            REQUIRE_EQ(pending.fd, group);
+            REQUIRE_EQ(pending.events, SRT_EPOLL_IN);
+            REQUIRE_EQ(srt_recvmsg2(group, contributed.data(), contributed.size(), nullptr),
+                static_cast<int>(media.size()));
+            const auto progressed = compat::GroupRegistry::instance().live_group_view(group);
+            REQUIRE(progressed);
+            REQUIRE_EQ(progressed->size, 1U);
+            REQUIRE_EQ(progressed->members[0].id, incumbent->member_socket);
+            REQUIRE_EQ(progressed->receive_sequence, SequenceNumber {held_view->receive_sequence}.advanced(1).value());
+        }
+    }
+
 
 
     if (deny || expire) {
@@ -7118,13 +7146,19 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         SRT_ERROR);
     SRT_TRACEBSTATS statistics {};
     REQUIRE_EQ(srt_bstats(group, &statistics, 0), 0);
-    REQUIRE_EQ(statistics.pktRecvTotal, incumbent ? 2 : 1);
+    REQUIRE_EQ(statistics.pktRecvUniqueTotal, incumbent ? (continued ? 3 : 2) : 1);
+    REQUIRE_EQ(statistics.pktRecvTotal, 0); // Group accounting is logical.
     REQUIRE_EQ(statistics.pktSentTotal, 0);
     REQUIRE_EQ(srt_bstats(snapshot.member_socket, &statistics, 0), 0);
     REQUIRE_EQ(statistics.pktRecvTotal, overlap ? 2 : 1);
     REQUIRE_EQ(statistics.pktSentTotal, 0);
     REQUIRE_EQ(srt_accept(listener.sockets.listener, nullptr, nullptr), SRT_INVALID_SOCK);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    if (create && continued) {
+        continued->listener = caller.endpoint;
+        continued->wire = make_media(delivered_sequence.advanced(1), 2);
+        continued->udp = std::move(caller.udp);
+    }
     return snapshot;
 }
 #endif
@@ -7164,8 +7198,11 @@ static Fa2Binding live_join_binding(const robotweax_srt_private_ag1_snapshot_v1&
 TEST(ag1_live_join_prepared_after_mutual_initial_keys)
 {
     LiveAg1Listener listener;
-    const auto first = live_ag1_prepares_after_initial_keys(listener);
-    const auto joined = live_ag1_prepares_after_initial_keys(listener, live_join_binding(first), &first);
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    const auto joined = live_ag1_prepares_after_initial_keys(
+        listener, live_join_binding(first), &first, false, false, false, &continued);
     REQUIRE(joined.member_generation != first.member_generation);
     REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
 }
