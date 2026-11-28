@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/connect_callback_executor.hpp"
 #include "compat/thread_name.hpp"
 #include "compat/process_owned.hpp"
@@ -16,7 +17,7 @@ namespace robotweax::srt::compat {
 struct ConnectCallbackExecutor::Worker {
     Task task;
     std::thread thread;
-    std::condition_variable ready;
+    ::robotweax::srt::compat::lks::ConditionVariable ready;
     bool idle = false;
     bool joining = false;
 };
@@ -27,7 +28,7 @@ struct ConnectCallbackExecutor::State {
     {
     }
     const std::size_t maximum_workers;
-    std::mutex mutex;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
     std::list<std::shared_ptr<Worker>> workers;
     std::size_t idle = 0;
     std::uint64_t created = 0;
@@ -196,7 +197,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::shared_ptr<ConnectCallbackExecutor> executor_;
 };
 Service& service() noexcept

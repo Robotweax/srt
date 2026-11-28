@@ -32,7 +32,8 @@ public:
     Admission& operator=(const Admission&) = delete;
 
     [[nodiscard]] Error configure(
-        const SocketOptions& options, Time deadline, Time now) noexcept;
+        const SocketOptions& options, Time deadline, Time now,
+        const Ag1Binding* proof_only_ag1 = nullptr) noexcept;
     [[nodiscard]] Error prepare_offer(
         std::uint8_t key_length, Record& output, Time now) noexcept;
     [[nodiscard]] Error bind_offer(
@@ -72,6 +73,16 @@ public:
     [[nodiscard]] std::shared_ptr<CryptoSession> release_crypto(
         Time now) noexcept;
     [[nodiscard]] std::span<const std::byte> peer_public_key(Time now) noexcept;
+    [[nodiscard]] std::optional<Digest> selected_local_identity() const noexcept
+    { return selected_local_identity_; }
+
+    [[nodiscard]] std::optional<ObjectId> exchange_object_id() const noexcept
+    { return exchange_.object_id(); }
+    // Historical label of the actual session allocated by install_keys. Once
+    // released, this does not report current lifetime or permission to use it.
+    [[nodiscard]] std::optional<ObjectId> crypto_object_id() const noexcept
+    { return crypto_object_id_; }
+
     // Exact public flight bytes survive key import for loss/retry handling.
     [[nodiscard]] std::span<const std::byte> cached(
         Message message, Time now) noexcept;
@@ -93,13 +104,16 @@ private:
     void update_ready() noexcept;
     CryptoProvider& provider_;
     Exchange exchange_;
+    std::optional<Digest> selected_local_identity_;
     bool caller_;
+    bool proof_only_ = false;
     State state_ = State::fresh;
     Time deadline_ {};
     CryptoConfiguration configuration_ {};
     std::array<char, maximum_passphrase_size> passphrase_ {};
     std::size_t passphrase_size_ = 0;
     std::shared_ptr<CryptoSession> crypto_;
+    std::optional<ObjectId> crypto_object_id_;
     std::array<Flight, 3> flights_ {};
     std::array<std::byte, 64> peer_ {};
 };

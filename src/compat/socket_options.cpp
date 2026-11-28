@@ -731,6 +731,24 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
         set_last_error(SRT_ECONNSOCK);
         return SRT_ERROR;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
+    if (option == private_ag1_profile_listener) {
+        bool enabled = false;
+        if (socket.state != SRTS_INIT || !read_boolean(value, value_size, enabled))
+            return invalid_parameter();
+        socket.private_profile_callback = enabled;
+        return 0;
+    }
+    if (option == private_ag1_child_profile) {
+        Ag1ChildProfile selected;
+        if (socket.state != SRTS_CONNECTING || !socket.listen_callback_active
+            || !socket.private_profile_callback || socket.selected_child_profile
+            || !read_value(value, value_size, selected) || selected.ag1 > 1)
+            return invalid_parameter();
+        socket.selected_child_profile = selected;
+        return 0;
+    }
+#endif
     PublicSocketOptions& options = socket.public_options;
     if ((socket.coordinated_member
             || (options.multicast_coordinated

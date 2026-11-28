@@ -3,9 +3,12 @@
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "robotweax/srt/crypto_provider.hpp"
+#include "robotweax/srt/handshake_extensions.hpp"
+#include "peer_authentication_object_id.hpp"
 
 #include <array>
 #include <span>
+#include <optional>
 
 namespace robotweax::srt::peer_authentication {
 
@@ -22,6 +25,28 @@ struct Record {
     Digest key_identifier {};
     std::array<std::byte, 64> signature {};
     Digest confirmation {};
+};
+
+inline constexpr auto ag1_record_type = static_cast<HandshakeExtensionType>(0x7f17);
+inline constexpr auto ag1_live_flags = HandshakeExtensionFlag::tsbpd_send
+    | HandshakeExtensionFlag::tsbpd_receive
+    | static_cast<std::uint32_t>(HandshakeExtensionFlag::crypt)
+    | static_cast<std::uint32_t>(HandshakeExtensionFlag::too_late_packet_drop)
+    | static_cast<std::uint32_t>(HandshakeExtensionFlag::periodic_nak)
+    | static_cast<std::uint32_t>(HandshakeExtensionFlag::retransmit_flag);
+
+// Expected binding supplied by the local owner before any flight. CREATE
+// starts without an incarnation. Neither operation grants membership.
+struct Ag1Binding {
+    Digest context {};
+    std::array<std::byte, 16> incarnation {};
+    std::uint32_t caller_group = 0;
+    std::uint32_t listener_group = 0;
+    std::uint8_t slot = 0;
+};
+struct Ag1CreateIds {
+    std::array<std::byte, 16> creation {};
+    std::array<std::byte, 16> incarnation {};
 };
 
 [[nodiscard]] std::size_t content_size(Message message) noexcept;
@@ -125,6 +150,7 @@ public:
         , caller_(caller)
     {
     }
+    [[nodiscard]] std::optional<ObjectId> object_id() const noexcept { return object_id_; }
     ~Exchange();
     Exchange(const Exchange&) = delete;
     Exchange& operator=(const Exchange&) = delete;
@@ -136,6 +162,17 @@ public:
     [[nodiscard]] Error configure(std::span<const std::byte, 32> identity,
         std::span<const std::byte> pinned_public_keys,
         std::span<const Digest> validated_identifiers = {}) noexcept;
+    [[nodiscard]] Error select_ag1(const Ag1Binding& binding, bool create = false) noexcept;
+    [[nodiscard]] Error configure_ag1(std::span<const std::byte, 32> identity,
+        std::span<const std::byte> pinned_public_keys,
+        const Ag1Binding& binding) noexcept;
+    [[nodiscard]] Error configure_ag1_create(
+        std::span<const std::byte, 32> identity,
+        std::span<const std::byte> pinned_public_keys,
+        const Ag1Binding& binding) noexcept;
+    // IDs for encoding a locally prepared CREATE flight. No admission result.
+    [[nodiscard]] std::optional<Ag1CreateIds> ag1_create_ids(
+        Message flight) const noexcept;
     [[nodiscard]] Error prepare_offer(
         std::uint8_t key_length, Record& offer) noexcept;
     [[nodiscard]] Error bind_offer(std::span<const std::byte> offer) noexcept;
@@ -149,6 +186,14 @@ public:
     [[nodiscard]] Error accept_confirmation(
         std::span<const std::byte> confirmation,
         std::span<const std::byte> passphrase) noexcept;
+    // Actual configured local key ID, never a mutable listener-template read.
+    // Private copied value; not remote proof or policy authorization.
+    [[nodiscard]] std::optional<Digest> selected_local_identity() const noexcept
+    {
+        if (state_ == State::fresh || state_ == State::failed || !identity_)
+            return std::nullopt;
+        return identity_identifier_;
+    }
     [[nodiscard]] bool ready_for_key_exchange() const noexcept;
     [[nodiscard]] bool is_caller() const noexcept
     {
@@ -165,6 +210,7 @@ public:
     void abort() noexcept;
 
 private:
+    const std::optional<ObjectId> object_id_ = new_object_id();
     enum class State {
         fresh,
         configured,
@@ -188,10 +234,22 @@ private:
     [[nodiscard]] Error make_share(Record& record) noexcept;
     [[nodiscard]] Error establish(
         const Record& peer, const Digest& hash) noexcept;
+    [[nodiscard]] Error configure_ag1_profile(
+        std::span<const std::byte, 32> identity,
+        std::span<const std::byte> pins, const Ag1Binding& binding,
+        bool create) noexcept;
+    [[nodiscard]] Error make_ag1_create_id() noexcept;
+    [[nodiscard]] Error inspect_flight(std::span<const std::byte> input,
+        Message message, Record& record, std::size_t& offset) const noexcept;
+    [[nodiscard]] Error hash_flights(std::span<const std::byte> input,
+        bool caller_proof, Digest& hash) noexcept;
     CryptoProvider& provider_;
     KeySchedule schedule_;
     bool caller_;
     State state_ = State::fresh;
+    std::optional<Ag1Binding> ag1_;
+    [[maybe_unused]] bool ag1_create_ = false;
+    [[maybe_unused]] std::array<std::byte, 16> ag1_local_id_ {};
     std::unique_ptr<P256Key> identity_, ephemeral_;
     Digest identity_identifier_ {};
     std::array<std::array<std::byte, 64>, 16> pins_ {};

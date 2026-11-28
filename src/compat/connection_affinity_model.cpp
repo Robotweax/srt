@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/connection_affinity_model.hpp"
 
 #include <algorithm>
@@ -50,7 +51,7 @@ struct ConnectionAffinity::State {
     };
     // A single model lock makes each transition atomic. This is deliberately
     // not the lock topology or performance model of a transport integration.
-    mutable std::mutex mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> mutex;
     std::array<Slot, maximum_connections> slots;
     std::array<Shard, maximum_shards> shards;
     std::uint64_t runtime = 1;

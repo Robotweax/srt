@@ -1,6 +1,9 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
+#include "compat/ag1_child_profile.hpp"
 #include "compat/closed_handle_history.hpp"
+#include "compat/peer_setup_observation.hpp"
 #include "compat/public_socket_options.hpp"
 #include "robotweax/srt/implementation_identity.hpp"
 
@@ -23,6 +26,7 @@ namespace robotweax::srt::compat {
 
 template <typename T> class ProcessOwned;
 
+namespace ag1 { class ListenerObserver; struct ListenerConfiguration; }
 class ListenerRuntime;
 class ConnectHandshakeOperation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -38,8 +42,8 @@ struct SocketRecord {
 
     // Serialize option validation, mutation and runtime publication.
     // Acquire before mutex; never hold mutex while applying runtime options.
-    mutable std::mutex option_mutex;
-    mutable std::mutex mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> option_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::socket> mutex;
     SRT_SOCKSTATUS state = SRTS_INIT;
     PublicSocketOptions public_options;
     SocketOptions native_options;
@@ -100,6 +104,14 @@ struct SocketRecord {
     bool has_peer_endpoint = false;
     bool listen_callback_active = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Explicit private AG1 registration only; ordinary children reserve no slots.
+    std::shared_ptr<ag1::ListenerObserver> ag1_observer;
+    // Immutable public view + weak references, protected by this socket's X.
+    std::shared_ptr<const ag1::ListenerConfiguration> ag1_configuration;
+    std::uint64_t ag1_configuration_generation = 0;
+    std::shared_ptr<PeerSetupObservation> peer_setup_fixture;
+    bool private_profile_callback = false;
+    std::optional<Ag1ChildProfile> selected_child_profile;
     // Claimed identifier only; availability is restricted to the callback.
     bool has_authenticated_peer = false;
     std::array<std::byte, 64> authenticated_peer {};
@@ -161,7 +173,7 @@ private:
     ~SocketRegistry() = default;
     void retire_at_exit() noexcept;
 
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>> sockets_;
     ClosedHandleHistory closed_handles_;
     // Allocation position in the handle permutation; never reset, so no

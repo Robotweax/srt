@@ -1,5 +1,9 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/hybrid/hybrid_setup.hpp"
 #include "compat/socket_registry.hpp"
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+#include "compat/ag1_observer.hpp"
+#endif
 #include "compat/thread_name.hpp"
 #include "compat/process_owned.hpp"
 #include "compat/logging.hpp"
@@ -32,8 +36,8 @@ constexpr auto deferred_close_poll_interval =
     std::chrono::milliseconds{10};
 
 struct RuntimeLifecycle {
-    std::mutex mutex;
-    std::condition_variable changed;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
+    ::robotweax::srt::compat::lks::ConditionVariable changed;
     std::uint32_t startup_count = 0;
     bool cleaning = false;
     // A late srt_cleanup() from an application destructor still locks this.
@@ -382,9 +386,9 @@ private:
         }
     }
 
-    std::mutex mutex_;
-    std::mutex service_mutex_;
-    std::condition_variable changed_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> service_mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable changed_;
     std::vector<DeferredClose> closes_;
     std::size_t payload_capacity_ = 0;
     std::size_t close_limit_ = maximum_deferred_closes;
@@ -431,6 +435,10 @@ void shutdown_record(
     std::shared_ptr<ConnectHandshakeOperation> connect_handshake_operation;
     std::thread connect_worker;
     std::uint32_t protocol_socket_id = 0;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    std::shared_ptr<ag1::ListenerObserver> ag1_observer;
+    std::shared_ptr<const ag1::ListenerConfiguration> ag1_configuration;
+#endif
     bool synchronous_linger = false;
     bool asynchronous_linger = false;
     std::int32_t linger_seconds = 0;
@@ -461,6 +469,15 @@ void shutdown_record(
                 record->member_generation, record->runtime);
         }
         record->state = SRTS_CLOSING;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        ag1_configuration = std::move(record->ag1_configuration);
+        ag1_observer = std::move(record->ag1_observer);
+        if (ag1_observer) ag1_observer->close(); // atomic-only invalidation under X
+        if (record->peer_setup_fixture) {
+            *record->peer_setup_fixture = {};
+            record->peer_setup_fixture->gone = true;
+        }
+#endif
         protocol_socket_id = record->protocol_socket_id;
         channel = std::move(record->channel);
         multicast_transmitter = std::move(record->multicast_transmit_channel);

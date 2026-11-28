@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "robotweax/srt/codec.hpp"
@@ -41,6 +42,9 @@ class MemberFilterRuntime;
 namespace robotweax::srt::compat {
 
 class ConnectionRuntime;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+class Ag1ChannelLease;
+#endif
 class DispatchTransmitState;
 class RuntimeWorkExecutor;
 class GroupRuntimeAdmission;
@@ -147,8 +151,8 @@ public:
     void close() noexcept;
 
 private:
-    std::mutex mutex_;
-    std::condition_variable ready_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::vector<HandshakeEnvelope> entries_;
     std::size_t head_ = 0;
     std::size_t size_ = 0;
@@ -176,8 +180,8 @@ public:
     void close() noexcept;
 
 private:
-    std::mutex mutex_;
-    std::condition_variable ready_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::vector<DatagramEnvelope> entries_;
     std::size_t capacity_ = 1U;
     std::size_t head_ = 0;
@@ -271,7 +275,7 @@ public:
     DatagramChannel& operator=(const DatagramChannel&) = delete;
 
     UdpSocket socket;
-    std::mutex receive_mutex;
+    ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
 
     [[nodiscard]] UdpIoResult send_datagram(
         std::span<const std::byte> bytes,
@@ -467,12 +471,18 @@ private:
     static constexpr int quiet_traffic_intervals = 10;
     bool slice_quiet_ = false;
     std::chrono::steady_clock::time_point last_datagram_time_ {};
-    std::mutex send_mutex_;
-    std::mutex lifecycle_mutex_;
-    std::condition_variable lifecycle_idle_;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    friend class Ag1ChannelLease;
+    friend struct Ag1ChannelTestAccess;
+    // Monotonic for this channel lifetime; start() never revives old AG1 leases.
+    bool ag1_sends_retired_ = false; // protected by send_mutex_
+#endif
+    ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::send> send_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> lifecycle_mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable lifecycle_idle_;
     SendHook send_hook_ = nullptr;
     void* send_hook_context_ = nullptr;
-    std::mutex routes_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> routes_mutex_;
     struct ConnectionRoute {
         std::shared_ptr<ConnectionRuntime> runtime;
         PacketIngress provenance = PacketIngress::unicast_session;
@@ -1023,7 +1033,7 @@ private:
     void service_standby_rtt(std::uint64_t now) noexcept;
     void receive_standby_rtt(const PacketView&, std::uint64_t ingress) noexcept;
     [[nodiscard]] bool send_standby_rtt(const StandbyRttMessage&) noexcept;
-    mutable std::mutex mutex_;
+    mutable ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::runtime> mutex_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::Conclusions> hybrid_conclusions_;
     std::uint32_t hybrid_local_socket_id_ = 0;
@@ -1038,8 +1048,8 @@ private:
     std::uint64_t hybrid_membership_loss_at_ = 0;
     [[nodiscard]] bool hybrid_observation_current() const noexcept;
 #endif
-    std::condition_variable receive_ready_;
-    std::condition_variable send_ready_;
+    ::robotweax::srt::compat::lks::ConditionVariable receive_ready_;
+    ::robotweax::srt::compat::lks::ConditionVariable send_ready_;
     std::weak_ptr<DatagramChannel> channel_;
     GroupDataEgress group_data_egress_ {};
     // Allocated only on explicit internal external-original binding. Ownership

@@ -266,6 +266,17 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
     // with POST updates. Members connect asynchronously; release this lock
     // before the group-level wait for a usable path.
     std::unique_lock option_lock(group_record->option_mutex);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    {
+        std::lock_guard metadata(group_record->mutex);
+        // A valid private G1 configuration is not connection authorization.
+        // Refuse before endpoint processing, socket adoption or member creation.
+        if (group_record->ag1_configuration) {
+            set_last_error(SRT_EINVOP);
+            return SRT_ERROR;
+        }
+    }
+#endif
     GroupRegistry::ConnectDescription description;
     if (!GroupRegistry::instance().describe_connect(
             group, description)) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compat/ag1_lock_diagnostics.hpp"
+
 #include "compat/platform_timer.hpp"
 
 #include <atomic>
@@ -181,8 +183,8 @@ private:
             Task task, std::chrono::steady_clock::time_point deadline) noexcept;
         [[nodiscard]] Task remove_timer(std::size_t position) noexcept;
 
-        mutable std::mutex mutex;
-        std::condition_variable ready;
+        mutable ::robotweax::srt::compat::lks::Mutex<> mutex;
+        ::robotweax::srt::compat::lks::ConditionVariable ready;
         std::vector<Task> entries;
         std::vector<TimerSlot> timer_slots;
         std::vector<std::size_t> timer_heap;
@@ -208,8 +210,8 @@ private:
     Configuration configuration_;
     std::uint64_t service_scope_ = 0;
     std::vector<std::unique_ptr<Shard>> shards_;
-    std::mutex lifecycle_mutex_;
-    std::condition_variable lifecycle_changed_;
+    ::robotweax::srt::compat::lks::Mutex<> lifecycle_mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable lifecycle_changed_;
     bool stop_in_progress_ = false;
     bool stop_complete_ = false;
     std::shared_ptr<SocketReadiness> socket_readiness_;

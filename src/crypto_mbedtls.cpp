@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 // SPDX-License-Identifier: MIT
 #include "robotweax/srt/crypto_provider.hpp"
 #include "crypto_mbedtls_config.hpp"
@@ -390,7 +391,7 @@ public:
     }
 
 private:
-    std::mutex random_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> random_mutex_;
     mbedtls_entropy_context entropy_ {};
     mbedtls_ctr_drbg_context random_ {};
     bool seeded_ = false;

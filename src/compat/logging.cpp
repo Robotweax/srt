@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/logging.hpp"
 #include "compat/process_owned.hpp"
 
@@ -65,7 +66,7 @@ default_area_set() noexcept
 }
 
 struct LoggingState {
-    std::recursive_mutex mutex;
+    ::robotweax::srt::compat::lks::RecursiveMutex mutex;
     std::bitset<functional_area_count> enabled_areas =
         default_area_set();
     int maximum_level = LOG_WARNING;
@@ -190,6 +191,7 @@ void emit_compatibility_log(
     const char* area,
     const char* message) noexcept
 {
+    lks::no_logging();
     if (!valid_functional_area(functional_area)
         || inside_log_handler) {
         return;
@@ -245,6 +247,7 @@ bool admit_handshake_warning(std::chrono::steady_clock::time_point& next,
 void emit_handshake_rejection(bool listener, std::uint32_t socket_id,
     std::uint32_t peer_socket_id, IpEndpoint peer, int reason) noexcept
 {
+    lks::no_logging();
     constexpr std::array names {
         "UNKNOWN",
         "SYSTEM",

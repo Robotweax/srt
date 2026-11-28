@@ -1052,11 +1052,24 @@ void ListenerConnectionSetupActor::handle_peer_result(
     output.failure = ListenerConnectionSetupDispatchStatus::completed;
     output.setup.protocol = ListenerHandshakeProtocol::hsv5;
     output.setup.error = result.error;
+    // Serialized actor owns these reads; consumers receive values, never a
+    // concurrently queried handshake pointer. No AG1 slot is involved.
+    output.peer_observation.selected = peer_authentication_->selected_local_identity();
+    output.peer_observation.exchange = peer_authentication_->exchange_object_id();
+    output.peer_observation.crypto = peer_authentication_->crypto_object_id();
+    output.peer_observation.gone = result.failed;
+    output.peer_observation.private_m3_verified = result.private_m3_verified;
+    output.peer_observation.private_changed_m1_refused = result.private_changed_m1_refused;
     output.peer_datagrams = std::move(result.outgoing);
     output.peer_datagram_count = result.size;
     output.peer_handshake = admission_.conclusion.message;
     output.has_peer_handshake = true;
     output.peer_control = control ? *control : admission_.conclusion.control;
+    if (result.private_m3_verified) {
+        output.setup.outcome = ListenerConnectionSetupOutcome::closed;
+        finish_setup(std::move(output));
+        return;
+    }
     if (result.failed) {
         output.setup.outcome = ListenerConnectionSetupOutcome::rejected;
         output.setup.rejection_reason = 11; // uniform UNSECURE; no proof oracle

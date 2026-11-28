@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "compat/listener_accept_queue.hpp"
@@ -71,10 +72,10 @@ private:
 
     std::weak_ptr<SocketRecord> listener_;
     ListenerAcceptQueue accepts_;
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     ListenerAdmissionBudget crypto_budget_;
     ListenerAdmissionBudget group_overflow_budget_;
-    std::condition_variable result_idle_;
+    ::robotweax::srt::compat::lks::ConditionVariable result_idle_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     static constexpr std::size_t maximum_concurrent_peer_auth_setups = 64U;
     static constexpr std::size_t

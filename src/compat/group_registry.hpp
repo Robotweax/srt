@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "compat/closed_handle_history.hpp"
@@ -144,8 +145,15 @@ struct DispatchGroupState {
     std::uint32_t repeat_threshold = 0;
 };
 
+namespace ag1 { struct CallerConfiguration; }
 struct GroupRecord {
-    mutable std::mutex mutex;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Protected by option_mutex then mutex when replaced; mutex for reads.
+    // Public-value configuration plus weak references, never credential custody.
+    std::shared_ptr<const ag1::CallerConfiguration> ag1_configuration;
+    std::uint64_t ag1_configuration_generation = 0;
+#endif
+    mutable ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::group> mutex;
     GroupCategory category = GroupCategory::bonding;
     // Present exactly when category == dispatch; a bonding record never
     // allocates it.
@@ -162,11 +170,11 @@ struct GroupRecord {
     // Group I/O is serialized independently from membership mutation. No
     // potentially blocking member operation may hold `mutex`.
     // Serialize option updates without holding metadata across member I/O.
-    mutable std::mutex option_mutex;
-    mutable std::mutex send_mutex;
-    mutable std::mutex receive_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> option_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> send_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
     // At most one bounded payload-copy staging batch per group during close.
-    mutable std::mutex receive_retirement_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> receive_retirement_mutex;
     SRTSOCKET handle = SRT_INVALID_SOCK;
     SRT_GROUP_TYPE type = SRT_GTYPE_UNDEFINED;
     std::uint64_t generation = 0;
@@ -422,7 +430,7 @@ private:
         clear();
     }
 
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<GroupRecord>> groups_;
     // One entry per bonded open listener; removed when the listener closes.
     std::unordered_map<SRTSOCKET, std::uint64_t> listener_bond_scopes_;

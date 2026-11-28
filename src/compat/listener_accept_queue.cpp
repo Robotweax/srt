@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/listener_accept_queue.hpp"
 
 #include <algorithm>
@@ -19,8 +20,8 @@ struct ListenerAcceptQueue::State {
     }
 
     std::vector<ListenerAcceptedConnection> entries;
-    std::mutex mutex;
-    std::condition_variable changed;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
+    ::robotweax::srt::compat::lks::ConditionVariable changed;
     std::size_t head = 0;
     std::size_t size = 0;
     std::size_t reserved = 0;

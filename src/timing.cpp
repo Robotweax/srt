@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "robotweax/srt/timing.hpp"
 #include "compat/submillisecond_pacing_platform.hpp"
 
@@ -12,7 +13,7 @@ struct TsbpdClockState {
         : clock(initial)
     {
     }
-    std::mutex mutex;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
     TsbpdClock clock;
 };
 

@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "robotweax/srt/crypto.hpp"
 
 #include "robotweax/srt/codec.hpp"
@@ -348,7 +349,7 @@ SharedTransmitKeySchedule::~SharedTransmitKeySchedule()
 
 Error SharedTransmitKeySchedule::initialize() noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     if (initialized_) {
         return Error::none;
     }
@@ -373,7 +374,7 @@ Error SharedTransmitKeySchedule::initialize() noexcept
 
 bool SharedTransmitKeySchedule::initialized() const noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     return initialized_;
 }
 
@@ -401,14 +402,14 @@ SharedTransmitKeySchedule::preannouncement_packets() const noexcept
 void SharedTransmitKeySchedule::copy_salt(
     std::span<std::byte, srt_salt_size> destination) const noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     std::copy(salt_.begin(), salt_.end(), destination.begin());
 }
 
 std::uint64_t SharedTransmitKeySchedule::position_of(
     SequenceNumber sequence) noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     const std::int64_t distance = sequence.distance_from(frontier_sequence_);
     if (distance > 0) {
         frontier_position_ += static_cast<std::uint64_t>(distance);
@@ -421,14 +422,14 @@ std::uint64_t SharedTransmitKeySchedule::position_of(
 
 std::uint64_t SharedTransmitKeySchedule::frontier_position() const noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     return frontier_position_;
 }
 
 Error SharedTransmitKeySchedule::advance_unused(
     SequenceNumber first, std::uint32_t packets) noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     const auto distance = first.distance_from(frontier_sequence_);
     if (!initialized_ || packets == 0U || packets >= SequenceNumber::half_range
         || distance < 0) {
@@ -492,7 +493,7 @@ Error SharedTransmitKeySchedule::generate_locked(
 Error SharedTransmitKeySchedule::key_for(
     std::uint64_t generation, std::span<std::byte> destination) noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     if (!initialized_ || destination.size() < configuration_.key_length) {
         return Error::invalid_state;
     }

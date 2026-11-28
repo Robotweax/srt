@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/epoll.hpp"
 #include "compat/process_owned.hpp"
 
@@ -66,7 +67,7 @@ using SystemPollDescriptor = pollfd;
 #endif
 
 struct PollRecord {
-    std::mutex mutex;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
     // Declared before subscriptions: watches unlink before their observer dies.
     ReadinessObserver observer;
     std::vector<SRTSOCKET> changed_scratch;
@@ -171,7 +172,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::unordered_map<int, std::shared_ptr<PollRecord>> polls_;
     int next_id_ = 1;
 };

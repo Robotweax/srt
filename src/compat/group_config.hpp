@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "srt/srt.h"
@@ -34,7 +35,7 @@ public:
     [[nodiscard]] GroupConfigSnapshot snapshot() const noexcept;
 
 private:
-    mutable std::mutex mutex_;
+    mutable ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::array<GroupOptionValue, maximum_group_config_options> options_{};
     std::size_t size_ = 0;
 };

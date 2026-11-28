@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include <array>
@@ -194,7 +195,7 @@ private:
         std::size_t attempts = 0;
         std::size_t bytes = 0;
     };
-    mutable std::mutex mutex_;
+    mutable ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::array<Entry, 64> entries_ {};
     Snapshot snapshot_;
     std::uint64_t generation_ = 1;

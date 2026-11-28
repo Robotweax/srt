@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include <cstddef>
@@ -54,7 +55,7 @@ private:
     struct State;
     static void run(std::shared_ptr<State> state) noexcept;
     std::shared_ptr<State> state_;
-    std::mutex lifecycle_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> lifecycle_mutex_;
     std::thread worker_;
 };
 

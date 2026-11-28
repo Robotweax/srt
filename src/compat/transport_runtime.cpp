@@ -1217,6 +1217,15 @@ void DatagramChannel::set_idle_wait_for_testing(
 
 void DatagramChannel::stop() noexcept
 {
+    lks::no_locks();
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Stop is invoked without caller-held locks. Retire the lease authority
+    // before cancellation/wait; a sender already holding D completes first.
+    {
+        std::lock_guard send_lock(send_mutex_);
+        ag1_sends_retired_ = true;
+    }
+#endif
     std::shared_ptr<RuntimeScheduler> scheduler;
     std::shared_ptr<SocketReadiness> readiness;
     SocketReadiness::Token watch;

@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "compat/caller_handshake_events.hpp"
@@ -89,8 +90,8 @@ private:
     RuntimeScheduler& scheduler_;
     std::uint64_t affinity_ = 0;
     std::shared_ptr<DatagramInbox> inbox_;
-    std::mutex mutex_;
-    std::condition_variable ready_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::array<CallerHandshakeSourceEvent, 8> events_ {};
     std::size_t head_ = 0;
     std::size_t size_ = 0;

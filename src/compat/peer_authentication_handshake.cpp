@@ -20,12 +20,14 @@ PeerAuthenticationHandshake::transport_configuration(
 }
 PeerAuthenticationHandshake::PeerAuthenticationHandshake(
     HandshakeMachine::Configuration configuration, const SocketOptions& options,
-    CryptoProvider& provider, std::optional<Time> timestamp_origin) noexcept
+    CryptoProvider& provider, std::optional<Time> timestamp_origin,
+    std::optional<pa::Ag1Binding> proof_only_ag1) noexcept
     : configuration_(configuration)
     , options_(options)
     , transport_(transport_configuration(configuration, options))
     , admission_(provider, configuration.role == ConnectionRole::caller)
     , caller_(configuration.role == ConnectionRole::caller)
+    , proof_only_ag1_(proof_only_ag1)
     , timestamp_origin_(timestamp_origin)
     , key_length_(
           static_cast<std::uint8_t>(options.configured_encryption_key_length()))
@@ -62,6 +64,7 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::finish(
     Result result) noexcept
 {
     result.ready = state_ == State::ready;
+    result.private_changed_m1_refused = changed_m1_refused_;
     result.failed = state_ == State::failed;
     return result;
 }
@@ -80,7 +83,8 @@ PacketTimestamp PeerAuthenticationHandshake::timestamp(Time now) const noexcept
 bool PeerAuthenticationHandshake::configure_admission(
     Result& result, Time now) noexcept
 {
-    const auto error = admission_.configure(options_, deadline_, now);
+    const auto error = admission_.configure(options_, deadline_, now,
+        proof_only_ag1_ ? &*proof_only_ag1_ : nullptr);
     clear_credentials();
     if (error == Error::none)
         return true;
@@ -116,6 +120,53 @@ void PeerAuthenticationHandshake::emit_action(
     output.size = encoded.bytes_written;
     ++result.size;
 }
+Error PeerAuthenticationHandshake::insert_ag1_response_record(
+    Datagram& output, std::span<const std::byte> offer, std::uint32_t mtu) noexcept
+{
+    std::array<std::byte, 80> content {};
+    auto tail = offer.subspan(handshake_size);
+    while (!tail.empty()) {
+        const auto decoded = decode_extension(tail);
+        if (!decoded)
+            return decoded.error;
+        if (decoded.extension.type == pa::ag1_record_type) {
+            if (decoded.extension.content.size() != content.size())
+                return Error::invalid_extension;
+            std::ranges::copy(decoded.extension.content, content.begin());
+            break;
+        }
+        tail = tail.subspan(decoded.bytes_consumed);
+    }
+    if (tail.empty())
+        return Error::invalid_extension;
+    content[2] = std::byte {2}; // The locally checked JOIN binding is immutable.
+    constexpr auto added = extension_header_size + content.size();
+    if (mtu < 48 || output.size + added > mtu - 48
+        || output.size + added > output.bytes.size())
+        return Error::buffer_too_small;
+    auto response = output.view().subspan(packet_header_size + handshake_size);
+    std::size_t offset = packet_header_size + handshake_size;
+    while (!response.empty()) {
+        const auto decoded = decode_extension(response);
+        if (!decoded)
+            return decoded.error;
+        if (decoded.extension.type == HandshakeExtensionType::peer_authentication) {
+            std::copy_backward(output.bytes.begin() + offset,
+                output.bytes.begin() + output.size,
+                output.bytes.begin() + output.size + added);
+            const auto encoded = encode_extension(pa::ag1_record_type, content,
+                std::span {output.bytes}.subspan(offset, added));
+            if (!encoded)
+                return encoded.error;
+            output.size += added;
+            return Error::none;
+        }
+        offset += decoded.bytes_consumed;
+        response = response.subspan(decoded.bytes_consumed);
+    }
+    return Error::invalid_extension;
+}
+
 void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
     const pa::Record& record, Result& result, Time now) noexcept
 {
@@ -132,6 +183,14 @@ void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
     if (state_ == State::failed)
         return;
     auto& output = result.outgoing[result.size - 1];
+    if (proof_only_ag1_) {
+        error = insert_ag1_response_record(output, admission_.cached(pa::Message::offer, now),
+            action.packet.maximum_transmission_unit);
+        if (error != Error::none) {
+            fail(result, error);
+            return;
+        }
+    }
     auto payload = std::span {output.bytes}.subspan(
         packet_header_size, output.size - packet_header_size);
     if (record.message == pa::Message::offer) {
@@ -212,6 +271,7 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::start(
         return finish(result);
     }
     if (deadline <= now || !options_.peer_authentication_required()
+        || (proof_only_ag1_ && caller_)
         || configuration_.local_socket_id == 0
         || configuration_.has_group_membership
         || configuration_.group_membership_negotiator
@@ -362,7 +422,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         }
         return finish(result);
     }
-    if (!message.has_peer_authentication || message.has_group_membership
+    if (!message.has_peer_authentication
+        || message.has_group_membership != proof_only_ag1_.has_value()
         || message.has_path_identifier || message.has_standby_rtt
         || message.has_multicast_dispatch || message.has_multicast_source
         || message.has_session_authentication
@@ -387,6 +448,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         && message.packet.request == HandshakeRequest::conclusion) {
         message.has_peer_authentication =
             false; // Transport validation only; retain original bytes for proof.
+        if (proof_only_ag1_)
+            message.has_group_membership = false;
         const auto actions = transport_.receive(message);
         if (!transport_result(actions, result))
             return finish(result);
@@ -419,9 +482,23 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
                 + listener_proof_wait(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         deadline_ - started_)));
-        for (std::size_t i = 0; i < actions.size; ++i)
-            if (actions.values[i].kind == HandshakeActionKind::send)
-                emit_proof(actions.values[i], record, result, now);
+        for (std::size_t i = 0; i < actions.size; ++i) {
+            auto action = actions.values[i];
+            if (action.kind != HandshakeActionKind::send)
+                continue;
+            if (proof_only_ag1_) {
+                action.extension_parameters.flags &= pa::ag1_live_flags;
+                action.has_stream_id_extension = true;
+                action.stream_id = message.stream_id;
+                action.has_congestion_extension = true;
+                action.congestion_controller = CongestionController::live;
+                action.has_group_membership = true;
+                action.group_membership = GroupMembership {
+                    .group_id = proof_only_ag1_->listener_group,
+                    .type = GroupType::backup};
+            }
+            emit_proof(action, record, result, now);
+        }
     } else if (caller_ && state_ == State::proofs
         && message.packet.request == HandshakeRequest::conclusion) {
         message.has_peer_authentication = false;
@@ -461,6 +538,11 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             return finish(result);
         }
         result.error = admission_.accept_confirmation(payload, now);
+        if (proof_only_ag1_ && result.error == Error::none) {
+            state_ = State::released;
+            result.private_m3_verified = true;
+            return finish(result);
+        }
         if (admission_.failed()) {
             fail(result, result.error);
             return finish(result);
@@ -475,6 +557,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             caller_ ? pa::Message::response : pa::Message::offer, now);
         if (!std::equal(payload.begin(), payload.end(), expected.begin(),
                 expected.end())) {
+            if (proof_only_ag1_ && message.packet.request == HandshakeRequest::conclusion)
+                changed_m1_refused_ = true;
             result.error = Error::authentication_failure;
             return finish(result);
         }

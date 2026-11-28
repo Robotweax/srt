@@ -17,8 +17,10 @@ void Admission::erase_passphrase() noexcept
 }
 void Admission::abort() noexcept
 {
+    selected_local_identity_.reset();
     exchange_.abort();
     crypto_.reset();
+    crypto_object_id_.reset();
     erase_passphrase();
     peer_.fill(std::byte {});
     for (auto& flight : flights_)
@@ -42,7 +44,8 @@ bool Admission::active(Time now) noexcept
         || state_ == State::ready;
 }
 Error Admission::configure(
-    const SocketOptions& options, Time deadline, Time now) noexcept
+    const SocketOptions& options, Time deadline, Time now,
+    const Ag1Binding* proof_only_ag1) noexcept
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
@@ -51,11 +54,18 @@ Error Admission::configure(
         abort();
         return Error::invalid_state;
     }
-    const auto error = options.configure_peer_authentication(exchange_);
+    auto error = Error::none;
+    if (proof_only_ag1) {
+        error = caller_ ? Error::invalid_state : exchange_.select_ag1(*proof_only_ag1);
+        proof_only_ = error == Error::none;
+    }
+    if (error == Error::none)
+        error = options.configure_peer_authentication(exchange_);
     if (error != Error::none) {
         abort();
         return error;
     }
+    selected_local_identity_ = exchange_.selected_local_identity();
     configuration_ = options.crypto_configuration();
     std::copy(options.passphrase().begin(), options.passphrase().end(),
         passphrase_.begin());
@@ -112,6 +122,8 @@ Error Admission::install_keys() noexcept
 {
     try {
         crypto_ = std::make_shared<CryptoSession>(configuration_, provider_);
+        // Label this actual allocation, never configuration/template construction.
+        crypto_object_id_ = new_object_id();
     } catch (...) {
         abort();
         return Error::cryptographic_failure;
@@ -158,6 +170,12 @@ Error Admission::accept_confirmation(
     }
     const auto error = proof_result(exchange_.accept_confirmation(payload,
         std::as_bytes(std::span {passphrase_}.first(passphrase_size_))));
+    if (proof_only_ && error == Error::none) {
+        // The proof result goes to the private setup observer. Erase the
+        // exchange without ever creating a runtime CryptoSession.
+        abort();
+        return Error::none;
+    }
     return error == Error::none ? install_keys() : error;
 }
 std::span<const std::byte> Admission::cached(Message message, Time now) noexcept

@@ -135,7 +135,7 @@ void GroupRuntimeAdmission::revoke(const Binding& binding) noexcept
 }
 
 GroupRuntimeAdmission::Guard::Guard(std::shared_ptr<ConnectionRuntime> runtime,
-    Binding binding, std::unique_lock<std::mutex> lock, DataHeader header,
+    Binding binding, RuntimeLock lock, DataHeader header,
     std::size_t size, std::uint64_t now, std::uint64_t expiration,
     std::optional<std::uint64_t> crypto_generation,
     GroupOriginalDelivery delivery) noexcept

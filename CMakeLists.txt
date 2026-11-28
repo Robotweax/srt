@@ -62,12 +62,23 @@ option(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1
     "Enable experimental authenticated runtime controls" OFF)
 option(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH
     "Enable experimental pinned-key caller/listener authentication (unreviewed)" OFF)
+option(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1
+    "Build the private AG1 proof profile for synthetic verification" OFF)
+if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1 AND
+    (NOT ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH OR NOT ROBOTWEAX_SRT_BUILD_TESTS))
+    message(FATAL_ERROR "Private AG1-P1 requires peer authentication and tests")
+endif()
 option(ROBOTWEAX_SRT_WINDOWS_TIMER_PERIOD
     "On Windows, hold a one millisecond timer period while the runtime scheduler exists" ON)
 option(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL
     "Build staged hybrid control authentication components (no socket activation)" OFF)
 if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL AND NOT ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1)
     message(FATAL_ERROR "Experimental hybrid control requires experimental ACP1 explicitly enabled")
+endif()
+option(ROBOTWEAX_SRT_ENABLE_AG1_LOCK_DIAGNOSTICS
+    "Enable test-only AG1 lock-depth assertions (not performance qualification)" OFF)
+if(ROBOTWEAX_SRT_ENABLE_AG1_LOCK_DIAGNOSTICS AND NOT ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
+    message(FATAL_ERROR "AG1 lock diagnostics require experimental PEERAUTH")
 endif()
 option(ROBOTWEAX_SRT_BUILD_EXTENSION_PROTOTYPES
     "Build private controller components and contract tests (no socket integration)" OFF)
@@ -320,9 +331,19 @@ if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_FILTERS)
 endif()
 if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
     target_sources(robotweax_srt PRIVATE src/peer_authentication.cpp
+        src/peer_authentication_object_id.cpp
         src/peer_authentication_admission.cpp
-        src/compat/peer_authentication_handshake.cpp)
+        src/compat/peer_authentication_handshake.cpp
+        src/compat/ag1_channel_lease.cpp
+        src/compat/ag1_observer.cpp
+        src/compat/ag1_configuration.cpp)
     target_compile_definitions(robotweax_srt PUBLIC ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH)
+endif()
+if(ROBOTWEAX_SRT_ENABLE_AG1_LOCK_DIAGNOSTICS)
+    target_compile_definitions(robotweax_srt PUBLIC ROBOTWEAX_SRT_AG1_LOCK_DIAGNOSTICS)
+endif()
+if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
+    target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_P1)
 endif()
 target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_BUILDING)
 target_compile_definitions(robotweax_srt PRIVATE
@@ -720,9 +741,73 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         tests/test_compat_runtime.cpp
         tests/test_standby_rtt_runtime.cpp
         tests/test_compat_message_attempts.cpp)
+    add_executable(robotweax_srt_ag1_configuration_tests
+        tests/test_main.cpp tests/test_ag1_configuration.cpp)
+    target_compile_features(robotweax_srt_ag1_configuration_tests PRIVATE cxx_std_20)
+    target_include_directories(robotweax_srt_ag1_configuration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(robotweax_srt_ag1_configuration_tests PRIVATE RobotweaxSRT::srt Threads::Threads)
+    add_test(NAME robotweax_srt_ag1_configuration_tests COMMAND robotweax_srt_ag1_configuration_tests)
+    set_tests_properties(robotweax_srt_ag1_configuration_tests PROPERTIES TIMEOUT 15 LABELS "ag1;configuration")
+    add_executable(robotweax_srt_ag1_profile_tests
+        tests/test_main.cpp tests/test_ag1_profile.cpp)
+    target_compile_features(robotweax_srt_ag1_profile_tests PRIVATE cxx_std_20)
+    target_include_directories(robotweax_srt_ag1_profile_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(robotweax_srt_ag1_profile_tests PRIVATE RobotweaxSRT::srt Threads::Threads)
+    add_test(NAME robotweax_srt_ag1_profile_tests COMMAND robotweax_srt_ag1_profile_tests)
+    set_tests_properties(robotweax_srt_ag1_profile_tests PROPERTIES TIMEOUT 15 LABELS "ag1;profile")
     if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
+        # Allocation interposition is confined to the privacy fixture; ordinary
+        # ownership tests retain the native allocator/sanitizer interception.
+        add_executable(robotweax_srt_ag1_privacy_tests
+            tests/test_main.cpp tests/test_ag1_privacy.cpp tests/ag1_allocation_probe.cpp)
+        target_compile_features(robotweax_srt_ag1_privacy_tests PRIVATE cxx_std_20)
+        target_include_directories(robotweax_srt_ag1_privacy_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(robotweax_srt_ag1_privacy_tests PRIVATE RobotweaxSRT::srt Threads::Threads)
+        add_test(NAME robotweax_srt_ag1_privacy_tests COMMAND robotweax_srt_ag1_privacy_tests)
+        set_tests_properties(robotweax_srt_ag1_privacy_tests PROPERTIES TIMEOUT 15 LABELS "ag1;privacy")
+        # Missing private object-label allocation: fixture-only static-link override.
+        if(NOT BUILD_SHARED_LIBS)
+            add_executable(robotweax_srt_ag1_missing_id_tests tests/test_main.cpp tests/test_ag1_missing_id.cpp)
+            target_compile_features(robotweax_srt_ag1_missing_id_tests PRIVATE cxx_std_20)
+            target_include_directories(robotweax_srt_ag1_missing_id_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+            target_link_libraries(robotweax_srt_ag1_missing_id_tests PRIVATE RobotweaxSRT::srt Threads::Threads)
+            add_test(NAME robotweax_srt_ag1_missing_id_tests COMMAND robotweax_srt_ag1_missing_id_tests)
+            set_tests_properties(robotweax_srt_ag1_missing_id_tests PROPERTIES TIMEOUT 15 LABELS "ag1;observer")
+        endif()
+        add_executable(robotweax_srt_ag1_observer_tests tests/test_main.cpp tests/test_ag1_observer.cpp)
+        target_compile_features(robotweax_srt_ag1_observer_tests PRIVATE cxx_std_20)
+        target_include_directories(robotweax_srt_ag1_observer_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(robotweax_srt_ag1_observer_tests PRIVATE RobotweaxSRT::srt Threads::Threads)
+        add_test(NAME robotweax_srt_ag1_observer_tests COMMAND robotweax_srt_ag1_observer_tests)
+        set_tests_properties(robotweax_srt_ag1_observer_tests PROPERTIES TIMEOUT 15 LABELS "ag1;observer")
+        add_executable(robotweax_srt_ag1_seam_tests
+            tests/test_main.cpp tests/test_ag1_submission_gate.cpp
+            tests/test_ag1_channel_lease.cpp tests/test_ag1_lock_diagnostics.cpp)
+        target_compile_features(robotweax_srt_ag1_seam_tests PRIVATE cxx_std_20)
+        target_include_directories(robotweax_srt_ag1_seam_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(robotweax_srt_ag1_seam_tests PRIVATE RobotweaxSRT::srt Threads::Threads)
+        add_test(NAME robotweax_srt_ag1_seam_tests COMMAND robotweax_srt_ag1_seam_tests)
+        set_tests_properties(robotweax_srt_ag1_seam_tests PROPERTIES TIMEOUT 15 LABELS "ag1;seam")
+        if(UNIX)
+            # A separately compiled UDP object redirects only this fixture's
+            # sendto boundary. Production library objects and hooks are unchanged.
+            add_library(robotweax_srt_ag1_udp_fixture OBJECT src/udp.cpp)
+            target_link_libraries(robotweax_srt_ag1_udp_fixture PRIVATE RobotweaxSRT::srt)
+            target_compile_definitions(robotweax_srt_ag1_udp_fixture PRIVATE sendto=ag1_test_sendto)
+            add_executable(robotweax_srt_ag1_would_block_tests
+                tests/test_main.cpp tests/test_ag1_would_block.cpp
+                $<TARGET_OBJECTS:robotweax_srt_ag1_udp_fixture>)
+            target_compile_features(robotweax_srt_ag1_would_block_tests PRIVATE cxx_std_20)
+            target_include_directories(robotweax_srt_ag1_would_block_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+            target_link_libraries(robotweax_srt_ag1_would_block_tests PRIVATE RobotweaxSRT::srt Threads::Threads)
+            add_test(NAME robotweax_srt_ag1_would_block_tests COMMAND robotweax_srt_ag1_would_block_tests)
+            set_tests_properties(robotweax_srt_ag1_would_block_tests PROPERTIES TIMEOUT 15 LABELS "ag1;seam;injected")
+        endif()
         target_sources(robotweax_srt_tests PRIVATE tests/test_peer_authentication.cpp
             tests/test_peer_authentication_p256.cpp tests/test_peer_authentication_exchange.cpp)
+        if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
+            target_compile_definitions(robotweax_srt_tests PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_P1)
+        endif()
     endif()
     target_compile_definitions(robotweax_srt_tests PRIVATE
         ROBOTWEAX_SRT_MAX_GROUP_MEMBERS=${ROBOTWEAX_SRT_MAX_GROUP_MEMBERS}
