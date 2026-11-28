@@ -464,6 +464,7 @@ private:
         std::array<Slot, 2> slots {};
         ag1::PreparedMember::Snapshot binding {};
         bool closing = false;
+        bool retiring_incumbent = false;
     };
     std::unordered_map<SRTSOCKET, LiveGroup> live_groups_;
     [[nodiscard]] bool close_live_group(SRTSOCKET group) noexcept;

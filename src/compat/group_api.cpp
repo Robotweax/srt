@@ -146,6 +146,11 @@ SRTSOCKET srt_groupof(SRTSOCKET socket)
     std::uint64_t group_generation = 0;
     {
         std::lock_guard lock(record->mutex);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        const auto& prepared = record->live_ag1_prepared;
+        if (prepared && prepared->published_generation() != 0)
+            return prepared->reservation().listener_group_socket;
+#endif
         group_id = record->group_id;
         group_generation = record->group_generation;
     }

@@ -6538,7 +6538,12 @@ struct Ag1ChildCaller {
         REQUIRE_EQ(configured, Error::none);
         REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
         auto options = peer_handshake_options(true, 32);
-        HandshakeMachine transport(peer_handshake_configuration(true, options));
+        auto transport_config = peer_handshake_configuration(true, options);
+        if (selected.slot != 0) {
+            transport_config.local_socket_id += selected.slot;
+            transport_config.initial_sequence = SequenceNumber {41};
+        }
+        HandshakeMachine transport(transport_config);
         const auto induction = transport.start();
         send_action(induction.values[0], 0);
         const auto wire = receive();
@@ -6840,7 +6845,8 @@ void require_ag1_rows(SRTSOCKET group, std::initializer_list<SRTSOCKET> expected
 
 robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     LiveAg1Listener& listener, Fa2Binding expected = {},
-    const robotweax_srt_private_ag1_snapshot_v1* incumbent = nullptr, bool deny = false)
+    const robotweax_srt_private_ag1_snapshot_v1* incumbent = nullptr, bool deny = false,
+    bool expire = false)
 {
     const bool create = incumbent == nullptr;
     {
@@ -6951,25 +6957,53 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     send(false, initial_request);
     REQUIRE_EQ(receive(true, true), initial_request);
     listener.require_empty();
-    if (deny) {
-        REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
-        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+    if (deny || expire) {
+        if (expire) {
+            const auto latest = std::chrono::steady_clock::now()
+                + std::chrono::nanoseconds(snapshot.remaining_ttl_ns)
+                + std::chrono::milliseconds(1);
+            std::this_thread::sleep_until(latest);
+            REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+                ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED);
+        } else {
+            const auto target = incumbent ? incumbent->member_socket : snapshot.member_socket;
+            REQUIRE_EQ(srt_close(target), 0);
+            REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+                ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+        }
         require_unknown_ag1_statistics(snapshot.member_socket, group);
         require_unknown_ag1_group(group);
         return snapshot;
     }
 
-    const auto before = compat::GroupRegistry::instance().live_group_view(group);
-    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(srt_groupof(snapshot.member_socket), SRT_INVALID_SOCK);
+    std::promise<void> resume_reader;
+    std::promise<void> reader_sampled;
+    auto reader = std::async(std::launch::async, [&] {
+        auto pinned = compat::GroupRegistry::instance().live_group_view(group);
+        reader_sampled.set_value();
+        resume_reader.get_future().wait();
+        return pinned;
+    });
+    reader_sampled.get_future().wait();
+    const auto commit = robotweax_srt_private_ag1_commit_v1(member);
+    resume_reader.set_value();
+    REQUIRE_EQ(commit, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto before = reader.get();
+    REQUIRE_EQ(srt_groupof(snapshot.member_socket), group);
     REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED);
     const auto after = compat::GroupRegistry::instance().live_group_view(group);
     REQUIRE(after);
     if (incumbent) {
         require_ag1_rows(group, {incumbent->member_socket, snapshot.member_socket});
         REQUIRE(before);
+        REQUIRE_EQ(before->size, 1U);
+        REQUIRE_EQ(before->members[0].id, incumbent->member_socket);
+        REQUIRE(before->receive_sequence != caller.header.initial_sequence.value());
         REQUIRE_EQ(before->send_sequence, after->send_sequence);
         REQUIRE_EQ(before->receive_sequence, after->receive_sequence);
     } else {
+        REQUIRE(!before);
         require_ag1_rows(group, {snapshot.member_socket});
         REQUIRE_EQ(after->receive_sequence, caller.header.initial_sequence.value());
     }
@@ -6994,10 +7028,8 @@ TEST(ag1_live_create_prepared_after_mutual_initial_keys)
     require_unknown_ag1_statistics(snapshot.member_socket, snapshot.listener_group_socket);
 }
 
-TEST(ag1_live_join_prepared_after_mutual_initial_keys)
+static Fa2Binding live_join_binding(const robotweax_srt_private_ag1_snapshot_v1& first)
 {
-    LiveAg1Listener listener;
-    const auto first = live_ag1_prepares_after_initial_keys(listener);
     const auto record = compat::SocketRegistry::instance().find(first.member_socket);
     REQUIRE(record);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -7013,7 +7045,14 @@ TEST(ag1_live_join_prepared_after_mutual_initial_keys)
     Fa2Binding binding;
     binding.slot = 1;
     std::ranges::copy(std::as_bytes(std::span {first.incarnation}), binding.incarnation.begin());
-    const auto joined = live_ag1_prepares_after_initial_keys(listener, binding, &first);
+    return binding;
+}
+
+TEST(ag1_live_join_prepared_after_mutual_initial_keys)
+{
+    LiveAg1Listener listener;
+    const auto first = live_ag1_prepares_after_initial_keys(listener);
+    const auto joined = live_ag1_prepares_after_initial_keys(listener, live_join_binding(first), &first);
     REQUIRE(joined.member_generation != first.member_generation);
     REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
 }
@@ -7022,6 +7061,19 @@ TEST(ag1_live_denied_create_keeps_reserved_identifiers_private)
 {
     LiveAg1Listener listener;
     (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, true);
+}
+
+TEST(ag1_live_expired_create_keeps_reserved_identifiers_private)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false, true);
+}
+
+TEST(ag1_live_last_incumbent_close_cancels_held_join)
+{
+    LiveAg1Listener listener;
+    const auto first = live_ag1_prepares_after_initial_keys(listener);
+    (void)live_ag1_prepares_after_initial_keys(listener, live_join_binding(first), &first, true);
 }
 #endif
 

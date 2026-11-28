@@ -198,6 +198,7 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
     const auto group = std::ranges::find_if(live_groups_, matches_channel);
     if (snapshot.operation == 2) {
         if (group == live_groups_.end() || group->second.closing
+            || group->second.retiring_incumbent
             || group->second.slots[snapshot.slot].member
             || !std::ranges::equal(group->second.binding.incarnation, snapshot.incarnation)
             || !std::ranges::any_of(group->second.slots, [](const auto& slot) {
@@ -258,17 +259,38 @@ std::optional<GroupRegistry::LiveGroupView> GroupRegistry::live_group_view(
 
 void GroupRegistry::remove_live_member(const ag1::PreparedMember::Snapshot& snapshot) noexcept
 {
-    std::lock_guard lock(mutex_);
-    const auto found = live_groups_.find(snapshot.listener_group_socket);
+    std::unique_lock lock(mutex_);
+    auto found = live_groups_.find(snapshot.listener_group_socket);
     if (found == live_groups_.end() || found->second.generation != snapshot.group_generation)
         return;
-    auto& slots = found->second.slots;
-    auto& slot = slots[snapshot.slot];
-    if (!slot.member || slot.member->reservation().member_generation != snapshot.member_generation)
+    const auto& retiring = found->second.slots[snapshot.slot].member;
+    if (!retiring || retiring->reservation().member_generation != snapshot.member_generation)
         return;
-    slot = {};
-    if (!slots[0].member && !slots[1].member)
+    const auto& sibling = found->second.slots[1 - snapshot.slot].member;
+    std::shared_ptr<ag1::PreparedMember> joining;
+    if (retiring->published_generation() != 0 && sibling
+        && sibling->published_generation() == 0) {
+        // Keep the incumbent visible until the joining handle is resolved.
+        // If the JOIN wins its leaf, it published while the incarnation
+        // still existed. A competing reservation cannot overtake cleanup.
+        found->second.retiring_incumbent = true;
+        joining = sibling;
+        lock.unlock();
+        (void)joining->cancel();
+        lock.lock();
+        found = live_groups_.find(snapshot.listener_group_socket);
+        if (found == live_groups_.end())
+            return;
+    }
+    auto& record = found->second;
+    record.slots[snapshot.slot] = {};
+    if (joining)
+        record.retiring_incumbent = false;
+    if (!record.slots[0].member && !record.slots[1].member)
         live_groups_.erase(found);
+    lock.unlock();
+    if (joining)
+        joining->retire_socket();
 }
 
 bool GroupRegistry::close_live_group(SRTSOCKET group) noexcept
@@ -2403,9 +2425,8 @@ void GroupRegistry::clear() noexcept
     {
         std::lock_guard lock(mutex_);
         clearing_ = true;
-#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        live_groups_.clear();
-#endif
+        // Private reservations stay pinned until SocketRegistry shuts down
+        // their exact children and resolves any pending commit.
         records.swap(groups_);
         listener_bond_scopes_.clear();
         closed_handles_.clear();
