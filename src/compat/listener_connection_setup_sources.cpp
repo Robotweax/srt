@@ -1096,8 +1096,14 @@ void ListenerConnectionSetupActor::handle_peer_result(
             return;
         }
         output.setup.outcome = ListenerConnectionSetupOutcome::running;
-        publish_running(std::move(output), acknowledge_inbox,
-            std::chrono::milliseconds {peer_retry_milliseconds_});
+        std::shared_ptr<ListenerConnectionSetupEventSource> source;
+        {
+            std::lock_guard lock(mutex_);
+            source = source_;
+        }
+        if (source)
+            source->cancel_retry();
+        publish_running(std::move(output), acknowledge_inbox, std::nullopt);
         return;
     }
 #endif

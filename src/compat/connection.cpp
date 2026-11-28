@@ -6941,8 +6941,7 @@ bool ListenerRuntime::process_setup_result(
             return finish_setup_context(context, false, SRT_ESECFAIL);
         const auto& selection = *context->live_ag1_selection;
         const auto& proof = *result.live_ag1_prepared;
-        // SocketRegistry never reissues a child handle. Group reservation
-        // and publication are absent at this checkpoint.
+        // SocketRegistry never reissues a child handle.
         const auto child_generation =
             static_cast<std::uint64_t>(context->accepted_handle);
         ag1::PreparedMember::Snapshot snapshot {};
@@ -6959,7 +6958,9 @@ bool ListenerRuntime::process_setup_result(
         std::memcpy(snapshot.context, selection.context, sizeof(snapshot.context));
         std::memcpy(snapshot.creation_id, proof.ids.creation.data(), proof.ids.creation.size());
         std::memcpy(snapshot.incarnation, proof.ids.incarnation.data(), proof.ids.incarnation.size());
-        if (ag1::enqueue_live_ag1_prepared(context->accepted, snapshot, context->live_ag1_expiry)
+        if (ag1::enqueue_live_ag1_prepared(context->accepted, snapshot,
+                context->live_ag1_expiry,
+                static_cast<SRTSOCKET>(context->listener->protocol_socket_id), proof.crypto)
             != ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
             return finish_setup_context(context, false, SRT_ECONNSETUP);
         }
@@ -7187,6 +7188,18 @@ bool ListenerRuntime::process_setup_result(
                                             : SRT_ECONNREJ));
     }
     if (result.setup.outcome == ListenerConnectionSetupOutcome::timed_out) {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (context->live_ag1_prepared_sent) {
+            bool published;
+            {
+                std::lock_guard lock(context->accepted->mutex);
+                const auto& prepared = context->accepted->live_ag1_prepared;
+                published = prepared && prepared->published_generation() != 0;
+            }
+            if (published)
+                return finish_setup_context(context, true);
+        }
+#endif
         return finish_setup_context(context, false, SRT_ENOSERVER);
     }
     if (result.setup.outcome == ListenerConnectionSetupOutcome::closed) {
@@ -7275,6 +7288,10 @@ bool ListenerRuntime::finish_setup_context(
     if (!connected) {
         return true;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (context->live_ag1_selection)
+        return true; // Committed live members use only the private watch.
+#endif
 
     IpEndpoint peer;
     SRTSOCKET public_handle = context->accepted_handle;

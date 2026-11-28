@@ -658,7 +658,11 @@ PeerAuthenticationHandshake::prepared_proof(Time now) noexcept
 {
     if (!live_ag1() || !ready(now))
         return std::nullopt;
-    return live_proof_;
+    auto proof = live_proof_;
+    proof.crypto = admission_.retain_live_crypto(now);
+    if (!proof.crypto)
+        return std::nullopt;
+    return proof;
 }
 #endif
 bool PeerAuthenticationHandshake::ready(Time now) noexcept

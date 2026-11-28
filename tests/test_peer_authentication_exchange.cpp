@@ -17,11 +17,13 @@
 #include "compat/runtime_work_executor_service.hpp"
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 #include "robotweax/srt/private/ag1_live_member_v1.h"
+#include "compat/group_registry.hpp"
 #include <poll.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <fstream>
 #include <vector>
 #include <future>
@@ -6518,15 +6520,17 @@ struct Ag1ChildCaller {
     Handshake header;
     Fa2Bytes offer;
     const bool create;
+    const Fa2Binding wire_binding;
 
     explicit Ag1ChildCaller(const sockaddr_in& address, bool ag1 = true,
-        bool create_group = false)
+        bool create_group = false, Fa2Binding selected = {})
         : endpoint(IpEndpoint::loopback(ntohs(address.sin_port)))
         , create(create_group)
+        , wire_binding(selected)
     {
-        auto binding = p1_binding();
-        if (create)
-            binding.incarnation = {};
+        const pa::Ag1Binding binding {selected.context,
+            create ? std::array<std::byte, 16> {} : selected.incarnation,
+            selected.caller_group, selected.listener_group, selected.slot};
         const auto configured = create
             ? proof.configure_ag1_create(scalar(1), public_key(2), binding)
             : ag1 ? proof.configure_ag1(scalar(1), public_key(2), binding)
@@ -6561,7 +6565,7 @@ struct Ag1ChildCaller {
 
     Fa2Bytes proof_frame(const pa::Record& record) const
     {
-        auto flight = fa2_frame(record, {});
+        auto flight = fa2_frame(record, wire_binding);
         if (create) {
             const auto ids = proof.ag1_create_ids(record.message);
             REQUIRE(ids);
@@ -6711,10 +6715,14 @@ struct LiveAg1Listener {
     PublicPeerSockets sockets;
     robotweax_srt_private_ag1_watch_v1* watch = nullptr;
     std::int32_t poll_fd = -1;
-    const bool create;
+    std::mutex selection_mutex;
+    Fa2Binding binding;
+    bool create = true;
 
-    explicit LiveAg1Listener(bool use_create) : create(use_create)
+    LiveAg1Listener()
     {
+        const int async = 0;
+        REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_RCVSYN, &async, sizeof(async)), 0);
         REQUIRE_EQ(robotweax_srt_private_ag1_watch_open_v1(
             sockets.listener, &watch, &poll_fd), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
         REQUIRE_EQ(srt_listen_callback(sockets.listener, select, this), 0);
@@ -6731,10 +6739,11 @@ struct LiveAg1Listener {
     {
         if (std::string_view(stream) != child_ag1_channel)
             return -1;
-        const auto& listener = *static_cast<LiveAg1Listener*>(opaque);
-        const auto binding = p1_binding();
+        auto& listener = *static_cast<LiveAg1Listener*>(opaque);
+        std::lock_guard lock(listener.selection_mutex);
+        const auto& binding = listener.binding;
         robotweax_srt_private_ag1_selection_v1 selection {};
-        selection.relay_ticket_id = 17;
+        selection.relay_ticket_id = listener.create ? 17 : 18;
         selection.relay_ticket_deadline_ns =
             robotweax_srt_private_ag1_now_ns_v1() + 2'000'000'000ULL;
         selection.caller_group_id = binding.caller_group;
@@ -6771,10 +6780,75 @@ struct LiveAg1Listener {
     }
 };
 
-void live_ag1_prepares_after_initial_keys(bool create)
+void require_unknown_ag1_statistics(SRTSOCKET member, SRTSOCKET group)
 {
-    LiveAg1Listener listener(create);
-    Ag1ChildCaller caller(listener.sockets.address, true, create);
+    for (const auto& [socket, unknown] : {std::pair {member, SRTSOCKET {0}},
+             std::pair {group, SRTGROUP_MASK}}) {
+        SRT_TRACEBSTATS buffer;
+        std::memset(&buffer, 0x5a, sizeof(buffer));
+        const Fa2Bytes before(std::as_bytes(std::span {&buffer, 1}).begin(),
+            std::as_bytes(std::span {&buffer, 1}).end());
+        for (const auto queried : {unknown, socket}) {
+            REQUIRE_EQ(srt_bstats(queried, &buffer, 0), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
+            REQUIRE(std::ranges::equal(std::as_bytes(std::span {&buffer, 1}), before));
+            REQUIRE_EQ(srt_bistats(queried, &buffer, 1, 1), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
+            REQUIRE(std::ranges::equal(std::as_bytes(std::span {&buffer, 1}), before));
+        }
+    }
+}
+
+void require_unknown_ag1_group(SRTSOCKET group)
+{
+    for (const auto queried : {SRTGROUP_MASK, group}) {
+        SRT_SOCKGROUPDATA row;
+        ROBOTWEAX_SRT_GROUP_PATHDATA_V1 path;
+        std::memset(&row, 0x5a, sizeof(row));
+        std::memset(&path, 0x5a, sizeof(path));
+        auto count = std::size_t {91};
+        REQUIRE_EQ(srt_group_data(queried, &row, &count), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        REQUIRE_EQ(count, 91U);
+        REQUIRE_EQ(robotweax_srt_group_path_data_v1(queried, &path, &count), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        REQUIRE_EQ(count, 91U);
+        const auto sentinel = [](std::byte byte) { return byte == std::byte {0x5a}; };
+        REQUIRE(std::ranges::all_of(std::as_bytes(std::span {&row, 1}), sentinel));
+        REQUIRE(std::ranges::all_of(std::as_bytes(std::span {&path, 1}), sentinel));
+    }
+}
+
+void require_ag1_rows(SRTSOCKET group, std::initializer_list<SRTSOCKET> expected)
+{
+    std::array<SRT_SOCKGROUPDATA, 2> rows {};
+    std::array<ROBOTWEAX_SRT_GROUP_PATHDATA_V1, 2> paths {};
+    auto count = rows.size();
+    REQUIRE_EQ(srt_group_data(group, rows.data(), &count), static_cast<int>(expected.size()));
+    REQUIRE_EQ(count, expected.size());
+    count = paths.size();
+    REQUIRE_EQ(robotweax_srt_group_path_data_v1(group, paths.data(), &count),
+        static_cast<int>(expected.size()));
+    REQUIRE_EQ(count, expected.size());
+    std::size_t index = 0;
+    for (const auto handle : expected) {
+        REQUIRE_EQ(rows[index].id, handle);
+        REQUIRE_EQ(paths[index].member_id, handle);
+        ++index;
+    }
+}
+
+robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
+    LiveAg1Listener& listener, Fa2Binding expected = {},
+    const robotweax_srt_private_ag1_snapshot_v1* incumbent = nullptr, bool deny = false)
+{
+    const bool create = incumbent == nullptr;
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = create;
+        listener.binding = expected;
+    }
+    Ag1ChildCaller caller(listener.sockets.address, true, create, expected);
     caller.bind();
     caller.send(caller.offer);
     const auto response = caller.response();
@@ -6843,14 +6917,24 @@ void live_ag1_prepares_after_initial_keys(bool create)
     const std::unique_ptr<robotweax_srt_private_ag1_prepared_v1, decltype(release)>
         prepared(member, release);
     REQUIRE(member);
-    REQUIRE_EQ(snapshot.relay_ticket_id, 17U);
+    REQUIRE_EQ(snapshot.relay_ticket_id, create ? 17U : 18U);
     REQUIRE(snapshot.attempt_id != 0);
     REQUIRE(snapshot.member_generation != 0);
     REQUIRE_EQ(snapshot.member_socket, static_cast<SRTSOCKET>(response.packet.socket_id));
     REQUIRE_EQ(srt_getsockstate(snapshot.member_socket), SRTS_CONNECTING);
-    REQUIRE_EQ(snapshot.listener_group_socket, SRT_INVALID_SOCK);
-    REQUIRE_EQ(snapshot.group_generation, 0U);
-    const auto expected = p1_binding();
+    REQUIRE(compat::is_group_handle(snapshot.listener_group_socket));
+    REQUIRE(snapshot.group_generation != 0);
+    const auto group = snapshot.listener_group_socket;
+    if (incumbent) {
+        REQUIRE_EQ(group, incumbent->listener_group_socket);
+        REQUIRE_EQ(snapshot.group_generation, incumbent->group_generation);
+        require_ag1_rows(group, {incumbent->member_socket});
+        require_unknown_ag1_statistics(snapshot.member_socket, SRTGROUP_MASK);
+    } else {
+        require_unknown_ag1_group(group);
+        require_unknown_ag1_statistics(snapshot.member_socket, group);
+        REQUIRE(!compat::GroupRegistry::instance().live_group_view(group));
+    }
     REQUIRE_EQ(snapshot.caller_group_id, expected.caller_group);
     REQUIRE_EQ(snapshot.listener_group_id, expected.listener_group);
     REQUIRE_EQ(snapshot.operation, create ? 1 : 2);
@@ -6867,8 +6951,34 @@ void live_ag1_prepares_after_initial_keys(bool create)
     send(false, initial_request);
     REQUIRE_EQ(receive(true, true), initial_request);
     listener.require_empty();
-    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
-    REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    if (deny) {
+        REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+        require_unknown_ag1_statistics(snapshot.member_socket, group);
+        require_unknown_ag1_group(group);
+        return snapshot;
+    }
+
+    const auto before = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED);
+    const auto after = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(after);
+    if (incumbent) {
+        require_ag1_rows(group, {incumbent->member_socket, snapshot.member_socket});
+        REQUIRE(before);
+        REQUIRE_EQ(before->send_sequence, after->send_sequence);
+        REQUIRE_EQ(before->receive_sequence, after->receive_sequence);
+    } else {
+        require_ag1_rows(group, {snapshot.member_socket});
+        REQUIRE_EQ(after->receive_sequence, caller.header.initial_sequence.value());
+    }
+    SRT_TRACEBSTATS statistics {};
+    REQUIRE_EQ(srt_bstats(group, &statistics, 0), 0);
+    REQUIRE_EQ(srt_bstats(snapshot.member_socket, &statistics, 0), 0);
+    REQUIRE_EQ(srt_accept(listener.sockets.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    return snapshot;
 }
 #endif
 
@@ -6877,12 +6987,41 @@ void live_ag1_prepares_after_initial_keys(bool create)
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 TEST(ag1_live_create_prepared_after_mutual_initial_keys)
 {
-    live_ag1_prepares_after_initial_keys(true);
+    LiveAg1Listener listener;
+    const auto snapshot = live_ag1_prepares_after_initial_keys(listener);
+    REQUIRE_EQ(srt_close(snapshot.listener_group_socket), 0);
+    require_unknown_ag1_group(snapshot.listener_group_socket);
+    require_unknown_ag1_statistics(snapshot.member_socket, snapshot.listener_group_socket);
 }
 
 TEST(ag1_live_join_prepared_after_mutual_initial_keys)
 {
-    live_ag1_prepares_after_initial_keys(false);
+    LiveAg1Listener listener;
+    const auto first = live_ag1_prepares_after_initial_keys(listener);
+    const auto record = compat::SocketRegistry::instance().find(first.member_socket);
+    REQUIRE(record);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        {
+            std::lock_guard lock(record->mutex);
+            if (!record->connect_handshake_operation)
+                break;
+        }
+        REQUIRE(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Fa2Binding binding;
+    binding.slot = 1;
+    std::ranges::copy(std::as_bytes(std::span {first.incarnation}), binding.incarnation.begin());
+    const auto joined = live_ag1_prepares_after_initial_keys(listener, binding, &first);
+    REQUIRE(joined.member_generation != first.member_generation);
+    REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
+}
+
+TEST(ag1_live_denied_create_keeps_reserved_identifiers_private)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, true);
 }
 #endif
 

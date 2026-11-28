@@ -2,6 +2,9 @@
 #pragma once
 
 #include "compat/closed_handle_history.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_live_prepared.hpp"
+#endif
 #include "compat/dispatch_transmit_state.hpp"
 #include "compat/public_socket_options.hpp"
 
@@ -291,6 +294,21 @@ public:
     };
 
     [[nodiscard]] static GroupRegistry& instance() noexcept;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveGroupView {
+        std::array<SRT_SOCKGROUPDATA, 2> members {};
+        std::size_t size = 0;
+        std::uint32_t send_sequence = 0;
+        std::uint32_t receive_sequence = 0;
+    };
+    [[nodiscard]] int32_t reserve_live_member(SRTSOCKET listener,
+        ag1::PreparedMember::Snapshot snapshot, const SRT_SOCKGROUPDATA& row,
+        std::uint32_t initial_sequence, ag1::PreparedMember::Clock::time_point expiry,
+        ag1::PreparedMember::RetireSocket retire,
+        std::shared_ptr<ag1::PreparedMember>& member) noexcept;
+    [[nodiscard]] std::optional<LiveGroupView> live_group_view(SRTSOCKET group) noexcept;
+    void remove_live_member(const ag1::PreparedMember::Snapshot& snapshot) noexcept;
+#endif
 
     [[nodiscard]] SRTSOCKET create(SRT_GROUP_TYPE type) noexcept;
     [[nodiscard]] std::shared_ptr<GroupRecord> find(
@@ -432,6 +450,24 @@ private:
 
     ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<GroupRecord>> groups_;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    // Kept out of ordinary bonding and dispatch until the private media route
+    // is wired. All fields except the member publication are registry-owned.
+    struct LiveGroup {
+        struct Slot {
+            std::shared_ptr<ag1::PreparedMember> member;
+            SRT_SOCKGROUPDATA row {};
+        };
+        SRTSOCKET listener = SRT_INVALID_SOCK;
+        std::uint64_t generation = 0;
+        std::uint32_t initial_sequence = 0;
+        std::array<Slot, 2> slots {};
+        ag1::PreparedMember::Snapshot binding {};
+        bool closing = false;
+    };
+    std::unordered_map<SRTSOCKET, LiveGroup> live_groups_;
+    [[nodiscard]] bool close_live_group(SRTSOCKET group) noexcept;
+#endif
     // One entry per bonded open listener; removed when the listener closes.
     std::unordered_map<SRTSOCKET, std::uint64_t> listener_bond_scopes_;
     ClosedHandleHistory closed_handles_;

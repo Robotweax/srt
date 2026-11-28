@@ -25,6 +25,7 @@ public:
     [[nodiscard]] static std::shared_ptr<PreparedMember> prepare(
         const Snapshot& snapshot, Clock::time_point expiry,
         RetireSocket retire = nullptr, bool can_commit = true) noexcept;
+    [[nodiscard]] const Snapshot& reservation() const noexcept { return snapshot_; }
     [[nodiscard]] int32_t commit() noexcept;
     [[nodiscard]] int32_t cancel() noexcept;
     void retire_socket() noexcept;

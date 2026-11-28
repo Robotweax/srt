@@ -175,6 +175,147 @@ namespace {
 
 } // namespace
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
+    ag1::PreparedMember::Snapshot snapshot, const SRT_SOCKGROUPDATA& row,
+    std::uint32_t initial_sequence, ag1::PreparedMember::Clock::time_point expiry,
+    ag1::PreparedMember::RetireSocket retire,
+    std::shared_ptr<ag1::PreparedMember>& member) noexcept
+{
+    if (snapshot.slot > 1 || (snapshot.operation != 1 && snapshot.operation != 2))
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    std::lock_guard lock(mutex_);
+    if (clearing_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+
+    const auto matches_channel = [&](const auto& entry) {
+        const auto& group = entry.second;
+        return group.listener == listener
+            && group.binding.caller_group_id == snapshot.caller_group_id
+            && group.binding.listener_group_id == snapshot.listener_group_id
+            && std::ranges::equal(group.binding.context, snapshot.context);
+    };
+    const auto group = std::ranges::find_if(live_groups_, matches_channel);
+    if (snapshot.operation == 2) {
+        if (group == live_groups_.end() || group->second.closing
+            || group->second.slots[snapshot.slot].member
+            || !std::ranges::equal(group->second.binding.incarnation, snapshot.incarnation)
+            || !std::ranges::any_of(group->second.slots, [](const auto& slot) {
+                   return slot.member && slot.member->published_generation() != 0;
+               }))
+            return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
+        snapshot.listener_group_socket = group->first;
+        snapshot.group_generation = group->second.generation;
+        member = ag1::PreparedMember::prepare(snapshot, expiry, retire);
+        if (!member)
+            return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+        group->second.slots[snapshot.slot] = {.member = member, .row = row};
+        return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+    }
+
+    if (group != live_groups_.end())
+        return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
+    snapshot.listener_group_socket = next_group_handle(groups_, next_group_index_);
+    if (snapshot.listener_group_socket == SRT_INVALID_SOCK || next_generation_ == 0)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+    snapshot.group_generation = next_generation_++;
+    auto prepared = ag1::PreparedMember::prepare(snapshot, expiry, retire);
+    if (!prepared)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+    try {
+        LiveGroup record;
+        record.listener = listener;
+        record.generation = snapshot.group_generation;
+        record.initial_sequence = initial_sequence;
+        record.binding = snapshot;
+        record.slots[snapshot.slot] = {.member = prepared, .row = row};
+        live_groups_.emplace(snapshot.listener_group_socket, std::move(record));
+    } catch (...) {
+        return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+    }
+    member = std::move(prepared);
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+std::optional<GroupRegistry::LiveGroupView> GroupRegistry::live_group_view(
+    SRTSOCKET group) noexcept
+{
+    std::lock_guard lock(mutex_);
+    const auto found = live_groups_.find(group);
+    if (found == live_groups_.end())
+        return std::nullopt;
+    LiveGroupView view;
+    for (const auto& slot : found->second.slots) {
+        if (slot.member && slot.member->published_generation() != 0)
+            view.members[view.size++] = slot.row;
+    }
+    if (view.size == 0)
+        return std::nullopt;
+    view.send_sequence = found->second.initial_sequence;
+    view.receive_sequence = found->second.initial_sequence;
+    return view;
+}
+
+void GroupRegistry::remove_live_member(const ag1::PreparedMember::Snapshot& snapshot) noexcept
+{
+    std::lock_guard lock(mutex_);
+    const auto found = live_groups_.find(snapshot.listener_group_socket);
+    if (found == live_groups_.end() || found->second.generation != snapshot.group_generation)
+        return;
+    auto& slots = found->second.slots;
+    auto& slot = slots[snapshot.slot];
+    if (!slot.member || slot.member->reservation().member_generation != snapshot.member_generation)
+        return;
+    slot = {};
+    if (!slots[0].member && !slots[1].member)
+        live_groups_.erase(found);
+}
+
+bool GroupRegistry::close_live_group(SRTSOCKET group) noexcept
+{
+    std::array<std::shared_ptr<ag1::PreparedMember>, 2> members;
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = live_groups_.find(group);
+        if (found == live_groups_.end())
+            return false;
+        auto& record = found->second;
+        if (record.closing || !std::ranges::any_of(record.slots, [](const auto& slot) {
+                return slot.member && slot.member->published_generation() != 0;
+            }))
+            return true;
+        record.closing = true;
+        for (std::size_t index = 0; index < members.size(); ++index)
+            members[index] = record.slots[index].member;
+    }
+    for (const auto& member : members) {
+        if (member)
+            (void)member->cancel();
+    }
+    for (const auto& member : members) {
+        if (member)
+            SocketRegistry::instance().close_failed(member->reservation().member_socket);
+    }
+    return true;
+}
+
+template <typename Row, typename Convert>
+int copy_live_group_rows(const GroupRegistry::LiveGroupView& view, Row* output,
+    std::size_t& count, Convert convert) noexcept
+{
+    const auto capacity = count;
+    count = view.size;
+    if (!output)
+        return 0;
+    if (capacity < count) {
+        set_last_error(SRT_ELARGEMSG);
+        return SRT_ERROR;
+    }
+    std::transform(view.members.begin(), view.members.begin() + count, output, convert);
+    return static_cast<int>(count);
+}
+#endif
+
 SRTSOCKET GroupRegistry::create(SRT_GROUP_TYPE type) noexcept
 {
     if (!creatable_group_type(type)) {
@@ -350,6 +491,12 @@ void GroupRegistry::note_retired_member_retransmitted(
 int GroupRegistry::trace_statistics(
     SRTSOCKET group, SRT_TRACEBSTATS& output, bool clear_interval) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_group_view(group)) {
+        populate_trace_statistics({}, output);
+        return 0;
+    }
+#endif
     const auto record = find(group);
     if (record == nullptr) {
         set_last_error(SRT_EINVSOCK);
@@ -461,6 +608,12 @@ int GroupRegistry::data(
         set_last_error(SRT_EINVPARAM);
         return SRT_ERROR;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (const auto view = live_group_view(group)) {
+        return copy_live_group_rows(*view, output, *inout_size,
+            [](const SRT_SOCKGROUPDATA& row) { return row; });
+    }
+#endif
     const auto record = find(group);
     if (record == nullptr) {
         set_last_error(SRT_EINVPARAM);
@@ -496,6 +649,16 @@ int GroupRegistry::path_data(SRTSOCKET group,
         set_last_error(SRT_EINVPARAM);
         return SRT_ERROR;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (const auto view = live_group_view(group)) {
+        return copy_live_group_rows(*view, output, *inout_size,
+            [](const SRT_SOCKGROUPDATA& row) {
+                ROBOTWEAX_SRT_GROUP_PATHDATA_V1 path {};
+                path.member_id = row.id;
+                return path;
+            });
+    }
+#endif
     const auto record = find(group);
     if (record == nullptr) {
         set_last_error(SRT_EINVPARAM);
@@ -2145,6 +2308,10 @@ void GroupRegistry::confirm_peer_group(SRTSOCKET group,
 
 void GroupRegistry::close(SRTSOCKET group) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (close_live_group(group))
+        return;
+#endif
     const auto record = find(group);
     if (record == nullptr) {
         return;
@@ -2236,6 +2403,9 @@ void GroupRegistry::clear() noexcept
     {
         std::lock_guard lock(mutex_);
         clearing_ = true;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        live_groups_.clear();
+#endif
         records.swap(groups_);
         listener_bond_scopes_.clear();
         closed_handles_.clear();

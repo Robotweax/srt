@@ -517,8 +517,10 @@ void shutdown_record(
         record->pending_accepts.store(0U, std::memory_order_release);
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_member)
+    if (live_ag1_member) {
         (void)live_ag1_member->cancel();
+        GroupRegistry::instance().remove_live_member(live_ag1_member->reservation());
+    }
     if (live_ag1_watch)
         live_ag1_watch->stop();
 #endif

@@ -70,6 +70,7 @@ public:
     struct PreparedProof {
         peer_authentication::Digest key_id {};
         peer_authentication::Ag1CreateIds ids {};
+        std::shared_ptr<CryptoSession> crypto;
     };
     [[nodiscard]] bool live_ag1() const noexcept;
     [[nodiscard]] std::optional<PreparedProof> prepared_proof(Time now) noexcept;

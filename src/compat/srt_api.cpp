@@ -717,6 +717,19 @@ int srt_bistats(
     std::shared_ptr<robotweax::srt::compat::ConnectionRuntime> runtime;
     {
         std::lock_guard lock(record->mutex);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (record->live_ag1_selection && record->live_ag1_selection->profile == 1) {
+            if (!record->live_ag1_prepared
+                || record->live_ag1_prepared->published_generation() == 0) {
+                robotweax::srt::compat::set_last_error(SRT_EINVSOCK);
+                return SRT_ERROR;
+            }
+            if (!record->runtime) {
+                robotweax::srt::compat::populate_trace_statistics({}, *statistics);
+                return 0;
+            }
+        }
+#endif
         if (record->state == SRTS_CLOSED) {
             robotweax::srt::compat::set_last_error(SRT_EINVSOCK);
             return SRT_ERROR;

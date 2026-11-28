@@ -63,7 +63,6 @@ int32_t PreparedMember::commit() noexcept
     const auto now = Clock::now();
     if (state == State::expired || now >= expiry_)
         return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
-    // Live proof/KM can prepare a child before Group reservation is wired.
     if (!taken_ || !can_commit_)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
     commit_time_ = now;

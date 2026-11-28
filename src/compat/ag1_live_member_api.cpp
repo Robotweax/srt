@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "compat/ag1_live_member_api.hpp"
 #include "compat/socket_registry.hpp"
+#include "compat/socket_io.hpp"
 #include "compat/group_registry.hpp"
 
 #include <algorithm>
@@ -56,7 +57,8 @@ ag1::LiveSelectionScope::~LiveSelectionScope()
 }
 
 int32_t ag1::enqueue_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
-    const Snapshot& snapshot, Clock::time_point setup_expiry) noexcept
+    const Snapshot& snapshot, Clock::time_point setup_expiry, SRTSOCKET listener,
+    const std::shared_ptr<CryptoSession>& crypto) noexcept
 {
     if (!child)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -85,12 +87,34 @@ int32_t ag1::enqueue_live_ag1_prepared(const std::shared_ptr<SocketRecord>& chil
             return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
         const auto deadline = Clock::time_point {std::chrono::duration_cast<Clock::duration>(
             std::chrono::nanoseconds {selection->relay_ticket_deadline_ns})};
-        // The proof/KM producer does not yet own a Group reservation.
-        member = PreparedMember::prepare(snapshot, std::min(setup_expiry, deadline),
-            close_pending, false);
-        if (!member)
-            return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+        const auto expiry = std::min(setup_expiry, deadline);
+        if (listener != SRT_INVALID_SOCK) {
+            if (!crypto)
+                return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+            SRT_SOCKGROUPDATA row {};
+            row.id = snapshot.member_socket;
+            row.sockstate = SRTS_CONNECTING;
+            row.memberstate = SRT_GST_PENDING;
+            row.token = -1;
+            int address_size = sizeof(row.peeraddr);
+            if (write_ip_endpoint(child->peer_endpoint,
+                    reinterpret_cast<sockaddr*>(&row.peeraddr), &address_size) == SRT_ERROR)
+                return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+            const auto status = GroupRegistry::instance().reserve_live_member(listener,
+                snapshot, row, child->peer_connection_initial_sequence, expiry,
+                close_pending, member);
+            if (status != ROBOTWEAX_SRT_PRIVATE_AG1_OK)
+                return status;
+        } else {
+            // Lifecycle-only fixtures have no reservation.
+            member = PreparedMember::prepare(snapshot, expiry, close_pending, false);
+            if (!member)
+                return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+        }
         child->live_ag1_prepared = member;
+        // The setup actor still owns KM processing. Keep the established
+        // connection-local keys for the subsequent private runtime handoff.
+        child->crypto = crypto;
     }
     return watch->enqueue(member);
 }
