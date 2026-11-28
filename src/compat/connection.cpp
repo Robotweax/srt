@@ -6999,13 +6999,19 @@ bool ListenerRuntime::process_setup_result(
                 negotiation))
             return finish_setup_context(context, false, SRT_ESCLOSED);
 
+        auto receive_readiness = GroupRegistry::instance().staged_live_readiness(
+            prepared->reservation());
+        if (!receive_readiness)
+            return finish_setup_context(context, false, SRT_ECONNSETUP);
+
         // Stop all setup ownership before moving the crypto session into the
         // runtime. The route swap and all failure-capable staging precede offer.
         context->actor->stop();
         if (attach_runtime(*context->accepted, context->channel, context->origin,
                 microseconds_since(context->origin), result.peer_control.timestamp,
                 nullptr, 0, context->setup_inbox, {}, {}, false, nullptr,
-                ConnectionRuntime::LiveAg1 {prepared, proof.initial_request, proof.expiry})
+                ConnectionRuntime::LiveAg1 {prepared, proof.initial_request, proof.expiry,
+                    std::move(receive_readiness)})
             == SRT_ERROR) {
             const auto error = last_error();
             return finish_setup_context(context, false,

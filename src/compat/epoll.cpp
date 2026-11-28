@@ -224,7 +224,7 @@ private:
 
 [[nodiscard]] SubjectReadiness group_readiness(SRTSOCKET handle)
 {
-    const auto group = GroupRegistry::instance().find(handle);
+    const auto group = GroupRegistry::instance().find_receive_group(handle);
     if (group == nullptr) {
         const bool closed =
             GroupRegistry::instance().state(handle) == SRTS_CLOSED;
@@ -407,7 +407,7 @@ void set_subscription(
     replacement.watch =
         std::make_unique<ReadinessWatch>(record.observer, socket,
             is_group_handle(socket)
-                && GroupRegistry::instance().find(socket) == nullptr);
+                && GroupRegistry::instance().find_receive_group(socket) == nullptr);
     auto [entry, inserted] = record.user_sockets.try_emplace(socket);
     (void)inserted;
     remove_ready(record, entry->second);

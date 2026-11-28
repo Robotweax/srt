@@ -220,17 +220,47 @@ private:
     std::size_t deferred_capacity_ = 0;
 };
 
+struct GroupReadVersion {
+    std::uint64_t ordinary = 0;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::array<std::uint64_t, 2> live {};
+#endif
+    bool operator==(const GroupReadVersion&) const = default;
+};
+
+GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
+{
+    GroupReadVersion version;
+    version.ordinary = group.snapshot_version;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (group.live_ag1_receive)
+        version.live = group.live_generations_locked();
+#endif
+    return version;
+}
+
 [[nodiscard]] GroupIoSnapshotBuffer<GroupIoMember> group_members(
     const std::shared_ptr<GroupRecord>& group,
-    std::uint64_t* snapshot_version = nullptr)
+    GroupReadVersion* snapshot_version = nullptr)
 {
     GroupIoSnapshotBuffer<GroupIoMember> result;
     {
         std::lock_guard lock(group->mutex);
-        result.reserve(group->members.size());
-        if (snapshot_version != nullptr) {
-            *snapshot_version = group->snapshot_version;
+        const auto version = group_read_version_locked(*group);
+        if (snapshot_version != nullptr)
+            *snapshot_version = version;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (group->live_ag1_receive) {
+            for (std::size_t index = 0; index < version.live.size(); ++index) {
+                if (version.live[index]) {
+                    const auto& row = group->live_ag1_slots[index].row;
+                    result.push_back({.id = row.id, .generation = version.live[index],
+                        .weight = row.weight});
+                }
+            }
         }
+#endif
+        result.reserve(group->members.size());
         for (const auto& member : group->members) {
             GroupIoMember identity;
             identity.id = member.public_data.id;
@@ -257,12 +287,19 @@ private:
         }
         {
             std::lock_guard lock(socket->mutex);
-            if ((socket->state != SRTS_CONNECTED
-                    && socket->state != SRTS_BROKEN)
-                || socket->runtime == nullptr
-                || socket->group_id != group->handle
-                || socket->group_generation != group->generation
-                || socket->member_generation != member.generation) {
+            bool matches = socket->group_id == group->handle
+                && socket->group_generation == group->generation
+                && socket->member_generation == member.generation;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (group->live_ag1_receive) {
+                const auto& prepared = socket->live_ag1_prepared;
+                matches = prepared && prepared->published_generation() == member.generation
+                    && prepared->reservation().group_generation == group->generation
+                    && prepared->reservation().listener_group_socket == group->handle;
+            }
+#endif
+            if ((socket->state != SRTS_CONNECTED && socket->state != SRTS_BROKEN)
+                || socket->runtime == nullptr || !matches) {
                 continue;
             }
             member.runtime = socket->runtime;
@@ -287,7 +324,7 @@ private:
 
 [[nodiscard]] GroupIoSnapshotBuffer<GroupIoMember> group_receive_members(
     const std::shared_ptr<GroupRecord>& group,
-    std::uint64_t* snapshot_version = nullptr)
+    GroupReadVersion* snapshot_version = nullptr)
 {
     auto members = group_members(group, snapshot_version);
     std::shared_ptr<GroupReceiveRetention> retained;
@@ -842,6 +879,22 @@ void fill_group_data(
         return;
     }
     std::lock_guard lock(group->mutex);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (group->live_ag1_receive) {
+        const auto generations = group->live_generations_locked();
+        const auto count = static_cast<std::size_t>(generations[0] != 0)
+            + static_cast<std::size_t>(generations[1] != 0);
+        control->grpdata_size = count;
+        if (requested_data && requested_capacity >= count) {
+            std::size_t output_index = 0;
+            for (std::size_t index = 0; index < generations.size(); ++index)
+                if (generations[index])
+                    requested_data[output_index++] = group->live_ag1_slots[index].row;
+            control->grpdata = requested_data;
+        }
+        return;
+    }
+#endif
     control->grpdata_size = group->members.size();
     if (requested_data == nullptr
         || requested_capacity < group->members.size()) {
@@ -992,7 +1045,9 @@ int receive_message(
     {
         std::lock_guard lock(socket->mutex);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        socket->observe_live_ag1_publication();
+        if (socket->live_ag1_prepared
+            && socket->live_ag1_prepared->published_generation() != 0)
+            return fail(SRT_EINVOP); // The Group owns the receive cursor.
 #endif
         if (socket->state == SRTS_CLOSED) {
             return fail(SRT_EINVSOCK);
@@ -1848,7 +1903,7 @@ int receive_group_message_implementation(
 
     for (;;) {
         const std::uint64_t observed = ReadinessSignal::generation();
-        std::uint64_t snapshot_version = 0;
+        GroupReadVersion snapshot_version;
         const auto members = group_receive_members(group, &snapshot_version);
         if (members.empty()) {
             std::lock_guard lock(group->mutex);
@@ -1872,7 +1927,7 @@ int receive_group_message_implementation(
             if (group->closed || group->generation != generation) {
                 return fail(SRT_ESCLOSED);
             }
-            if (group->snapshot_version != snapshot_version) {
+            if (group_read_version_locked(*group) != snapshot_version) {
                 continue;
             }
             if (group->next_receive_sequence == expected) {
@@ -1888,6 +1943,13 @@ int receive_group_message_implementation(
         }
         const GroupIoMember* const selected = decision.selected;
         if (selected != nullptr) {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (group->live_ag1_receive) {
+                std::lock_guard lock(group->mutex);
+                if (group_read_version_locked(*group) != snapshot_version)
+                    continue;
+            }
+#endif
             const auto result = selected->retained != nullptr
                 ? selected->retained->receive_message(
                       bytes, SequenceNumber {expected})
@@ -1925,7 +1987,7 @@ int receive_group_message_implementation(
                     const auto snapshot_current = [&] {
                         std::lock_guard lock(group->mutex);
                         return !group->closed
-                            && group->snapshot_version == snapshot_version
+                            && group_read_version_locked(*group) == snapshot_version
                             && group->next_receive_sequence
                             == result.next_sequence.value();
                     };
@@ -1983,7 +2045,7 @@ int receive_group_message_implementation(
         }
         {
             std::lock_guard lock(group->mutex);
-            if (group->snapshot_version != snapshot_version) {
+            if (group_read_version_locked(*group) != snapshot_version) {
                 continue;
             }
         }
@@ -2118,6 +2180,10 @@ SocketReadinessSnapshot group_poll_readiness(
     if (opened && !connected && !pending && receive.terminal_error) {
         readiness.events |= SRT_EPOLL_IN | SRT_EPOLL_OUT | SRT_EPOLL_ERR;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (group->live_ag1_receive)
+        readiness.events &= ~SRT_EPOLL_OUT;
+#endif
     return readiness;
 }
 

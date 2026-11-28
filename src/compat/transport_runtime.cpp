@@ -2014,6 +2014,10 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
             configuration.options
                 .live_rate_configuration());
         session_.set_message_api(configuration.options.message_api());
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (live_ag1_)
+            group_readiness_source_ = live_ag1_->receive_readiness;
+#endif
         if (configuration.group) {
             group_readiness_source_ = configuration.group->readiness_source;
         }

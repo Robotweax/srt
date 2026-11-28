@@ -648,7 +648,7 @@ int srt_recvmsg2(
     }
     if (robotweax::srt::compat::is_group_handle(socket)) {
         const auto group = robotweax::srt::compat::GroupRegistry::instance()
-            .find(socket);
+            .find_receive_group(socket);
         return robotweax::srt::compat::receive_group_message(
             group, buffer, length, control);
     }

@@ -6523,7 +6523,8 @@ struct Ag1ChildCaller {
     const Fa2Binding wire_binding;
 
     explicit Ag1ChildCaller(const sockaddr_in& address, bool ag1 = true,
-        bool create_group = false, Fa2Binding selected = {})
+        bool create_group = false, Fa2Binding selected = {},
+        SequenceNumber join_wire_sequence = SequenceNumber {41})
         : endpoint(IpEndpoint::loopback(ntohs(address.sin_port)))
         , create(create_group)
         , wire_binding(selected)
@@ -6541,7 +6542,7 @@ struct Ag1ChildCaller {
         auto transport_config = peer_handshake_configuration(true, options);
         if (selected.slot != 0) {
             transport_config.local_socket_id += selected.slot;
-            transport_config.initial_sequence = SequenceNumber {41};
+            transport_config.initial_sequence = join_wire_sequence;
         }
         HandshakeMachine transport(transport_config);
         const auto induction = transport.start();
@@ -6724,6 +6725,8 @@ struct LiveAg1Listener {
     Fa2Binding binding;
     bool create = true;
 
+    int group_poll = -1;
+
     LiveAg1Listener()
     {
         const int async = 0;
@@ -6732,10 +6735,14 @@ struct LiveAg1Listener {
             sockets.listener, &watch, &poll_fd), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
         REQUIRE_EQ(srt_listen_callback(sockets.listener, select, this), 0);
         sockets.listen();
+        group_poll = srt_epoll_create();
+        REQUIRE(group_poll > 0);
+
     }
 
     ~LiveAg1Listener()
     {
+        (void)srt_epoll_release(group_poll);
         robotweax_srt_private_ag1_watch_close_v1(watch);
         robotweax_srt_private_ag1_watch_release_v1(watch);
     }
@@ -6846,7 +6853,7 @@ void require_ag1_rows(SRTSOCKET group, std::initializer_list<SRTSOCKET> expected
 robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     LiveAg1Listener& listener, Fa2Binding expected = {},
     const robotweax_srt_private_ag1_snapshot_v1* incumbent = nullptr, bool deny = false,
-    bool expire = false)
+    bool expire = false, bool overlap = false)
 {
     const bool create = incumbent == nullptr;
     {
@@ -6854,7 +6861,8 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         listener.create = create;
         listener.binding = expected;
     }
-    Ag1ChildCaller caller(listener.sockets.address, true, create, expected);
+    Ag1ChildCaller caller(listener.sockets.address, true, create, expected,
+        SequenceNumber {overlap ? 1U : 41U});
     caller.bind();
     caller.send(caller.offer);
     const auto response = caller.response();
@@ -6913,26 +6921,29 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     // Send the same valid encrypted DATA before promotion and again on the
     // promoted route before commit. Only a new receipt after commit can enter.
     constexpr std::string_view media = "synthetic contribution";
-    std::array<std::byte, 1500> data {};
-    const auto budget = SocketOptions {}.payload_budget(
-        IpAddressFamily::ipv4, CryptoMode::aes_gcm);
-    const auto payload = prepare_protected_payload(
-        std::span {data}.subspan(packet_header_size), media.size(), budget);
-    REQUIRE(payload);
-    MutablePacketView header;
-    header.kind = PacketKind::data;
-    header.data.sequence = caller.header.initial_sequence;
-    header.data.message_number = 1;
-    header.data.boundary = MessageBoundary::solo;
-    header.data.in_order = true;
-    header.data.destination_socket_id = response.packet.socket_id;
-    header.data.encryption_key = crypto.sender_key_for(header.data.sequence);
-    REQUIRE(encode_packet(header, data));
-    EncryptionKey key = EncryptionKey::none;
-    REQUIRE_EQ(crypto.seal(header.data, std::as_bytes(std::span {media}),
-        payload.payload.ciphertext, payload.payload.authentication_tag, key), Error::none);
-    REQUIRE_EQ(key, header.data.encryption_key);
-    const auto media_wire = std::span {data}.first(packet_header_size + payload.bytes_written);
+    const auto make_media = [&](SequenceNumber sequence, std::uint32_t message) {
+        std::array<std::byte, 1500> data {};
+        const auto budget = SocketOptions {}.payload_budget(
+            IpAddressFamily::ipv4, CryptoMode::aes_gcm);
+        const auto payload = prepare_protected_payload(
+            std::span {data}.subspan(packet_header_size), media.size(), budget);
+        REQUIRE(payload);
+        MutablePacketView header;
+        header.kind = PacketKind::data;
+        header.data.sequence = sequence;
+        header.data.message_number = message;
+        header.data.boundary = MessageBoundary::solo;
+        header.data.in_order = true;
+        header.data.destination_socket_id = response.packet.socket_id;
+        header.data.encryption_key = crypto.sender_key_for(sequence);
+        REQUIRE(encode_packet(header, data));
+        EncryptionKey key = EncryptionKey::none;
+        REQUIRE_EQ(crypto.seal(header.data, std::as_bytes(std::span {media}),
+            payload.payload.ciphertext, payload.payload.authentication_tag, key), Error::none);
+        REQUIRE_EQ(key, header.data.encryption_key);
+        return Fa2Bytes(data.begin(), data.begin() + packet_header_size + payload.bytes_written);
+    };
+    const auto media_wire = make_media(caller.header.initial_sequence, 1);
     REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
     send(true, crypto.key_material_response());
 
@@ -6998,6 +7009,10 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     std::array<std::byte, 1500> held_read {};
     REQUIRE_EQ(runtime->receive_message(held_read, false, -1).status,
         compat::MessageIoStatus::invalid_state);
+    std::array<char, 1500> contributed {};
+    REQUIRE_EQ(srt_recvmsg2(group, contributed.data(), contributed.size(), nullptr), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), incumbent ? SRT_EASYNCRCV : SRT_EINVSOCK);
+
 
     if (deny || expire) {
         if (expire) {
@@ -7051,32 +7066,62 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     }
     const auto decoded_media = decode_packet(media_wire);
     REQUIRE(decoded_media);
-    // Model a receive paused after the first stamp or missing its stamp
-    // altogether. Both are refused even though dispatch now sees a commit.
+    // A delayed pre-commit receipt and a missing stamp must still be dropped.
     runtime->process_packet(decoded_media.packet, caller_endpoint, held_stamp);
     runtime->process_packet(decoded_media.packet, caller_endpoint);
     REQUIRE(!runtime->has_received_data());
     REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
+    REQUIRE_EQ(srt_recvmsg2(snapshot.member_socket, contributed.data(),
+        contributed.size(), nullptr), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+    const int readable = SRT_EPOLL_IN | SRT_EPOLL_OUT;
+    if (create)
+        REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
     REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
-    std::array<char, 1500> contributed {};
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
-    int received;
-    do {
-        received = srt_recvmsg2(snapshot.member_socket, contributed.data(),
-            contributed.size(), nullptr);
-        if (received >= 0)
-            break;
+
+    auto delivered_sequence = caller.header.initial_sequence;
+    if (overlap) {
+        // The JOIN repeats a sequence the incumbent already delivered. It
+        // reaches the member, but it cannot wake or rewind Group receive.
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!runtime->has_received_data() && std::chrono::steady_clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(runtime->has_received_data());
+        REQUIRE_EQ(srt_recvmsg2(group, contributed.data(), contributed.size(), nullptr), SRT_ERROR);
         REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    } while (std::chrono::steady_clock::now() < deadline);
-    REQUIRE_EQ(received, static_cast<int>(media.size()));
+        const auto cursor = compat::GroupRegistry::instance().live_group_view(group);
+        REQUIRE(cursor);
+        REQUIRE_EQ(cursor->receive_sequence, after->receive_sequence);
+        delivered_sequence = delivered_sequence.advanced(1);
+        REQUIRE(caller.udp.send_to(make_media(delivered_sequence, 2), caller.endpoint));
+    }
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    REQUIRE_EQ(ready.fd, group);
+    REQUIRE_EQ(ready.events, SRT_EPOLL_IN);
+    std::array<SRT_SOCKGROUPDATA, 2> delivered_rows {};
+    auto control = srt_msgctrl_default;
+    control.grpdata = delivered_rows.data();
+    control.grpdata_size = delivered_rows.size();
+    REQUIRE_EQ(srt_recvmsg2(group, contributed.data(), contributed.size(), &control),
+        static_cast<int>(media.size()));
     REQUIRE_EQ(std::string_view(contributed.data(), media.size()), media);
+    REQUIRE_EQ(control.pktseq, static_cast<int>(delivered_sequence.value()));
+    REQUIRE_EQ(control.grpdata_size, incumbent ? 2U : 1U);
+    REQUIRE_EQ(delivered_rows[incumbent ? 1 : 0].id, snapshot.member_socket);
+    const auto advanced = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(advanced);
+    REQUIRE_EQ(advanced->receive_sequence, delivered_sequence.advanced(1).value());
+    REQUIRE_EQ(advanced->send_sequence, after->send_sequence);
+    REQUIRE_EQ(srt_sendmsg2(group, media.data(), media.size(), nullptr), SRT_ERROR);
     REQUIRE_EQ(srt_sendmsg2(snapshot.member_socket, media.data(), media.size(), nullptr),
         SRT_ERROR);
     SRT_TRACEBSTATS statistics {};
     REQUIRE_EQ(srt_bstats(group, &statistics, 0), 0);
+    REQUIRE_EQ(statistics.pktRecvTotal, incumbent ? 2 : 1);
+    REQUIRE_EQ(statistics.pktSentTotal, 0);
     REQUIRE_EQ(srt_bstats(snapshot.member_socket, &statistics, 0), 0);
-    REQUIRE_EQ(statistics.pktRecvTotal, 1);
+    REQUIRE_EQ(statistics.pktRecvTotal, overlap ? 2 : 1);
     REQUIRE_EQ(statistics.pktSentTotal, 0);
     REQUIRE_EQ(srt_accept(listener.sockets.listener, nullptr, nullptr), SRT_INVALID_SOCK);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
@@ -7122,6 +7167,15 @@ TEST(ag1_live_join_prepared_after_mutual_initial_keys)
     const auto first = live_ag1_prepares_after_initial_keys(listener);
     const auto joined = live_ag1_prepares_after_initial_keys(listener, live_join_binding(first), &first);
     REQUIRE(joined.member_generation != first.member_generation);
+    REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
+}
+
+TEST(ag1_live_group_receive_discards_incumbent_sequence_repeated_by_join)
+{
+    LiveAg1Listener listener;
+    const auto first = live_ag1_prepares_after_initial_keys(listener);
+    const auto joined = live_ag1_prepares_after_initial_keys(listener,
+        live_join_binding(first), &first, false, false, true);
     REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
 }
 

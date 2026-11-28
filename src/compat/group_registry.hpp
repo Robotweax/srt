@@ -158,6 +158,24 @@ struct GroupRecord {
 #endif
     mutable ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::group> mutex;
     GroupCategory category = GroupCategory::bonding;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveSlot {
+        std::shared_ptr<ag1::PreparedMember> member;
+        SRT_SOCKGROUPDATA row {};
+    };
+    // The registry and readers protect slot ownership with mutex. A slot is
+    // visible only through its exact member's atomic publication.
+    bool live_ag1_receive = false;
+    std::array<LiveSlot, 2> live_ag1_slots {};
+    [[nodiscard]] std::array<std::uint64_t, 2> live_generations_locked() const noexcept
+    {
+        std::array<std::uint64_t, 2> generations {};
+        for (std::size_t index = 0; index < live_ag1_slots.size(); ++index)
+            if (const auto& member = live_ag1_slots[index].member)
+                generations[index] = member->published_generation();
+        return generations;
+    }
+#endif
     // Present exactly when category == dispatch; a bonding record never
     // allocates it.
     std::unique_ptr<DispatchGroupState> dispatch;
@@ -303,17 +321,23 @@ public:
     };
     [[nodiscard]] int32_t reserve_live_member(SRTSOCKET listener,
         ag1::PreparedMember::Snapshot snapshot, const SRT_SOCKGROUPDATA& row,
-        std::uint32_t initial_sequence, ag1::PreparedMember::Clock::time_point expiry,
+        std::uint32_t initial_sequence, const PublicSocketOptions& options,
+        ag1::PreparedMember::Clock::time_point expiry,
         ag1::PreparedMember::RetireSocket retire,
         std::shared_ptr<ag1::PreparedMember>& member) noexcept;
     [[nodiscard]] std::optional<LiveGroupView> live_group_view(SRTSOCKET group) noexcept;
     void remove_live_member(const ag1::PreparedMember::Snapshot& snapshot) noexcept;
+    [[nodiscard]] std::shared_ptr<ReadinessSource> staged_live_readiness(
+        const ag1::PreparedMember::Snapshot& snapshot) noexcept;
 #endif
 
     [[nodiscard]] SRTSOCKET create(SRT_GROUP_TYPE type) noexcept;
     [[nodiscard]] std::shared_ptr<GroupRecord> find(
         SRTSOCKET group) noexcept;
     [[nodiscard]] SRT_SOCKSTATUS state(SRTSOCKET group) noexcept;
+    // Only receive, receive readiness and receive-side observations can
+    // resolve an authenticated listener Group.
+    [[nodiscard]] std::shared_ptr<GroupRecord> find_receive_group(SRTSOCKET group) noexcept;
     [[nodiscard]] int data(
         SRTSOCKET group, SRT_SOCKGROUPDATA* output,
         std::size_t* inout_size) noexcept;
@@ -451,23 +475,19 @@ private:
     ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<GroupRecord>> groups_;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    // Kept out of ordinary bonding and dispatch until the private media route
-    // is wired. All fields except the member publication are registry-owned.
+    // Private binding and lifetime stay separate from ordinary Group lookup.
     struct LiveGroup {
-        struct Slot {
-            std::shared_ptr<ag1::PreparedMember> member;
-            SRT_SOCKGROUPDATA row {};
-        };
         SRTSOCKET listener = SRT_INVALID_SOCK;
-        std::uint64_t generation = 0;
-        std::uint32_t initial_sequence = 0;
-        std::array<Slot, 2> slots {};
+        std::shared_ptr<GroupRecord> receive;
         ag1::PreparedMember::Snapshot binding {};
         bool closing = false;
         bool retiring_incumbent = false;
+        bool was_published = false;
     };
     std::unordered_map<SRTSOCKET, LiveGroup> live_groups_;
     [[nodiscard]] bool close_live_group(SRTSOCKET group) noexcept;
+    [[nodiscard]] std::shared_ptr<GroupRecord> find_live_receive_group(
+        SRTSOCKET group) noexcept;
 #endif
     // One entry per bonded open listener; removed when the listener closes.
     std::unordered_map<SRTSOCKET, std::uint64_t> listener_bond_scopes_;

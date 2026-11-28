@@ -585,6 +585,7 @@ public:
         std::shared_ptr<ag1::PreparedMember> member;
         KeyMaterialBuffer initial_request {};
         Clock::time_point km_expiry {};
+        std::shared_ptr<ReadinessSource> receive_readiness {};
     };
 #endif
     struct Configuration {
