@@ -431,12 +431,8 @@ DatagramInbox::DatagramInbox(std::size_t capacity)
 }
 
 bool DatagramInbox::push(
-    std::span<const std::byte> datagram, IpEndpoint peer
-#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    , std::optional<std::chrono::steady_clock::time_point> ingress,
-    std::uint64_t attempt
-#endif
-    ) noexcept
+    std::span<const std::byte> datagram,
+    IpEndpoint peer) noexcept
 {
     if (datagram.empty()
         || datagram.size()
@@ -471,10 +467,6 @@ bool DatagramInbox::push(
         std::copy(datagram.begin(), datagram.end(), envelope.bytes.begin());
         envelope.size = datagram.size();
         envelope.peer = peer;
-#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        envelope.ingress = ingress;
-        envelope.attempt = attempt;
-#endif
         ++size_;
         if (became_ready && ready_handler_ != nullptr) {
             handler_context = ready_context_.lock();
@@ -1630,11 +1622,8 @@ void DatagramChannel::dispatch(const PacketView& packet,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         if (live_setup && packet.kind == PacketKind::data)
             return;
-        (void)setup_inbox->push(datagram, peer, ingress,
-            live_setup ? destination_socket_id : 0U);
-#else
-        (void)setup_inbox->push(datagram, peer);
 #endif
+        (void)setup_inbox->push(datagram, peer);
     } else {
         unrouted_datagrams_.fetch_add(1U, std::memory_order_relaxed);
     }
@@ -2562,6 +2551,10 @@ MessageIoResult ConnectionRuntime::receive_message(
 MessageIoResult ConnectionRuntime::try_receive_message_locked(
     std::span<std::byte> destination, std::uint64_t now) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_ && live_ag1_->member->published_generation() == 0)
+        return {.status = MessageIoStatus::invalid_state};
+#endif
     if (!service_receiver_tlpktdrop_locked(now)) {
         return {
             .status = MessageIoStatus::broken,
@@ -3928,6 +3921,10 @@ bool ConnectionRuntime::send_data(
     const OutboundPacket& packet,
     std::uint64_t now) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_)
+        return false;
+#endif
     if (packet.canonical_group) {
         // Policy is captured in the history slot. Never consult mutable egress
         // delivery, prepare another key, rewrite its destination or reseal.
@@ -4551,6 +4548,10 @@ void ConnectionRuntime::observe_key_sequence_position(
 bool ConnectionRuntime::service_key_rotation(
     std::uint64_t now) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_)
+        return true;
+#endif
     if (crypto_ == nullptr || !crypto_->enabled()) {
         return true;
     }

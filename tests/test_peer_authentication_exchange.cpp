@@ -6995,6 +6995,9 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     listener.require_empty();
     REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
     REQUIRE(!runtime->has_received_data());
+    std::array<std::byte, 1500> held_read {};
+    REQUIRE_EQ(runtime->receive_message(held_read, false, -1).status,
+        compat::MessageIoStatus::invalid_state);
 
     if (deny || expire) {
         if (expire) {

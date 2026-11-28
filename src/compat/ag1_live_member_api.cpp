@@ -93,8 +93,9 @@ int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
                 return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
             SRT_SOCKGROUPDATA row {};
             row.id = snapshot.member_socket;
-            row.sockstate = SRTS_CONNECTING;
-            row.memberstate = SRT_GST_PENDING;
+            // Rows are visible only once the staged runtime can receive.
+            row.sockstate = SRTS_CONNECTED;
+            row.memberstate = SRT_GST_IDLE;
             row.token = -1;
             int address_size = sizeof(row.peeraddr);
             if (write_ip_endpoint(child->peer_endpoint,
@@ -112,8 +113,8 @@ int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
                 return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
         }
         child->live_ag1_prepared = member;
-        // The setup actor still owns KM processing. Keep the established
-        // connection-local keys for the subsequent private runtime handoff.
+        // The setup actor has finished KM. The runtime takes these keys
+        // before the prepared handle can be offered.
         child->crypto = crypto;
     }
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;

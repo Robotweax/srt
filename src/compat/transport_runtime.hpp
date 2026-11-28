@@ -114,10 +114,6 @@ struct DatagramEnvelope {
     std::array<std::byte, maximum_size> bytes{};
     std::size_t size = 0;
     IpEndpoint peer{};
-#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    std::optional<std::chrono::steady_clock::time_point> ingress {};
-    std::uint64_t attempt = 0;
-#endif
 };
 
 enum class InboxPopStatus : std::uint8_t {
@@ -176,12 +172,7 @@ public:
 
     [[nodiscard]] bool push(
         std::span<const std::byte> datagram,
-        IpEndpoint peer
-#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        , std::optional<std::chrono::steady_clock::time_point> ingress = std::nullopt,
-        std::uint64_t attempt = 0
-#endif
-        ) noexcept;
+        IpEndpoint peer) noexcept;
     [[nodiscard]] InboxPopStatus pop_for(
         DatagramEnvelope& envelope,
         std::chrono::milliseconds timeout) noexcept;
