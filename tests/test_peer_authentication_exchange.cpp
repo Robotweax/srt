@@ -5830,6 +5830,45 @@ void refuse_create_m3(CreateExchange& exchange, const Fa2Bytes& flight)
 }
 } // namespace
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+TEST(ag1_live_create_m2_binding_preserves_frozen_shape)
+{
+    for (const auto slot : {std::uint8_t {0}, std::uint8_t {1}}) {
+        CreateExchange exchange(slot);
+        std::array<std::byte, extension_header_size + 80> extension {};
+        REQUIRE_EQ(exchange.listener.encode_create_response_binding(extension),
+            Error::invalid_state);
+        pa::Record response;
+        REQUIRE_EQ(exchange.listener.prepare_response(exchange.m1, 32, response),
+            Error::none);
+        REQUIRE_EQ(exchange.listener.encode_create_response_binding(extension),
+            Error::none);
+
+        // Compare to the independent CREATE fixture, then sign and verify
+        // with the new record in the complete M2.
+        exchange.m2 = exchange.frame(exchange.listener, response);
+        const auto offset = p1_extension_offset(exchange.m2, create_ag1_type);
+        REQUIRE(std::ranges::equal(extension,
+            std::span {exchange.m2}.subspan(offset, extension.size())));
+        std::ranges::copy(extension, exchange.m2.begin() + offset);
+        REQUIRE_EQ(exchange.listener.seal_response(exchange.m2), Error::none);
+        exchange.confirm();
+        REQUIRE_EQ(exchange.listener.accept_confirmation(exchange.m3, passphrase()),
+            Error::none);
+        REQUIRE(std::ranges::equal(exchange.m2,
+            exchange.listener.cached(pa::Message::response)));
+    }
+}
+
+TEST(ag1_live_generic_encoder_refuses_private_type)
+{
+    std::array<std::byte, 80> content {};
+    std::array<std::byte, extension_header_size + 80> encoded {};
+    REQUIRE_EQ(encode_extension(pa::ag1_record_type, content, encoded).error,
+        Error::unsupported);
+}
+#endif
+
 TEST(g2_ag1_create_vector_slot_0) { create_vector(0); }
 TEST(g2_ag1_create_vector_slot_1) { create_vector(1); }
 

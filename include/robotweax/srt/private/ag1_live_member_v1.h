@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+// Unsupported interface for the pinned relay/library pair. Available only
+// with the private live AG1 build gate. These are native ABI structures.
+#include <stdint.h>
+#include <srt/srt.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct robotweax_srt_private_ag1_watch_v1
+    robotweax_srt_private_ag1_watch_v1;
+typedef struct robotweax_srt_private_ag1_prepared_v1
+    robotweax_srt_private_ag1_prepared_v1;
+
+enum {
+    ROBOTWEAX_SRT_PRIVATE_AG1_OK = 0,
+    ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY = 1,
+    ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED = 2,
+    ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED = -1,
+    ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED = -2,
+    ROBOTWEAX_SRT_PRIVATE_AG1_STALE = -3,
+    ROBOTWEAX_SRT_PRIVATE_AG1_INVALID = -4,
+    ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE = -5,
+};
+
+typedef struct robotweax_srt_private_ag1_selection_v1 {
+    uint64_t relay_ticket_id;
+    uint64_t relay_ticket_deadline_ns; /* Library steady-clock epoch. */
+    uint32_t caller_group_id;
+    uint32_t listener_group_id;
+    uint8_t profile; /* 0 ordinary, 1 AG1 */
+    uint8_t operation; /* 0 ordinary, 1 CREATE, 2 JOIN */
+    uint8_t slot;
+    uint8_t reserved; /* Zero. */
+    uint8_t context[32];
+    uint8_t incarnation[16]; /* Zero for CREATE. */
+    uint8_t reserved_tail[4]; /* Zero. */
+} robotweax_srt_private_ag1_selection_v1;
+
+typedef struct robotweax_srt_private_ag1_snapshot_v1 {
+    uint64_t relay_ticket_id;
+    uint64_t attempt_id;
+    uint64_t member_generation;
+    uint64_t group_generation;
+    uint64_t remaining_ttl_ns;
+    SRTSOCKET member_socket;
+    SRTSOCKET listener_group_socket;
+    uint32_t caller_group_id;
+    uint32_t listener_group_id;
+    uint8_t operation;
+    uint8_t slot;
+    uint8_t reserved[6];
+    uint8_t verified_key_id[32];
+    uint8_t context[32];
+    uint8_t creation_id[16]; /* Zero for JOIN. */
+    uint8_t incarnation[16];
+} robotweax_srt_private_ag1_snapshot_v1;
+
+// Sample in the admission callback with relay locks released before creating
+// the relay ticket. Use the original sample to derive the selection deadline.
+SRT_API uint64_t robotweax_srt_private_ag1_now_ns_v1(void);
+// Open before listen. The fd is borrowed and poll-only, including across
+// threads. The relay detaches it from its poll set before watch_close.
+SRT_API int32_t robotweax_srt_private_ag1_watch_open_v1(
+    SRTSOCKET listener, robotweax_srt_private_ag1_watch_v1 **out,
+    int32_t *poll_fd);
+// Select once in the admission callback with relay locks released.
+SRT_API int32_t robotweax_srt_private_ag1_select_v1(
+    SRTSOCKET child, const robotweax_srt_private_ag1_selection_v1 *selection,
+    uint32_t selection_size);
+SRT_API int32_t robotweax_srt_private_ag1_take_prepared_v1(
+    robotweax_srt_private_ag1_watch_v1 *watch,
+    robotweax_srt_private_ag1_prepared_v1 **out,
+    robotweax_srt_private_ag1_snapshot_v1 *snapshot, uint32_t snapshot_size);
+// Borrows the handle. This is the only call permitted under relay admission R.
+SRT_API int32_t robotweax_srt_private_ag1_commit_v1(
+    robotweax_srt_private_ag1_prepared_v1 *member);
+SRT_API int32_t robotweax_srt_private_ag1_cancel_v1(
+    robotweax_srt_private_ag1_prepared_v1 *member);
+SRT_API void robotweax_srt_private_ag1_release_v1(
+    robotweax_srt_private_ag1_prepared_v1 *member);
+SRT_API int32_t robotweax_srt_private_ag1_watch_queue_full_count_v1(
+    robotweax_srt_private_ag1_watch_v1 *watch, uint64_t *out);
+SRT_API void robotweax_srt_private_ag1_watch_close_v1(
+    robotweax_srt_private_ag1_watch_v1 *watch);
+SRT_API void robotweax_srt_private_ag1_watch_release_v1(
+    robotweax_srt_private_ag1_watch_v1 *watch);
+
+#ifdef __cplusplus
+}
+#endif

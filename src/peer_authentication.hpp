@@ -171,6 +171,11 @@ public:
         std::span<const std::byte> pinned_public_keys,
         const Ag1Binding& binding) noexcept;
     // IDs for encoding a locally prepared CREATE flight. No admission result.
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    // Encode the private CREATE binding extension for a prepared listener M2.
+    [[nodiscard]] Error encode_create_response_binding(
+        std::span<std::byte, extension_header_size + 80> output) const noexcept;
+#endif
     [[nodiscard]] std::optional<Ag1CreateIds> ag1_create_ids(
         Message flight) const noexcept;
     [[nodiscard]] Error prepare_offer(
