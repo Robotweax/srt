@@ -2,6 +2,9 @@
 #pragma once
 
 #include "compat/ag1_child_profile.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "robotweax/srt/private/ag1_live_member_v1.h"
+#endif
 #include "compat/closed_handle_history.hpp"
 #include "compat/peer_setup_observation.hpp"
 #include "compat/public_socket_options.hpp"
@@ -26,7 +29,14 @@ namespace robotweax::srt::compat {
 
 template <typename T> class ProcessOwned;
 
-namespace ag1 { class ListenerObserver; struct ListenerConfiguration; }
+namespace ag1 {
+class ListenerObserver;
+struct ListenerConfiguration;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+class PreparedWatch;
+class PreparedMember;
+#endif
+}
 class ListenerRuntime;
 class ConnectHandshakeOperation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -112,6 +122,12 @@ struct SocketRecord {
     std::shared_ptr<PeerSetupObservation> peer_setup_fixture;
     bool private_profile_callback = false;
     std::optional<Ag1ChildProfile> selected_child_profile;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::shared_ptr<ag1::PreparedWatch> live_ag1_listener_watch;
+    std::weak_ptr<ag1::PreparedWatch> live_ag1_setup_watch;
+    std::optional<robotweax_srt_private_ag1_selection_v1> live_ag1_selection;
+    std::shared_ptr<ag1::PreparedMember> live_ag1_prepared;
+#endif
     // Claimed identifier only; availability is restricted to the callback.
     bool has_authenticated_peer = false;
     std::array<std::byte, 64> authenticated_peer {};

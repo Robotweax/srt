@@ -1,6 +1,9 @@
 #include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/hybrid/hybrid_setup.hpp"
 #include "compat/socket_registry.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_live_prepared.hpp"
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "compat/ag1_observer.hpp"
 #endif
@@ -439,6 +442,10 @@ void shutdown_record(
     std::shared_ptr<ag1::ListenerObserver> ag1_observer;
     std::shared_ptr<const ag1::ListenerConfiguration> ag1_configuration;
 #endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::shared_ptr<ag1::PreparedWatch> live_ag1_watch;
+    std::shared_ptr<ag1::PreparedMember> live_ag1_member;
+#endif
     bool synchronous_linger = false;
     bool asynchronous_linger = false;
     std::int32_t linger_seconds = 0;
@@ -469,6 +476,10 @@ void shutdown_record(
                 record->member_generation, record->runtime);
         }
         record->state = SRTS_CLOSING;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        live_ag1_watch = std::move(record->live_ag1_listener_watch);
+        live_ag1_member = std::move(record->live_ag1_prepared);
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         ag1_configuration = std::move(record->ag1_configuration);
         ag1_observer = std::move(record->ag1_observer);
@@ -505,6 +516,12 @@ void shutdown_record(
         connect_worker = std::move(record->connect_worker);
         record->pending_accepts.store(0U, std::memory_order_release);
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_member)
+        (void)live_ag1_member->cancel();
+    if (live_ag1_watch)
+        live_ag1_watch->stop();
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (startup)
         startup->close();

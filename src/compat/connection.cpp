@@ -1,5 +1,8 @@
 #include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/connection.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_live_member_api.hpp"
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "compat/handshake_flight_assembler.hpp"
 #include "compat/peer_credentials.hpp"
@@ -1549,6 +1552,10 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     // the mutex, and again before the commit, since a post option or the state
     // may have changed meanwhile.
     const auto validate_locked = [&]() -> int {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (socket->live_ag1_listener_watch && !socket->listen_callback)
+            return fail(SRT_EINVOP);
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         if (socket->native_options.peer_authentication_required()
             && !socket->native_options.peer_authentication_configured())
@@ -5394,6 +5401,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     srt_listen_callback_fn* listen_callback = nullptr;
     void* listen_callback_opaque = nullptr;
     bool private_profile_callback = false;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::shared_ptr<ag1::PreparedWatch> live_ag1_watch;
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     std::optional<peer_authentication::Ag1Binding> proof_only_ag1;
 #endif
@@ -5423,6 +5433,10 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         listen_callback_opaque = listener->listen_callback_opaque;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
         private_profile_callback = listener->private_profile_callback;
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        live_ag1_watch = listener->live_ag1_listener_watch;
+        private_profile_callback = private_profile_callback || live_ag1_watch != nullptr;
 #endif
     }
     if (private_profile_callback && !listen_callback)
@@ -5592,6 +5606,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             has_stream_id ? conclusion.stream_id : StreamId {};
         accepted->native_options = native_options;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        accepted->live_ag1_setup_watch = live_ag1_watch;
+#endif
         accepted->private_profile_callback = private_profile_callback;
         if (private_profile_callback)
             accepted->native_options.clear_peer_authentication();
@@ -5674,6 +5691,10 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         try {
             lks::no_locks();
             RuntimeCallbackScope callback_scope;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            ag1::LiveSelectionScope live_selection(live_ag1_watch
+                ? accepted_handle : SRT_INVALID_SOCK);
+#endif
             callback_result = listen_callback(listen_callback_opaque,
                 accepted_handle, static_cast<int>(conclusion.packet.version),
                 reinterpret_cast<const sockaddr*>(&peer_address),
@@ -5707,6 +5728,15 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             accepted->incoming_multicast_key = {};
             accepted->incoming_multicast_key_size = 0U;
             accepted->listen_callback_active = false;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (live_ag1_watch) {
+                const auto& selection = accepted->live_ag1_selection;
+                // A selected AG1 child must never enter ordinary setup.
+                // The proof/KM producer is wired in a separate step.
+                if (!selection || selection->profile != 0)
+                    callback_result = SRT_ERROR;
+            }
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
             if (private_profile_callback) {
                 const auto& selected = accepted->selected_child_profile;

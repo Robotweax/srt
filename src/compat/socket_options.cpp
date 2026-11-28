@@ -733,6 +733,10 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
     if (option == private_ag1_profile_listener) {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (socket.live_ag1_listener_watch)
+            return invalid_parameter();
+#endif
         bool enabled = false;
         if (socket.state != SRTS_INIT || !read_boolean(value, value_size, enabled))
             return invalid_parameter();
@@ -740,6 +744,10 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
         return 0;
     }
     if (option == private_ag1_child_profile) {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (!socket.live_ag1_setup_watch.expired())
+            return invalid_parameter();
+#endif
         Ag1ChildProfile selected;
         if (socket.state != SRTS_CONNECTING || !socket.listen_callback_active
             || !socket.private_profile_callback || socket.selected_child_profile

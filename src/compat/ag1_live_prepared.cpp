@@ -18,19 +18,20 @@ bool prepare_pipe_end(int fd) noexcept
 }
 
 PreparedMember::PreparedMember(const Snapshot& snapshot,
-    Clock::time_point expiry) noexcept
+    Clock::time_point expiry, RetireSocket retire) noexcept
     : snapshot_(snapshot)
     , expiry_(expiry)
+    , retire_(retire)
 {
 }
 
 std::shared_ptr<PreparedMember> PreparedMember::prepare(
-    const Snapshot& snapshot, Clock::time_point expiry) noexcept
+    const Snapshot& snapshot, Clock::time_point expiry, RetireSocket retire) noexcept
 {
     if (snapshot.attempt_id == 0 || snapshot.member_generation == 0)
         return {};
     try {
-        return std::shared_ptr<PreparedMember>(new PreparedMember(snapshot, expiry));
+        return std::shared_ptr<PreparedMember>(new PreparedMember(snapshot, expiry, retire));
     } catch (...) {
         return {};
     }
@@ -48,7 +49,7 @@ int32_t PreparedMember::commit() noexcept
             return ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED;
         if (state == State::closed)
             return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
-        if (Clock::now() >= expiry_)
+        if (state == State::expired || Clock::now() >= expiry_)
             return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
         if (lock.try_lock_until(expiry_))
             break;
@@ -59,7 +60,7 @@ int32_t PreparedMember::commit() noexcept
     if (state == State::closed)
         return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
     const auto now = Clock::now();
-    if (now >= expiry_)
+    if (state == State::expired || now >= expiry_)
         return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
     if (!taken_)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -71,14 +72,36 @@ int32_t PreparedMember::commit() noexcept
 int32_t PreparedMember::cancel() noexcept
 {
     std::lock_guard lock(leaf_);
-    if (state_.load(std::memory_order_relaxed) == State::committed)
+    const auto state = state_.load(std::memory_order_relaxed);
+    if (state == State::committed)
         return ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED;
-    if (state_.load(std::memory_order_relaxed) == State::closed)
+    if (state == State::closed)
         return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
-    if (Clock::now() >= expiry_)
+    if (state == State::expired || Clock::now() >= expiry_) {
+        state_.store(State::expired, std::memory_order_release);
         return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
+    }
     state_.store(State::closed, std::memory_order_release);
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+void PreparedMember::retire_socket() noexcept
+{
+    const auto state = state_.load(std::memory_order_acquire);
+    if (retire_ && (state == State::closed || state == State::expired)
+        && !retired_.exchange(true, std::memory_order_relaxed))
+        retire_(snapshot_.member_socket);
+}
+
+void PreparedMember::expire() noexcept
+{
+    {
+        std::lock_guard lock(leaf_);
+        if (state_.load(std::memory_order_relaxed) == State::pending
+            && Clock::now() >= expiry_)
+            state_.store(State::expired, std::memory_order_release);
+    }
+    retire_socket();
 }
 
 std::uint64_t PreparedMember::published_generation() const noexcept
@@ -115,7 +138,7 @@ int32_t PreparedMember::take_snapshot(Snapshot& result) noexcept
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
-std::unique_ptr<PreparedWatch> PreparedWatch::open() noexcept
+std::unique_ptr<PreparedWatch> PreparedWatch::open(bool monitor) noexcept
 {
     try {
         auto watch = std::unique_ptr<PreparedWatch>(new PreparedWatch);
@@ -126,6 +149,8 @@ std::unique_ptr<PreparedWatch> PreparedWatch::open() noexcept
         watch->write_fd_ = fds[1];
         if (!prepare_pipe_end(fds[0]) || !prepare_pipe_end(fds[1]))
             return {};
+        if (monitor)
+            watch->expiry_worker_ = std::thread([ptr = watch.get()] { ptr->monitor_expiry(); });
         return watch;
     } catch (...) {
         return {};
@@ -171,25 +196,35 @@ int32_t PreparedWatch::enqueue(const std::shared_ptr<PreparedMember>& member) no
 {
     if (!member)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
-    std::lock_guard lock(mutex_);
-    if (stopped_)
+    std::unique_lock lock(mutex_);
+    if (stopped_) {
+        lock.unlock();
+        (void)member->cancel();
+        member->retire_socket();
         return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    }
     const auto now = Clock::now();
-    if (now >= member->expiry_)
+    if (now >= member->expiry_) {
+        lock.unlock();
+        member->expire();
         return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
+    }
     if (!member->pending_at(now))
         return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
     if (member->offered_.exchange(true, std::memory_order_relaxed))
         return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
-    std::erase_if(queued_, [now](const auto& pending) { return !pending->pending_at(now); });
-    std::erase_if(attempts_, [now](const auto& existing) {
+    if (!expiry_worker_.joinable())
+        std::erase_if(queued_, [now](const auto& pending) { return !pending->pending_at(now); });
+    std::erase_if(attempts_, [](const auto& existing) {
         const auto pending = existing.lock();
-        return !pending || !pending->pending_at(now);
+        return !pending || pending->published_generation() != 0;
     });
     if (queued_.size() == capacity) {
         if (queue_full_ != std::numeric_limits<std::uint64_t>::max())
             ++queue_full_;
+        lock.unlock();
         (void)member->cancel();
+        member->retire_socket();
         return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
     }
     try {
@@ -203,16 +238,19 @@ int32_t PreparedWatch::enqueue(const std::shared_ptr<PreparedMember>& member) no
     } catch (...) {
         if (queued_.empty())
             clear_signal_locked();
+        lock.unlock();
         (void)member->cancel();
+        member->retire_socket();
         return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
     }
     signal_locked();
+    changed_.notify_one();
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
 int32_t PreparedWatch::take(std::shared_ptr<PreparedMember>& member, Snapshot& snapshot) noexcept
 {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (stopped_)
         return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
     while (!queued_.empty()) {
@@ -224,6 +262,11 @@ int32_t PreparedWatch::take(std::shared_ptr<PreparedMember>& member, Snapshot& s
             member = std::move(candidate);
             return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
         }
+        lock.unlock();
+        candidate->expire();
+        lock.lock();
+        if (stopped_)
+            return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
     }
     clear_signal_locked();
     return ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY;
@@ -235,29 +278,74 @@ std::uint64_t PreparedWatch::queue_full_count() const noexcept
     return queue_full_;
 }
 
+void PreparedWatch::monitor_expiry() noexcept
+{
+    std::unique_lock lock(mutex_);
+    while (!stopped_) {
+        std::shared_ptr<PreparedMember> due;
+        auto wake = Clock::time_point::max();
+        const auto now = Clock::now();
+        for (auto it = attempts_.begin(); it != attempts_.end();) {
+            auto member = it->lock();
+            if (!member || member->published_generation() != 0) {
+                it = attempts_.erase(it);
+                continue;
+            }
+            if (!member->pending_at(now)) {
+                due = std::move(member);
+                attempts_.erase(it);
+                std::erase(queued_, due);
+                if (queued_.empty())
+                    clear_signal_locked();
+                break;
+            }
+            wake = std::min(wake, member->expiry_);
+            ++it;
+        }
+        if (due) {
+            lock.unlock();
+            due->expire();
+            lock.lock();
+        } else if (wake == Clock::time_point::max()) {
+            changed_.wait(lock);
+        } else {
+            (void)changed_.wait_until(lock, wake);
+        }
+    }
+}
+
 void PreparedWatch::stop() noexcept
 {
-    std::lock_guard stop_lock(stop_mutex_);
     std::vector<std::shared_ptr<PreparedMember>> queued;
     std::vector<std::weak_ptr<PreparedMember>> attempts;
     {
-        std::lock_guard lock(mutex_);
-        if (stopped_)
-            return;
-        stopped_ = true;
-        signal_locked();
-        queued.swap(queued_);
-        attempts.swap(attempts_);
+        std::lock_guard stop_lock(stop_mutex_);
+        {
+            std::lock_guard lock(mutex_);
+            if (stopped_)
+                return;
+            stopped_ = true;
+            signal_locked();
+            changed_.notify_one();
+            queued.swap(queued_);
+            attempts.swap(attempts_);
+        }
+        for (const auto& attempt : attempts) {
+            if (const auto member = attempt.lock())
+                (void)member->cancel();
+        }
     }
     for (const auto& attempt : attempts) {
         if (const auto member = attempt.lock())
-            (void)member->cancel();
+            member->retire_socket();
     }
 }
 
 void PreparedWatch::close() noexcept
 {
     stop();
+    if (expiry_worker_.joinable())
+        expiry_worker_.join();
     std::lock_guard lock(mutex_);
     if (read_fd_ >= 0) {
         ::close(read_fd_);

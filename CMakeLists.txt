@@ -358,6 +358,7 @@ endif()
 if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
     target_sources(robotweax_srt PRIVATE
         src/compat/ag1_live_member_abi.cpp
+        src/compat/ag1_live_member_api.cpp
         src/compat/ag1_live_prepared.cpp)
     target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
 endif()
@@ -496,9 +497,26 @@ file(STRINGS
     ROBOTWEAX_SRT_PUBLIC_SYMBOLS
     REGEX "^[A-Za-z_][A-Za-z0-9_]*$")
 
+set(ROBOTWEAX_SRT_EXPORTED_SYMBOLS ${ROBOTWEAX_SRT_PUBLIC_SYMBOLS})
+set(ROBOTWEAX_SRT_EXPORT_MANIFEST "${ROBOTWEAX_SRT_PUBLIC_SYMBOLS_FILE}")
+set(ROBOTWEAX_SRT_EXPORT_TEST_HEADERS
+    --header "${CMAKE_CURRENT_SOURCE_DIR}/include/robotweax_srt.h"
+    --header "${CMAKE_CURRENT_SOURCE_DIR}/include/srt/srt.h")
+if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/private-ag1-live-symbols.txt"
+        ROBOTWEAX_SRT_PRIVATE_AG1_LIVE_SYMBOLS)
+    list(APPEND ROBOTWEAX_SRT_EXPORTED_SYMBOLS ${ROBOTWEAX_SRT_PRIVATE_AG1_LIVE_SYMBOLS})
+    list(SORT ROBOTWEAX_SRT_EXPORTED_SYMBOLS)
+    string(JOIN "\n" _robotweax_srt_live_exports ${ROBOTWEAX_SRT_EXPORTED_SYMBOLS})
+    set(ROBOTWEAX_SRT_EXPORT_MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/private-ag1-live-exports.txt")
+    file(WRITE "${ROBOTWEAX_SRT_EXPORT_MANIFEST}" "${_robotweax_srt_live_exports}\n")
+    list(APPEND ROBOTWEAX_SRT_EXPORT_TEST_HEADERS
+        --header "${CMAKE_CURRENT_SOURCE_DIR}/include/robotweax/srt/private/ag1_live_member_v1.h")
+endif()
+
 set(ROBOTWEAX_SRT_ELF_EXPORTS "{\n  global:\n")
 set(ROBOTWEAX_SRT_MACHO_EXPORTS "")
-foreach(ROBOTWEAX_SRT_PUBLIC_SYMBOL IN LISTS ROBOTWEAX_SRT_PUBLIC_SYMBOLS)
+foreach(ROBOTWEAX_SRT_PUBLIC_SYMBOL IN LISTS ROBOTWEAX_SRT_EXPORTED_SYMBOLS)
     string(APPEND ROBOTWEAX_SRT_ELF_EXPORTS
         "    ${ROBOTWEAX_SRT_PUBLIC_SYMBOL};\n")
     string(APPEND ROBOTWEAX_SRT_MACHO_EXPORTS
@@ -822,7 +840,8 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         target_sources(robotweax_srt_tests PRIVATE tests/test_peer_authentication.cpp
             tests/test_peer_authentication_p256.cpp tests/test_peer_authentication_exchange.cpp)
         if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
-            target_sources(robotweax_srt_tests PRIVATE tests/test_ag1_live_prepared.cpp)
+            target_sources(robotweax_srt_tests PRIVATE
+                tests/test_ag1_live_prepared.cpp tests/test_ag1_live_member_api.cpp)
             target_compile_definitions(robotweax_srt_tests PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
         endif()
         if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
@@ -1794,9 +1813,8 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
                 ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_shared_library_exports.py
                 --library $<TARGET_FILE:robotweax_srt>
-                --manifest ${ROBOTWEAX_SRT_PUBLIC_SYMBOLS_FILE}
-                --header ${CMAKE_CURRENT_SOURCE_DIR}/include/robotweax_srt.h
-                --header ${CMAKE_CURRENT_SOURCE_DIR}/include/srt/srt.h
+                --manifest ${ROBOTWEAX_SRT_EXPORT_MANIFEST}
+                ${ROBOTWEAX_SRT_EXPORT_TEST_HEADERS}
                 --tool ${ROBOTWEAX_SRT_SYMBOL_INSPECTION_TOOL})
     endif()
 
@@ -2842,6 +2860,10 @@ install(FILES
     include/srt/srt.h
     include/srt/version.h
     DESTINATION ${ROBOTWEAX_SRT_PUBLIC_INCLUDEDIR}/srt)
+if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
+    install(FILES include/robotweax/srt/private/ag1_live_member_v1.h
+        DESTINATION ${ROBOTWEAX_SRT_PUBLIC_INCLUDEDIR}/robotweax/srt/private)
+endif()
 set(ROBOTWEAX_SRT_PUBLIC_COMPATIBILITY_MANIFESTS
     compat/robotweax-0.2-aead-fixtures.json
     compat/robotweax-0.2-aead.json
