@@ -477,6 +477,9 @@ void shutdown_record(
             auto& observation = *record->peer_setup_fixture;
             // A proof-only child closes immediately after verified M3.
             observation = {
+                .selected = {},
+                .exchange = {},
+                .crypto = {},
                 .gone = true,
                 .private_m3_verified = observation.private_m3_verified,
                 .private_changed_m1_refused = observation.private_changed_m1_refused,
