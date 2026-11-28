@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <mutex>
@@ -51,6 +52,14 @@ public:
         ++depths[static_cast<unsigned>(K)];
         return true;
     }
+    template<class Clock, class Duration>
+    bool try_lock_until(const std::chrono::time_point<Clock, Duration>& deadline)
+    {
+        before_lock(K, true);
+        if (!native_.try_lock_until(deadline)) return false;
+        ++depths[static_cast<unsigned>(K)];
+        return true;
+    }
     void unlock() noexcept
     {
         require(depth(K) != 0);
@@ -76,6 +85,7 @@ private:
     std::unique_lock<std::mutex> lock_;
 };
 template<Kind K = Kind::other> using Mutex = TrackedMutex<K>;
+template<Kind K = Kind::other> using TimedMutex = TrackedMutex<K, std::timed_mutex>;
 using RecursiveMutex = TrackedMutex<Kind::other, std::recursive_mutex>;
 using ConditionVariable = std::condition_variable_any;
 #else
@@ -83,6 +93,7 @@ inline void no_locks() noexcept {}
 inline void no_logging() noexcept {}
 inline void initial_rl_d_entry() noexcept {}
 template<Kind = Kind::other> using Mutex = std::mutex;
+template<Kind = Kind::other> using TimedMutex = std::timed_mutex;
 using RecursiveMutex = std::recursive_mutex;
 using ConditionVariable = std::condition_variable;
 using NativeGuard = std::lock_guard<std::mutex>;

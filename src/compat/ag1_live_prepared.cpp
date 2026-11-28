@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+#include "compat/ag1_live_prepared.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <limits>
+#include <unistd.h>
+
+namespace robotweax::srt::compat::ag1 {
+namespace {
+bool prepare_pipe_end(int fd) noexcept
+{
+    const int flags = ::fcntl(fd, F_GETFL);
+    return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
+        && ::fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
+}
+}
+
+PreparedMember::PreparedMember(const Snapshot& snapshot,
+    Clock::time_point expiry) noexcept
+    : snapshot_(snapshot)
+    , expiry_(expiry)
+{
+}
+
+std::shared_ptr<PreparedMember> PreparedMember::prepare(
+    const Snapshot& snapshot, Clock::time_point expiry) noexcept
+{
+    if (snapshot.attempt_id == 0 || snapshot.member_generation == 0)
+        return {};
+    try {
+        return std::shared_ptr<PreparedMember>(new PreparedMember(snapshot, expiry));
+    } catch (...) {
+        return {};
+    }
+}
+
+int32_t PreparedMember::commit() noexcept
+{
+    // The relay owns any outer admission lock. The library takes only this
+    // leaf. Retrying an early/spurious lock miss never extends the deadline.
+    lks::no_locks();
+    std::unique_lock lock(leaf_, std::defer_lock);
+    for (;;) {
+        const auto state = state_.load(std::memory_order_acquire);
+        if (state == State::committed)
+            return ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED;
+        if (state == State::closed)
+            return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+        if (Clock::now() >= expiry_)
+            return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
+        if (lock.try_lock_until(expiry_))
+            break;
+    }
+    const auto state = state_.load(std::memory_order_relaxed);
+    if (state == State::committed)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED;
+    if (state == State::closed)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    const auto now = Clock::now();
+    if (now >= expiry_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
+    if (!taken_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    commit_time_ = now;
+    state_.store(State::committed, std::memory_order_release);
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+int32_t PreparedMember::cancel() noexcept
+{
+    std::lock_guard lock(leaf_);
+    if (state_.load(std::memory_order_relaxed) == State::committed)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED;
+    if (state_.load(std::memory_order_relaxed) == State::closed)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    if (Clock::now() >= expiry_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
+    state_.store(State::closed, std::memory_order_release);
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+std::uint64_t PreparedMember::published_generation() const noexcept
+{
+    return state_.load(std::memory_order_acquire) == State::committed
+        ? snapshot_.member_generation : 0;
+}
+
+bool PreparedMember::accepts_receipt(std::uint64_t generation,
+    Clock::time_point ingress) const noexcept
+{
+    std::lock_guard lock(leaf_);
+    return state_.load(std::memory_order_relaxed) == State::committed
+        && generation == snapshot_.member_generation && ingress > commit_time_;
+}
+
+bool PreparedMember::pending_at(Clock::time_point now) const noexcept
+{
+    return state_.load(std::memory_order_acquire) == State::pending && now < expiry_;
+}
+
+int32_t PreparedMember::take_snapshot(Snapshot& result) noexcept
+{
+    std::lock_guard lock(leaf_);
+    if (state_.load(std::memory_order_relaxed) != State::pending)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    const auto now = Clock::now();
+    if (now >= expiry_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
+    taken_ = true;
+    result = snapshot_;
+    result.remaining_ttl_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(expiry_ - now).count());
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+std::unique_ptr<PreparedWatch> PreparedWatch::open() noexcept
+{
+    try {
+        auto watch = std::unique_ptr<PreparedWatch>(new PreparedWatch);
+        int fds[2];
+        if (::pipe(fds) != 0)
+            return {};
+        watch->read_fd_ = fds[0];
+        watch->write_fd_ = fds[1];
+        if (!prepare_pipe_end(fds[0]) || !prepare_pipe_end(fds[1]))
+            return {};
+        return watch;
+    } catch (...) {
+        return {};
+    }
+}
+
+PreparedWatch::~PreparedWatch()
+{
+    close();
+}
+
+int PreparedWatch::poll_fd() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return read_fd_;
+}
+
+void PreparedWatch::signal_locked() noexcept
+{
+    if (signaled_ || write_fd_ < 0)
+        return;
+    constexpr char signal = 1;
+    ssize_t result;
+    do {
+        result = ::write(write_fd_, &signal, 1);
+    } while (result < 0 && errno == EINTR);
+    signaled_ = result == 1 || (result < 0 && errno == EAGAIN);
+}
+
+void PreparedWatch::clear_signal_locked() noexcept
+{
+    if (!signaled_ || read_fd_ < 0)
+        return;
+    char signal;
+    ssize_t result;
+    do {
+        result = ::read(read_fd_, &signal, 1);
+    } while (result < 0 && errno == EINTR);
+    signaled_ = false;
+}
+
+int32_t PreparedWatch::enqueue(const std::shared_ptr<PreparedMember>& member) noexcept
+{
+    if (!member)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    std::lock_guard lock(mutex_);
+    if (stopped_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    const auto now = Clock::now();
+    if (now >= member->expiry_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
+    if (!member->pending_at(now))
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    if (member->offered_.exchange(true, std::memory_order_relaxed))
+        return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
+    std::erase_if(queued_, [now](const auto& pending) { return !pending->pending_at(now); });
+    std::erase_if(attempts_, [now](const auto& existing) {
+        const auto pending = existing.lock();
+        return !pending || !pending->pending_at(now);
+    });
+    if (queued_.size() == capacity) {
+        if (queue_full_ != std::numeric_limits<std::uint64_t>::max())
+            ++queue_full_;
+        (void)member->cancel();
+        return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+    }
+    try {
+        attempts_.push_back(member);
+        try {
+            queued_.push_back(member);
+        } catch (...) {
+            attempts_.pop_back();
+            throw;
+        }
+    } catch (...) {
+        if (queued_.empty())
+            clear_signal_locked();
+        (void)member->cancel();
+        return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
+    }
+    signal_locked();
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+int32_t PreparedWatch::take(std::shared_ptr<PreparedMember>& member, Snapshot& snapshot) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (stopped_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    while (!queued_.empty()) {
+        auto candidate = std::move(queued_.front());
+        queued_.erase(queued_.begin());
+        if (queued_.empty())
+            clear_signal_locked();
+        if (candidate->take_snapshot(snapshot) == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
+            member = std::move(candidate);
+            return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+        }
+    }
+    clear_signal_locked();
+    return ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY;
+}
+
+std::uint64_t PreparedWatch::queue_full_count() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return queue_full_;
+}
+
+void PreparedWatch::stop() noexcept
+{
+    std::lock_guard stop_lock(stop_mutex_);
+    std::vector<std::shared_ptr<PreparedMember>> queued;
+    std::vector<std::weak_ptr<PreparedMember>> attempts;
+    {
+        std::lock_guard lock(mutex_);
+        if (stopped_)
+            return;
+        stopped_ = true;
+        signal_locked();
+        queued.swap(queued_);
+        attempts.swap(attempts_);
+    }
+    for (const auto& attempt : attempts) {
+        if (const auto member = attempt.lock())
+            (void)member->cancel();
+    }
+}
+
+void PreparedWatch::close() noexcept
+{
+    stop();
+    std::lock_guard lock(mutex_);
+    if (read_fd_ >= 0) {
+        ::close(read_fd_);
+        read_fd_ = -1;
+    }
+    if (write_fd_ >= 0) {
+        ::close(write_fd_);
+        write_fd_ = -1;
+    }
+}
+
+} // namespace robotweax::srt::compat::ag1

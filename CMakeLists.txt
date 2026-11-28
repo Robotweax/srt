@@ -356,7 +356,9 @@ if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
     target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_P1)
 endif()
 if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
-    target_sources(robotweax_srt PRIVATE src/compat/ag1_live_member_abi.cpp)
+    target_sources(robotweax_srt PRIVATE
+        src/compat/ag1_live_member_abi.cpp
+        src/compat/ag1_live_prepared.cpp)
     target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
 endif()
 target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_BUILDING)
@@ -820,6 +822,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         target_sources(robotweax_srt_tests PRIVATE tests/test_peer_authentication.cpp
             tests/test_peer_authentication_p256.cpp tests/test_peer_authentication_exchange.cpp)
         if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
+            target_sources(robotweax_srt_tests PRIVATE tests/test_ag1_live_prepared.cpp)
             target_compile_definitions(robotweax_srt_tests PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
         endif()
         if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
