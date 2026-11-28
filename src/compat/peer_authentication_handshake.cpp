@@ -660,6 +660,8 @@ PeerAuthenticationHandshake::prepared_proof(Time now) noexcept
         return std::nullopt;
     auto proof = live_proof_;
     proof.crypto = admission_.retain_live_crypto(now);
+    proof.initial_request = admission_.initial_live_request();
+    proof.expiry = deadline_;
     if (!proof.crypto)
         return std::nullopt;
     return proof;

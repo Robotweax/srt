@@ -991,6 +991,9 @@ int receive_message(
     bool tsbpd_mode = true;
     {
         std::lock_guard lock(socket->mutex);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        socket->observe_live_ag1_publication();
+#endif
         if (socket->state == SRTS_CLOSED) {
             return fail(SRT_EINVSOCK);
         }

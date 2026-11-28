@@ -80,6 +80,8 @@ public:
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     [[nodiscard]] std::shared_ptr<CryptoSession> retain_live_crypto(Time now) noexcept
     { return live_ag1_ && ready_to_publish(now) ? crypto_ : nullptr; }
+    [[nodiscard]] const KeyMaterialBuffer& initial_live_request() const noexcept
+    { return initial_request_; }
 #endif
     // Only a fully confirmed session can escape this coordinator. The socket
     // must still install it atomically before publishing CONNECTED/accept.

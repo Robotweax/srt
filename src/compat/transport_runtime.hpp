@@ -45,6 +45,9 @@ class ConnectionRuntime;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 class Ag1ChannelLease;
 #endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+namespace ag1 { class PreparedMember; }
+#endif
 class DispatchTransmitState;
 class RuntimeWorkExecutor;
 class GroupRuntimeAdmission;
@@ -111,6 +114,10 @@ struct DatagramEnvelope {
     std::array<std::byte, maximum_size> bytes{};
     std::size_t size = 0;
     IpEndpoint peer{};
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::optional<std::chrono::steady_clock::time_point> ingress {};
+    std::uint64_t attempt = 0;
+#endif
 };
 
 enum class InboxPopStatus : std::uint8_t {
@@ -169,7 +176,12 @@ public:
 
     [[nodiscard]] bool push(
         std::span<const std::byte> datagram,
-        IpEndpoint peer) noexcept;
+        IpEndpoint peer
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        , std::optional<std::chrono::steady_clock::time_point> ingress = std::nullopt,
+        std::uint64_t attempt = 0
+#endif
+        ) noexcept;
     [[nodiscard]] InboxPopStatus pop_for(
         DatagramEnvelope& envelope,
         std::chrono::milliseconds timeout) noexcept;
@@ -327,7 +339,11 @@ public:
         const HandshakeEnvelope& envelope) noexcept;
     [[nodiscard]] bool register_setup_inbox(std::uint32_t protocol_socket_id,
         IpEndpoint peer, std::shared_ptr<DatagramInbox> inbox,
-        std::uint32_t peer_socket_id = 0U) noexcept;
+        std::uint32_t peer_socket_id = 0U
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        , bool live_ag1 = false
+#endif
+        ) noexcept;
     void unregister_setup_inbox(
         std::uint32_t protocol_socket_id,
         const std::shared_ptr<DatagramInbox>& inbox) noexcept;
@@ -518,6 +534,9 @@ private:
         IpEndpoint peer{};
         std::shared_ptr<DatagramInbox> inbox;
         std::uint32_t peer_socket_id = 0U;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        bool live_ag1 = false;
+#endif
     };
     std::unordered_map<std::uint32_t, SetupRoute>
         setup_routes_;
@@ -570,6 +589,13 @@ public:
     using ReceivePopHook = void (*)(void*) noexcept;
     using CloseRetryHook = void (*)(void*) noexcept;
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveAg1 {
+        std::shared_ptr<ag1::PreparedMember> member;
+        KeyMaterialBuffer initial_request {};
+        Clock::time_point km_expiry {};
+    };
+#endif
     struct Configuration {
         std::weak_ptr<DatagramChannel> channel;
         std::shared_ptr<GroupRecord> group;
@@ -622,6 +648,9 @@ public:
         // Never installed by the public API.
         CloseRetryHook close_retry_hook_for_testing = nullptr;
         void* close_retry_context_for_testing = nullptr;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        std::optional<LiveAg1> live_ag1 {};
+#endif
     };
 
     explicit ConnectionRuntime(Configuration configuration);
@@ -1095,6 +1124,9 @@ private:
     HandshakeAction handshake_replay_response_{};
     std::uint32_t handshake_replay_peer_cookie_ = 0;
     Acp1CallerTranscript acp1_caller_transcript_ {};
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    const std::optional<LiveAg1> live_ag1_;
+#endif
     std::shared_ptr<CryptoSession> crypto_;
     CryptoState receiver_key_state_ = CryptoState::unsecured;
     // Non-null only during poll(), while mutex_ is held. Counts actual UDP

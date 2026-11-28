@@ -1095,15 +1095,22 @@ void ListenerConnectionSetupActor::handle_peer_result(
             finish_failure(ListenerConnectionSetupDispatchStatus::invalid);
             return;
         }
-        output.setup.outcome = ListenerConnectionSetupOutcome::running;
-        std::shared_ptr<ListenerConnectionSetupEventSource> source;
-        {
-            std::lock_guard lock(mutex_);
-            source = source_;
+        const auto* transport =
+            peer_authentication_->transport(std::chrono::steady_clock::now());
+        if (!transport || !transport->has_peer_extension_parameters()) {
+            finish_failure(ListenerConnectionSetupDispatchStatus::invalid);
+            return;
         }
-        if (source)
-            source->cancel_retry();
-        publish_running(std::move(output), acknowledge_inbox, std::nullopt);
+        output.runtime.peer_extension_parameters = transport->peer_extension_parameters();
+        output.runtime.has_peer_extension_parameters = true;
+        output.runtime.peer_flow_window = transport->peer_flow_window();
+        output.runtime.peer_identity = transport->peer_identity();
+        output.runtime.peer_stream_id = transport->peer_stream_id();
+        output.runtime.has_peer_stream_id = transport->has_peer_stream_id();
+        output.runtime.packet_filter = transport->negotiated_packet_filter();
+        output.setup.outcome = ListenerConnectionSetupOutcome::running;
+        // KM ownership transfers only once, after finishing the setup actor.
+        finish_setup(std::move(output));
         return;
     }
 #endif

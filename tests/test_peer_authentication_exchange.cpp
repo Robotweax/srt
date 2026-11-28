@@ -6910,6 +6910,30 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     send(false, initial_request);
     receive(true);
     listener.require_empty();
+    // Send the same valid encrypted DATA before promotion and again on the
+    // promoted route before commit. Only a new receipt after commit can enter.
+    constexpr std::string_view media = "synthetic contribution";
+    std::array<std::byte, 1500> data {};
+    const auto budget = SocketOptions {}.payload_budget(
+        IpAddressFamily::ipv4, CryptoMode::aes_gcm);
+    const auto payload = prepare_protected_payload(
+        std::span {data}.subspan(packet_header_size), media.size(), budget);
+    REQUIRE(payload);
+    MutablePacketView header;
+    header.kind = PacketKind::data;
+    header.data.sequence = caller.header.initial_sequence;
+    header.data.message_number = 1;
+    header.data.boundary = MessageBoundary::solo;
+    header.data.in_order = true;
+    header.data.destination_socket_id = response.packet.socket_id;
+    header.data.encryption_key = crypto.sender_key_for(header.data.sequence);
+    REQUIRE(encode_packet(header, data));
+    EncryptionKey key = EncryptionKey::none;
+    REQUIRE_EQ(crypto.seal(header.data, std::as_bytes(std::span {media}),
+        payload.payload.ciphertext, payload.payload.authentication_tag, key), Error::none);
+    REQUIRE_EQ(key, header.data.encryption_key);
+    const auto media_wire = std::span {data}.first(packet_header_size + payload.bytes_written);
+    REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
     send(true, crypto.key_material_response());
 
     pollfd event {listener.poll_fd, POLLIN, 0};
@@ -6954,9 +6978,24 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     REQUIRE(ids);
     REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.creation_id}), ids->creation));
     REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.incarnation}), ids->incarnation));
+    const auto child = compat::SocketRegistry::instance().find(snapshot.member_socket);
+    REQUIRE(child);
+    std::shared_ptr<compat::ConnectionRuntime> runtime;
+    IpEndpoint caller_endpoint;
+    {
+        std::lock_guard lock(child->mutex);
+        runtime = child->runtime;
+        caller_endpoint = child->peer_endpoint;
+    }
+    REQUIRE(runtime);
+    const auto held_stamp = std::chrono::steady_clock::now();
+    REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
     send(false, initial_request);
     REQUIRE_EQ(receive(true, true), initial_request);
     listener.require_empty();
+    REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
+    REQUIRE(!runtime->has_received_data());
+
     if (deny || expire) {
         if (expire) {
             const auto latest = std::chrono::steady_clock::now()
@@ -7007,9 +7046,35 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         require_ag1_rows(group, {snapshot.member_socket});
         REQUIRE_EQ(after->receive_sequence, caller.header.initial_sequence.value());
     }
+    const auto decoded_media = decode_packet(media_wire);
+    REQUIRE(decoded_media);
+    // Model a receive paused after the first stamp or missing its stamp
+    // altogether. Both are refused even though dispatch now sees a commit.
+    runtime->process_packet(decoded_media.packet, caller_endpoint, held_stamp);
+    runtime->process_packet(decoded_media.packet, caller_endpoint);
+    REQUIRE(!runtime->has_received_data());
+    REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
+    REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
+    std::array<char, 1500> contributed {};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+    int received;
+    do {
+        received = srt_recvmsg2(snapshot.member_socket, contributed.data(),
+            contributed.size(), nullptr);
+        if (received >= 0)
+            break;
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+    REQUIRE_EQ(received, static_cast<int>(media.size()));
+    REQUIRE_EQ(std::string_view(contributed.data(), media.size()), media);
+    REQUIRE_EQ(srt_sendmsg2(snapshot.member_socket, media.data(), media.size(), nullptr),
+        SRT_ERROR);
     SRT_TRACEBSTATS statistics {};
     REQUIRE_EQ(srt_bstats(group, &statistics, 0), 0);
     REQUIRE_EQ(srt_bstats(snapshot.member_socket, &statistics, 0), 0);
+    REQUIRE_EQ(statistics.pktRecvTotal, 1);
+    REQUIRE_EQ(statistics.pktSentTotal, 0);
     REQUIRE_EQ(srt_accept(listener.sockets.listener, nullptr, nullptr), SRT_INVALID_SOCK);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
     return snapshot;

@@ -746,6 +746,15 @@ SRT_SOCKSTATUS SocketRegistry::state(SRTSOCKET socket) noexcept
     return refresh_state(record);
 }
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+void SocketRecord::observe_live_ag1_publication() noexcept
+{
+    if (state == SRTS_CONNECTING && runtime && live_ag1_prepared
+        && live_ag1_prepared->published_generation() != 0)
+        state = SRTS_CONNECTED;
+}
+#endif
+
 SRT_SOCKSTATUS SocketRegistry::refresh_state(
     const std::shared_ptr<SocketRecord>& record) noexcept
 {
@@ -760,6 +769,9 @@ SRT_SOCKSTATUS SocketRegistry::refresh_state(
     std::uint64_t member_generation = 0;
     {
         std::lock_guard lock(record->mutex);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        record->observe_live_ag1_publication();
+#endif
         if (record->state == SRTS_CONNECTED && record->runtime != nullptr
             && record->runtime->terminal()) {
             record->state = SRTS_BROKEN;

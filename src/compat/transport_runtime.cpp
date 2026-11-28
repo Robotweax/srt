@@ -431,8 +431,12 @@ DatagramInbox::DatagramInbox(std::size_t capacity)
 }
 
 bool DatagramInbox::push(
-    std::span<const std::byte> datagram,
-    IpEndpoint peer) noexcept
+    std::span<const std::byte> datagram, IpEndpoint peer
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    , std::optional<std::chrono::steady_clock::time_point> ingress,
+    std::uint64_t attempt
+#endif
+    ) noexcept
 {
     if (datagram.empty()
         || datagram.size()
@@ -467,6 +471,10 @@ bool DatagramInbox::push(
         std::copy(datagram.begin(), datagram.end(), envelope.bytes.begin());
         envelope.size = datagram.size();
         envelope.peer = peer;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        envelope.ingress = ingress;
+        envelope.attempt = attempt;
+#endif
         ++size_;
         if (became_ready && ready_handler_ != nullptr) {
             handler_context = ready_context_.lock();
@@ -712,6 +720,14 @@ void DatagramChannel::drain_setup_inbox_locked(
         if (envelope.peer != peer) {
             continue;
         }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (runtime->live_ag1_) {
+            // The watch cannot offer this attempt until after the route swap.
+            // All queued DATA is pre-commit. Initial KM has already completed,
+            // so queued duplicate controls can be retried on the runtime route.
+            continue;
+        }
+#endif
         const auto decoded = decode_packet(
             std::span{envelope.bytes}.first(envelope.size));
         if (!decoded) {
@@ -972,7 +988,11 @@ bool DatagramChannel::replay_established_handshake(
 
 bool DatagramChannel::register_setup_inbox(std::uint32_t protocol_socket_id,
     IpEndpoint peer, std::shared_ptr<DatagramInbox> inbox,
-    std::uint32_t peer_socket_id) noexcept
+    std::uint32_t peer_socket_id
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    , bool live_ag1
+#endif
+    ) noexcept
 {
     if (protocol_socket_id == 0U || inbox == nullptr)
         return false;
@@ -990,7 +1010,11 @@ bool DatagramChannel::register_setup_inbox(std::uint32_t protocol_socket_id,
         setup_routes_.emplace(protocol_socket_id,
             SetupRoute {.peer = peer,
                 .inbox = std::move(inbox),
-                .peer_socket_id = peer_socket_id});
+                .peer_socket_id = peer_socket_id,
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                .live_ag1 = live_ag1,
+#endif
+            });
         const auto add = [&](const HandshakeRouteKey& key) {
             auto& selected = setup_index_.at(key);
             ++selected.count;
@@ -1550,6 +1574,9 @@ void DatagramChannel::dispatch(const PacketView& packet,
         : packet.control.destination_socket_id;
     std::shared_ptr<ConnectionRuntime> runtime;
     std::shared_ptr<DatagramInbox> setup_inbox;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    bool live_setup = false;
+#endif
     bool ingress_only = false;
     PacketIngress provenance = PacketIngress::unicast_session;
     std::shared_ptr<const MulticastIngressBinding> multicast_binding;
@@ -1568,6 +1595,10 @@ void DatagramChannel::dispatch(const PacketView& packet,
             if (setup != setup_routes_.end()
                 && setup->second.peer == peer) {
                 setup_inbox = setup->second.inbox;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                live_setup = setup->second.live_ag1;
+#endif
+
             }
         }
     }
@@ -1576,7 +1607,11 @@ void DatagramChannel::dispatch(const PacketView& packet,
         bool recheck = false;
         runtime->process_packet(packet, peer, ingress, provenance,
             multicast_binding,
-            ingress_only || gap_runtime_ ? nullptr : &recheck);
+            ingress_only || gap_runtime_
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                || runtime->live_ag1_
+#endif
+                ? nullptr : &recheck);
         if (recheck) {
             gap_runtime_ = runtime;
             gap_destination_ = destination_socket_id;
@@ -1592,7 +1627,14 @@ void DatagramChannel::dispatch(const PacketView& packet,
             }
         }
     } else if (setup_inbox != nullptr) {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (live_setup && packet.kind == PacketKind::data)
+            return;
+        (void)setup_inbox->push(datagram, peer, ingress,
+            live_setup ? destination_socket_id : 0U);
+#else
         (void)setup_inbox->push(datagram, peer);
+#endif
     } else {
         unrouted_datagrams_.fetch_add(1U, std::memory_order_relaxed);
     }
@@ -1923,6 +1965,9 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
               : HandshakeAction {})
     , handshake_replay_peer_cookie_(configuration.handshake_replay_peer_cookie)
     , acp1_caller_transcript_(configuration.acp1_caller_transcript)
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    , live_ag1_(std::move(configuration.live_ag1))
+#endif
     , crypto_(std::move(configuration.crypto))
     , receiver_key_state_(configuration.receiver_key_state)
     , now_function_(configuration.now_function)
@@ -2229,6 +2274,10 @@ MessageIoResult ConnectionRuntime::queue_message(
     std::int32_t timeout_milliseconds,
     std::int32_t ttl_milliseconds) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_)
+        return {.status = MessageIoStatus::invalid_state};
+#endif
     std::unique_lock lock(mutex_);
     if (group_send_state_ && !locally_closed_ && !peer_closed_ && !broken_)
         return {.status = MessageIoStatus::invalid_state};
@@ -2690,6 +2739,10 @@ MessageIoResult ConnectionRuntime::queue_stream(
     bool blocking,
     std::int32_t timeout_milliseconds) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_)
+        return {.status = MessageIoStatus::invalid_state};
+#endif
     std::unique_lock lock(mutex_);
     if (group_send_state_ && !locally_closed_ && !peer_closed_ && !broken_)
         return {.status = MessageIoStatus::invalid_state};
@@ -5075,6 +5128,16 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
     const std::shared_ptr<const MulticastIngressBinding>& multicast_binding,
     bool* recheck_gap) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_ && incoming_packet.kind == PacketKind::data) {
+        const auto& member = *live_ag1_->member;
+        if (provenance != PacketIngress::unicast_session || peer != peer_ || !ingress
+            || incoming_packet.data.destination_socket_id
+                != static_cast<std::uint32_t>(member.reservation().member_socket)
+            || !member.accepts_receipt(member.reservation().member_generation, *ingress))
+            return;
+    }
+#endif
     if (provenance != PacketIngress::multicast_data
         && provenance != PacketIngress::unicast_session)
         return;
@@ -5122,7 +5185,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         return;
     }
 #endif
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (locally_closed_ || broken_) {
         reject_multicast();
         return;
@@ -5143,6 +5206,38 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             return;
         }
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_ && incoming_packet.kind == PacketKind::control) {
+        const auto& control = incoming_packet.control;
+        if (control.type == ControlType::user_defined) {
+            // The promoted runtime answers only fresh envelopes carrying the
+            // identical initial request. It cannot install or rotate keys.
+            if (control.subtype == authenticated_key_request_subtype
+                && control.type_specific == 0 && crypto_
+                && Clock::now() < live_ag1_->km_expiry) {
+                std::span<const std::byte> material;
+                auto* authentication = crypto_->session_authentication();
+                if (authentication && authentication->open(false, incoming_packet.payload, material)) {
+                    if (!std::ranges::equal(material, live_ag1_->initial_request.view())) {
+                        lock.unlock();
+                        (void)live_ag1_->member->cancel();
+                        return;
+                    }
+                    (void)send_key_material(key_material_response_subtype, material,
+                        now_microseconds());
+                }
+            }
+            return;
+        }
+        if (live_ag1_->member->published_generation() == 0) {
+            if (control.type == ControlType::shutdown) {
+                lock.unlock();
+                (void)live_ag1_->member->cancel();
+            }
+            return;
+        }
+    }
+#endif
     PacketView packet = incoming_packet;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     if (options_.experimental_acp1() && packet.kind == PacketKind::control) {
@@ -5666,6 +5761,10 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
     if (locally_closed_ || peer_closed_ || broken_) {
         return {.receive_wait_safe = true};
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_ && live_ag1_->member->published_generation() == 0)
+        return {.receive_wait_safe = true};
+#endif
     if (*poll_send_budget_ == 0U) {
         return {.immediate_work = true};
     }
@@ -6606,6 +6705,10 @@ SocketReadinessSnapshot ConnectionRuntime::readiness_snapshot(
 
 bool ConnectionRuntime::writable() const noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_)
+        return false;
+#endif
     std::lock_guard lock(mutex_);
     return !locally_closed_ && !peer_closed_ && !broken_ && !group_send_state_
         && (peer_error_pending_ || session_.send_buffer().available() != 0U);

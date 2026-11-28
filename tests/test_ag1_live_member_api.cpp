@@ -86,8 +86,9 @@ struct SelectedChild {
         snapshot.verified_key_id[0] = 1;
         snapshot.creation_id[0] = 1;
         snapshot.incarnation[0] = 1;
-        REQUIRE_EQ(ag1::enqueue_live_ag1_prepared(record, snapshot,
+        REQUIRE_EQ(ag1::stage_live_ag1_prepared(record, snapshot,
             ag1::PreparedMember::Clock::now() + 5s), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(ag1::offer_live_ag1_prepared(record), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     }
 
     SRTSOCKET handle = SRT_INVALID_SOCK;

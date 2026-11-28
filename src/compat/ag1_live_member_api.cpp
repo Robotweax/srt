@@ -56,7 +56,7 @@ ag1::LiveSelectionScope::~LiveSelectionScope()
     selection_child = previous_;
 }
 
-int32_t ag1::enqueue_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
+int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
     const Snapshot& snapshot, Clock::time_point setup_expiry, SRTSOCKET listener,
     const std::shared_ptr<CryptoSession>& crypto) noexcept
 {
@@ -116,7 +116,19 @@ int32_t ag1::enqueue_live_ag1_prepared(const std::shared_ptr<SocketRecord>& chil
         // connection-local keys for the subsequent private runtime handoff.
         child->crypto = crypto;
     }
-    return watch->enqueue(member);
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+int32_t ag1::offer_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child) noexcept
+{
+    std::shared_ptr<PreparedWatch> watch;
+    std::shared_ptr<PreparedMember> member;
+    {
+        std::lock_guard lock(child->mutex);
+        watch = child->live_ag1_setup_watch.lock();
+        member = child->live_ag1_prepared;
+    }
+    return watch ? watch->enqueue(member) : ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
 }
 
 uint64_t robotweax_srt_private_ag1_now_ns_v1(void)

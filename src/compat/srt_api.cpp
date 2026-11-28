@@ -724,10 +724,7 @@ int srt_bistats(
                 robotweax::srt::compat::set_last_error(SRT_EINVSOCK);
                 return SRT_ERROR;
             }
-            if (!record->runtime) {
-                robotweax::srt::compat::populate_trace_statistics({}, *statistics);
-                return 0;
-            }
+            record->observe_live_ag1_publication();
         }
 #endif
         if (record->state == SRTS_CLOSED) {

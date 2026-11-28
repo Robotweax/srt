@@ -127,6 +127,8 @@ struct SocketRecord {
     std::weak_ptr<ag1::PreparedWatch> live_ag1_setup_watch;
     std::optional<robotweax_srt_private_ag1_selection_v1> live_ag1_selection;
     std::shared_ptr<ag1::PreparedMember> live_ag1_prepared;
+    // Caller holds mutex. Publication itself is the token's leaf transition.
+    void observe_live_ag1_publication() noexcept;
 #endif
     // Claimed identifier only; availability is restricted to the callback.
     bool has_authenticated_peer = false;
