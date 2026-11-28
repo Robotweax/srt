@@ -140,6 +140,9 @@ struct ListenerConnectionSetupActorResult {
     std::array<PeerAuthenticationHandshake::Datagram, 2> peer_datagrams {};
     std::size_t peer_datagram_count = 0;
     std::vector<DatagramEnvelope> early_data {};
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::optional<PeerAuthenticationHandshake::PreparedProof> live_ag1_prepared;
+#endif
 #endif
 };
 

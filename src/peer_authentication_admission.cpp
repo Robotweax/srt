@@ -23,6 +23,10 @@ void Admission::abort() noexcept
     crypto_object_id_.reset();
     erase_passphrase();
     peer_.fill(std::byte {});
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    initial_request_ = {};
+    initial_response_ = {};
+#endif
     for (auto& flight : flights_)
         flight.size = 0;
     state_ = State::failed;
@@ -45,7 +49,7 @@ bool Admission::active(Time now) noexcept
 }
 Error Admission::configure(
     const SocketOptions& options, Time deadline, Time now,
-    const Ag1Binding* proof_only_ag1) noexcept
+    const Ag1Binding* ag1, Ag1Mode mode) noexcept
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
@@ -55,9 +59,16 @@ Error Admission::configure(
         return Error::invalid_state;
     }
     auto error = Error::none;
-    if (proof_only_ag1) {
-        error = caller_ ? Error::invalid_state : exchange_.select_ag1(*proof_only_ag1);
-        proof_only_ = error == Error::none;
+    if (ag1) {
+        error = caller_ ? Error::invalid_state
+                        : exchange_.select_ag1(*ag1, mode == Ag1Mode::live_create);
+        proof_only_ = error == Error::none && mode == Ag1Mode::proof_only_join;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        live_ag1_ = error == Error::none && mode != Ag1Mode::proof_only_join;
+#else
+        if (mode != Ag1Mode::proof_only_join)
+            error = Error::unsupported;
+#endif
     }
     if (error == Error::none)
         error = options.configure_peer_authentication(exchange_);
@@ -226,6 +237,29 @@ Error Admission::accept_key_control(bool response,
     std::span<const std::byte> material;
     if (!crypto_->session_authentication()->open(response, input, material))
         return Error::authentication_failure;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_) {
+        auto& cached = response ? initial_response_ : initial_request_;
+        if (material.empty() || material.size() > cached.bytes.size()
+            || (cached.size != 0 && !std::ranges::equal(material, cached.view()))) {
+            abort();
+            return Error::invalid_key_material;
+        }
+        if (cached.size != 0) {
+            // Identical initial material can be retried in a newly authenticated
+            // control envelope. It must not reinstall or rotate either key.
+            if (response)
+                return Error::none;
+            const auto error = crypto_->session_authentication()->seal(
+                true, crypto_->key_material_response(), output, written);
+            if (error != Error::none)
+                abort();
+            return error;
+        }
+        std::ranges::copy(material, cached.bytes.begin());
+        cached.size = material.size();
+    }
+#endif
     auto error = response ? crypto_->acknowledge_key_material(material, false)
                           : crypto_->accept_key_material(material, false);
     if (error == Error::none && !response)

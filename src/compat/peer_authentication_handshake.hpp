@@ -63,7 +63,17 @@ public:
         const SocketOptions& options,
         CryptoProvider& provider = default_crypto_provider(),
         std::optional<Time> timestamp_origin = std::nullopt,
-        std::optional<peer_authentication::Ag1Binding> proof_only_ag1 = std::nullopt) noexcept;
+        std::optional<peer_authentication::Ag1Binding> ag1 = std::nullopt,
+        peer_authentication::Admission::Ag1Mode mode =
+            peer_authentication::Admission::Ag1Mode::proof_only_join) noexcept;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct PreparedProof {
+        peer_authentication::Digest key_id {};
+        peer_authentication::Ag1CreateIds ids {};
+    };
+    [[nodiscard]] bool live_ag1() const noexcept;
+    [[nodiscard]] std::optional<PreparedProof> prepared_proof(Time now) noexcept;
+#endif
     ~PeerAuthenticationHandshake();
     PeerAuthenticationHandshake(const PeerAuthenticationHandshake&) = delete;
     PeerAuthenticationHandshake& operator=(
@@ -124,7 +134,11 @@ private:
         Time now) noexcept;
     [[nodiscard]] Error insert_ag1_response_record(
         Datagram& output, std::span<const std::byte> offer,
-        std::uint32_t mtu) noexcept;
+        std::uint32_t mtu
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        , std::span<const std::byte> create_binding
+#endif
+    ) noexcept;
     void emit_cached(peer_authentication::Message message, Result& result,
         Time now) noexcept;
     void emit_key_request(Result& result, Time now) noexcept;
@@ -137,7 +151,11 @@ private:
     HandshakeMachine transport_;
     peer_authentication::Admission admission_;
     bool caller_;
-    const std::optional<peer_authentication::Ag1Binding> proof_only_ag1_;
+    const std::optional<peer_authentication::Ag1Binding> ag1_;
+    const peer_authentication::Admission::Ag1Mode ag1_mode_;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    PreparedProof live_proof_ {};
+#endif
     State state_ = State::fresh;
     // Socket owners share this origin with DATA; standalone adapters may
     // default to their start time. Deadline checks remain independent.

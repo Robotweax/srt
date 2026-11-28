@@ -21,6 +21,7 @@ class Admission {
 public:
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
+    enum class Ag1Mode { proof_only_join, live_create, live_join };
     Admission(CryptoProvider& provider, bool caller) noexcept
         : provider_(provider)
         , exchange_(provider, caller)
@@ -33,7 +34,15 @@ public:
 
     [[nodiscard]] Error configure(
         const SocketOptions& options, Time deadline, Time now,
-        const Ag1Binding* proof_only_ag1 = nullptr) noexcept;
+        const Ag1Binding* ag1 = nullptr,
+        Ag1Mode mode = Ag1Mode::proof_only_join) noexcept;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    [[nodiscard]] Error encode_create_response_binding(
+        std::span<std::byte, extension_header_size + 80> output) const noexcept
+    { return exchange_.encode_create_response_binding(output); }
+    [[nodiscard]] std::optional<Ag1CreateIds> create_response_ids() const noexcept
+    { return exchange_.ag1_create_ids(Message::response); }
+#endif
     [[nodiscard]] Error prepare_offer(
         std::uint8_t key_length, Record& output, Time now) noexcept;
     [[nodiscard]] Error bind_offer(
@@ -107,6 +116,11 @@ private:
     std::optional<Digest> selected_local_identity_;
     bool caller_;
     bool proof_only_ = false;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    bool live_ag1_ = false;
+    KeyMaterialBuffer initial_request_;
+    KeyMaterialBuffer initial_response_;
+#endif
     State state_ = State::fresh;
     Time deadline_ {};
     CryptoConfiguration configuration_ {};

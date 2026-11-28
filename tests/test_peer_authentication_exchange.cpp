@@ -15,6 +15,10 @@
 #include "compat/peer_credentials.hpp"
 #include "compat/listener_handshake_sources.hpp"
 #include "compat/runtime_work_executor_service.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "robotweax/srt/private/ag1_live_member_v1.h"
+#include <poll.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -6513,13 +6517,20 @@ struct Ag1ChildCaller {
     IpEndpoint endpoint;
     Handshake header;
     Fa2Bytes offer;
+    const bool create;
 
-    explicit Ag1ChildCaller(const sockaddr_in& address, bool ag1 = true)
+    explicit Ag1ChildCaller(const sockaddr_in& address, bool ag1 = true,
+        bool create_group = false)
         : endpoint(IpEndpoint::loopback(ntohs(address.sin_port)))
+        , create(create_group)
     {
-        const auto configured = ag1
-            ? proof.configure_ag1(scalar(1), public_key(2), p1_binding())
-            : proof.configure(scalar(1), public_key(2));
+        auto binding = p1_binding();
+        if (create)
+            binding.incarnation = {};
+        const auto configured = create
+            ? proof.configure_ag1_create(scalar(1), public_key(2), binding)
+            : ag1 ? proof.configure_ag1(scalar(1), public_key(2), binding)
+                  : proof.configure(scalar(1), public_key(2));
         REQUIRE_EQ(configured, Error::none);
         REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
         auto options = peer_handshake_options(true, 32);
@@ -6538,7 +6549,7 @@ struct Ag1ChildCaller {
         header.extension_field = handshake_extension_flag_handshake | handshake_extension_flag_config;
         pa::Record record;
         REQUIRE_EQ(proof.prepare_offer(32, record), Error::none);
-        offer = fa2_frame(record, {});
+        offer = proof_frame(record);
         if (!ag1) {
             const auto end = fa2_prefix(Fa2Phase::offer, {}).size();
             constexpr auto binding_records = 2 * extension_header_size
@@ -6546,6 +6557,20 @@ struct Ag1ChildCaller {
             offer.erase(offer.begin() + end - binding_records, offer.begin() + end);
         }
         REQUIRE_EQ(encode_handshake(header, offer), Error::none);
+    }
+
+    Fa2Bytes proof_frame(const pa::Record& record) const
+    {
+        auto flight = fa2_frame(record, {});
+        if (create) {
+            const auto ids = proof.ag1_create_ids(record.message);
+            REQUIRE(ids);
+            auto content = create_ag1_content(flight);
+            content[3] = std::byte {1};
+            std::ranges::copy(ids->creation, content.begin() + ag1_creation_offset);
+            std::ranges::copy(ids->incarnation, content.begin() + ag1_incarnation_offset);
+        }
+        return flight;
     }
 
     void send_action(const HandshakeAction& action, std::uint32_t destination)
@@ -6661,7 +6686,7 @@ struct Ag1ChildCaller {
         pa::Record record;
         REQUIRE_EQ(proof.prepare_confirmation(response.peer_authentication_payload.view(),
             record), Error::none);
-        auto m3 = fa2_frame(record, {});
+        auto m3 = proof_frame(record);
         auto confirm_header = header;
         confirm_header.request = HandshakeRequest::agreement;
         confirm_header.extension_field = handshake_extension_flag_config;
@@ -6681,7 +6706,178 @@ struct Ag1ChildCaller {
     }
 };
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+struct LiveAg1Listener {
+    PublicPeerSockets sockets;
+    robotweax_srt_private_ag1_watch_v1* watch = nullptr;
+    std::int32_t poll_fd = -1;
+    const bool create;
+
+    explicit LiveAg1Listener(bool use_create) : create(use_create)
+    {
+        REQUIRE_EQ(robotweax_srt_private_ag1_watch_open_v1(
+            sockets.listener, &watch, &poll_fd), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(srt_listen_callback(sockets.listener, select, this), 0);
+        sockets.listen();
+    }
+
+    ~LiveAg1Listener()
+    {
+        robotweax_srt_private_ag1_watch_close_v1(watch);
+        robotweax_srt_private_ag1_watch_release_v1(watch);
+    }
+
+    static int select(void* opaque, SRTSOCKET child, int, const sockaddr*, const char* stream)
+    {
+        if (std::string_view(stream) != child_ag1_channel)
+            return -1;
+        const auto& listener = *static_cast<LiveAg1Listener*>(opaque);
+        const auto binding = p1_binding();
+        robotweax_srt_private_ag1_selection_v1 selection {
+            .relay_ticket_id = 17,
+            .relay_ticket_deadline_ns = robotweax_srt_private_ag1_now_ns_v1() + 2'000'000'000ULL,
+            .caller_group_id = binding.caller_group,
+            .listener_group_id = binding.listener_group,
+            .profile = 1,
+            .operation = static_cast<std::uint8_t>(listener.create ? 1 : 2),
+            .slot = binding.slot,
+        };
+        std::ranges::transform(binding.context, selection.context,
+            [](std::byte byte) { return std::to_integer<std::uint8_t>(byte); });
+        if (!listener.create)
+            std::ranges::transform(binding.incarnation, selection.incarnation,
+                [](std::byte byte) { return std::to_integer<std::uint8_t>(byte); });
+        const auto key = scalar(2);
+        const auto pins = public_key(1);
+        const int required = 1;
+        return robotweax_srt_private_ag1_select_v1(child, &selection, sizeof(selection))
+                      == ROBOTWEAX_SRT_PRIVATE_AG1_OK
+                && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_KEY,
+                       key.data(), key.size()) == 0
+                && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                       pins.data(), pins.size()) == 0
+                && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                       &required, sizeof(required)) == 0
+            ? 0 : -1;
+    }
+
+    void require_empty()
+    {
+        robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(watch, &member,
+            &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
+        REQUIRE(!member);
+    }
+};
+
+void live_ag1_prepares_after_initial_keys(bool create)
+{
+    LiveAg1Listener listener(create);
+    Ag1ChildCaller caller(listener.sockets.address, true, create);
+    caller.bind();
+    caller.send(caller.offer);
+    const auto response = caller.response();
+    listener.require_empty();
+    caller.confirm(response);
+
+    const CryptoConfiguration configuration {
+        .passphrase = "public peer socket test passphrase",
+        .mode = CryptoMode::aes_gcm,
+        .enable_aes_gcm = true,
+    };
+    CryptoSession crypto(configuration, caller.provider);
+    REQUIRE_EQ(crypto.start_peer_authentication(caller.proof), Error::none);
+
+    const auto send = [&](bool reply, std::span<const std::byte> material) {
+        std::array<std::byte, 256> sealed {}, wire {};
+        std::size_t size = 0;
+        REQUIRE_EQ(crypto.session_authentication()->seal(reply, material, sealed, size),
+            Error::none);
+        MutablePacketView packet {
+            .kind = PacketKind::control,
+            .control = {.type = ControlType::user_defined,
+                .subtype = reply ? authenticated_key_response_subtype
+                                 : authenticated_key_request_subtype,
+                .destination_socket_id = response.packet.socket_id},
+            .payload = std::span {sealed}.first(size),
+        };
+        const auto encoded = encode_packet(packet, wire);
+        REQUIRE(encoded);
+        REQUIRE(caller.udp.send_to(std::span {wire}.first(encoded.bytes_written),
+            caller.endpoint));
+    };
+    const auto receive = [&](bool reply) {
+        const auto wire = caller.receive();
+        const auto packet = decode_packet(wire);
+        REQUIRE(packet);
+        REQUIRE_EQ(packet.packet.kind, PacketKind::control);
+        REQUIRE_EQ(packet.packet.control.type, ControlType::user_defined);
+        REQUIRE_EQ(packet.packet.control.subtype, reply ? authenticated_key_response_subtype
+                                                       : authenticated_key_request_subtype);
+        std::span<const std::byte> material;
+        REQUIRE(crypto.session_authentication()->open(reply, packet.packet.payload, material));
+        REQUIRE_EQ(reply ? crypto.acknowledge_key_material(material, false)
+                         : crypto.accept_key_material(material, false), Error::none);
+    };
+    receive(false);
+    listener.require_empty();
+    send(false, crypto.pending_key_material());
+    receive(true);
+    listener.require_empty();
+    send(true, crypto.key_material_response());
+
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    REQUIRE(event.revents & POLLIN);
+    robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch, &member,
+        &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto release = &robotweax_srt_private_ag1_release_v1;
+    const std::unique_ptr<robotweax_srt_private_ag1_prepared_v1, decltype(release)>
+        prepared(member, release);
+    REQUIRE(member);
+    REQUIRE_EQ(snapshot.relay_ticket_id, 17U);
+    REQUIRE(snapshot.attempt_id != 0);
+    REQUIRE(snapshot.member_generation != 0);
+    REQUIRE_EQ(snapshot.member_socket, static_cast<SRTSOCKET>(response.packet.socket_id));
+    REQUIRE_EQ(srt_getsockstate(snapshot.member_socket), SRTS_CONNECTING);
+    REQUIRE_EQ(snapshot.listener_group_socket, SRT_INVALID_SOCK);
+    REQUIRE_EQ(snapshot.group_generation, 0U);
+    const auto expected = p1_binding();
+    REQUIRE_EQ(snapshot.caller_group_id, expected.caller_group);
+    REQUIRE_EQ(snapshot.listener_group_id, expected.listener_group);
+    REQUIRE_EQ(snapshot.operation, create ? 1 : 2);
+    REQUIRE_EQ(snapshot.slot, expected.slot);
+    REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.context}), expected.context));
+    pa::Digest pin {};
+    REQUIRE_EQ(caller.provider.sha256(public_key(1), pin), Error::none);
+    REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.verified_key_id}), pin));
+    const auto ids = create ? caller.proof.ag1_create_ids(pa::Message::confirmation)
+                            : std::optional<pa::Ag1CreateIds> {{.incarnation = expected.incarnation}};
+    REQUIRE(ids);
+    REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.creation_id}), ids->creation));
+    REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.incarnation}), ids->incarnation));
+    listener.require_empty();
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
+    REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+}
+#endif
+
 } // namespace
+
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+TEST(ag1_live_create_prepared_after_mutual_initial_keys)
+{
+    live_ag1_prepares_after_initial_keys(true);
+}
+
+TEST(ag1_live_join_prepared_after_mutual_initial_keys)
+{
+    live_ag1_prepares_after_initial_keys(false);
+}
+#endif
 
 TEST(ag1_child_profile_matching_ordinary_channel)
 {

@@ -971,7 +971,11 @@ void ListenerConnectionSetupActor::process_inbox() noexcept
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (peer_authentication_) {
         if (packet && packet.packet.kind == PacketKind::data) {
-            if (packet.packet.data.destination_socket_id == local_socket_id_
+            if (
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                !peer_authentication_->live_ag1() &&
+#endif
+                packet.packet.data.destination_socket_id == local_socket_id_
                 && early_data_.size() < 64)
                 early_data_.push_back(envelope);
             source->acknowledge_inbox();
@@ -1083,6 +1087,20 @@ void ListenerConnectionSetupActor::handle_peer_result(
         finish_setup(std::move(output));
         return;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (result.ready && peer_authentication_->live_ag1()) {
+        output.live_ag1_prepared =
+            peer_authentication_->prepared_proof(std::chrono::steady_clock::now());
+        if (!output.live_ag1_prepared) {
+            finish_failure(ListenerConnectionSetupDispatchStatus::invalid);
+            return;
+        }
+        output.setup.outcome = ListenerConnectionSetupOutcome::running;
+        publish_running(std::move(output), acknowledge_inbox,
+            std::chrono::milliseconds {peer_retry_milliseconds_});
+        return;
+    }
+#endif
     if (result.ready) {
         const auto* transport =
             peer_authentication_->transport(std::chrono::steady_clock::now());

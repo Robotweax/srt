@@ -19,8 +19,7 @@ private:
     SRTSOCKET previous_;
 };
 
-// Producer boundary for the live setup actor after verified proof and KM
-// readiness. Until that path is wired, only private fixtures call this.
+// Producer boundary for the live setup actor after verified proof and KM readiness.
 [[nodiscard]] int32_t enqueue_live_ag1_prepared(
     const std::shared_ptr<SocketRecord>& child, const PreparedMember::Snapshot& snapshot,
     PreparedMember::Clock::time_point setup_expiry) noexcept;
