@@ -6941,18 +6941,20 @@ bool ListenerRuntime::process_setup_result(
             return finish_setup_context(context, false, SRT_ESECFAIL);
         const auto& selection = *context->live_ag1_selection;
         const auto& proof = *result.live_ag1_prepared;
-        const auto child_generation = static_cast<std::uint64_t>(context->accepted_handle);
-        ag1::PreparedMember::Snapshot snapshot {
-            .relay_ticket_id = selection.relay_ticket_id,
-            .attempt_id = child_generation,
-            .member_generation = child_generation,
-            .member_socket = context->accepted_handle,
-            .listener_group_socket = SRT_INVALID_SOCK,
-            .caller_group_id = selection.caller_group_id,
-            .listener_group_id = selection.listener_group_id,
-            .operation = selection.operation,
-            .slot = selection.slot,
-        };
+        // SocketRegistry never reissues a child handle. Group reservation
+        // and publication are absent at this checkpoint.
+        const auto child_generation =
+            static_cast<std::uint64_t>(context->accepted_handle);
+        ag1::PreparedMember::Snapshot snapshot {};
+        snapshot.relay_ticket_id = selection.relay_ticket_id;
+        snapshot.attempt_id = child_generation;
+        snapshot.member_generation = child_generation;
+        snapshot.member_socket = context->accepted_handle;
+        snapshot.listener_group_socket = SRT_INVALID_SOCK;
+        snapshot.caller_group_id = selection.caller_group_id;
+        snapshot.listener_group_id = selection.listener_group_id;
+        snapshot.operation = selection.operation;
+        snapshot.slot = selection.slot;
         std::memcpy(snapshot.verified_key_id, proof.key_id.data(), proof.key_id.size());
         std::memcpy(snapshot.context, selection.context, sizeof(snapshot.context));
         std::memcpy(snapshot.creation_id, proof.ids.creation.data(), proof.ids.creation.size());

@@ -6733,15 +6733,15 @@ struct LiveAg1Listener {
             return -1;
         const auto& listener = *static_cast<LiveAg1Listener*>(opaque);
         const auto binding = p1_binding();
-        robotweax_srt_private_ag1_selection_v1 selection {
-            .relay_ticket_id = 17,
-            .relay_ticket_deadline_ns = robotweax_srt_private_ag1_now_ns_v1() + 2'000'000'000ULL,
-            .caller_group_id = binding.caller_group,
-            .listener_group_id = binding.listener_group,
-            .profile = 1,
-            .operation = static_cast<std::uint8_t>(listener.create ? 1 : 2),
-            .slot = binding.slot,
-        };
+        robotweax_srt_private_ag1_selection_v1 selection {};
+        selection.relay_ticket_id = 17;
+        selection.relay_ticket_deadline_ns =
+            robotweax_srt_private_ag1_now_ns_v1() + 2'000'000'000ULL;
+        selection.caller_group_id = binding.caller_group;
+        selection.listener_group_id = binding.listener_group;
+        selection.profile = 1;
+        selection.operation = listener.create ? 1 : 2;
+        selection.slot = binding.slot;
         std::ranges::transform(binding.context, selection.context,
             [](std::byte byte) { return std::to_integer<std::uint8_t>(byte); });
         if (!listener.create)
@@ -6807,7 +6807,7 @@ void live_ag1_prepares_after_initial_keys(bool create)
         REQUIRE(caller.udp.send_to(std::span {wire}.first(encoded.bytes_written),
             caller.endpoint));
     };
-    const auto receive = [&](bool reply) {
+    const auto receive = [&](bool reply, bool retry = false) {
         const auto wire = caller.receive();
         const auto packet = decode_packet(wire);
         REQUIRE(packet);
@@ -6817,12 +6817,17 @@ void live_ag1_prepares_after_initial_keys(bool create)
                                                        : authenticated_key_request_subtype);
         std::span<const std::byte> material;
         REQUIRE(crypto.session_authentication()->open(reply, packet.packet.payload, material));
+        if (retry)
+            return Fa2Bytes(material.begin(), material.end());
         REQUIRE_EQ(reply ? crypto.acknowledge_key_material(material, false)
                          : crypto.accept_key_material(material, false), Error::none);
+        return Fa2Bytes {};
     };
     receive(false);
     listener.require_empty();
-    send(false, crypto.pending_key_material());
+    const auto pending = crypto.pending_key_material();
+    const Fa2Bytes initial_request(pending.begin(), pending.end());
+    send(false, initial_request);
     receive(true);
     listener.require_empty();
     send(true, crypto.key_material_response());
@@ -6855,10 +6860,12 @@ void live_ag1_prepares_after_initial_keys(bool create)
     REQUIRE_EQ(caller.provider.sha256(public_key(1), pin), Error::none);
     REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.verified_key_id}), pin));
     const auto ids = create ? caller.proof.ag1_create_ids(pa::Message::confirmation)
-                            : std::optional<pa::Ag1CreateIds> {{.incarnation = expected.incarnation}};
+                            : std::make_optional(pa::Ag1CreateIds {{}, expected.incarnation});
     REQUIRE(ids);
     REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.creation_id}), ids->creation));
     REQUIRE(std::ranges::equal(std::as_bytes(std::span {snapshot.incarnation}), ids->incarnation));
+    send(false, initial_request);
+    REQUIRE_EQ(receive(true, true), initial_request);
     listener.require_empty();
     REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
     REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);

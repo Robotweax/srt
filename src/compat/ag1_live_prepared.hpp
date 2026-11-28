@@ -24,7 +24,7 @@ public:
 
     [[nodiscard]] static std::shared_ptr<PreparedMember> prepare(
         const Snapshot& snapshot, Clock::time_point expiry,
-        RetireSocket retire = nullptr) noexcept;
+        RetireSocket retire = nullptr, bool can_commit = true) noexcept;
     [[nodiscard]] int32_t commit() noexcept;
     [[nodiscard]] int32_t cancel() noexcept;
     void retire_socket() noexcept;
@@ -37,7 +37,7 @@ private:
     enum class State { pending, committed, closed, expired };
 
     PreparedMember(const Snapshot& snapshot, Clock::time_point expiry,
-        RetireSocket retire) noexcept;
+        RetireSocket retire, bool can_commit) noexcept;
     void expire() noexcept;
     [[nodiscard]] int32_t take_snapshot(Snapshot& result) noexcept;
     [[nodiscard]] bool pending_at(Clock::time_point now) const noexcept;
@@ -45,6 +45,7 @@ private:
     const Snapshot snapshot_;
     const Clock::time_point expiry_;
     const RetireSocket retire_;
+    const bool can_commit_;
     std::atomic<bool> retired_ = false;
     mutable lks::TimedMutex<lks::Kind::eligibility> leaf_;
     std::atomic<State> state_ = State::pending;

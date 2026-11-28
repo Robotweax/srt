@@ -85,7 +85,9 @@ int32_t ag1::enqueue_live_ag1_prepared(const std::shared_ptr<SocketRecord>& chil
             return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
         const auto deadline = Clock::time_point {std::chrono::duration_cast<Clock::duration>(
             std::chrono::nanoseconds {selection->relay_ticket_deadline_ns})};
-        member = PreparedMember::prepare(snapshot, std::min(setup_expiry, deadline), close_pending);
+        // The proof/KM producer does not yet own a Group reservation.
+        member = PreparedMember::prepare(snapshot, std::min(setup_expiry, deadline),
+            close_pending, false);
         if (!member)
             return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
         child->live_ag1_prepared = member;

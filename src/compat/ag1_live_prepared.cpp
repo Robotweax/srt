@@ -18,20 +18,21 @@ bool prepare_pipe_end(int fd) noexcept
 }
 
 PreparedMember::PreparedMember(const Snapshot& snapshot,
-    Clock::time_point expiry, RetireSocket retire) noexcept
+    Clock::time_point expiry, RetireSocket retire, bool can_commit) noexcept
     : snapshot_(snapshot)
     , expiry_(expiry)
     , retire_(retire)
+    , can_commit_(can_commit)
 {
 }
 
 std::shared_ptr<PreparedMember> PreparedMember::prepare(
-    const Snapshot& snapshot, Clock::time_point expiry, RetireSocket retire) noexcept
+    const Snapshot& snapshot, Clock::time_point expiry, RetireSocket retire, bool can_commit) noexcept
 {
     if (snapshot.attempt_id == 0 || snapshot.member_generation == 0)
         return {};
     try {
-        return std::shared_ptr<PreparedMember>(new PreparedMember(snapshot, expiry, retire));
+        return std::shared_ptr<PreparedMember>(new PreparedMember(snapshot, expiry, retire, can_commit));
     } catch (...) {
         return {};
     }
@@ -63,7 +64,7 @@ int32_t PreparedMember::commit() noexcept
     if (state == State::expired || now >= expiry_)
         return ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED;
     // Live proof/KM can prepare a child before Group reservation is wired.
-    if (!taken_ || (retire_ && snapshot_.group_generation == 0))
+    if (!taken_ || !can_commit_)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
     commit_time_ = now;
     state_.store(State::committed, std::memory_order_release);
