@@ -123,24 +123,22 @@ void PeerAuthenticationHandshake::emit_action(
 Error PeerAuthenticationHandshake::insert_ag1_response_record(
     Datagram& output, std::span<const std::byte> offer, std::uint32_t mtu) noexcept
 {
-    std::array<std::byte, 80> content {};
+    constexpr std::size_t content_size = 80;
+    constexpr std::size_t added = extension_header_size + content_size;
     auto tail = offer.subspan(handshake_size);
     while (!tail.empty()) {
         const auto decoded = decode_extension(tail);
         if (!decoded)
             return decoded.error;
         if (decoded.extension.type == pa::ag1_record_type) {
-            if (decoded.extension.content.size() != content.size())
+            if (decoded.extension.content.size() != content_size)
                 return Error::invalid_extension;
-            std::ranges::copy(decoded.extension.content, content.begin());
             break;
         }
         tail = tail.subspan(decoded.bytes_consumed);
     }
     if (tail.empty())
         return Error::invalid_extension;
-    content[2] = std::byte {2}; // The locally checked JOIN binding is immutable.
-    constexpr auto added = extension_header_size + content.size();
     if (mtu < 48 || output.size + added > mtu - 48
         || output.size + added > output.bytes.size())
         return Error::buffer_too_small;
@@ -154,10 +152,10 @@ Error PeerAuthenticationHandshake::insert_ag1_response_record(
             std::copy_backward(output.bytes.begin() + offset,
                 output.bytes.begin() + output.size,
                 output.bytes.begin() + output.size + added);
-            const auto encoded = encode_extension(pa::ag1_record_type, content,
-                std::span {output.bytes}.subspan(offset, added));
-            if (!encoded)
-                return encoded.error;
+            // The cached JOIN offer already has the private type and length.
+            std::ranges::copy(tail.first(added), output.bytes.begin() + offset);
+            output.bytes[offset + extension_header_size + 2] =
+                std::byte {static_cast<unsigned>(pa::Message::response)};
             output.size += added;
             return Error::none;
         }

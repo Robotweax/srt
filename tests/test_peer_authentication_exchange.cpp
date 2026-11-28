@@ -6570,6 +6570,53 @@ struct Ag1ChildCaller {
         return decoded.message;
     }
 
+    void require_m2_binding(const HandshakeMessage& response) const
+    {
+        // Both JOIN flights carry HS, Stream ID, congestion and Group before
+        // the private binding. Only M2 can have the response flight byte.
+        const auto read_binding = [](std::span<const std::byte> payload,
+                                      HandshakeExtensionType handshake_type) {
+            auto tail = payload.subspan(handshake_size);
+            for (const auto expected : {handshake_type, HandshakeExtensionType::stream_id,
+                     HandshakeExtensionType::congestion, HandshakeExtensionType::group}) {
+                const auto extension = decode_extension(tail);
+                REQUIRE(extension);
+                REQUIRE_EQ(extension.extension.type, expected);
+                tail = tail.subspan(extension.bytes_consumed);
+            }
+            const auto binding = decode_extension(tail);
+            REQUIRE(binding);
+            REQUIRE_EQ(binding.extension.type, pa::ag1_record_type);
+            REQUIRE_EQ(binding.extension.content.size(), 80U);
+            REQUIRE_EQ(tail[2], std::byte {0});
+            REQUIRE_EQ(tail[3], std::byte {20});
+            const auto record = tail.first(binding.bytes_consumed);
+            tail = tail.subspan(binding.bytes_consumed);
+
+            const auto proof_record = decode_extension(tail);
+            REQUIRE(proof_record);
+            REQUIRE_EQ(proof_record.extension.type, HandshakeExtensionType::peer_authentication);
+            tail = tail.subspan(proof_record.bytes_consumed);
+            if (!tail.empty() && handshake_type == HandshakeExtensionType::handshake_response) {
+                const auto identity = decode_extension(tail);
+                REQUIRE(identity);
+                REQUIRE_EQ(identity.extension.type, HandshakeExtensionType::implementation_identity);
+                tail = tail.subspan(identity.bytes_consumed);
+            }
+            REQUIRE(tail.empty());
+            return record;
+        };
+
+        const auto m1 = read_binding(offer, HandshakeExtensionType::handshake_request);
+        const auto m2 = read_binding(response.peer_authentication_payload.view(),
+            HandshakeExtensionType::handshake_response);
+        constexpr auto flight = extension_header_size + 2;
+        REQUIRE_EQ(m1[flight], std::byte {1});
+        REQUIRE_EQ(m2[flight], std::byte {2});
+        REQUIRE(std::ranges::equal(m1.first(flight), m2.first(flight)));
+        REQUIRE(std::ranges::equal(m1.subspan(flight + 1), m2.subspan(flight + 1)));
+    }
+
     void confirm(const HandshakeMessage& response)
     {
         pa::Record record;
@@ -6618,6 +6665,7 @@ TEST(ag1_child_profile_matching_ag1_channel)
     const auto response = caller.response();
     REQUIRE_EQ(fixture.chosen.load(), 2U);
     REQUIRE(fixture.stable_selection.load());
+    caller.require_m2_binding(response);
     caller.confirm(response);
     fixture.require_private_proof();
 }
@@ -6759,6 +6807,7 @@ TEST(ag1_child_profile_later_m1_cannot_replace)
     caller.send(changed);
     fixture.continue_callback.store(true);
     const auto first = caller.response();
+    caller.require_m2_binding(first);
     caller.send(changed, first.packet.socket_id);
     caller.send(caller.offer, first.packet.socket_id);
     const auto replay = caller.response();
