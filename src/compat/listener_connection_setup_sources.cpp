@@ -612,7 +612,17 @@ ListenerConnectionSetupActorResult ListenerConnectionSetupActor::wait() noexcept
             .failure = failure_,
         };
     }
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC 13 at -O2 reports the disengaged optional<PreparedProof> inside the
+// moved result as possibly uninitialized. The optional is value-initialized
+// in every slot; only the diagnostic is wrong.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
     ListenerConnectionSetupActorResult result = std::move(results_[head_]);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     head_ = (head_ + 1U) % results_.size();
     --size_;
     if (result.kind == ListenerConnectionSetupActorResultKind::setup
