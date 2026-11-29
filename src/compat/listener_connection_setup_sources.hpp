@@ -187,6 +187,12 @@ public:
     [[nodiscard]] bool reject(int rejection_reason) noexcept;
     void close() noexcept;
     void stop() noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Call before start(); the actor reads it without synchronization.
+    void set_ag1_observations_for_testing(
+        std::shared_ptr<ag1::ReceiveObservations> observations) noexcept
+    { ag1_observations_ = std::move(observations); }
+#endif
 
     [[nodiscard]] ListenerConnectionSetupActorResult wait() noexcept;
     [[nodiscard]] bool try_pop(
@@ -241,6 +247,9 @@ private:
     std::chrono::steady_clock::time_point peer_deadline_ {};
     std::uint32_t peer_retry_milliseconds_ = 250;
     std::vector<DatagramEnvelope> early_data_;
+#endif
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::shared_ptr<ag1::ReceiveObservations> ag1_observations_;
 #endif
     std::shared_ptr<RuntimeScheduler> scheduler_;
     std::uint64_t affinity_ = 0;

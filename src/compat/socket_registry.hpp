@@ -134,6 +134,10 @@ struct SocketRecord {
     std::weak_ptr<ag1::PreparedWatch> live_ag1_setup_watch;
     std::optional<robotweax_srt_private_ag1_selection_v1> live_ag1_selection;
     std::shared_ptr<ag1::PreparedMember> live_ag1_prepared;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Listener children only. Set once before the setup route is registered.
+    std::shared_ptr<ag1::ReceiveObservations> ag1_receive_observations;
+#endif
     // Caller holds mutex. Publication itself is the token's leaf transition.
     void observe_live_ag1_publication() noexcept;
 #endif

@@ -24,6 +24,11 @@
 
 namespace robotweax::srt::compat {
 namespace {
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+// Set only while process_packet is on this thread's stack for an eligible
+// AG1 arrival; the reliability path reports whether the buffer stored it.
+thread_local bool* ag1_kept_sink = nullptr;
+#endif
 
 [[nodiscard]] std::uint64_t next_channel_affinity() noexcept
 {
@@ -717,6 +722,21 @@ void DatagramChannel::drain_setup_inbox_locked(
             // The watch cannot offer this attempt until after the route swap.
             // All queued DATA is pre-commit. Initial KM has already completed,
             // so queued duplicate controls can be retried on the runtime route.
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            if (const auto& seen = runtime->live_ag1_->observations) {
+                const auto queued = decode_packet(
+                    std::span {envelope.bytes}.first(envelope.size));
+                if (queued && queued.packet.kind == PacketKind::data) {
+                    const auto& data = queued.packet.data;
+                    seen->count_pre_commit_drop();
+                    seen->record({.child = data.destination_socket_id,
+                        .sequence = data.sequence.value(),
+                        .message = data.message_number,
+                        .stage = ag1::ReceiveObservations::Stage::promotion_drain,
+                        .boundary = static_cast<std::uint8_t>(data.boundary)});
+                }
+            }
+#endif
             continue;
         }
 #endif
@@ -762,6 +782,10 @@ std::shared_ptr<ConnectionRuntime> DatagramChannel::promote_setup_connection(
     unindex_setup_locked(
         protocol_socket_id, setup->second.peer, setup->second.peer_socket_id);
     setup_routes_.erase(setup);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (runtime->live_ag1_ && runtime->live_ag1_->observations)
+        ag1::run_promotion_hook(ag1::PromotionPhase::route_swapped, protocol_socket_id);
+#endif
     // Keep the routing lock until the bounded setup queue has drained.
     // Newer datagrams must not enter before the queued handshake tail.
     drain_setup_inbox_locked(inbox, runtime, peer);
@@ -983,6 +1007,9 @@ bool DatagramChannel::register_setup_inbox(std::uint32_t protocol_socket_id,
     std::uint32_t peer_socket_id
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     , bool live_ag1
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    , std::shared_ptr<ag1::ReceiveObservations> ag1_observations
+#endif
 #endif
     ) noexcept
 {
@@ -1005,6 +1032,9 @@ bool DatagramChannel::register_setup_inbox(std::uint32_t protocol_socket_id,
                 .peer_socket_id = peer_socket_id,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
                 .live_ag1 = live_ag1,
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                .ag1_observations = std::move(ag1_observations),
+#endif
 #endif
             });
         const auto add = [&](const HandshakeRouteKey& key) {
@@ -1568,6 +1598,9 @@ void DatagramChannel::dispatch(const PacketView& packet,
     std::shared_ptr<DatagramInbox> setup_inbox;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     bool live_setup = false;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::shared_ptr<ag1::ReceiveObservations> setup_observations;
+#endif
 #endif
     bool ingress_only = false;
     PacketIngress provenance = PacketIngress::unicast_session;
@@ -1589,6 +1622,9 @@ void DatagramChannel::dispatch(const PacketView& packet,
                 setup_inbox = setup->second.inbox;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
                 live_setup = setup->second.live_ag1;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                setup_observations = setup->second.ag1_observations;
+#endif
 #endif
 
             }
@@ -1620,8 +1656,27 @@ void DatagramChannel::dispatch(const PacketView& packet,
         }
     } else if (setup_inbox != nullptr) {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        if (live_setup && packet.kind == PacketKind::data)
+        if (live_setup && packet.kind == PacketKind::data) {
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            if (setup_observations
+                && ag1_queue_setup_data_.load(std::memory_order_acquire)) {
+                // Counted and recorded once, by the promotion drain.
+                (void)setup_inbox->push(datagram, peer);
+                ag1_setup_data_queued_.fetch_add(1U, std::memory_order_release);
+                return;
+            }
+            if (setup_observations) {
+                setup_observations->count_pre_commit_drop();
+                setup_observations->record({.child = packet.data.destination_socket_id,
+                    .sequence = packet.data.sequence.value(),
+                    .message = packet.data.message_number,
+                    .ingress_ns = ag1::ReceiveObservations::stamp(ingress),
+                    .stage = ag1::ReceiveObservations::Stage::setup_route,
+                    .boundary = static_cast<std::uint8_t>(packet.data.boundary)});
+            }
+#endif
             return;
+        }
 #endif
         (void)setup_inbox->push(datagram, peer);
     } else {
@@ -1669,6 +1724,9 @@ bool DatagramChannel::accept_received(
     }
     const auto ingress = std::chrono::steady_clock::now();
     last_datagram_time_ = ingress;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    ag1_stamped_.fetch_add(1U, std::memory_order_release);
+#endif
     const auto bytes = datagram.first(received.bytes_transferred);
     const auto decoded = decode_packet(bytes);
     const bool possible_repair = gap_runtime_ && decoded
@@ -4804,6 +4862,10 @@ bool ConnectionRuntime::process_reliability_packet_locked(
     if (packet.kind == PacketKind::data
         && processed.receiver_packet_accepted_unique && !context.discard_payload
         && !processed.receiver_filter_control_packet) {
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (wire_received && ag1_kept_sink)
+            *ag1_kept_sink = true;
+#endif
         npd_restored_units_ += restoration.null_units;
         received_data_ = true;
         if (standby_rtt_) {
@@ -5162,6 +5224,24 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
     const std::shared_ptr<const MulticastIngressBinding>& multicast_binding,
     bool* recheck_gap) noexcept
 {
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Declared before any lock in this function, so the record is written
+    // after the runtime mutex is released and outside the member leaf.
+    struct Ag1Arrival {
+        ag1::ReceiveObservations* seen = nullptr;
+        ag1::ReceiveObservations::Record value {};
+        bool* previous = nullptr;
+        bool armed = false;
+        ~Ag1Arrival()
+        {
+            if (armed)
+                ag1_kept_sink = previous;
+            if (seen)
+                seen->record(value);
+        }
+    } ag1_arrival;
+    bool retained_by_mutant = false;
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_ && incoming_packet.kind == PacketKind::data) {
         if (!live_ag1_->member)
@@ -5197,12 +5277,33 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                     saved.size = encoded.bytes_written;
                     saved.peer = peer;
                     ag1_retained_for_testing_ = std::move(saved);
+                    retained_by_mutant = true;
                 }
             }
         }
         if (probe && probe->after)
             probe->after(probe->context.get(), member.reservation().member_socket,
                 data.sequence.value(), data.message_number, *ingress, checked, accepted);
+        if (const auto& seen = live_ag1_->observations) {
+            ag1_arrival.seen = seen.get();
+            ag1_arrival.value = {.child = data.destination_socket_id,
+                .sequence = data.sequence.value(),
+                .message = data.message_number,
+                .ingress_ns = ag1::ReceiveObservations::stamp(*ingress),
+                .stage = ag1::ReceiveObservations::Stage::runtime,
+                .boundary = static_cast<std::uint8_t>(data.boundary),
+                .post_commit = accepted};
+            if (accepted) {
+                // Final disposition is known only after crypto and reliability.
+                ag1_arrival.previous = std::exchange(ag1_kept_sink, &ag1_arrival.value.kept);
+                ag1_arrival.armed = true;
+            } else {
+                // MG-E1A-1 keeps one copy; say so rather than count a drop.
+                ag1_arrival.value.kept = retained_by_mutant;
+                if (!retained_by_mutant)
+                    seen->count_pre_commit_drop();
+            }
+        }
 #endif
         if (!accepted)
             return;

@@ -1,4 +1,5 @@
 #include "compat/ag1_lock_diagnostics.hpp"
+#include "compat/ag1_receive_observations.hpp"
 #pragma once
 
 #include "robotweax/srt/codec.hpp"
@@ -333,8 +334,23 @@ public:
         std::uint32_t peer_socket_id = 0U
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         , bool live_ag1 = false
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        , std::shared_ptr<ag1::ReceiveObservations> ag1_observations = {}
+#endif
 #endif
         ) noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Models an envelope queued while its route was still being resolved:
+    // live setup DATA is queued instead of dropped at the route, so the
+    // promotion drain has to discard and count it.
+    void queue_ag1_setup_data_for_testing() noexcept
+    { ag1_queue_setup_data_.store(true, std::memory_order_release); }
+    [[nodiscard]] std::uint64_t ag1_setup_data_queued_for_testing() const noexcept
+    { return ag1_setup_data_queued_.load(std::memory_order_acquire); }
+    // Datagrams that have received their native stamp on this channel.
+    [[nodiscard]] std::uint64_t ag1_stamped_for_testing() const noexcept
+    { return ag1_stamped_.load(std::memory_order_acquire); }
+#endif
     void unregister_setup_inbox(
         std::uint32_t protocol_socket_id,
         const std::shared_ptr<DatagramInbox>& inbox) noexcept;
@@ -527,8 +543,16 @@ private:
         std::uint32_t peer_socket_id = 0U;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         bool live_ag1 = false;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        std::shared_ptr<ag1::ReceiveObservations> ag1_observations;
+#endif
 #endif
     };
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::atomic<bool> ag1_queue_setup_data_ {false};
+    std::atomic<std::uint64_t> ag1_setup_data_queued_ {0};
+    std::atomic<std::uint64_t> ag1_stamped_ {0};
+#endif
     std::unordered_map<std::uint32_t, SetupRoute>
         setup_routes_;
     std::weak_ptr<HandshakeInbox> listener_inbox_;
@@ -586,6 +610,9 @@ public:
         KeyMaterialBuffer initial_request {};
         Clock::time_point km_expiry {};
         std::shared_ptr<ReadinessSource> receive_readiness {};
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        std::shared_ptr<ag1::ReceiveObservations> observations {};
+#endif
     };
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     struct ReceiptProbe {

@@ -6858,7 +6858,7 @@ struct IncumbentContribution {
 };
 
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-enum class R6ReceiptMode { measure, pause, race };
+enum class R6ReceiptMode { measure, pause, race, counter, queued, handoff, fragments };
 
 struct R6Receipts {
     using Clock = std::chrono::steady_clock;
@@ -6899,6 +6899,303 @@ struct R6Receipts {
         REQUIRE_EQ(count.load(std::memory_order_acquire), target);
     }
 };
+
+// Holds the setup-to-runtime handoff open while one more datagram arrives.
+struct R6Handoff {
+    using Clock = std::chrono::steady_clock;
+    const bool queue;
+    std::shared_ptr<compat::DatagramChannel> channel;
+    compat::ag1::PromotionHook hook {};
+    std::mutex mutex;
+    Ag1ChildCaller* caller = nullptr;
+    Fa2Bytes wire;
+    std::atomic<bool> observed {false};
+    std::atomic<std::uint64_t> entered_ns {0}, released_ns {0};
+
+    R6Handoff(SRTSOCKET listener, bool queue_setup_data)
+        : queue(queue_setup_data)
+    {
+        const auto record = compat::SocketRegistry::instance().find(listener);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            channel = record->channel;
+        }
+        REQUIRE(channel);
+        if (queue)
+            channel->queue_ag1_setup_data_for_testing();
+        hook.function = pause;
+        hook.context = this;
+        compat::ag1::promotion_hook_for_testing.store(&hook, std::memory_order_release);
+    }
+    ~R6Handoff()
+    {
+        compat::ag1::promotion_hook_for_testing.store(nullptr, std::memory_order_release);
+    }
+    void arm(Ag1ChildCaller& sender, Fa2Bytes datagram)
+    {
+        std::lock_guard lock(mutex);
+        caller = &sender;
+        wire = std::move(datagram);
+    }
+
+    static void pause(void* opaque, compat::ag1::PromotionPhase phase, std::uint32_t) noexcept
+    {
+        auto& self = *static_cast<R6Handoff*>(opaque);
+        const bool wanted = self.queue
+            ? phase == compat::ag1::PromotionPhase::actor_stopped
+            : phase == compat::ag1::PromotionPhase::route_swapped;
+        if (!wanted)
+            return;
+        std::lock_guard lock(self.mutex);
+        if (!self.caller)
+            return;
+        const auto count = [&] {
+            return self.queue ? self.channel->ag1_setup_data_queued_for_testing()
+                              : self.channel->ag1_stamped_for_testing();
+        };
+        const auto before = count();
+        self.entered_ns.store(compat::ag1::ReceiveObservations::stamp(Clock::now()));
+        if (!self.caller->udp.send_to(self.wire, self.caller->endpoint))
+            return;
+        // Queued: the channel must have placed it in the setup inbox.
+        // Handoff: the channel must have stamped it while this thread still
+        // holds the routing lock, so its dispatch waits for the swap.
+        const auto limit = Clock::now() + std::chrono::milliseconds(400);
+        while (count() == before && Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        self.observed.store(count() != before, std::memory_order_release);
+        self.released_ns.store(compat::ag1::ReceiveObservations::stamp(Clock::now()));
+    }
+};
+
+using R6Record = compat::ag1::ReceiveObservations::Record;
+using R6Stage = compat::ag1::ReceiveObservations::Stage;
+
+std::vector<R6Record> r6_arrivals(const compat::ag1::ReceiveObservations& seen,
+    std::size_t expected)
+{
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    std::vector<R6Record> records;
+    for (;;) {
+        records.clear();
+        R6Record record;
+        while (records.size() < compat::ag1::ReceiveObservations::capacity
+            && seen.read(records.size(), record))
+            records.push_back(record);
+        if (records.size() >= expected || std::chrono::steady_clock::now() >= limit)
+            break;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    REQUIRE(!seen.overflowed());
+    REQUIRE_EQ(seen.offered(), expected);
+    REQUIRE_EQ(records.size(), expected);
+    return records;
+}
+
+void print_r6_arrivals(std::span<const R6Record> records)
+{
+    constexpr std::array<std::string_view, 4> stages {
+        "setup_route", "promotion_drain", "runtime", "setup_actor"};
+    constexpr std::array<std::string_view, 4> boundaries {"middle", "last", "first", "solo"};
+    for (const auto& record : records)
+        std::cout << "R6_ARRIVAL child=" << record.child << " sequence=" << record.sequence
+                  << " message=" << record.message
+                  << " boundary=" << boundaries[record.boundary & 3U]
+                  << " stage=" << stages[static_cast<std::size_t>(record.stage)]
+                  << " phase=" << (record.post_commit ? "post_commit" : "pre_commit")
+                  << " disposition=" << (record.kept ? "kept" : "dropped")
+                  << " ingress_ns=" << record.ingress_ns << '\n';
+}
+
+void require_r6_arrival(const R6Record& record, R6Stage stage, std::uint32_t sequence,
+    bool post_commit, bool kept)
+{
+    REQUIRE_EQ(static_cast<int>(record.stage), static_cast<int>(stage));
+    REQUIRE_EQ(record.sequence, sequence);
+    REQUIRE_EQ(record.post_commit, post_commit);
+    REQUIRE_EQ(record.kept, kept);
+}
+
+std::uint64_t r6_pre_commit_dropped(SRTSOCKET child)
+{
+    std::uint64_t count = ~std::uint64_t {0};
+    int size = sizeof(count);
+    REQUIRE_EQ(srt_getsockflag(child, compat::private_ag1_pre_commit_dropped, &count, &size), 0);
+    REQUIRE_EQ(size, static_cast<int>(sizeof(count)));
+    return count;
+}
+
+template <class MakePiece>
+void exercise_r6_observations(R6ReceiptMode mode, LiveAg1Listener& listener,
+    Ag1ChildCaller& caller, const MakePiece& make_piece, const Fa2Bytes& media_wire,
+    const std::shared_ptr<compat::ConnectionRuntime>& runtime,
+    robotweax_srt_private_ag1_prepared_v1* member,
+    const robotweax_srt_private_ag1_snapshot_v1& snapshot, R6Handoff* handoff)
+{
+    const auto child = snapshot.member_socket;
+    const auto group = snapshot.listener_group_socket;
+    const auto record = compat::SocketRegistry::instance().find(child);
+    REQUIRE(record);
+    std::shared_ptr<compat::ag1::ReceiveObservations> seen;
+    {
+        std::lock_guard lock(record->mutex);
+        seen = record->ag1_receive_observations;
+    }
+    REQUIRE(seen);
+    const auto id = static_cast<std::uint32_t>(child);
+    const auto first = caller.header.initial_sequence;
+    const auto send = [&](const Fa2Bytes& wire) {
+        REQUIRE(caller.udp.send_to(wire, caller.endpoint));
+    };
+    const auto commit = [&] {
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const int readable = SRT_EPOLL_IN;
+        REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+    };
+    const auto nothing_delivered = [&] {
+        std::array<char, 1500> bytes {};
+        REQUIRE_EQ(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    };
+    const auto delivered = [&] {
+        SRT_EPOLL_EVENT ready {};
+        REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+        std::array<char, 1500> bytes {};
+        const auto size = srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr);
+        REQUIRE(size >= 0);
+        return std::string(bytes.data(), static_cast<std::size_t>(size));
+    };
+    constexpr std::string_view media = "synthetic contribution";
+    std::vector<R6Record> records;
+
+    if (mode == R6ReceiptMode::counter) {
+        // One copy met the setup route, the same bytes met the runtime.
+        records = r6_arrivals(*seen, 2);
+        require_r6_arrival(records[0], R6Stage::setup_route, first.value(), false, false);
+        require_r6_arrival(records[1], R6Stage::runtime, first.value(), false, false);
+        REQUIRE(records[0].ingress_ns != 0 && records[0].ingress_ns < records[1].ingress_ns);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+
+        // Exact size only; a refusal leaves the buffer and the size alone.
+        for (const int wrong : {0, 4, 7, 9, 16}) {
+            std::array<std::uint64_t, 2> sentinel {0x5a5a5a5a5a5a5a5aULL, 0xa5a5a5a5a5a5a5a5ULL};
+            int size = wrong;
+            REQUIRE_EQ(srt_getsockflag(child, compat::private_ag1_pre_commit_dropped,
+                sentinel.data(), &size), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+            REQUIRE_EQ(size, wrong);
+            REQUIRE_EQ(sentinel[0], 0x5a5a5a5a5a5a5a5aULL);
+            REQUIRE_EQ(sentinel[1], 0xa5a5a5a5a5a5a5a5ULL);
+        }
+        // Read-only, and only for a live AG1 listener child.
+        std::uint64_t value = 0;
+        int size = sizeof(value);
+        REQUIRE_EQ(srt_setsockflag(child, compat::private_ag1_pre_commit_dropped,
+            &value, sizeof(value)), SRT_ERROR);
+        for (const SRTSOCKET other : {listener.sockets.listener, listener.sockets.caller, group}) {
+            value = 0x1122334455667788ULL;
+            size = sizeof(value);
+            REQUIRE_EQ(srt_getsockflag(other, compat::private_ag1_pre_commit_dropped,
+                &value, &size), SRT_ERROR);
+            REQUIRE_EQ(value, 0x1122334455667788ULL);
+            REQUIRE_EQ(size, static_cast<int>(sizeof(value)));
+        }
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+
+        commit();
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U); // commit does not clear it
+        value = 0x1122334455667788ULL;
+        size = sizeof(value);
+        REQUIRE_EQ(srt_getsockflag(group, compat::private_ag1_pre_commit_dropped,
+            &value, &size), SRT_ERROR);
+        REQUIRE_EQ(value, 0x1122334455667788ULL);
+        send(media_wire);
+        REQUIRE_EQ(delivered(), media);
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(records[2], R6Stage::runtime, first.value(), true, true);
+        // A post-commit duplicate is neither stored nor a pre-commit drop.
+        send(media_wire);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(records[3], R6Stage::runtime, first.value(), true, false);
+        nothing_delivered();
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+    } else if (mode == R6ReceiptMode::queued) {
+        REQUIRE(handoff && handoff->observed.load(std::memory_order_acquire));
+        const auto held = first.advanced(700).value();
+        // The proof-time copy reached the setup actor. The copy sent after
+        // the actor stopped stayed queued until the runtime took the route.
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(records[0], R6Stage::setup_actor, first.value(), false, false);
+        require_r6_arrival(records[1], R6Stage::promotion_drain, held, false, false);
+        require_r6_arrival(records[2], R6Stage::runtime, first.value(), false, false);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        REQUIRE(!runtime->has_received_data());
+        REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
+        commit();
+        nothing_delivered();
+        REQUIRE(!runtime->has_received_data());
+        send(media_wire);
+        REQUIRE_EQ(delivered(), media);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(records[3], R6Stage::runtime, first.value(), true, true);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+    } else if (mode == R6ReceiptMode::handoff) {
+        REQUIRE(handoff && handoff->observed.load(std::memory_order_acquire));
+        const auto held = first.advanced(700).value();
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(records[0], R6Stage::setup_route, first.value(), false, false);
+        // Stamped while the swap held the routing lock, decided on the
+        // runtime route with that original stamp, and discarded.
+        require_r6_arrival(records[1], R6Stage::runtime, held, false, false);
+        REQUIRE(records[1].ingress_ns >= handoff->entered_ns.load());
+        REQUIRE(records[1].ingress_ns <= handoff->released_ns.load());
+        require_r6_arrival(records[2], R6Stage::runtime, first.value(), false, false);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        REQUIRE(!runtime->has_received_data());
+        commit();
+        nothing_delivered();
+        send(media_wire);
+        REQUIRE_EQ(delivered(), media);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(records[3], R6Stage::runtime, first.value(), true, true);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        std::cout << "R6_HANDOFF entered_ns=" << handoff->entered_ns.load()
+                  << " ingress_ns=" << records[1].ingress_ns
+                  << " released_ns=" << handoff->released_ns.load() << '\n';
+    } else {
+        constexpr std::string_view head = "fragment-before-commit|", tail = "fragment-after-commit";
+        const auto opening = make_piece(first, 1, MessageBoundary::first, head);
+        const auto closing = make_piece(first.advanced(1), 1, MessageBoundary::last, tail);
+        records = r6_arrivals(*seen, 2);
+        send(opening);
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(records[2], R6Stage::runtime, first.value(), false, false);
+        REQUIRE_EQ(records[2].boundary, static_cast<std::uint8_t>(MessageBoundary::first));
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        commit();
+        // The closing fragment is a fresh arrival and is stored, but commit
+        // cannot supply the opening fragment that was discarded.
+        send(closing);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(records[3], R6Stage::runtime, first.advanced(1).value(), true, true);
+        nothing_delivered();
+        // Only a new arrival of the opening fragment completes the message.
+        send(opening);
+        const auto message = delivered();
+        REQUIRE_EQ(message, std::string(head) + std::string(tail));
+        records = r6_arrivals(*seen, 5);
+        require_r6_arrival(records[4], R6Stage::runtime, first.value(), true, true);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+    }
+    print_r6_arrivals(records);
+    std::cout << "R6_PRE_COMMIT_DROPPED child=" << id
+              << " count=" << r6_pre_commit_dropped(child) << '\n';
+    for (const auto& arrival : records)
+        REQUIRE_EQ(arrival.child, id);
+    REQUIRE_EQ(srt_close(group), 0);
+}
 
 void exercise_r6_receipts(R6ReceiptMode mode, Ag1ChildCaller& caller,
     const Fa2Bytes& datagram, const std::shared_ptr<compat::ConnectionRuntime>& runtime,
@@ -7014,6 +7311,12 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     Ag1ChildCaller caller(listener.sockets.address, true, create, expected,
         SequenceNumber {overlap ? 1U : 41U});
     caller.bind();
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::unique_ptr<R6Handoff> handoff;
+    if (receipt_mode == R6ReceiptMode::queued || receipt_mode == R6ReceiptMode::handoff)
+        handoff = std::make_unique<R6Handoff>(listener.sockets.listener,
+            *receipt_mode == R6ReceiptMode::queued);
+#endif
     caller.send(caller.offer);
     const auto response = caller.response();
     listener.require_empty();
@@ -7071,7 +7374,8 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     // Send the same valid encrypted DATA before promotion and again on the
     // promoted route before commit. Only a new receipt after commit can enter.
     constexpr std::string_view media = "synthetic contribution";
-    const auto make_media = [&](SequenceNumber sequence, std::uint32_t message) {
+    const auto make_piece = [&](SequenceNumber sequence, std::uint32_t message,
+                                MessageBoundary boundary, std::string_view media) {
         std::array<std::byte, 1500> data {};
         const auto budget = SocketOptions {}.payload_budget(
             IpAddressFamily::ipv4, CryptoMode::aes_gcm);
@@ -7082,7 +7386,7 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         header.kind = PacketKind::data;
         header.data.sequence = sequence;
         header.data.message_number = message;
-        header.data.boundary = MessageBoundary::solo;
+        header.data.boundary = boundary;
         header.data.in_order = true;
         header.data.destination_socket_id = response.packet.socket_id;
         header.data.encryption_key = crypto.sender_key_for(sequence);
@@ -7093,7 +7397,28 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         REQUIRE_EQ(key, header.data.encryption_key);
         return Fa2Bytes(data.begin(), data.begin() + packet_header_size + payload.bytes_written);
     };
+    const auto make_media = [&](SequenceNumber sequence, std::uint32_t message) {
+        return make_piece(sequence, message, MessageBoundary::solo, media);
+    };
     const auto media_wire = make_media(caller.header.initial_sequence, 1);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (handoff) {
+        // Never eligible, so it needs no valid protection: it is discarded
+        // before crypto. A distinct sequence identifies it in the record.
+        std::array<std::byte, 64> plain {};
+        MutablePacketView header;
+        header.kind = PacketKind::data;
+        header.data.sequence = caller.header.initial_sequence.advanced(700);
+        header.data.message_number = 7;
+        header.data.boundary = MessageBoundary::solo;
+        header.data.destination_socket_id = response.packet.socket_id;
+        header.payload = std::span {plain}.first(16);
+        std::array<std::byte, 128> wire {};
+        const auto encoded = encode_packet(header, wire);
+        REQUIRE(encoded);
+        handoff->arm(caller, Fa2Bytes(wire.begin(), wire.begin() + encoded.bytes_written));
+    }
+#endif
     REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
     send(true, crypto.key_material_response());
 
@@ -7167,6 +7492,11 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
             exact = child->live_ag1_prepared;
         }
         REQUIRE(exact);
+        if (*receipt_mode >= R6ReceiptMode::counter) {
+            exercise_r6_observations(*receipt_mode, listener, caller, make_piece, media_wire,
+                runtime, member, snapshot, handoff.get());
+            return snapshot;
+        }
         exercise_r6_receipts(*receipt_mode, caller, media_wire, runtime, exact, member, group);
         return snapshot;
     }
@@ -7322,6 +7652,23 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
 } // namespace
 
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#ifndef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_pre_commit_dropped_selector_is_absent_without_fixture_seam)
+{
+    PublicPeerSockets sockets;
+    for (const SRTSOCKET socket : {sockets.listener, sockets.caller}) {
+        std::uint64_t value = 0x1122334455667788ULL;
+        int size = sizeof(value);
+        REQUIRE_EQ(srt_getsockflag(socket, compat::private_ag1_pre_commit_dropped,
+            &value, &size), SRT_ERROR);
+        REQUIRE_EQ(value, 0x1122334455667788ULL);
+        REQUIRE_EQ(size, static_cast<int>(sizeof(value)));
+        REQUIRE_EQ(srt_setsockflag(socket, compat::private_ag1_pre_commit_dropped,
+            &value, sizeof(value)), SRT_ERROR);
+    }
+}
+#endif
+
 TEST(ag1_live_create_prepared_after_mutual_initial_keys)
 {
     LiveAg1Listener listener;
@@ -7483,6 +7830,12 @@ TEST(ag1_r6_no_resend_black_box_discards_held_marker)
     probe->after = R6Receipts::observe;
     probe->context = trace;
     rx->set_ag1_receipt_probe(probe);
+    std::shared_ptr<compat::ag1::ReceiveObservations> seen;
+    {
+        std::lock_guard lock(child->mutex);
+        seen = child->ag1_receive_observations;
+    }
+    REQUIRE(seen);
 
     constexpr std::string_view marker = "held-r6-marker", fresh = "fresh-r6-control";
     const auto began = R6Receipts::Clock::now();
@@ -7525,9 +7878,24 @@ TEST(ag1_r6_no_resend_black_box_discards_held_marker)
               << " arrivals=" << samples << " sent=" << stats.pktSentTotal
               << " retrans=" << stats.pktRetransTotal << " fresh_delivered=" << fresh_delivered
               << " marker_delivered=" << marker_delivered << '\n';
+    const auto dropped = r6_pre_commit_dropped(snap.member_socket);
+    R6Record arrival;
+    std::vector<R6Record> arrivals;
+    while (seen->read(arrivals.size(), arrival))
+        arrivals.push_back(arrival);
+    print_r6_arrivals(arrivals);
+    std::cout << "R6_PRE_COMMIT_DROPPED child=" << snap.member_socket
+              << " count=" << dropped << '\n';
     REQUIRE_EQ(srt_close(snap.listener_group_socket), 0);
     REQUIRE(fresh_delivered);
     REQUIRE(!marker_delivered);
+    // The library's own statement agrees with the black-box result: the held
+    // marker was discarded once and only the fresh arrival was stored.
+    REQUIRE(!seen->overflowed());
+    REQUIRE_EQ(dropped, 1U);
+    REQUIRE_EQ(arrivals.size(), 2U);
+    require_r6_arrival(arrivals[0], R6Stage::runtime, trace->samples[0].sequence, false, false);
+    require_r6_arrival(arrivals[1], R6Stage::runtime, trace->samples[1].sequence, true, true);
 }
 
 TEST(ag1_r6_measure_native_receipt_to_leaf)
@@ -7535,6 +7903,34 @@ TEST(ag1_r6_measure_native_receipt_to_leaf)
     LiveAg1Listener listener;
     (void)live_ag1_prepares_after_initial_keys(
         listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::measure);
+}
+
+TEST(ag1_r6_pre_commit_drop_counter_is_exact_size_and_persistent)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::counter);
+}
+
+TEST(ag1_r6_promotion_drain_discards_queued_data)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::queued);
+}
+
+TEST(ag1_r6_handoff_arrival_keeps_original_stamp)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::handoff);
+}
+
+TEST(ag1_r6_fragment_across_commit_needs_fresh_arrivals)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::fragments);
 }
 
 TEST(ag1_r6_native_receipt_paused_across_commit)

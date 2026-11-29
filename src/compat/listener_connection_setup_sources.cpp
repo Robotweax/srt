@@ -978,6 +978,17 @@ void ListenerConnectionSetupActor::process_inbox() noexcept
                 packet.packet.data.destination_socket_id == local_socket_id_
                 && early_data_.size() < 64)
                 early_data_.push_back(envelope);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            if (ag1_observations_ && peer_authentication_->live_ag1()) {
+                const auto& data = packet.packet.data;
+                ag1_observations_->count_pre_commit_drop();
+                ag1_observations_->record({.child = data.destination_socket_id,
+                    .sequence = data.sequence.value(),
+                    .message = data.message_number,
+                    .stage = ag1::ReceiveObservations::Stage::setup_actor,
+                    .boundary = static_cast<std::uint8_t>(data.boundary)});
+            }
+#endif
             source->acknowledge_inbox();
             return;
         }

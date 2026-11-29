@@ -6347,10 +6347,25 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     if (setup_inbox == nullptr) {
         return close_with_error(SRT_ENOBUF);
     }
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::shared_ptr<ag1::ReceiveObservations> ag1_observations;
+    if (setup_context->live_ag1_selection) {
+        try {
+            ag1_observations = std::make_shared<ag1::ReceiveObservations>();
+        } catch (...) {
+            return close_with_error(SRT_ENOBUF);
+        }
+        std::lock_guard lock(accepted->mutex);
+        accepted->ag1_receive_observations = ag1_observations;
+    }
+#endif
     if (!channel->register_setup_inbox(accepted->protocol_socket_id,
             initial.peer, setup_inbox, caller_socket_id
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
             , setup_context->live_ag1_selection.has_value()
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            , ag1_observations
+#endif
 #endif
             )) {
         return close_with_error(SRT_ECONNSETUP);
@@ -6400,6 +6415,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     if (policy_rejected && !setup_actor->reject(policy_rejection)) {
         return close_with_error(SRT_ECONNSETUP);
     }
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    setup_actor->set_ag1_observations_for_testing(std::move(ag1_observations));
+#endif
     setup_context->actor = setup_actor;
     setup_context->operation = setup_operation;
 
@@ -7059,9 +7077,15 @@ bool ListenerRuntime::process_setup_result(
             .peer_identity = result.runtime.peer_identity,
         };
         std::shared_ptr<ag1::PreparedMember> prepared;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        std::shared_ptr<ag1::ReceiveObservations> ag1_observations;
+#endif
         {
             std::lock_guard lock(context->accepted->mutex);
             prepared = context->accepted->live_ag1_prepared;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            ag1_observations = context->accepted->ag1_receive_observations;
+#endif
         }
         if (!prepared || !stage_connected_transport(*context->accepted, context->initial.peer,
                 context->caller_socket_id, result.peer_handshake.packet.maximum_transmission_unit,
@@ -7076,11 +7100,20 @@ bool ListenerRuntime::process_setup_result(
         // Stop all setup ownership before moving the crypto session into the
         // runtime. The route swap and all failure-capable staging precede offer.
         context->actor->stop();
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (ag1_observations)
+            ag1::run_promotion_hook(ag1::PromotionPhase::actor_stopped,
+                context->accepted->protocol_socket_id);
+#endif
         if (attach_runtime(*context->accepted, context->channel, context->origin,
                 microseconds_since(context->origin), result.peer_control.timestamp,
                 nullptr, 0, context->setup_inbox, {}, {}, false, nullptr,
                 ConnectionRuntime::LiveAg1 {prepared, proof.initial_request, proof.expiry,
-                    std::move(receive_readiness)})
+                    std::move(receive_readiness)
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                    , std::move(ag1_observations)
+#endif
+                    })
             == SRT_ERROR) {
             const auto error = last_error();
             return finish_setup_context(context, false,

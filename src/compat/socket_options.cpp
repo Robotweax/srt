@@ -198,6 +198,26 @@ int get_socket_option(
         return invalid_parameter();
     }
 
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (option == private_ag1_pre_commit_dropped) {
+        // Exact size only, and only on a live AG1 listener child. The count
+        // is a snapshot; reading it never clears it.
+        std::shared_ptr<ag1::ReceiveObservations> seen;
+        {
+            std::lock_guard lock(socket.mutex);
+            if (socket.state == SRTS_CLOSED) {
+                set_last_error(SRT_EINVSOCK);
+                return SRT_ERROR;
+            }
+            seen = socket.ag1_receive_observations;
+        }
+        if (!seen || *value_size != static_cast<int>(sizeof(std::uint64_t)))
+            return invalid_parameter();
+        const std::uint64_t count = seen->pre_commit_dropped();
+        std::memcpy(value, &count, sizeof(count));
+        return 0;
+    }
+#endif
     if (option == SRTO_EVENT || option == SRTO_SNDDATA
         || option == SRTO_RCVDATA) {
         std::shared_ptr<ConnectionRuntime> runtime;
