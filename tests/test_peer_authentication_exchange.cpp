@@ -7373,6 +7373,68 @@ TEST(ag1_live_group_receive_discards_incumbent_sequence_repeated_by_join)
 }
 
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_r6_private_crypto_refuses_shared_schedule_in_both_orders)
+{
+    CreateExchange exchange;
+    exchange.complete();
+    const CryptoConfiguration configuration {
+        .passphrase = "synthetic fixture passphrase", .mode = CryptoMode::aes_gcm,
+        .enable_aes_gcm = true, .key_length = 32};
+    auto schedule = std::make_shared<SharedTransmitKeySchedule>(
+        SharedTransmitKeySchedule::Configuration {
+            .key_length = 32, .mode = CryptoMode::aes_gcm,
+            .refresh_rate_packets = 64, .preannouncement_packets = 16,
+            .origin = SequenceNumber {1}});
+    // Normal directional setup provides a positive shared-schedule control.
+    CryptoSession original(configuration), normal(configuration);
+    REQUIRE_EQ(original.start_initiator(), Error::none);
+    REQUIRE_EQ(normal.accept_key_material(original.pending_key_material(), true), Error::none);
+    REQUIRE_EQ(normal.attach_shared_transmit_schedule(schedule), Error::none);
+    REQUIRE_EQ(normal.start_peer_authentication(exchange.caller), Error::invalid_state);
+    REQUIRE(!normal.session_authentication());
+    CryptoSession authenticated(configuration);
+    REQUIRE_EQ(authenticated.start_peer_authentication(exchange.caller), Error::none);
+    REQUIRE_EQ(authenticated.attach_shared_transmit_schedule(schedule), Error::invalid_state);
+    REQUIRE(authenticated.session_authentication());
+}
+
+TEST(ag1_r6_private_crypto_isolates_create_incarnations)
+{
+    CreateExchange first(0, false), other(1, false);
+    first.complete();
+    other.complete();
+    const CryptoConfiguration configuration {
+        .passphrase = "synthetic fixture passphrase", .mode = CryptoMode::aes_gcm,
+        .enable_aes_gcm = true, .key_length = 32};
+    CryptoSession first_caller(configuration), first_listener(configuration);
+    CryptoSession other_caller(configuration), other_listener(configuration);
+    REQUIRE_EQ(first_caller.start_peer_authentication(first.caller), Error::none);
+    REQUIRE_EQ(first_listener.start_peer_authentication(first.listener), Error::none);
+    REQUIRE_EQ(other_caller.start_peer_authentication(other.caller), Error::none);
+    REQUIRE_EQ(other_listener.start_peer_authentication(other.listener), Error::none);
+    REQUIRE(other_listener.accept_key_material(first_caller.pending_key_material(), false)
+        != Error::none);
+    const auto install = [](CryptoSession& sender, CryptoSession& receiver) {
+        const Fa2Bytes initial(sender.pending_key_material().begin(), sender.pending_key_material().end());
+        REQUIRE_EQ(receiver.accept_key_material(initial, false), Error::none);
+        REQUIRE_EQ(sender.acknowledge_key_material(receiver.key_material_response(), false), Error::none);
+    };
+    install(first_caller, first_listener);
+    install(other_caller, other_listener);
+    DataHeader header {
+        .sequence = SequenceNumber {7}, .message_number = 1, .boundary = MessageBoundary::solo,
+        .encryption_key = first_caller.sender_key_for(SequenceNumber {7}),
+        .destination_socket_id = 42};
+    const std::array<std::byte, 3> payload {std::byte {1}, std::byte {2}, std::byte {3}};
+    std::array<std::byte, payload.size()> ciphertext {}, recovered {};
+    std::array<std::byte, 16> tag {};
+    EncryptionKey key {};
+    REQUIRE_EQ(first_caller.seal(header, payload, ciphertext, tag, key), Error::none);
+    REQUIRE_EQ(other_listener.open(header, ciphertext, tag, recovered), Error::authentication_failure);
+    REQUIRE_EQ(first_listener.open(header, ciphertext, tag, recovered), Error::none);
+    REQUIRE_EQ(recovered, payload);
+}
+
 TEST(ag1_r6_measure_native_receipt_to_leaf)
 {
     LiveAg1Listener listener;

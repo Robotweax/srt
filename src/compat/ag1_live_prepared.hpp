@@ -38,6 +38,7 @@ public:
         ) const noexcept;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     [[nodiscard]] Clock::time_point commit_time_for_testing() const noexcept;
+    [[nodiscard]] auto lock_leaf_for_testing() { return std::unique_lock(leaf_); }
 #endif
 
 private:

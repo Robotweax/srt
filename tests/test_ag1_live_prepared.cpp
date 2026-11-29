@@ -125,6 +125,42 @@ TEST(ag1_live_prepared_commit_expiry_and_receipt_generation)
     handle.reset();
 }
 
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_r6_leaf_contention_respects_original_deadline)
+{
+    for (const bool expire : {false, true}) {
+        auto watch = PreparedWatch::open();
+        REQUIRE(watch);
+        const auto deadline = PreparedMember::Clock::now() + 120ms;
+        const auto token = prepared(40 + expire, deadline);
+        REQUIRE(token);
+        REQUIRE_EQ(watch->enqueue(token), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        std::shared_ptr<PreparedMember> handle;
+        PreparedMember::Snapshot snapshot {};
+        REQUIRE_EQ(watch->take(handle, snapshot), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        std::atomic<bool> locked {false};
+        std::jthread holder([&] {
+            const auto leaf = token->lock_leaf_for_testing();
+            locked.store(true, std::memory_order_release);
+            locked.notify_one();
+            std::this_thread::sleep_until(expire ? deadline + 10ms : deadline - 35ms);
+        });
+        locked.wait(false, std::memory_order_acquire);
+        const auto result = handle->commit();
+        holder.join();
+        REQUIRE_EQ(result, expire ? ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED
+                                  : ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        if (expire) {
+            REQUIRE_EQ(handle->published_generation(), 0U);
+            REQUIRE_EQ(handle->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED);
+        } else {
+            REQUIRE(handle->commit_time_for_testing() < deadline);
+            REQUIRE_EQ(handle->published_generation(), snapshot.member_generation);
+        }
+    }
+}
+#endif
+
 TEST(ag1_live_watch_close_racing_take_invalidates_pending)
 {
     auto watch = PreparedWatch::open();

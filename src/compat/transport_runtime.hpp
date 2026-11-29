@@ -598,7 +598,8 @@ public:
     };
     void set_ag1_receipt_probe(std::shared_ptr<const ReceiptProbe> probe) noexcept
     {
-        ag1_receipt_probe_.store(std::move(probe), std::memory_order_release);
+        std::atomic_store_explicit(&ag1_receipt_probe_, std::move(probe),
+            std::memory_order_release);
     }
 #endif
 #endif
@@ -1133,7 +1134,7 @@ private:
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     const std::optional<LiveAg1> live_ag1_;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-    std::atomic<std::shared_ptr<const ReceiptProbe>> ag1_receipt_probe_;
+    std::shared_ptr<const ReceiptProbe> ag1_receipt_probe_;
 #endif
 #endif
     std::shared_ptr<CryptoSession> crypto_;
