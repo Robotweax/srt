@@ -413,6 +413,23 @@ struct GroupReceiveDecision {
     return result;
 }
 
+// A member is judged only on what it had to answer. Silence while its send
+// buffer is empty is not a missed response: a sparse Live sender gets no ACK
+// between its own sends. With DATA retained, the deadline runs from the later
+// of the last response and the time the oldest retained packet was sent (or
+// queued, if it could not be sent yet).
+[[nodiscard]] bool backup_member_responsive(const RuntimeResponseHealth& health,
+    std::uint64_t response_floor, std::uint64_t timeout) noexcept
+{
+    if (!health.outstanding_since_microseconds.has_value())
+        return true;
+    const std::uint64_t reference =
+        std::max({response_floor, health.last_response_microseconds,
+            *health.outstanding_since_microseconds});
+    return health.now_microseconds <= reference
+        || health.now_microseconds - reference <= timeout;
+}
+
 struct BackupSendPlan {
     SRTSOCKET probe_member = SRT_INVALID_SOCK;
     std::uint64_t probe_generation = 0;
@@ -623,11 +640,8 @@ void clear_backup_probe(GroupRecord& group) noexcept
 
     active->response_health = active->runtime->response_health();
 
-    const std::uint64_t last_response = std::max(
-        active_since, active->response_health.last_response_microseconds);
-    const std::uint64_t now = active->response_health.now_microseconds;
-    const bool responsive = now <= last_response
-        || now - last_response <= backup_stability_timeout(*active);
+    const bool responsive = backup_member_responsive(active->response_health,
+        active_since, backup_stability_timeout(*active));
     // Keep the current authority first even after its response deadline. A
     // locally accepted send is not evidence that another path recovered, so
     // failover and failback both use the same parallel ACK-qualified probe.
@@ -666,10 +680,8 @@ void clear_backup_probe(GroupRecord& group) noexcept
             probe->response_health.acknowledged_sequence.distance_from(
                 probe_start)
             > 0;
-        const std::uint64_t last_probe_response =
-            probe->response_health.last_response_microseconds;
-        const bool response_recent = probe_now <= last_probe_response
-            || probe_now - last_probe_response <= timeout;
+        const bool response_recent =
+            backup_member_responsive(probe->response_health, 0U, timeout);
         if (elapsed && acknowledged && response_recent) {
             const SRTSOCKET promoted_id = probe->id;
             const std::uint64_t promoted_generation = probe->generation;

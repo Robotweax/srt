@@ -978,6 +978,19 @@ void SendBuffer::note_retransmission_sent(
     }
 }
 
+std::optional<std::uint64_t>
+SendBuffer::oldest_outstanding_microseconds() const noexcept
+{
+    if (sequence_span_ == 0U)
+        return std::nullopt;
+    // Originals are sent in sequence order, so the head is the oldest. A head
+    // that could not go out yet has waited since it was queued.
+    const auto& first = slots_[head_];
+    const bool sent =
+        first.sent && !(first.external_original && !first.submitted);
+    return sent ? first.first_send_microseconds : first.enqueue_microseconds;
+}
+
 bool SendBuffer::request_retransmission_of_last_sent() noexcept
 {
     for (std::size_t offset = sequence_span_; offset > 0U; --offset) {

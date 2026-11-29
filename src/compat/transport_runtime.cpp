@@ -6728,20 +6728,17 @@ RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
         .now_microseconds = now_microseconds(),
         .last_response_microseconds = last_peer_activity_microseconds_,
         .peer_idle_timeout_microseconds = peer_idle_timeout_microseconds_,
-        .smoothed_rtt_microseconds =
-            session_.rtt().smoothed_microseconds(),
-        .rtt_variation_microseconds =
-            session_.rtt().variation_microseconds(),
+        .smoothed_rtt_microseconds = session_.rtt().smoothed_microseconds(),
+        .rtt_variation_microseconds = session_.rtt().variation_microseconds(),
         .peer_latency_microseconds =
             static_cast<std::uint32_t>(
                 live_options.peer_receive_delay_milliseconds)
             * 1'000U,
-        .acknowledged_sequence =
-            session_.send_buffer().first_sequence(),
-        .next_send_sequence =
-            session_.send_buffer().next_sequence(),
-        .send_buffer_empty =
-            session_.send_buffer().sequence_span() == 0U,
+        .acknowledged_sequence = session_.send_buffer().first_sequence(),
+        .next_send_sequence = session_.send_buffer().next_sequence(),
+        .send_buffer_empty = session_.send_buffer().sequence_span() == 0U,
+        .outstanding_since_microseconds =
+            session_.send_buffer().oldest_outstanding_microseconds(),
     };
 }
 

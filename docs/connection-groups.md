@@ -324,6 +324,14 @@ so this is not proof of remote DATA acknowledgement. Hard failure can permit
 immediate fallback without completing a probe. Local queue acceptance alone
 is not proof of path health.
 
+A member is judged unresponsive only for what it had to answer. While its send
+buffer is empty, silence is not a missed response, so a sparse Live cadence
+longer than the response timeout keeps one path. With data retained, the
+timeout runs from the later of the last response and the first send of the
+oldest retained packet (or its enqueue time while it has not been sent). The
+check runs when the group sends, so after a silent outage the message in
+flight on the lost path is replayed to the replacement at the next send.
+
 Since 0.2.9, a pending fallback probe to a lower-priority member
 is canceled at the next group send decision when the current authority becomes
 responsive again. This check precedes candidate qualification, even if the
