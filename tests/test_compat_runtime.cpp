@@ -14232,7 +14232,7 @@ TEST(compat_channel_stale_nak_backlog_preserves_other_peer_delivery)
     REQUIRE(!healthy->broken());
 }
 
-TEST(compat_runtime_backup_member_ack_is_independent_of_group_retirement)
+TEST(compat_runtime_group_member_ack_is_independent_of_group_retirement)
 {
     for (const auto type : {SRT_GTYPE_BROADCAST, SRT_GTYPE_BACKUP}) {
         for (const auto initial : {SequenceNumber {900},
@@ -14291,8 +14291,9 @@ TEST(compat_runtime_backup_member_ack_is_independent_of_group_retirement)
                     runtime.receive_snapshot(initial.advanced(70U), false)
                         .floor_sequence,
                     initial.advanced(70U));
-                expect_ack(
-                    type == SRT_GTYPE_BACKUP ? initial : initial.advanced(70U));
+                // Neither Backup nor Broadcast members acknowledge DATA that
+                // only another member delivered.
+                expect_ack(initial);
                 const std::array payload {std::byte {'b'}};
                 PacketView data {.kind = PacketKind::data,
                     .data = {.sequence = initial.advanced(70U),
@@ -14307,8 +14308,7 @@ TEST(compat_runtime_backup_member_ack_is_independent_of_group_retirement)
                 REQUIRE_EQ(received, payload);
                 REQUIRE(
                     runtime.discard_received_before(initial.advanced(160U)));
-                expect_ack(
-                    initial.advanced(type == SRT_GTYPE_BACKUP ? 71U : 160U));
+                expect_ack(initial.advanced(71U));
                 data.data.sequence = initial.advanced(160U);
                 data.data.message_number = 161;
                 runtime.process_packet(data, peer);

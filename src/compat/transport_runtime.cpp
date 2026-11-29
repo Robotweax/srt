@@ -1866,8 +1866,11 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
           .start_microseconds = configuration.now_function != nullptr
               ? configuration.now_function(configuration.now_context)
               : elapsed_microseconds(configuration.origin),
+          // Group delivery may retire a prefix this member never received.
+          // Backup and Broadcast members ACK only what they observed.
           .member_receive_initial_sequence = configuration.group
-                  && configuration.group->type == SRT_GTYPE_BACKUP
+                  && (configuration.group->type == SRT_GTYPE_BACKUP
+                      || configuration.group->type == SRT_GTYPE_BROADCAST)
               ? std::optional {configuration.peer_wire_initial_sequence
                         .value_or(
                             configuration.has_distinct_peer_initial_sequence

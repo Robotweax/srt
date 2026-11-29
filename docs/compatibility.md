@@ -211,17 +211,19 @@ This behavior also applies with AES-GCM and optional session authentication.
 See the canonical [peer endpoint and NAT-rebinding contract](connect-variants.md#established-peer-endpoint-and-nat-rebinding)
 for liveness, admission and application-recovery timing.
 
-## Backup member acknowledgements
+## Backup and Broadcast member acknowledgements
 
-A Backup group's delivery cursor may retire a prefix received through another
-member. That retirement advances the local receive window without advancing the
-idle member's wire ACK. Each Backup member limits its cumulative ACK to DATA or a
-validated peer drop observed on that member. This preserves standby state for a
+A Backup or Broadcast group's delivery cursor may retire a prefix received
+through another member. That retirement advances the local receive window
+without advancing the other member's wire ACK. Each Backup or Broadcast member
+limits its cumulative ACK to DATA or a validated peer drop observed on that
+member. For Broadcast this keeps a member that lags behind its sibling from
+acknowledging DATA its sender has queued but not yet transmitted, which the
+sender refuses. This preserves standby state for a
 Haivision 1.5.7 Backup caller when its primary path disappears. A late DATA packet
 can acknowledge only its own sequence prefix. A newly attached member starts
 this ACK boundary at its negotiated wire ISN, independently of any group delivery
-rebase. Broadcast acknowledgement behavior
-and the common group delivery cursor remain unchanged.
+rebase. The common group delivery cursor remains unchanged.
 
 A send-side Backup probe runs alongside the current authority. After one full
 member stability interval, fresh group DATA ACK progress and a recent response
