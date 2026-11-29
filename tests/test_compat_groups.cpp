@@ -1404,15 +1404,20 @@ TEST(compat_group_pop_refreshes_a_newly_connected_member_without_a_false_edge)
         std::uint64_t group_generation = 0;
         std::uint64_t member_generation = 0;
     };
+    // The hook runs under the popping member's runtime lock. A member
+    // connects on its own thread, never on the reader's, so do the same here:
+    // the reader must not take the group lock while it holds a runtime lock.
     const auto connect_pending = [](void* context) noexcept {
-        auto& member = *static_cast<PendingMember*>(context);
-        {
-            std::lock_guard lock(member.socket->mutex);
-            member.socket->state = SRTS_CONNECTED;
-        }
-        GroupRegistry::instance().update_member(member.group,
-            member.group_generation, member.id, member.member_generation,
-            SRTS_CONNECTED, SRT_SUCCESS);
+        std::thread([context] {
+            auto& member = *static_cast<PendingMember*>(context);
+            {
+                std::lock_guard lock(member.socket->mutex);
+                member.socket->state = SRTS_CONNECTED;
+            }
+            GroupRegistry::instance().update_member(member.group,
+                member.group_generation, member.id, member.member_generation,
+                SRTS_CONNECTED, SRT_SUCCESS);
+        }).join();
     };
     for (const auto type : {SRT_GTYPE_BACKUP, SRT_GTYPE_BROADCAST}) {
         const auto group = srt_create_group(type);
