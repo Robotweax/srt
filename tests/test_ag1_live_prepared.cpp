@@ -3,6 +3,7 @@
 #include "compat/ag1_live_prepared.hpp"
 
 #include <future>
+#include <iostream>
 #include <poll.h>
 #include <thread>
 
@@ -75,8 +76,15 @@ TEST(ag1_live_watch_full_preserves_incumbent)
             ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     const auto overflow = prepared(PreparedWatch::capacity + 1, deadline);
     REQUIRE(overflow);
+    // The counter is cumulative: each refusal at capacity adds exactly one.
+    REQUIRE_EQ(watch->queue_full_count(), 0U);
     REQUIRE_EQ(watch->enqueue(overflow), ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE);
     REQUIRE_EQ(watch->queue_full_count(), 1U);
+    const auto again = prepared(PreparedWatch::capacity + 2, deadline);
+    REQUIRE(again);
+    REQUIRE_EQ(watch->enqueue(again), ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE);
+    REQUIRE_EQ(watch->queue_full_count(), 2U);
+    REQUIRE_EQ(again->published_generation(), 0U);
     REQUIRE_EQ(overflow->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
     REQUIRE_EQ(overflow->published_generation(), 0U);
 
@@ -147,10 +155,20 @@ TEST(ag1_r6_leaf_contention_respects_original_deadline)
         });
         locked.wait(false, std::memory_order_acquire);
         const auto result = handle->commit();
+        const auto returned = PreparedMember::Clock::now();
         holder.join();
         REQUIRE_EQ(result, expire ? ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED
                                   : ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        // The deadline and both samples are in the library steady clock.
+        const auto ns = [](PreparedMember::Clock::time_point at) {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                at.time_since_epoch()).count();
+        };
+        std::cout << "R6_DEADLINE outcome=" << (expire ? "expired" : "committed")
+                  << " deadline_ns=" << ns(deadline) << " sample_ns="
+                  << ns(expire ? returned : handle->commit_time_for_testing()) << '\n';
         if (expire) {
+            REQUIRE(returned >= deadline);
             REQUIRE_EQ(handle->published_generation(), 0U);
             REQUIRE_EQ(handle->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED);
         } else {

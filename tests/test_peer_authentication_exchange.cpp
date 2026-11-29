@@ -6731,6 +6731,8 @@ struct LiveAg1Listener {
     bool create = true;
     // When set, the next raw caller reaches the listener through this address.
     const sockaddr_in* via = nullptr;
+    // Admission callbacks that reached a selection, one per accepted M1.
+    std::atomic<unsigned> selections {0};
 
     int group_poll = -1;
 
@@ -6759,6 +6761,7 @@ struct LiveAg1Listener {
         if (std::string_view(stream) != child_ag1_channel)
             return -1;
         auto& listener = *static_cast<LiveAg1Listener*>(opaque);
+        listener.selections.fetch_add(1U);
         std::lock_guard lock(listener.selection_mutex);
         const auto& binding = listener.binding;
         robotweax_srt_private_ag1_selection_v1 selection {};
@@ -6864,6 +6867,8 @@ struct IncumbentContribution {
     // One further packet, for an incumbent-only control before a held JOIN.
     Fa2Bytes following;
     int controls = 0;
+    // The member's original first flight, exactly as it went on the wire.
+    Fa2Bytes first_flight;
 };
 
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
@@ -6988,19 +6993,26 @@ struct R6WireShim {
                     static_cast<std::size_t>(size), 0,
                     reinterpret_cast<const sockaddr*>(&target), sizeof(target));
                 Seen entry {.to_listener = to_listener, .at = at};
-                const auto decoded = decode_packet(
-                    std::span {bytes}.first(static_cast<std::size_t>(size)));
-                if (decoded && decoded.packet.kind == PacketKind::data) {
+                // Read the 16-byte SRT header from the raw bytes here, with
+                // no library decoder, so the capture stands on its own.
+                const auto word = [&](std::size_t index) {
+                    std::uint32_t value = 0;
+                    for (std::size_t byte = 0; byte < 4; ++byte)
+                        value = value << 8U
+                            | std::to_integer<std::uint32_t>(bytes[index * 4 + byte]);
+                    return value;
+                };
+                if (size < 16) {
+                    entry.control = 0xffff; // shorter than any SRT header
+                } else if ((word(0) & 0x80000000U) == 0U) {
                     entry.data = true;
-                    entry.sequence = decoded.packet.data.sequence.value();
-                    entry.message = decoded.packet.data.message_number;
-                    entry.timestamp = decoded.packet.data.timestamp.value();
-                    entry.retransmitted = decoded.packet.data.retransmitted;
-                } else if (decoded) {
-                    entry.control = static_cast<std::uint16_t>(decoded.packet.control.type);
-                    entry.subtype = decoded.packet.control.subtype;
+                    entry.sequence = word(0) & 0x7fffffffU;
+                    entry.retransmitted = (word(1) & 0x04000000U) != 0U;
+                    entry.message = word(1) & 0x03ffffffU;
+                    entry.timestamp = word(2);
                 } else {
-                    entry.control = 0xffff; // not a packet this codec recognises
+                    entry.control = static_cast<std::uint16_t>(word(0) >> 16U & 0x7fffU);
+                    entry.subtype = static_cast<std::uint16_t>(word(0) & 0xffffU);
                 }
                 std::lock_guard lock(mutex);
                 seen.push_back(entry);
@@ -7569,6 +7581,11 @@ void exercise_r6_receipts(R6ReceiptMode mode, Ag1ChildCaller& caller,
                            sample.checked - sample.ingress).count() << '\n';
     }
     REQUIRE(pre > 0);
+    std::chrono::nanoseconds longest {};
+    for (const auto& sample : std::span {trace->samples}.first(expected))
+        longest = std::max(longest, std::chrono::duration_cast<std::chrono::nanoseconds>(
+            sample.checked - sample.ingress));
+    std::cout << "R6_GUARD_MAX samples=" << expected << " max_ns=" << longest.count() << '\n';
     if (mode == R6ReceiptMode::measure) {
         REQUIRE_EQ(post, 0U);
         REQUIRE(!runtime->has_received_data());
@@ -7944,6 +7961,12 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         continued->listener = caller.endpoint;
         continued->wire = make_media(delivered_sequence.advanced(1), 2);
         continued->following = make_media(delivered_sequence.advanced(2), 3);
+        std::array<std::byte, 1500> first_flight {};
+        const auto encoded_offer = encode_peer_authentication_datagram(
+            caller.offer, PacketTimestamp {}, 0, first_flight);
+        REQUIRE(encoded_offer);
+        continued->first_flight.assign(first_flight.begin(),
+            first_flight.begin() + encoded_offer.bytes_written);
         continued->udp = std::move(caller.udp);
     }
     return snapshot;
@@ -7999,6 +8022,44 @@ static Fa2Binding live_join_binding(const robotweax_srt_private_ag1_snapshot_v1&
     return binding;
 }
 
+TEST(ag1_live_repeated_m1_and_key_retry_yield_one_prepared_event)
+{
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    // The helper already repeats the initial key request while the member is
+    // held and requires the exact cached response and an empty watch.
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    const auto group = first.listener_group_socket;
+    REQUIRE_EQ(listener.selections.load(), 1U);
+    // The same M1 again, twice, after the member was admitted.
+    for (int repeat = 0; repeat < 2; ++repeat)
+        REQUIRE(continued.udp.send_to(continued.first_flight, continued.listener));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // Each repeat is a new attempt for the listener and may reach the
+    // admission callback. It must not yield a prepared event, a second
+    // member, or an accept notification.
+    const auto repeated_selections = listener.selections.load() - 1U;
+    std::cout << "R6_REPEATED_M1 repeats=2 further_selections=" << repeated_selections << '\n';
+    REQUIRE(repeated_selections <= 2U);
+    listener.require_empty();
+    require_ag1_rows(group, {first.member_socket});
+    REQUIRE_EQ(srt_accept(listener.sockets.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    // The admitted member is undisturbed and still contributes.
+    while (continued.udp.wait_readable(0).ready) {
+        std::array<std::byte, 1500> ignored {};
+        (void)continued.udp.receive_from(ignored);
+    }
+    REQUIRE(continued.udp.send_to(continued.wire, continued.listener));
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    std::array<char, 1500> bytes {};
+    REQUIRE(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr) > 0);
+    listener.require_empty();
+    require_ag1_rows(group, {first.member_socket});
+}
+
 TEST(ag1_live_join_prepared_after_mutual_initial_keys)
 {
     LiveAg1Listener listener;
@@ -8041,6 +8102,8 @@ TEST(ag1_r6_private_crypto_refuses_shared_schedule_in_both_orders)
     REQUIRE_EQ(normal.attach_shared_transmit_schedule(schedule), Error::none);
     REQUIRE_EQ(normal.start_peer_authentication(exchange.caller), Error::invalid_state);
     REQUIRE(!normal.session_authentication());
+    std::cout << "R6_SCHEDULE_GUARD start_refused=1 refused_by_schedule_guard="
+              << ag1_r6::start_refused_by_schedule_guard.load() << '\n';
     // The session's key state refuses this call as well, so the return value
     // cannot show the schedule guard is kept. Its own refusal is observed.
     REQUIRE(ag1_r6::start_refused_by_schedule_guard.load());

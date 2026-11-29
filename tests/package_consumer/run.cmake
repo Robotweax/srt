@@ -101,9 +101,37 @@ foreach(public_header IN ITEMS
             "missing installed public header: ${public_header}")
     endif()
 endforeach()
-if(EXISTS "${installed_include_directory}/robotweax/srt")
-    message(FATAL_ERROR
-        "private native C++ headers were installed as public package headers")
+if(DEFINED ROBOTWEAX_SRT_PLANT_HEADER
+        AND NOT "${ROBOTWEAX_SRT_PLANT_HEADER}" STREQUAL "")
+    # Negative control: stage one more file beside the installed headers.
+    file(WRITE "${installed_include_directory}/${ROBOTWEAX_SRT_PLANT_HEADER}"
+        "/* planted by the package-consumer negative control */\n")
+endif()
+if(NOT ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
+    if(EXISTS "${installed_include_directory}/robotweax/srt")
+        message(FATAL_ERROR
+            "private native C++ headers were installed as public package headers")
+    endif()
+else()
+    # The private live AG1 gate installs exactly one unsupported C header.
+    # Any other entry under robotweax/ is still refused.
+    file(GLOB_RECURSE installed_private_entries
+        LIST_DIRECTORIES true
+        RELATIVE "${installed_include_directory}"
+        "${installed_include_directory}/robotweax/*")
+    foreach(installed_private_entry IN LISTS installed_private_entries)
+        if(NOT installed_private_entry STREQUAL "robotweax/srt"
+                AND NOT installed_private_entry STREQUAL "robotweax/srt/private"
+                AND NOT installed_private_entry STREQUAL
+                    "robotweax/srt/private/ag1_live_member_v1.h")
+            message(FATAL_ERROR
+                "unexpected private header in the package: ${installed_private_entry}")
+        endif()
+    endforeach()
+    if(NOT EXISTS
+            "${installed_include_directory}/robotweax/srt/private/ag1_live_member_v1.h")
+        message(FATAL_ERROR "the private live AG1 header is missing from the package")
+    endif()
 endif()
 
 set(documentation_directory
