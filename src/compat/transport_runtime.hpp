@@ -207,6 +207,8 @@ struct RuntimeResponseHealth {
     SequenceNumber acknowledged_sequence{};
     SequenceNumber next_send_sequence{};
     bool send_buffer_empty = true;
+    // Since when the oldest retained packet awaits ACK; empty when none does.
+    std::optional<std::uint64_t> outstanding_since_microseconds;
 };
 
 struct RuntimeBufferPacketCounts {

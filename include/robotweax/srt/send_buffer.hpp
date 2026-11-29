@@ -86,6 +86,11 @@ public:
         return capacity() - sequence_span_;
     }
     [[nodiscard]] std::size_t packets_in_flight() const noexcept { return packets_in_flight_; }
+    // Since when the oldest retained packet has awaited its cumulative ACK:
+    // its first send, or its enqueue time while it has not been sent. Empty
+    // when the send buffer holds nothing.
+    [[nodiscard]] std::optional<std::uint64_t>
+    oldest_outstanding_microseconds() const noexcept;
     [[nodiscard]] bool has_pending_retransmission() noexcept;
     [[nodiscard]] SequenceNumber first_sequence() const noexcept { return first_sequence_; }
     [[nodiscard]] SequenceNumber next_sequence() const noexcept

@@ -5335,6 +5335,33 @@ TEST(
     }
 }
 
+TEST(compat_backup_sparse_cadence_with_acknowledged_sends_keeps_one_path)
+{
+    // 20 ms peer latency caps the response timeout at 20 ms. A 50 ms cadence
+    // leaves the active path silent between sends, but with everything it
+    // sent acknowledged that silence is not a missed response.
+    BackupProbeDecisionFixture fixture {20, 10, true, 20};
+    std::uint64_t now = 1'000;
+    for (std::uint32_t sent = 1; sent <= 5U; ++sent) {
+        fixture.clock.now_microseconds = now;
+        fixture.send();
+        fixture.expect(fixture.original, SRT_INVALID_SOCK);
+        fixture.clock.now_microseconds = now + 1'000U;
+        deliver_lite_ack(
+            fixture.original_runtime, fixture.initial.advanced(sent));
+        REQUIRE(fixture.original_runtime->response_health().send_buffer_empty);
+        now += 50'000U;
+    }
+    // An unanswered send is still a missed response once the timeout runs
+    // from that send, so the next send starts the parallel probe.
+    fixture.clock.now_microseconds = now;
+    fixture.send();
+    fixture.expect(fixture.original, SRT_INVALID_SOCK);
+    fixture.clock.now_microseconds = now + 20'001U;
+    fixture.send();
+    fixture.expect(fixture.original, fixture.candidate);
+}
+
 TEST(compat_backup_probe_recovery_restarts_the_interval_for_a_later_outage)
 {
     BackupProbeDecisionFixture fixture;

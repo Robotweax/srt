@@ -6739,6 +6739,8 @@ RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
             session_.send_buffer().next_sequence(),
         .send_buffer_empty =
             session_.send_buffer().sequence_span() == 0U,
+        .outstanding_since_microseconds =
+            session_.send_buffer().oldest_outstanding_microseconds(),
     };
 }
 
