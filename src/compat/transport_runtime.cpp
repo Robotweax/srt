@@ -2030,6 +2030,14 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
 {
     if (crypto_ != nullptr)
         options_.forget_passphrase();
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    const SequenceNumber ag1_applied = configuration.has_distinct_peer_initial_sequence
+        ? configuration.peer_initial_sequence
+        : configuration.initial_sequence;
+    ag1_receive_alignment_.applied = ag1_applied.value();
+    ag1_receive_alignment_.wire =
+        configuration.peer_wire_initial_sequence.value_or(ag1_applied).value();
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     hybrid_local_socket_id_ = configuration.local_socket_id;
 #endif
@@ -5198,6 +5206,16 @@ ConnectionRuntime::hybrid_multicast_coverage(
 }
 #endif
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+std::optional<ConnectionRuntime::Clock::time_point>
+ConnectionRuntime::ag1_playout_deadline_for_testing(PacketTimestamp timestamp) noexcept
+{
+    std::lock_guard lock(mutex_);
+    const auto delivery = session_.message_delivery_time(timestamp);
+    if (!delivery)
+        return std::nullopt;
+    return deadline_from_origin_microseconds(origin_, *delivery);
+}
+
 bool ConnectionRuntime::release_ag1_retained_for_testing() noexcept
 {
     if (!live_ag1_ || !live_ag1_->member || !live_ag1_->member->published_generation())

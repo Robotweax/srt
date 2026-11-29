@@ -1261,6 +1261,24 @@ void set_key_material_state_response(
 #endif
         const SequenceNumber peer_wire_initial_sequence {
             socket.peer_connection_initial_sequence};
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (live_ag1 && live_ag1->member
+            && ag1::align_pending_member_for_testing.load(std::memory_order_acquire)) {
+            const auto& member = *live_ag1->member;
+            ag1::AlignmentEvent event {
+                .child = socket.protocol_socket_id,
+                .group = member.reservation().listener_group_socket,
+                .wire_sequence = socket.peer_connection_initial_sequence,
+            };
+            if (GroupRegistry::instance().align_pending_live_member_for_testing(
+                    member.reservation(), event.wire_sequence, event.applied_sequence,
+                    event.seeded_group_cursor)) {
+                socket.peer_connection_initial_sequence = event.applied_sequence;
+                event.member_published = member.published_generation() != 0;
+                ag1::alignment_events_for_testing.record(event);
+            }
+        }
+#endif
         const auto group = admitted_group
             ? admitted_group
             : GroupRegistry::instance().find(socket.group_id);

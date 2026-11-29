@@ -266,6 +266,27 @@ std::shared_ptr<GroupRecord> GroupRegistry::find_live_receive_group(SRTSOCKET gr
     return !receive->closed && (visible[0] || visible[1]) ? receive : nullptr;
 }
 
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+bool GroupRegistry::align_pending_live_member_for_testing(
+    const ag1::PreparedMember::Snapshot& snapshot, std::uint32_t wire_sequence,
+    std::uint32_t& applied_sequence, bool& seeded) noexcept
+{
+    std::lock_guard lock(mutex_);
+    const auto found = live_groups_.find(snapshot.listener_group_socket);
+    if (found == live_groups_.end())
+        return false;
+    auto& receive = *found->second.receive;
+    std::lock_guard group_lock(receive.mutex);
+    seeded = !receive.receive_sequence_initialized;
+    if (seeded) {
+        receive.next_receive_sequence = wire_sequence;
+        receive.receive_sequence_initialized = true;
+    }
+    applied_sequence = receive.next_receive_sequence;
+    return true;
+}
+#endif
+
 std::shared_ptr<ReadinessSource> GroupRegistry::staged_live_readiness(
     const ag1::PreparedMember::Snapshot& snapshot) noexcept
 {

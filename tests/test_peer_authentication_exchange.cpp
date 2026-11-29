@@ -20,6 +20,9 @@
 #include "compat/group_registry.hpp"
 #include "compat/ag1_live_member_api.hpp"
 #include <poll.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -6855,6 +6858,9 @@ struct IncumbentContribution {
     UdpSocket udp;
     IpEndpoint listener;
     Fa2Bytes wire;
+    // One further packet, for an incumbent-only control before a held JOIN.
+    Fa2Bytes following;
+    int controls = 0;
 };
 
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
@@ -6899,6 +6905,149 @@ struct R6Receipts {
         REQUIRE_EQ(count.load(std::memory_order_acquire), target);
     }
 };
+
+// Independent of the library under test: a UDP forwarder that passes every
+// datagram through untouched and notes what crossed the wire and when.
+struct R6WireShim {
+    using Clock = std::chrono::steady_clock;
+    struct Seen {
+        bool to_listener = false;
+        Clock::time_point at {};
+        bool data = false;
+        std::uint32_t sequence = 0, message = 0, timestamp = 0;
+        bool retransmitted = false;
+        std::uint16_t control = 0, subtype = 0;
+    };
+    int front = -1, back = -1;
+    sockaddr_in address {}, listener {}, caller {};
+    std::mutex mutex;
+    std::vector<Seen> seen;
+    std::atomic<bool> stop {false};
+    std::thread worker;
+
+    explicit R6WireShim(const sockaddr_in& target)
+        : listener(target)
+    {
+        const auto open = [](sockaddr_in* bound) {
+            const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            REQUIRE(fd >= 0);
+            sockaddr_in any {};
+            any.sin_family = AF_INET;
+            any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            REQUIRE_EQ(::bind(fd, reinterpret_cast<const sockaddr*>(&any), sizeof(any)), 0);
+            if (bound) {
+                socklen_t size = sizeof(*bound);
+                REQUIRE_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(bound), &size), 0);
+            }
+            return fd;
+        };
+        front = open(&address);
+        back = open(nullptr);
+        worker = std::thread([this] { run(); });
+    }
+    ~R6WireShim()
+    {
+        stop.store(true, std::memory_order_release);
+        worker.join();
+        (void)::close(front);
+        (void)::close(back);
+    }
+    R6WireShim(const R6WireShim&) = delete;
+    R6WireShim& operator=(const R6WireShim&) = delete;
+
+    void run()
+    {
+        std::array<std::byte, 2048> bytes {};
+        bool have_caller = false;
+        while (!stop.load(std::memory_order_acquire)) {
+            std::array<pollfd, 2> ready {{{front, POLLIN, 0}, {back, POLLIN, 0}}};
+            if (::poll(ready.data(), ready.size(), 5) <= 0)
+                continue;
+            for (std::size_t side = 0; side < ready.size(); ++side) {
+                if (!(ready[side].revents & POLLIN))
+                    continue;
+                sockaddr_in from {};
+                socklen_t from_size = sizeof(from);
+                const auto size = ::recvfrom(ready[side].fd, bytes.data(), bytes.size(), 0,
+                    reinterpret_cast<sockaddr*>(&from), &from_size);
+                if (size <= 0)
+                    continue;
+                const auto at = Clock::now();
+                const bool to_listener = side == 0;
+                if (to_listener) {
+                    caller = from;
+                    have_caller = true;
+                } else if (!have_caller) {
+                    continue;
+                }
+                const auto& target = to_listener ? listener : caller;
+                (void)::sendto(to_listener ? back : front, bytes.data(),
+                    static_cast<std::size_t>(size), 0,
+                    reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+                Seen entry {.to_listener = to_listener, .at = at};
+                const auto decoded = decode_packet(
+                    std::span {bytes}.first(static_cast<std::size_t>(size)));
+                if (decoded && decoded.packet.kind == PacketKind::data) {
+                    entry.data = true;
+                    entry.sequence = decoded.packet.data.sequence.value();
+                    entry.message = decoded.packet.data.message_number;
+                    entry.timestamp = decoded.packet.data.timestamp.value();
+                    entry.retransmitted = decoded.packet.data.retransmitted;
+                } else if (decoded) {
+                    entry.control = static_cast<std::uint16_t>(decoded.packet.control.type);
+                    entry.subtype = decoded.packet.control.subtype;
+                } else {
+                    entry.control = 0xffff; // not a packet this codec recognises
+                }
+                std::lock_guard lock(mutex);
+                seen.push_back(entry);
+            }
+        }
+    }
+    [[nodiscard]] std::vector<Seen> snapshot()
+    {
+        std::lock_guard lock(mutex);
+        return seen;
+    }
+    [[nodiscard]] std::vector<Seen> caller_data()
+    {
+        auto all = snapshot();
+        std::erase_if(all, [](const Seen& entry) { return !entry.to_listener || !entry.data; });
+        return all;
+    }
+    static std::int64_t ns(Clock::time_point at)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            at.time_since_epoch()).count();
+    }
+};
+
+void require_no_r6_alignment(const robotweax_srt_private_ag1_snapshot_v1& snapshot,
+    compat::ConnectionRuntime& runtime, SequenceNumber wire)
+{
+    const auto child = static_cast<std::uint32_t>(snapshot.member_socket);
+    std::size_t events = 0;
+    compat::ag1::AlignmentEvent event;
+    for (std::size_t index = 0;
+         compat::ag1::alignment_events_for_testing.read(index, event); ++index) {
+        if (event.child != child)
+            continue;
+        ++events;
+        std::cout << "R6_ALIGNMENT_EVENT child=" << event.child << " group=" << event.group
+                  << " wire=" << event.wire_sequence << " applied=" << event.applied_sequence
+                  << " seeded=" << event.seeded_group_cursor
+                  << " published=" << event.member_published << '\n';
+    }
+    const auto applied = runtime.ag1_receive_alignment_for_testing();
+    std::cout << "R6_ALIGNMENT child=" << child << " operation=" << int(snapshot.operation)
+              << " events=" << events << " wire=" << applied.wire
+              << " applied=" << applied.applied << '\n';
+    REQUIRE(compat::ag1::alignment_events_for_testing.offered()
+        <= compat::ag1::AlignmentEvents::capacity);
+    REQUIRE_EQ(events, 0U);
+    REQUIRE_EQ(applied.wire, wire.value());
+    REQUIRE_EQ(applied.applied, applied.wire);
+}
 
 // Holds the setup-to-runtime handoff open while one more datagram arrives.
 struct R6Handoff {
@@ -7474,6 +7623,10 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         caller_endpoint = child->peer_endpoint;
     }
     REQUIRE(runtime);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Private alignment observation, judged while the member is still held.
+    require_no_r6_alignment(snapshot, *runtime, caller.header.initial_sequence);
+#endif
     const auto held_stamp = std::chrono::steady_clock::now();
     REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
     send(false, initial_request);
@@ -7509,7 +7662,7 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         REQUIRE(held_view);
         SRT_TRACEBSTATS held_statistics {};
         REQUIRE_EQ(srt_bstats(group, &held_statistics, 0), 0);
-        REQUIRE_EQ(held_statistics.pktRecvUniqueTotal, 1);
+        REQUIRE_EQ(held_statistics.pktRecvUniqueTotal, 1 + (continued ? continued->controls : 0));
         if (continued) {
             REQUIRE(continued->udp.send_to(continued->wire, continued->listener));
             SRT_EPOLL_EVENT pending {};
@@ -7632,7 +7785,8 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         SRT_ERROR);
     SRT_TRACEBSTATS statistics {};
     REQUIRE_EQ(srt_bstats(group, &statistics, 0), 0);
-    REQUIRE_EQ(statistics.pktRecvUniqueTotal, incumbent ? (continued ? 3 : 2) : 1);
+    REQUIRE_EQ(statistics.pktRecvUniqueTotal,
+        incumbent ? (continued ? 3 + continued->controls : 2) : 1);
     REQUIRE_EQ(statistics.pktRecvTotal, 0); // Group accounting is logical.
     REQUIRE_EQ(statistics.pktSentTotal, 0);
     REQUIRE_EQ(srt_bstats(snapshot.member_socket, &statistics, 0), 0);
@@ -7643,6 +7797,7 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     if (create && continued) {
         continued->listener = caller.endpoint;
         continued->wire = make_media(delivered_sequence.advanced(1), 2);
+        continued->following = make_media(delivered_sequence.advanced(2), 3);
         continued->udp = std::move(caller.udp);
     }
     return snapshot;
@@ -7784,9 +7939,15 @@ TEST(ag1_r6_private_crypto_isolates_create_incarnations)
 
 TEST(ag1_r6_no_resend_black_box_discards_held_marker)
 {
+    using Clock = R6Receipts::Clock;
+    // Fixture guard G and the judgment period P = L + 1000 ms.
+    constexpr auto guard = std::chrono::milliseconds(1);
+    constexpr int latency_ms = 240;
+    constexpr auto period = std::chrono::milliseconds(latency_ms + 1000);
     LiveAg1Listener listener;
+    R6WireShim shim(listener.sockets.address);
     const auto socket = listener.sockets.caller;
-    const int key_length = 32, latency_ms = 240;
+    const int key_length = 32;
     REQUIRE_EQ(srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)), 0);
     REQUIRE_EQ(srt_setsockflag(socket, SRTO_LATENCY, &latency_ms, sizeof(latency_ms)), 0);
     REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID,
@@ -7794,7 +7955,8 @@ TEST(ag1_r6_no_resend_black_box_discards_held_marker)
     auto binding = p1_binding();
     binding.incarnation = {};
     REQUIRE(compat::ag1::configure_live_caller(socket, binding, true));
-    REQUIRE_EQ(listener.sockets.connect(), 0);
+    REQUIRE_EQ(srt_connect(socket, reinterpret_cast<const sockaddr*>(&shim.address),
+        sizeof(shim.address)), 0);
     pollfd event {listener.poll_fd, POLLIN, 0};
     REQUIRE_EQ(::poll(&event, 1, 1000), 1);
     robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
@@ -7810,6 +7972,7 @@ TEST(ag1_r6_no_resend_black_box_discards_held_marker)
     REQUIRE(sender && child);
     std::shared_ptr<compat::ConnectionRuntime> tx, rx;
     std::shared_ptr<compat::ag1::PreparedMember> prepared;
+    std::shared_ptr<compat::ag1::ReceiveObservations> seen;
     {
         std::lock_guard lock(sender->mutex);
         tx = sender->runtime;
@@ -7818,8 +7981,9 @@ TEST(ag1_r6_no_resend_black_box_discards_held_marker)
         std::lock_guard lock(child->mutex);
         rx = child->runtime;
         prepared = child->live_ag1_prepared;
+        seen = child->ag1_receive_observations;
     }
-    REQUIRE(tx && rx && prepared);
+    REQUIRE(tx && rx && prepared && seen);
     tx->disable_ag1_resends_for_testing();
     const auto mutant = std::getenv("ROBOTWEAX_AG1_R6_MG_E1A_1");
     const bool retain = mutant && std::string_view(mutant) == "1";
@@ -7830,72 +7994,202 @@ TEST(ag1_r6_no_resend_black_box_discards_held_marker)
     probe->after = R6Receipts::observe;
     probe->context = trace;
     rx->set_ag1_receipt_probe(probe);
-    std::shared_ptr<compat::ag1::ReceiveObservations> seen;
-    {
-        std::lock_guard lock(child->mutex);
-        seen = child->ag1_receive_observations;
-    }
-    REQUIRE(seen);
 
-    constexpr std::string_view marker = "held-r6-marker", fresh = "fresh-r6-control";
-    const auto began = R6Receipts::Clock::now();
-    REQUIRE_EQ(srt_sendmsg2(socket, marker.data(), marker.size(), nullptr),
-        static_cast<int>(marker.size()));
-    trace->require_count(1);
-    REQUIRE(!trace->samples[0].eligible);
+    // Three complete marked messages are held; one fresh message follows.
+    constexpr std::array<std::string_view, 3> markers {
+        "held-r6-marker-0", "held-r6-marker-1", "held-r6-marker-2"};
+    constexpr std::string_view fresh = "fresh-r6-control";
+    const auto began = Clock::now();
+    for (const auto marker : markers)
+        REQUIRE_EQ(srt_sendmsg2(socket, marker.data(), marker.size(), nullptr),
+            static_cast<int>(marker.size()));
+    trace->require_count(markers.size());
+    for (std::size_t index = 0; index < markers.size(); ++index)
+        REQUIRE(!trace->samples[index].eligible);
+    // The shim, not the library, says every marker crossed the wire once.
+    auto wire = shim.caller_data();
+    for (const auto limit = Clock::now() + std::chrono::milliseconds(400);
+         wire.size() < markers.size() && Clock::now() < limit; wire = shim.caller_data())
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    REQUIRE_EQ(wire.size(), markers.size());
+    const auto last_marked = wire.back().at;
+    std::this_thread::sleep_until(last_marked + guard + std::chrono::microseconds(200));
+
     REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(handle), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     const auto commit = prepared->commit_time_for_testing();
     const auto hold = std::chrono::duration_cast<std::chrono::microseconds>(commit - began);
-    REQUIRE(hold < std::chrono::milliseconds(80));
+    REQUIRE(hold < std::chrono::milliseconds(80)); // well inside the latency
     REQUIRE_EQ(rx->release_ag1_retained_for_testing(), retain);
+    const auto released = Clock::now();
     REQUIRE_EQ(srt_sendmsg2(socket, fresh.data(), fresh.size(), nullptr),
         static_cast<int>(fresh.size()));
 
-    bool fresh_delivered = false, marker_delivered = false;
-    const auto end = commit + std::chrono::milliseconds(latency_ms + 1000);
-    while (R6Receipts::Clock::now() < end) {
+    // The receiver's own playout deadline for the oldest marker, from the
+    // timestamp the shim saw on the wire.
+    const auto oldest_deadline =
+        rx->ag1_playout_deadline_for_testing(PacketTimestamp {wire.front().timestamp});
+    REQUIRE(oldest_deadline);
+
+    bool fresh_delivered = false;
+    std::size_t markers_delivered = 0;
+    std::optional<Clock::time_point> marker_playout, fresh_playout;
+    const auto end = released + period;
+    while (Clock::now() < end) {
         std::array<char, 1500> bytes {};
         const auto size = srt_recvmsg2(snap.listener_group_socket, bytes.data(),
             bytes.size(), nullptr);
         if (size < 0) {
             REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
+        const auto at = Clock::now();
         const std::string_view data(bytes.data(), static_cast<std::size_t>(size));
-        REQUIRE(data == marker || data == fresh);
-        marker_delivered |= data == marker;
-        fresh_delivered |= data == fresh;
+        const bool marked = std::ranges::find(markers, data) != markers.end();
+        REQUIRE(marked || data == fresh);
+        if (marked) {
+            ++markers_delivered;
+            if (!marker_playout)
+                marker_playout = at;
+        } else {
+            fresh_delivered = true;
+            fresh_playout = at;
+        }
     }
+    const auto judged = Clock::now();
+    const bool marker_delivered = markers_delivered != 0;
+
     SRT_TRACEBSTATS stats {};
     REQUIRE_EQ(srt_bstats(socket, &stats, 0), 0);
-    REQUIRE_EQ(stats.pktSentTotal, 2);
-    REQUIRE_EQ(stats.pktRetransTotal, 0);
-    const auto samples = trace->count.load(std::memory_order_acquire);
-    REQUIRE_EQ(samples, retain ? 3U : 2U);
-    REQUIRE_EQ(trace->samples[0].sequence, trace->samples[retain ? 2 : 1].sequence - 1);
-    std::cout << "R6_NO_RESEND hold_us=" << hold.count() << " negotiated_ms=" << latency_ms
-              << " arrivals=" << samples << " sent=" << stats.pktSentTotal
-              << " retrans=" << stats.pktRetransTotal << " fresh_delivered=" << fresh_delivered
-              << " marker_delivered=" << marker_delivered << '\n';
+    wire = shim.caller_data();
     const auto dropped = r6_pre_commit_dropped(snap.member_socket);
     R6Record arrival;
     std::vector<R6Record> arrivals;
     while (seen->read(arrivals.size(), arrival))
         arrivals.push_back(arrival);
+    const auto all = shim.snapshot();
+
+    for (const auto& entry : wire)
+        std::cout << "R6_WIRE_DATA sequence=" << entry.sequence << " message=" << entry.message
+                  << " retransmitted=" << entry.retransmitted
+                  << " packet_timestamp=" << entry.timestamp
+                  << " captured_ns=" << R6WireShim::ns(entry.at)
+                  << " before_commit=" << (entry.at < commit) << '\n';
+    for (const auto& entry : all)
+        if (!entry.to_listener)
+            std::cout << "R6_WIRE_TO_MEMBER data=" << entry.data << " control=0x" << std::hex
+                      << entry.control << " subtype=0x" << entry.subtype << std::dec
+                      << " captured_ns=" << R6WireShim::ns(entry.at)
+                      << " before_commit=" << (entry.at < commit) << '\n';
     print_r6_arrivals(arrivals);
     std::cout << "R6_PRE_COMMIT_DROPPED child=" << snap.member_socket
               << " count=" << dropped << '\n';
+    std::cout << "R6_NO_RESEND hold_us=" << hold.count() << " negotiated_ms=" << latency_ms
+              << " guard_ns=" << std::chrono::nanoseconds(guard).count()
+              << " arrivals=" << trace->count.load(std::memory_order_acquire)
+              << " sent=" << stats.pktSentTotal << " retrans=" << stats.pktRetransTotal
+              << " fresh_delivered=" << fresh_delivered
+              << " marker_delivered=" << marker_delivered << '\n';
+    std::cout << "R6_TIMELINE last_marked_ns=" << R6WireShim::ns(last_marked)
+              << " commit_ns=" << R6WireShim::ns(commit)
+              << " release_ns=" << R6WireShim::ns(released)
+              << " oldest_deadline_ns=" << R6WireShim::ns(*oldest_deadline)
+              << " marker_playout_ns=" << (marker_playout ? R6WireShim::ns(*marker_playout) : 0)
+              << " fresh_playout_ns=" << (fresh_playout ? R6WireShim::ns(*fresh_playout) : 0)
+              << " judge_ns=" << R6WireShim::ns(judged)
+              << " period_ms=" << period.count() << '\n';
     REQUIRE_EQ(srt_close(snap.listener_group_socket), 0);
+
+    // Validity of the schedule, identical for the positive and the mutant.
+    // Without these the row is inconclusive, whatever was delivered.
+    REQUIRE_EQ(stats.pktRetransTotal, 0);
+    REQUIRE_EQ(stats.pktSentTotal, static_cast<decltype(stats.pktSentTotal)>(markers.size() + 1));
+    REQUIRE_EQ(wire.size(), markers.size() + 1);
+    for (std::size_t index = 0; index < wire.size(); ++index) {
+        REQUIRE(!wire[index].retransmitted);
+        REQUIRE_EQ(wire[index].sequence, wire[0].sequence + static_cast<std::uint32_t>(index));
+        if (index < markers.size())
+            REQUIRE(wire[index].at < commit - guard);
+        else
+            REQUIRE(wire[index].at > commit);
+    }
+    REQUIRE(last_marked < commit - guard);
+    REQUIRE(commit <= released);
+    REQUIRE(released < *oldest_deadline - 4 * guard);
+    REQUIRE(judged - released >= period);
+    // Nothing but setup, the authenticated key exchange, keepalive or
+    // shutdown reaches a held member, and no DATA reaches a member at all.
+    for (const auto& entry : all) {
+        if (entry.to_listener)
+            continue;
+        REQUIRE(!entry.data);
+        if (entry.at >= commit)
+            continue;
+        const auto type = static_cast<ControlType>(entry.control);
+        const bool key_exchange = type == ControlType::user_defined
+            && (entry.subtype == authenticated_key_request_subtype
+                || entry.subtype == authenticated_key_response_subtype);
+        REQUIRE(type == ControlType::handshake || type == ControlType::keepalive
+            || type == ControlType::shutdown || key_exchange);
+    }
+
+    // The judged outcome.
     REQUIRE(fresh_delivered);
     REQUIRE(!marker_delivered);
-    // The library's own statement agrees with the black-box result: the held
-    // marker was discarded once and only the fresh arrival was stored.
+    // The library's own statement agrees with the black-box result: every
+    // held marker was discarded once and only the fresh arrival was stored.
     REQUIRE(!seen->overflowed());
-    REQUIRE_EQ(dropped, 1U);
-    REQUIRE_EQ(arrivals.size(), 2U);
-    require_r6_arrival(arrivals[0], R6Stage::runtime, trace->samples[0].sequence, false, false);
-    require_r6_arrival(arrivals[1], R6Stage::runtime, trace->samples[1].sequence, true, true);
+    REQUIRE_EQ(dropped, markers.size());
+    REQUIRE_EQ(arrivals.size(), markers.size() + 1);
+    for (std::size_t index = 0; index < arrivals.size(); ++index) {
+        const bool post = index == markers.size();
+        require_r6_arrival(arrivals[index], R6Stage::runtime, wire[index].sequence, post, post);
+    }
+    // The fresh message played out no earlier than its own deadline, so the
+    // deadline used above is the receiver's real one.
+    const auto fresh_deadline =
+        rx->ag1_playout_deadline_for_testing(PacketTimestamp {wire.back().timestamp});
+    REQUIRE(fresh_deadline && fresh_playout);
+    REQUIRE(*fresh_playout >= *fresh_deadline);
+}
+
+TEST(ag1_r6_held_join_applies_no_alignment_beside_active_incumbent)
+{
+    struct Restore {
+        ~Restore() { compat::ag1::align_pending_member_for_testing.store(false); }
+    } restore;
+    const auto mutant = std::getenv("ROBOTWEAX_AG1_R6_MG_E1A_2");
+    const bool early = mutant && std::string_view(mutant) == "1";
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    const auto group = first.listener_group_socket;
+
+    // Incumbent-only control: one contribution moves the Group cursor by one.
+    const auto before = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(before);
+    REQUIRE(continued.udp.send_to(continued.wire, continued.listener));
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    std::array<char, 1500> bytes {};
+    REQUIRE(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr) > 0);
+    const auto control = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(control);
+    REQUIRE_EQ(control->receive_sequence,
+        SequenceNumber {before->receive_sequence}.advanced(1).value());
+    REQUIRE_EQ(control->send_sequence, before->send_sequence);
+    std::cout << "R6_INCUMBENT_CONTROL cursor_before=" << before->receive_sequence
+              << " cursor_after=" << control->receive_sequence << '\n';
+    continued.wire = continued.following;
+    continued.controls = 1;
+
+    // The helper repeats the same step while the JOIN is held and requires
+    // the same single advance, after judging the alignment observation.
+    compat::ag1::align_pending_member_for_testing.store(early);
+    const auto joined = live_ag1_prepares_after_initial_keys(
+        listener, live_join_binding(first), &first, false, false, false, &continued);
+    REQUIRE_EQ(joined.listener_group_socket, group);
 }
 
 TEST(ag1_r6_measure_native_receipt_to_leaf)

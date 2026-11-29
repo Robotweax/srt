@@ -143,6 +143,72 @@ inline void run_promotion_hook(PromotionPhase phase, std::uint32_t child) noexce
         hook->function(hook->context, phase, child);
 }
 
+// Private observation of Group receive alignment applied on behalf of a live
+// AG1 listener child. A correct held member has none: its runtime keeps the
+// caller's wire sequence and the Group cursor is selected by the reader.
+// Process-wide, bounded and lock-free; written after the Group lock is left.
+struct AlignmentEvent {
+    std::uint32_t child = 0;
+    std::int32_t group = 0;
+    std::uint32_t wire_sequence = 0; // what the caller negotiated
+    std::uint32_t applied_sequence = 0; // what the child runtime was given
+    bool seeded_group_cursor = false;
+    bool member_published = false; // sampled when the alignment was applied
+};
+class AlignmentEvents {
+public:
+    static constexpr std::size_t capacity = 64;
+    void record(const AlignmentEvent& event) noexcept
+    {
+        const auto index = next_.fetch_add(1U, std::memory_order_relaxed);
+        if (index >= capacity)
+            return;
+        auto& slot = slots_[index];
+        slot.sequences.store(static_cast<std::uint64_t>(event.wire_sequence)
+                | (static_cast<std::uint64_t>(event.applied_sequence) << 32U),
+            std::memory_order_relaxed);
+        slot.group.store(event.group, std::memory_order_relaxed);
+        slot.state.store(static_cast<std::uint64_t>(event.child) | (1ULL << 32U)
+                | (static_cast<std::uint64_t>(event.seeded_group_cursor) << 33U)
+                | (static_cast<std::uint64_t>(event.member_published) << 34U),
+            std::memory_order_release);
+    }
+    [[nodiscard]] std::uint64_t offered() const noexcept
+    {
+        return next_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool read(std::size_t index, AlignmentEvent& out) const noexcept
+    {
+        if (index >= capacity)
+            return false;
+        const auto& slot = slots_[index];
+        const auto state = slot.state.load(std::memory_order_acquire);
+        if ((state >> 32U & 1U) == 0U)
+            return false;
+        const auto sequences = slot.sequences.load(std::memory_order_relaxed);
+        out.child = static_cast<std::uint32_t>(state);
+        out.group = slot.group.load(std::memory_order_relaxed);
+        out.wire_sequence = static_cast<std::uint32_t>(sequences);
+        out.applied_sequence = static_cast<std::uint32_t>(sequences >> 32U);
+        out.seeded_group_cursor = (state >> 33U & 1U) != 0U;
+        out.member_published = (state >> 34U & 1U) != 0U;
+        return true;
+    }
+
+private:
+    struct Slot {
+        std::atomic<std::uint64_t> sequences {0};
+        std::atomic<std::int32_t> group {0};
+        std::atomic<std::uint64_t> state {0};
+    };
+    std::atomic<std::uint64_t> next_ {0};
+    std::array<Slot, capacity> slots_ {};
+};
+inline AlignmentEvents alignment_events_for_testing;
+// MG-E1A-2: apply the released mirror receive alignment to a pending member
+// when its runtime is attached, instead of leaving the child unaligned.
+inline std::atomic<bool> align_pending_member_for_testing {false};
+
 } // namespace ag1
 #endif
 } // namespace robotweax::srt::compat

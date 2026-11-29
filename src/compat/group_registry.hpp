@@ -329,6 +329,13 @@ public:
     void remove_live_member(const ag1::PreparedMember::Snapshot& snapshot) noexcept;
     [[nodiscard]] std::shared_ptr<ReadinessSource> staged_live_readiness(
         const ag1::PreparedMember::Snapshot& snapshot) noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // MG-E1A-2 only. Applies the released non-admitted alignment branch to
+    // the reserved Group record and returns the sequence for the child.
+    [[nodiscard]] bool align_pending_live_member_for_testing(
+        const ag1::PreparedMember::Snapshot& snapshot, std::uint32_t wire_sequence,
+        std::uint32_t& applied_sequence, bool& seeded) noexcept;
+#endif
 #endif
 
     [[nodiscard]] SRTSOCKET create(SRT_GROUP_TYPE type) noexcept;

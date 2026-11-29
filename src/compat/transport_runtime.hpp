@@ -633,6 +633,16 @@ public:
     void retain_ag1_data_for_testing() noexcept
     { ag1_retain_precommit_.store(true, std::memory_order_release); }
     [[nodiscard]] bool release_ag1_retained_for_testing() noexcept;
+    // Receiver playout deadline this runtime assigns to a DATA timestamp.
+    [[nodiscard]] std::optional<Clock::time_point> ag1_playout_deadline_for_testing(
+        PacketTimestamp timestamp) noexcept;
+    // Receive sequence the runtime was configured with, and the caller's own.
+    struct AppliedReceiveAlignment {
+        std::uint32_t applied = 0;
+        std::uint32_t wire = 0;
+    };
+    [[nodiscard]] AppliedReceiveAlignment ag1_receive_alignment_for_testing() const noexcept
+    { return ag1_receive_alignment_; }
 #endif
 #endif
     struct Configuration {
@@ -1167,6 +1177,7 @@ private:
     const std::optional<LiveAg1> live_ag1_;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     std::shared_ptr<const ReceiptProbe> ag1_receipt_probe_;
+    AppliedReceiveAlignment ag1_receive_alignment_ {};
     std::atomic<bool> ag1_never_resend_ {false};
     std::atomic<bool> ag1_retain_precommit_ {false};
     // One marked DATA packet is sufficient for the black-box mutant.
