@@ -329,8 +329,9 @@ buffer is empty, silence is not a missed response, so a sparse Live cadence
 longer than the response timeout keeps one path. With data retained, the
 timeout runs from the later of the last response and the first send of the
 oldest retained packet (or its enqueue time while it has not been sent). The
-check runs when the group sends, so after a silent outage the message in
-flight on the lost path is replayed to the replacement at the next send.
+check runs on every group send and again at the active member's response
+deadline, so after a silent outage the probe starts and receives the retained
+messages without waiting for the next application send.
 
 Since 0.2.9, a pending fallback probe to a lower-priority member
 is canceled at the next group send decision when the current authority becomes
