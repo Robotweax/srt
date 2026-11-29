@@ -423,9 +423,9 @@ struct GroupReceiveDecision {
 {
     if (!health.outstanding_since_microseconds.has_value())
         return true;
-    const std::uint64_t reference = std::max({response_floor,
-        health.last_response_microseconds,
-        *health.outstanding_since_microseconds});
+    const std::uint64_t reference =
+        std::max({response_floor, health.last_response_microseconds,
+            *health.outstanding_since_microseconds});
     return health.now_microseconds <= reference
         || health.now_microseconds - reference <= timeout;
 }
