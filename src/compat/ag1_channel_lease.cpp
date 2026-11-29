@@ -23,36 +23,48 @@ std::optional<Ag1InitialRlJob> Ag1InitialRlJob::create(
 std::optional<Ag1ChannelLease> Ag1ChannelLease::acquire(
     std::shared_ptr<DatagramChannel> channel)
 {
-    if (!channel) return std::nullopt;
+    if (!channel)
+        return std::nullopt;
     lks::initial_rl_d_entry();
     std::lock_guard d(channel->send_mutex_);
-    if (channel->ag1_sends_retired_ || !channel->socket.valid()) return std::nullopt;
+    if (channel->ag1_sends_retired_ || !channel->socket.valid())
+        return std::nullopt;
     const auto native = channel->socket.native_handle();
     // Copy owner here rather than moving the function argument: on return the
     // lock is released before the function's last possible owner is destroyed.
     return Ag1ChannelLease(channel, native);
 }
-Ag1ChannelLease::Result Ag1ChannelLease::submit(const Ag1InitialRlJob& job) const
+Ag1ChannelLease::Result Ag1ChannelLease::submit(
+    const Ag1InitialRlJob& job) const
 {
-    if (!channel_) return {Status::channel_closed};
-    if (!job.gate_) return {Status::stale};
+    if (!channel_)
+        return {Status::channel_closed};
+    if (!job.gate_)
+        return {Status::stale};
     // D blocks only outside relay locks; gate deadline is checked AFTER D.
     lks::initial_rl_d_entry();
     std::lock_guard d(channel_->send_mutex_);
     if (channel_->ag1_sends_retired_ || !channel_->socket.valid()
-        || channel_->socket.native_handle() != native_) return {Status::channel_closed};
-    if (job.peer_.family != channel_->socket.family()) return {Status::invalid_destination};
+        || channel_->socket.native_handle() != native_)
+        return {Status::channel_closed};
+    if (job.peer_.family != channel_->socket.family())
+        return {Status::invalid_destination};
     auto acquired = job.gate_->acquire(job.member_, job.deadline_);
     if (!acquired.submission) {
         switch (acquired.result) {
-        case Ag1SubmissionGate::Result::retry_later: return {Status::retry_later};
-        case Ag1SubmissionGate::Result::expired: return {Status::expired};
-        case Ag1SubmissionGate::Result::fenced: return {Status::fenced};
-        default: return {Status::stale};
+        case Ag1SubmissionGate::Result::retry_later:
+            return {Status::retry_later};
+        case Ag1SubmissionGate::Result::expired:
+            return {Status::expired};
+        case Ag1SubmissionGate::Result::fenced:
+            return {Status::fenced};
+        default:
+            return {Status::stale};
         }
     }
     const auto attempt = acquired.submission->begin_attempt();
-    if (!attempt) return {Status::not_submitted};
+    if (!attempt)
+        return {Status::not_submitted};
     // This primitive deliberately bypasses send_datagram and its arbitrary hook.
     // D is already held; S remains held through the OS call and outcome record.
     const auto io = channel_->socket.send_to(

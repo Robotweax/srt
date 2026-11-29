@@ -36,8 +36,9 @@ void emit_compatibility_log(
 
 } // namespace robotweax::srt::compat
 
-#define ROBOTWEAX_SRT_COMPAT_LOG(level, functional_area, severity, logger, message) \
-    (::robotweax::srt::compat::lks::no_logging(), \
-    ::robotweax::srt::compat::emit_compatibility_log(                        \
-        (level), (functional_area), (severity), (logger),                    \
-        __FILE__, __LINE__, __func__, (message)))
+#define ROBOTWEAX_SRT_COMPAT_LOG(                                              \
+    level, functional_area, severity, logger, message)                         \
+    (::robotweax::srt::compat::lks::no_logging(),                              \
+        ::robotweax::srt::compat::emit_compatibility_log((level),              \
+            (functional_area), (severity), (logger), __FILE__, __LINE__,       \
+            __func__, (message)))

@@ -5,7 +5,9 @@
 
 namespace robotweax::srt {
 class CryptoSession;
-namespace peer_authentication { struct Ag1Binding; }
+namespace peer_authentication {
+struct Ag1Binding;
+}
 }
 namespace robotweax::srt::compat {
 struct SocketRecord;
@@ -29,7 +31,8 @@ private:
 
 // Producer boundary for the live setup actor after verified proof and KM readiness.
 [[nodiscard]] int32_t stage_live_ag1_prepared(
-    const std::shared_ptr<SocketRecord>& child, const PreparedMember::Snapshot& snapshot,
+    const std::shared_ptr<SocketRecord>& child,
+    const PreparedMember::Snapshot& snapshot,
     PreparedMember::Clock::time_point setup_expiry,
     SRTSOCKET listener = SRT_INVALID_SOCK,
     const std::shared_ptr<CryptoSession>& crypto = {}) noexcept;

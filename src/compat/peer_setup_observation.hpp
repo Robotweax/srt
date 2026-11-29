@@ -7,7 +7,7 @@ namespace robotweax::srt::compat {
 // Installed explicitly by a test on its provisional SocketRecord. All accesses
 // use that record's X mutex. No pointers to keys/Exchange/session are retained.
 struct PeerSetupObservation {
-    std::optional<std::array<std::byte,32>> selected;
+    std::optional<std::array<std::byte, 32>> selected;
     std::optional<peer_authentication::ObjectId> exchange;
     std::optional<peer_authentication::ObjectId> crypto;
     bool gone = false;

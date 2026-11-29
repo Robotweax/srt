@@ -27,12 +27,14 @@ PreparedMember::PreparedMember(const Snapshot& snapshot,
 }
 
 std::shared_ptr<PreparedMember> PreparedMember::prepare(
-    const Snapshot& snapshot, Clock::time_point expiry, RetireSocket retire, bool can_commit) noexcept
+    const Snapshot& snapshot, Clock::time_point expiry, RetireSocket retire,
+    bool can_commit) noexcept
 {
     if (snapshot.attempt_id == 0 || snapshot.member_generation == 0)
         return {};
     try {
-        return std::shared_ptr<PreparedMember>(new PreparedMember(snapshot, expiry, retire, can_commit));
+        return std::shared_ptr<PreparedMember>(
+            new PreparedMember(snapshot, expiry, retire, can_commit));
     } catch (...) {
         return {};
     }
@@ -108,15 +110,17 @@ void PreparedMember::expire() noexcept
 std::uint64_t PreparedMember::published_generation() const noexcept
 {
     return state_.load(std::memory_order_acquire) == State::committed
-        ? snapshot_.member_generation : 0;
+        ? snapshot_.member_generation
+        : 0;
 }
 
-bool PreparedMember::accepts_receipt(std::uint64_t generation,
-    Clock::time_point ingress
+bool PreparedMember::accepts_receipt(
+    std::uint64_t generation, Clock::time_point ingress
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-    , Clock::time_point* checked
+    ,
+    Clock::time_point* checked
 #endif
-    ) const noexcept
+) const noexcept
 {
     std::lock_guard lock(leaf_);
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
@@ -128,7 +132,8 @@ bool PreparedMember::accepts_receipt(std::uint64_t generation,
 }
 
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-PreparedMember::Clock::time_point PreparedMember::commit_time_for_testing() const noexcept
+PreparedMember::Clock::time_point
+PreparedMember::commit_time_for_testing() const noexcept
 {
     std::lock_guard lock(leaf_);
     return commit_time_;
@@ -137,7 +142,8 @@ PreparedMember::Clock::time_point PreparedMember::commit_time_for_testing() cons
 
 bool PreparedMember::pending_at(Clock::time_point now) const noexcept
 {
-    return state_.load(std::memory_order_acquire) == State::pending && now < expiry_;
+    return state_.load(std::memory_order_acquire) == State::pending
+        && now < expiry_;
 }
 
 int32_t PreparedMember::take_snapshot(Snapshot& result) noexcept
@@ -151,7 +157,8 @@ int32_t PreparedMember::take_snapshot(Snapshot& result) noexcept
     taken_ = true;
     result = snapshot_;
     result.remaining_ttl_ns = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(expiry_ - now).count());
+        std::chrono::duration_cast<std::chrono::nanoseconds>(expiry_ - now)
+            .count());
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
@@ -167,7 +174,9 @@ std::unique_ptr<PreparedWatch> PreparedWatch::open(bool monitor) noexcept
         if (!prepare_pipe_end(fds[0]) || !prepare_pipe_end(fds[1]))
             return {};
         if (monitor)
-            watch->expiry_worker_ = std::thread([ptr = watch.get()] { ptr->monitor_expiry(); });
+            watch->expiry_worker_ = std::thread([ptr = watch.get()] {
+                ptr->monitor_expiry();
+            });
         return watch;
     } catch (...) {
         return {};
@@ -209,7 +218,8 @@ void PreparedWatch::clear_signal_locked() noexcept
     signaled_ = false;
 }
 
-int32_t PreparedWatch::enqueue(const std::shared_ptr<PreparedMember>& member) noexcept
+int32_t PreparedWatch::enqueue(
+    const std::shared_ptr<PreparedMember>& member) noexcept
 {
     if (!member)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -231,7 +241,9 @@ int32_t PreparedWatch::enqueue(const std::shared_ptr<PreparedMember>& member) no
     if (member->offered_.exchange(true, std::memory_order_relaxed))
         return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
     if (!expiry_worker_.joinable())
-        std::erase_if(queued_, [now](const auto& pending) { return !pending->pending_at(now); });
+        std::erase_if(queued_, [now](const auto& pending) {
+            return !pending->pending_at(now);
+        });
     std::erase_if(attempts_, [](const auto& existing) {
         const auto pending = existing.lock();
         return !pending || pending->published_generation() != 0;
@@ -265,7 +277,8 @@ int32_t PreparedWatch::enqueue(const std::shared_ptr<PreparedMember>& member) no
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
-int32_t PreparedWatch::take(std::shared_ptr<PreparedMember>& member, Snapshot& snapshot) noexcept
+int32_t PreparedWatch::take(
+    std::shared_ptr<PreparedMember>& member, Snapshot& snapshot) noexcept
 {
     std::unique_lock lock(mutex_);
     if (stopped_)
@@ -275,7 +288,8 @@ int32_t PreparedWatch::take(std::shared_ptr<PreparedMember>& member, Snapshot& s
         queued_.erase(queued_.begin());
         if (queued_.empty())
             clear_signal_locked();
-        if (candidate->take_snapshot(snapshot) == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
+        if (candidate->take_snapshot(snapshot)
+            == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
             member = std::move(candidate);
             return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
         }

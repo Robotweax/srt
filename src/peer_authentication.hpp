@@ -27,7 +27,8 @@ struct Record {
     Digest confirmation {};
 };
 
-inline constexpr auto ag1_record_type = static_cast<HandshakeExtensionType>(0x7f17);
+inline constexpr auto ag1_record_type =
+    static_cast<HandshakeExtensionType>(0x7f17);
 inline constexpr auto ag1_live_flags = HandshakeExtensionFlag::tsbpd_send
     | HandshakeExtensionFlag::tsbpd_receive
     | static_cast<std::uint32_t>(HandshakeExtensionFlag::crypt)
@@ -150,7 +151,10 @@ public:
         , caller_(caller)
     {
     }
-    [[nodiscard]] std::optional<ObjectId> object_id() const noexcept { return object_id_; }
+    [[nodiscard]] std::optional<ObjectId> object_id() const noexcept
+    {
+        return object_id_;
+    }
     ~Exchange();
     Exchange(const Exchange&) = delete;
     Exchange& operator=(const Exchange&) = delete;
@@ -162,7 +166,8 @@ public:
     [[nodiscard]] Error configure(std::span<const std::byte, 32> identity,
         std::span<const std::byte> pinned_public_keys,
         std::span<const Digest> validated_identifiers = {}) noexcept;
-    [[nodiscard]] Error select_ag1(const Ag1Binding& binding, bool create = false) noexcept;
+    [[nodiscard]] Error select_ag1(
+        const Ag1Binding& binding, bool create = false) noexcept;
     [[nodiscard]] Error configure_ag1(std::span<const std::byte, 32> identity,
         std::span<const std::byte> pinned_public_keys,
         const Ag1Binding& binding) noexcept;

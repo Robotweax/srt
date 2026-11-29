@@ -48,9 +48,8 @@ bool Admission::active(Time now) noexcept
     return state_ == State::proofs || state_ == State::keys
         || state_ == State::ready;
 }
-Error Admission::configure(
-    const SocketOptions& options, Time deadline, Time now,
-    const Ag1Binding* ag1, Ag1Mode mode) noexcept
+Error Admission::configure(const SocketOptions& options, Time deadline,
+    Time now, const Ag1Binding* ag1, Ag1Mode mode) noexcept
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
@@ -61,8 +60,9 @@ Error Admission::configure(
     }
     auto error = Error::none;
     if (ag1) {
-        error = caller_ && mode == Ag1Mode::proof_only_join ? Error::invalid_state
-                        : exchange_.select_ag1(*ag1, mode == Ag1Mode::live_create);
+        error = caller_ && mode == Ag1Mode::proof_only_join
+            ? Error::invalid_state
+            : exchange_.select_ag1(*ag1, mode == Ag1Mode::live_create);
         proof_only_ = error == Error::none && mode == Ag1Mode::proof_only_join;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         live_ag1_ = error == Error::none && mode != Ag1Mode::proof_only_join;
@@ -154,7 +154,8 @@ Error Admission::install_keys() noexcept
         }
         if (offered) {
             ag1_r6::setup_schedule_probe.offered.fetch_add(1U);
-            if (crypto_->attach_shared_transmit_schedule(std::move(offered)) == Error::none)
+            if (crypto_->attach_shared_transmit_schedule(std::move(offered))
+                == Error::none)
                 ag1_r6::setup_schedule_probe.accepted.fetch_add(1U);
         }
     }
@@ -256,7 +257,8 @@ Error Admission::accept_key_control(bool response,
     if (live_ag1_) {
         auto& cached = response ? initial_response_ : initial_request_;
         if (material.empty() || material.size() > cached.bytes.size()
-            || (cached.size != 0 && !std::ranges::equal(material, cached.view()))) {
+            || (cached.size != 0
+                && !std::ranges::equal(material, cached.view()))) {
             abort();
             return Error::invalid_key_material;
         }

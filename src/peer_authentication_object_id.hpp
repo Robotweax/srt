@@ -7,7 +7,7 @@
 namespace robotweax::srt::peer_authentication {
 // Private process-local object label. Never identity, key independence or proof.
 struct ObjectId {
-    std::array<std::byte,16> process {};
+    std::array<std::byte, 16> process {};
     std::uint64_t object = 0;
     std::uint64_t generation = 0;
     friend bool operator==(const ObjectId&, const ObjectId&) = default;

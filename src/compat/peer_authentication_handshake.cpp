@@ -84,8 +84,8 @@ PacketTimestamp PeerAuthenticationHandshake::timestamp(Time now) const noexcept
 bool PeerAuthenticationHandshake::configure_admission(
     Result& result, Time now) noexcept
 {
-    const auto error = admission_.configure(options_, deadline_, now,
-        ag1_ ? &*ag1_ : nullptr, ag1_mode_);
+    const auto error = admission_.configure(
+        options_, deadline_, now, ag1_ ? &*ag1_ : nullptr, ag1_mode_);
     clear_credentials();
     if (error == Error::none)
         return true;
@@ -124,9 +124,10 @@ void PeerAuthenticationHandshake::emit_action(
 Error PeerAuthenticationHandshake::insert_ag1_binding_record(
     Datagram& output, std::span<const std::byte> offer, std::uint32_t mtu
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    , std::span<const std::byte> binding
+    ,
+    std::span<const std::byte> binding
 #endif
-) noexcept
+    ) noexcept
 {
     constexpr std::size_t content_size = 80;
     constexpr std::size_t added = extension_header_size + content_size;
@@ -161,7 +162,8 @@ Error PeerAuthenticationHandshake::insert_ag1_binding_record(
         const auto decoded = decode_extension(response);
         if (!decoded)
             return decoded.error;
-        if (decoded.extension.type == HandshakeExtensionType::peer_authentication) {
+        if (decoded.extension.type
+            == HandshakeExtensionType::peer_authentication) {
             std::copy_backward(output.bytes.begin() + offset,
                 output.bytes.begin() + output.size,
                 output.bytes.begin() + output.size + added);
@@ -172,7 +174,8 @@ Error PeerAuthenticationHandshake::insert_ag1_binding_record(
 #endif
             {
                 // The cached JOIN offer already has the private type and length.
-                std::ranges::copy(tail.first(added), output.bytes.begin() + offset);
+                std::ranges::copy(
+                    tail.first(added), output.bytes.begin() + offset);
                 output.bytes[offset + extension_header_size + 2] =
                     std::byte {static_cast<unsigned>(pa::Message::response)};
             }
@@ -191,7 +194,8 @@ void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (caller_ && live_ag1()) {
         action.has_group_membership = true;
-        action.group_membership = {.group_id = ag1_->caller_group, .type = GroupType::backup};
+        action.group_membership = {
+            .group_id = ag1_->caller_group, .type = GroupType::backup};
         if (record.message == pa::Message::offer) {
             action.extension_parameters.flags &= pa::ag1_live_flags;
             action.has_stream_id_extension = true;
@@ -219,7 +223,8 @@ void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
         std::array<std::byte, extension_header_size + 80> encoded_binding {};
         std::span<const std::byte> create_binding;
         if (caller_ || ag1_mode_ == pa::Admission::Ag1Mode::live_create) {
-            error = admission_.encode_live_binding(record.message, encoded_binding);
+            error =
+                admission_.encode_live_binding(record.message, encoded_binding);
             if (error != Error::none) {
                 fail(result, error);
                 return;
@@ -227,10 +232,12 @@ void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
             create_binding = encoded_binding;
         }
 #endif
-        error = insert_ag1_binding_record(output, admission_.cached(pa::Message::offer, now),
+        error = insert_ag1_binding_record(
+            output, admission_.cached(pa::Message::offer, now),
             action.packet.maximum_transmission_unit
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-            , create_binding
+            ,
+            create_binding
 #endif
         );
         if (error != Error::none) {
@@ -556,9 +563,9 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
                 action.has_congestion_extension = true;
                 action.congestion_controller = CongestionController::live;
                 action.has_group_membership = true;
-                action.group_membership = GroupMembership {
-                    .group_id = ag1_->listener_group,
-                    .type = GroupType::backup};
+                action.group_membership =
+                    GroupMembership {.group_id = ag1_->listener_group,
+                        .type = GroupType::backup};
             }
             emit_proof(action, record, result, now);
         }

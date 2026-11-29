@@ -14,17 +14,27 @@ namespace ag1 = compat::ag1;
 
 namespace {
 struct Sockets {
-    Sockets() { REQUIRE_EQ(srt_startup(), 0); }
-    ~Sockets() { (void)srt_cleanup(); }
+    Sockets()
+    {
+        REQUIRE_EQ(srt_startup(), 0);
+    }
+    ~Sockets()
+    {
+        (void)srt_cleanup();
+    }
 };
 
 struct Watch {
     explicit Watch(SRTSOCKET listener)
     {
-        REQUIRE_EQ(robotweax_srt_private_ag1_watch_open_v1(listener, &value, &fd),
+        REQUIRE_EQ(
+            robotweax_srt_private_ag1_watch_open_v1(listener, &value, &fd),
             ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     }
-    ~Watch() { robotweax_srt_private_ag1_watch_release_v1(value); }
+    ~Watch()
+    {
+        robotweax_srt_private_ag1_watch_release_v1(value);
+    }
     robotweax_srt_private_ag1_watch_v1* value = nullptr;
     int32_t fd = -1;
 };
@@ -57,17 +67,21 @@ struct SelectedChild {
             record->live_ag1_setup_watch = owner->live_ag1_listener_watch;
         }
         const auto offer = selection(ttl);
-        REQUIRE_EQ(robotweax_srt_private_ag1_select_v1(handle, &offer, sizeof(offer)),
+        REQUIRE_EQ(
+            robotweax_srt_private_ag1_select_v1(handle, &offer, sizeof(offer)),
             ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
         {
             ag1::LiveSelectionScope callback(handle);
             auto invalid = offer;
             invalid.reserved_tail[3] = 1;
-            REQUIRE_EQ(robotweax_srt_private_ag1_select_v1(handle, &invalid, sizeof(invalid)),
+            REQUIRE_EQ(robotweax_srt_private_ag1_select_v1(
+                           handle, &invalid, sizeof(invalid)),
                 ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
-            REQUIRE_EQ(robotweax_srt_private_ag1_select_v1(handle, &offer, sizeof(offer) - 1),
+            REQUIRE_EQ(robotweax_srt_private_ag1_select_v1(
+                           handle, &offer, sizeof(offer) - 1),
                 ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
-            REQUIRE_EQ(robotweax_srt_private_ag1_select_v1(handle, &offer, sizeof(offer)),
+            REQUIRE_EQ(robotweax_srt_private_ag1_select_v1(
+                           handle, &offer, sizeof(offer)),
                 ROBOTWEAX_SRT_PRIVATE_AG1_OK);
         }
         {
@@ -87,8 +101,10 @@ struct SelectedChild {
         snapshot.creation_id[0] = 1;
         snapshot.incarnation[0] = 1;
         REQUIRE_EQ(ag1::stage_live_ag1_prepared(record, snapshot,
-            ag1::PreparedMember::Clock::now() + 5s), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
-        REQUIRE_EQ(ag1::offer_live_ag1_prepared(record), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+                       ag1::PreparedMember::Clock::now() + 5s),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(
+            ag1::offer_live_ag1_prepared(record), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     }
 
     SRTSOCKET handle = SRT_INVALID_SOCK;
@@ -99,7 +115,7 @@ void wait_closed(SRTSOCKET handle)
 {
     const auto deadline = ag1::PreparedMember::Clock::now() + 2s;
     while (compat::SocketRegistry::instance().find(handle)
-           && ag1::PreparedMember::Clock::now() < deadline)
+        && ag1::PreparedMember::Clock::now() < deadline)
         std::this_thread::sleep_for(1ms);
     REQUIRE(!compat::SocketRegistry::instance().find(handle));
 }
@@ -115,15 +131,19 @@ TEST(ag1_live_api_socket_cancel_and_listener_close)
     robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
     ag1::PreparedMember::Snapshot snapshot {};
     REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
-        watch.value, &handle, &snapshot, sizeof(snapshot) - 1), ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
+                   watch.value, &handle, &snapshot, sizeof(snapshot) - 1),
+        ROBOTWEAX_SRT_PRIVATE_AG1_INVALID);
     REQUIRE(!handle);
     REQUIRE_EQ(snapshot.member_socket, 0);
     REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
-        watch.value, &handle, &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+                   watch.value, &handle, &snapshot, sizeof(snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     REQUIRE_EQ(snapshot.member_socket, first.handle);
-    REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(handle), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(handle),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     wait_closed(first.handle);
-    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(handle), ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(handle),
+        ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
     robotweax_srt_private_ag1_release_v1(handle);
 
     REQUIRE_EQ(srt_close(listener), 0);
@@ -132,7 +152,8 @@ TEST(ag1_live_api_socket_cancel_and_listener_close)
     REQUIRE_EQ(::poll(&descriptor, 1, 0), 1);
     REQUIRE((descriptor.revents & POLLIN) != 0);
     REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
-        watch.value, &handle, &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+                   watch.value, &handle, &snapshot, sizeof(snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
 }
 
 TEST(ag1_live_api_expiry_retires_socket_without_polling)
@@ -145,7 +166,8 @@ TEST(ag1_live_api_expiry_retires_socket_without_polling)
     robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
     ag1::PreparedMember::Snapshot snapshot {};
     REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
-        watch.value, &handle, &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
+                   watch.value, &handle, &snapshot, sizeof(snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
     REQUIRE(!handle);
 }
 
@@ -158,27 +180,35 @@ TEST(ag1_live_api_listener_selection_has_no_ordinary_fallback)
     sockaddr_in address {};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)), 0);
+    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                   sizeof(address)),
+        0);
     REQUIRE_EQ(srt_listen(listener, 1), SRT_ERROR);
     std::atomic<int> selected {ROBOTWEAX_SRT_PRIVATE_AG1_INVALID};
     const auto callback = +[](void* context, SRTSOCKET child, int,
-                              const sockaddr*, const char*) -> int {
+                               const sockaddr*, const char*) -> int {
         const auto chosen = selection(5s);
-        const int result = robotweax_srt_private_ag1_select_v1(child, &chosen, sizeof(chosen));
+        const int result =
+            robotweax_srt_private_ag1_select_v1(child, &chosen, sizeof(chosen));
         static_cast<std::atomic<int>*>(context)->store(result);
         return result;
     };
     REQUIRE_EQ(srt_listen_callback(listener, callback, &selected), 0);
     REQUIRE_EQ(srt_listen(listener, 1), 0);
     int size = sizeof(address);
-    REQUIRE_EQ(srt_getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size), 0);
+    REQUIRE_EQ(
+        srt_getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size),
+        0);
     const auto caller = srt_create_socket();
-    REQUIRE_EQ(srt_connect(caller, reinterpret_cast<const sockaddr*>(&address), size), SRT_ERROR);
+    REQUIRE_EQ(
+        srt_connect(caller, reinterpret_cast<const sockaddr*>(&address), size),
+        SRT_ERROR);
     REQUIRE_EQ(selected.load(), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
     ag1::PreparedMember::Snapshot snapshot {};
     REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
-        watch.value, &handle, &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
+                   watch.value, &handle, &snapshot, sizeof(snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
     REQUIRE_EQ(srt_close(caller), 0);
     REQUIRE_EQ(srt_close(listener), 0);
 }

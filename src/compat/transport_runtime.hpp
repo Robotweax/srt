@@ -47,7 +47,9 @@ class ConnectionRuntime;
 class Ag1ChannelLease;
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-namespace ag1 { class PreparedMember; }
+namespace ag1 {
+class PreparedMember;
+}
 #endif
 class DispatchTransmitState;
 class RuntimeWorkExecutor;
@@ -329,13 +331,15 @@ public:
         const MulticastIngressBinding* expected_binding = nullptr) noexcept;
     [[nodiscard]] bool replay_established_handshake(
         const HandshakeEnvelope& envelope) noexcept;
-    [[nodiscard]] bool register_setup_inbox(std::uint32_t protocol_socket_id,
-        IpEndpoint peer, std::shared_ptr<DatagramInbox> inbox,
-        std::uint32_t peer_socket_id = 0U
+    [[nodiscard]] bool register_setup_inbox(
+        std::uint32_t protocol_socket_id, IpEndpoint peer,
+        std::shared_ptr<DatagramInbox> inbox, std::uint32_t peer_socket_id = 0U
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        , bool live_ag1 = false
+        ,
+        bool live_ag1 = false
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-        , std::shared_ptr<ag1::ReceiveObservations> ag1_observations = {}
+        ,
+        std::shared_ptr<ag1::ReceiveObservations> ag1_observations = {}
 #endif
 #endif
         ) noexcept;
@@ -344,12 +348,19 @@ public:
     // live setup DATA is queued instead of dropped at the route, so the
     // promotion drain has to discard and count it.
     void queue_ag1_setup_data_for_testing() noexcept
-    { ag1_queue_setup_data_.store(true, std::memory_order_release); }
-    [[nodiscard]] std::uint64_t ag1_setup_data_queued_for_testing() const noexcept
-    { return ag1_setup_data_queued_.load(std::memory_order_acquire); }
+    {
+        ag1_queue_setup_data_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] std::uint64_t
+    ag1_setup_data_queued_for_testing() const noexcept
+    {
+        return ag1_setup_data_queued_.load(std::memory_order_acquire);
+    }
     // Datagrams that have received their native stamp on this channel.
     [[nodiscard]] std::uint64_t ag1_stamped_for_testing() const noexcept
-    { return ag1_stamped_.load(std::memory_order_acquire); }
+    {
+        return ag1_stamped_.load(std::memory_order_acquire);
+    }
 #endif
     void unregister_setup_inbox(
         std::uint32_t protocol_socket_id,
@@ -500,7 +511,9 @@ private:
     // Monotonic for this channel lifetime; start() never revives old AG1 leases.
     bool ag1_sends_retired_ = false; // protected by send_mutex_
 #endif
-    ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::send> send_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::send>
+        send_mutex_;
     ::robotweax::srt::compat::lks::Mutex<> lifecycle_mutex_;
     ::robotweax::srt::compat::lks::ConditionVariable lifecycle_idle_;
     SendHook send_hook_ = nullptr;
@@ -617,32 +630,40 @@ public:
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     struct ReceiptProbe {
         using Before = void (*)(void*) noexcept;
-        using After = void (*)(void*, std::int32_t, std::uint32_t, std::uint32_t,
-            Clock::time_point, Clock::time_point, bool) noexcept;
+        using After = void (*)(void*, std::int32_t, std::uint32_t,
+            std::uint32_t, Clock::time_point, Clock::time_point, bool) noexcept;
         Before before = nullptr;
         After after = nullptr;
         std::shared_ptr<void> context;
     };
-    void set_ag1_receipt_probe(std::shared_ptr<const ReceiptProbe> probe) noexcept
+    void set_ag1_receipt_probe(
+        std::shared_ptr<const ReceiptProbe> probe) noexcept
     {
-        std::atomic_store_explicit(&ag1_receipt_probe_, std::move(probe),
-            std::memory_order_release);
+        std::atomic_store_explicit(
+            &ag1_receipt_probe_, std::move(probe), std::memory_order_release);
     }
     void disable_ag1_resends_for_testing() noexcept
-    { ag1_never_resend_.store(true, std::memory_order_release); }
+    {
+        ag1_never_resend_.store(true, std::memory_order_release);
+    }
     void retain_ag1_data_for_testing() noexcept
-    { ag1_retain_precommit_.store(true, std::memory_order_release); }
+    {
+        ag1_retain_precommit_.store(true, std::memory_order_release);
+    }
     [[nodiscard]] bool release_ag1_retained_for_testing() noexcept;
     // Receiver playout deadline this runtime assigns to a DATA timestamp.
-    [[nodiscard]] std::optional<Clock::time_point> ag1_playout_deadline_for_testing(
-        PacketTimestamp timestamp) noexcept;
+    [[nodiscard]] std::optional<Clock::time_point>
+    ag1_playout_deadline_for_testing(PacketTimestamp timestamp) noexcept;
     // Receive sequence the runtime was configured with, and the caller's own.
     struct AppliedReceiveAlignment {
         std::uint32_t applied = 0;
         std::uint32_t wire = 0;
     };
-    [[nodiscard]] AppliedReceiveAlignment ag1_receive_alignment_for_testing() const noexcept
-    { return ag1_receive_alignment_; }
+    [[nodiscard]] AppliedReceiveAlignment
+    ag1_receive_alignment_for_testing() const noexcept
+    {
+        return ag1_receive_alignment_;
+    }
     // Offers a shared Group transmit schedule to this runtime's own session.
     [[nodiscard]] Error attach_shared_schedule_for_testing(
         std::shared_ptr<SharedTransmitKeySchedule> schedule) noexcept;
@@ -1114,7 +1135,9 @@ private:
     void service_standby_rtt(std::uint64_t now) noexcept;
     void receive_standby_rtt(const PacketView&, std::uint64_t ingress) noexcept;
     [[nodiscard]] bool send_standby_rtt(const StandbyRttMessage&) noexcept;
-    mutable ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::runtime> mutex_;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::runtime>
+        mutex_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::Conclusions> hybrid_conclusions_;
     std::uint32_t hybrid_local_socket_id_ = 0;

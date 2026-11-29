@@ -5,12 +5,21 @@
 #include "peer_authentication_object_id.hpp"
 #include <memory>
 
-namespace robotweax::srt::peer_authentication { class Admission; }
+namespace robotweax::srt::peer_authentication {
+class Admission;
+}
 namespace robotweax::srt::compat {
 struct SocketRecord;
 namespace ag1 {
 struct ObserverState;
-enum class ObserveStatus { available, unavailable, gone, full, not_applicable, reserved };
+enum class ObserveStatus {
+    available,
+    unavailable,
+    gone,
+    full,
+    not_applicable,
+    reserved
+};
 enum class ChildKind { ordinary, authenticated_group };
 // Typed in-process C++ value, not a byte-copy ABI or wire descriptor.
 // Version describes this value schema; std::optional layout is not frozen.
@@ -39,9 +48,11 @@ public:
     ~SnapshotLease();
     // No lock/allocation/syscall/callback; may read an already-owned value under R.
     [[nodiscard]] SnapshotRead read() const noexcept;
+
 private:
     friend class ChildObserver;
-    SnapshotLease(std::shared_ptr<ObserverState>, std::size_t, std::size_t) noexcept;
+    SnapshotLease(
+        std::shared_ptr<ObserverState>, std::size_t, std::size_t) noexcept;
     std::shared_ptr<ObserverState> state_;
     std::size_t slot_ = 0, cell_ = 0;
 };
@@ -62,6 +73,7 @@ public:
         std::optional<SnapshotLease> lease;
     };
     [[nodiscard]] Acquire acquire() const;
+
 private:
     friend class ListenerObserver;
     ChildObserver(std::shared_ptr<ObserverState>, std::size_t) noexcept;
@@ -88,6 +100,7 @@ public:
     // This is not blocking cleanup or final reference release.
     void close() noexcept;
     [[nodiscard]] bool closed() const noexcept;
+
 private:
     explicit ListenerObserver(std::shared_ptr<ObserverState>) noexcept;
     std::shared_ptr<ObserverState> state_;

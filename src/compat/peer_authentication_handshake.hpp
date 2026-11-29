@@ -75,7 +75,8 @@ public:
         Time expiry {};
     };
     [[nodiscard]] bool live_ag1() const noexcept;
-    [[nodiscard]] std::optional<PreparedProof> prepared_proof(Time now) noexcept;
+    [[nodiscard]] std::optional<PreparedProof> prepared_proof(
+        Time now) noexcept;
 #endif
     ~PeerAuthenticationHandshake();
     PeerAuthenticationHandshake(const PeerAuthenticationHandshake&) = delete;
@@ -99,12 +100,20 @@ public:
     [[nodiscard]] const HandshakeMachine* transport(Time now) noexcept;
     [[nodiscard]] std::optional<peer_authentication::Digest>
     selected_local_identity() const noexcept
-    { return admission_.selected_local_identity(); }
+    {
+        return admission_.selected_local_identity();
+    }
 
-    [[nodiscard]] std::optional<peer_authentication::ObjectId> exchange_object_id() const noexcept
-    { return admission_.exchange_object_id(); }
-    [[nodiscard]] std::optional<peer_authentication::ObjectId> crypto_object_id() const noexcept
-    { return admission_.crypto_object_id(); }
+    [[nodiscard]] std::optional<peer_authentication::ObjectId>
+    exchange_object_id() const noexcept
+    {
+        return admission_.exchange_object_id();
+    }
+    [[nodiscard]] std::optional<peer_authentication::ObjectId>
+    crypto_object_id() const noexcept
+    {
+        return admission_.crypto_object_id();
+    }
 
     [[nodiscard]] std::uint32_t peer_socket_id() const noexcept
     {
@@ -136,12 +145,12 @@ private:
         const peer_authentication::Record& record, Result& result,
         Time now) noexcept;
     [[nodiscard]] Error insert_ag1_binding_record(
-        Datagram& output, std::span<const std::byte> offer,
-        std::uint32_t mtu
+        Datagram& output, std::span<const std::byte> offer, std::uint32_t mtu
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        , std::span<const std::byte> create_binding
+        ,
+        std::span<const std::byte> create_binding
 #endif
-    ) noexcept;
+        ) noexcept;
     void emit_cached(peer_authentication::Message message, Result& result,
         Time now) noexcept;
     void emit_key_request(Result& result, Time now) noexcept;

@@ -110,9 +110,9 @@ public:
             : status_(status)
         {
         }
-        Guard(std::shared_ptr<ConnectionRuntime>, Binding,
-            RuntimeLock, DataHeader, std::size_t,
-            std::uint64_t now, std::uint64_t expiration,
+        Guard(std::shared_ptr<ConnectionRuntime>, Binding, RuntimeLock,
+            DataHeader, std::size_t, std::uint64_t now,
+            std::uint64_t expiration,
             std::optional<std::uint64_t> crypto_generation,
             GroupOriginalDelivery) noexcept;
         std::shared_ptr<ConnectionRuntime> runtime_;
@@ -175,8 +175,7 @@ public:
             result_.status = status;
         }
         RecoveryGuard(std::shared_ptr<ConnectionRuntime> runtime,
-            RuntimeLock lock, SequenceNumber next,
-            Recovery result,
+            RuntimeLock lock, SequenceNumber next, Recovery result,
             std::optional<GroupRuntimeSendState::RecoveryKeyLease>
                 key_lease) noexcept
             : runtime_(std::move(runtime))

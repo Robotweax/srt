@@ -54,22 +54,30 @@ struct Options {
 
 int usage()
 {
-    std::cerr <<
-        "usage: robotweax_srt_ag1_caller_fixture\n"
-        "  --relay HOST:PORT            IPv4 address and port of the listener\n"
-        "  --stream-id TEXT             stream identifier the listener selects on\n"
-        "  --key-file PATH              caller P-256 scalar, 64 hex digits\n"
-        "  --pin-file PATH              trusted listener public key, 128 hex digits\n"
-        "  --passphrase-file PATH       shared passphrase, one line\n"
-        "  --context-hex HEX            32-byte Group context, 64 hex digits\n"
-        "  --caller-group ID            caller Group identifier, for example 0x40000011\n"
-        "  --listener-group ID          listener Group identifier\n"
-        "  [--mode create-join|create|join]   default create-join\n"
-        "  [--incarnation-hex HEX]      16-byte incarnation, required for --mode join\n"
-        "  [--messages N] [--interval-ms N] [--start-delay-ms N] [--marker TEXT]\n"
-        "  [--join-delay-ms N] [--join-attempts N] [--join-retry-ms N]\n"
-        "  [--latency-ms N] [--connect-timeout-ms N] [--linger-ms N]\n"
-        "  [--no-resend]                fixture builds only: never retransmit DATA\n";
+    std::cerr
+        << "usage: robotweax_srt_ag1_caller_fixture\n"
+           "  --relay HOST:PORT            IPv4 address and port of the "
+           "listener\n"
+           "  --stream-id TEXT             stream identifier the listener "
+           "selects on\n"
+           "  --key-file PATH              caller P-256 scalar, 64 hex digits\n"
+           "  --pin-file PATH              trusted listener public key, 128 "
+           "hex digits\n"
+           "  --passphrase-file PATH       shared passphrase, one line\n"
+           "  --context-hex HEX            32-byte Group context, 64 hex "
+           "digits\n"
+           "  --caller-group ID            caller Group identifier, for "
+           "example 0x40000011\n"
+           "  --listener-group ID          listener Group identifier\n"
+           "  [--mode create-join|create|join]   default create-join\n"
+           "  [--incarnation-hex HEX]      16-byte incarnation, required for "
+           "--mode join\n"
+           "  [--messages N] [--interval-ms N] [--start-delay-ms N] [--marker "
+           "TEXT]\n"
+           "  [--join-delay-ms N] [--join-attempts N] [--join-retry-ms N]\n"
+           "  [--latency-ms N] [--connect-timeout-ms N] [--linger-ms N]\n"
+           "  [--no-resend]                fixture builds only: never "
+           "retransmit DATA\n";
     return 2;
 }
 
@@ -80,7 +88,8 @@ bool number(std::string_view text, auto& value)
         text.remove_prefix(2);
         base = 16;
     }
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    const auto result =
+        std::from_chars(text.data(), text.data() + text.size(), value, base);
     return result.ec == std::errc {} && result.ptr == text.data() + text.size();
 }
 
@@ -101,36 +110,57 @@ bool parse(int argc, char** argv, Options& options)
             ok = colon != std::string_view::npos
                 && number(value.substr(colon + 1), options.relay_port);
             options.relay_host = std::string(value.substr(0, colon));
-        } else if (name == "--stream-id") options.stream_id = value;
-        else if (name == "--key-file") options.key_file = value;
-        else if (name == "--pin-file") options.pin_file = value;
-        else if (name == "--passphrase-file") options.passphrase_file = value;
-        else if (name == "--context-hex") options.context_hex = value;
-        else if (name == "--incarnation-hex") options.incarnation_hex = value;
-        else if (name == "--caller-group") ok = number(value, options.caller_group);
-        else if (name == "--listener-group") ok = number(value, options.listener_group);
-        else if (name == "--mode") options.mode = value;
-        else if (name == "--marker") options.marker = value;
-        else if (name == "--messages") ok = number(value, options.messages);
-        else if (name == "--interval-ms") ok = number(value, options.interval_ms);
-        else if (name == "--start-delay-ms") ok = number(value, options.start_delay_ms);
-        else if (name == "--join-delay-ms") ok = number(value, options.join_delay_ms);
-        else if (name == "--join-attempts") ok = number(value, options.join_attempts);
-        else if (name == "--join-retry-ms") ok = number(value, options.join_retry_ms);
-        else if (name == "--latency-ms") ok = number(value, options.latency_ms);
-        else if (name == "--connect-timeout-ms") ok = number(value, options.connect_timeout_ms);
-        else if (name == "--linger-ms") ok = number(value, options.linger_ms);
-        else ok = false;
+        } else if (name == "--stream-id")
+            options.stream_id = value;
+        else if (name == "--key-file")
+            options.key_file = value;
+        else if (name == "--pin-file")
+            options.pin_file = value;
+        else if (name == "--passphrase-file")
+            options.passphrase_file = value;
+        else if (name == "--context-hex")
+            options.context_hex = value;
+        else if (name == "--incarnation-hex")
+            options.incarnation_hex = value;
+        else if (name == "--caller-group")
+            ok = number(value, options.caller_group);
+        else if (name == "--listener-group")
+            ok = number(value, options.listener_group);
+        else if (name == "--mode")
+            options.mode = value;
+        else if (name == "--marker")
+            options.marker = value;
+        else if (name == "--messages")
+            ok = number(value, options.messages);
+        else if (name == "--interval-ms")
+            ok = number(value, options.interval_ms);
+        else if (name == "--start-delay-ms")
+            ok = number(value, options.start_delay_ms);
+        else if (name == "--join-delay-ms")
+            ok = number(value, options.join_delay_ms);
+        else if (name == "--join-attempts")
+            ok = number(value, options.join_attempts);
+        else if (name == "--join-retry-ms")
+            ok = number(value, options.join_retry_ms);
+        else if (name == "--latency-ms")
+            ok = number(value, options.latency_ms);
+        else if (name == "--connect-timeout-ms")
+            ok = number(value, options.connect_timeout_ms);
+        else if (name == "--linger-ms")
+            ok = number(value, options.linger_ms);
+        else
+            ok = false;
         if (!ok)
             return false;
     }
-    const bool mode_ok = options.mode == "create-join" || options.mode == "create"
-        || options.mode == "join";
+    const bool mode_ok = options.mode == "create-join"
+        || options.mode == "create" || options.mode == "join";
     return mode_ok && !options.relay_host.empty() && options.relay_port != 0
         && !options.stream_id.empty() && !options.key_file.empty()
         && !options.pin_file.empty() && !options.passphrase_file.empty()
         && options.caller_group != 0 && options.listener_group != 0
-        && options.messages >= 0 && options.interval_ms >= 0 && options.join_attempts >= 1
+        && options.messages >= 0 && options.interval_ms >= 0
+        && options.join_attempts >= 1
         && (options.mode != "join" || !options.incarnation_hex.empty())
         && options.marker.find_first_of("\"\\ \n") == std::string::npos;
 }
@@ -143,13 +173,18 @@ bool hex(std::string_view text, std::array<std::byte, Size>& out)
     std::size_t digits = 0;
     unsigned value = 0;
     for (const char character : text) {
-        if (character == ' ' || character == '\n' || character == '\r' || character == '\t')
+        if (character == ' ' || character == '\n' || character == '\r'
+            || character == '\t')
             continue;
         unsigned nibble = 0;
-        if (character >= '0' && character <= '9') nibble = static_cast<unsigned>(character - '0');
-        else if (character >= 'a' && character <= 'f') nibble = static_cast<unsigned>(character - 'a') + 10U;
-        else if (character >= 'A' && character <= 'F') nibble = static_cast<unsigned>(character - 'A') + 10U;
-        else return false;
+        if (character >= '0' && character <= '9')
+            nibble = static_cast<unsigned>(character - '0');
+        else if (character >= 'a' && character <= 'f')
+            nibble = static_cast<unsigned>(character - 'a') + 10U;
+        else if (character >= 'A' && character <= 'F')
+            nibble = static_cast<unsigned>(character - 'A') + 10U;
+        else
+            return false;
         if (digits >= Size * 2)
             return false;
         value = value << 4U | nibble;
@@ -167,7 +202,8 @@ std::optional<std::string> read_file(const std::string& path)
     std::ifstream stream(path, std::ios::binary);
     if (!stream)
         return std::nullopt;
-    std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    std::string text((std::istreambuf_iterator<char>(stream)),
+        std::istreambuf_iterator<char>());
     return text;
 }
 
@@ -199,7 +235,8 @@ void emit(const std::string& line)
 std::int64_t now_ns()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        Clock::now().time_since_epoch()).count();
+        Clock::now().time_since_epoch())
+        .count();
 }
 
 struct Member {
@@ -216,8 +253,8 @@ struct Member {
     std::thread sender;
     int sent = 0, send_errors = 0;
 
-    static UdpIoResult observe(std::span<const std::byte> bytes, IpEndpoint peer,
-        void* opaque) noexcept
+    static UdpIoResult observe(std::span<const std::byte> bytes,
+        IpEndpoint peer, void* opaque) noexcept
     {
         auto& member = *static_cast<Member*>(opaque);
         if (bytes.size() >= 16) {
@@ -226,44 +263,57 @@ struct Member {
             const auto subtype = std::to_integer<unsigned>(bytes[2]) << 8U
                 | std::to_integer<unsigned>(bytes[3]);
             if (first == 0xffffU) { // control, user-defined type 0x7fff
-                if (subtype == 0x7f03U) member.key_request_sent.store(true);
-                if (subtype == 0x7f04U) member.key_response_sent.store(true);
+                if (subtype == 0x7f03U)
+                    member.key_request_sent.store(true);
+                if (subtype == 0x7f04U)
+                    member.key_response_sent.store(true);
             }
         }
         return member.channel->socket.send_to(bytes, peer);
     }
 };
 
-bool set(SRTSOCKET socket, SRT_SOCKOPT option, const void* value, std::size_t size)
+bool set(
+    SRTSOCKET socket, SRT_SOCKOPT option, const void* value, std::size_t size)
 {
     return srt_setsockflag(socket, option, value, static_cast<int>(size)) == 0;
 }
 
 // One connection attempt. Prints one result line and returns whether the
 // member reached "keys acknowledged, admission unconfirmed".
-bool connect(const Options& options, const Secrets& secrets, const pa::Digest& context,
-    Member& member, bool create, const std::array<std::byte, 16>& incarnation, int attempt)
+bool connect(const Options& options, const Secrets& secrets,
+    const pa::Digest& context, Member& member, bool create,
+    const std::array<std::byte, 16>& incarnation, int attempt)
 {
     const auto started = now_ns();
     member.socket = srt_create_socket();
     const auto socket = member.socket;
-    const int enabled = 1, gcm = 2, key_length = 32, timeout = options.connect_timeout_ms;
+    const int enabled = 1, gcm = 2, key_length = 32,
+              timeout = options.connect_timeout_ms;
     bool configured = socket != SRT_INVALID_SOCK
-        && set(socket, SRTO_PASSPHRASE, secrets.passphrase.data(), secrets.passphrase.size())
+        && set(socket, SRTO_PASSPHRASE, secrets.passphrase.data(),
+            secrets.passphrase.size())
         && set(socket, SRTO_CRYPTOMODE, &gcm, sizeof(gcm))
         && set(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length))
         && set(socket, SRTO_ROBOTWEAX_SESSIONAUTH, &enabled, sizeof(enabled))
-        && set(socket, SRTO_ROBOTWEAX_PEERAUTH_KEY, secrets.key.data(), secrets.key.size())
-        && set(socket, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED, secrets.pin.data(), secrets.pin.size())
-        && set(socket, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &enabled, sizeof(enabled))
+        && set(socket, SRTO_ROBOTWEAX_PEERAUTH_KEY, secrets.key.data(),
+            secrets.key.size())
+        && set(socket, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED, secrets.pin.data(),
+            secrets.pin.size())
+        && set(
+            socket, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &enabled, sizeof(enabled))
         && set(socket, SRTO_CONNTIMEO, &timeout, sizeof(timeout))
         && set(socket, SRTO_SNDTIMEO, &timeout, sizeof(timeout))
-        && set(socket, SRTO_STREAMID, options.stream_id.data(), options.stream_id.size())
+        && set(socket, SRTO_STREAMID, options.stream_id.data(),
+            options.stream_id.size())
         && (options.latency_ms < 0
-            || set(socket, SRTO_LATENCY, &options.latency_ms, sizeof(options.latency_ms)));
-    const pa::Ag1Binding binding {context, create ? std::array<std::byte, 16> {} : incarnation,
+            || set(socket, SRTO_LATENCY, &options.latency_ms,
+                sizeof(options.latency_ms)));
+    const pa::Ag1Binding binding {context,
+        create ? std::array<std::byte, 16> {} : incarnation,
         options.caller_group, options.listener_group, member.slot};
-    configured = configured && compat::ag1::configure_live_caller(socket, binding, create);
+    configured = configured
+        && compat::ag1::configure_live_caller(socket, binding, create);
 
     // Bind first so the channel exists and this member's own sends can be seen.
     sockaddr_in local {};
@@ -271,8 +321,11 @@ bool connect(const Options& options, const Secrets& secrets, const pa::Digest& c
     local.sin_addr.s_addr = htonl(INADDR_ANY);
     bool traced = false;
     if (configured
-        && srt_bind(socket, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0) {
-        if (const auto record = compat::SocketRegistry::instance().find(socket)) {
+        && srt_bind(
+               socket, reinterpret_cast<const sockaddr*>(&local), sizeof(local))
+            == 0) {
+        if (const auto record =
+                compat::SocketRegistry::instance().find(socket)) {
             std::lock_guard lock(record->mutex);
             member.channel = record->channel;
         }
@@ -288,19 +341,24 @@ bool connect(const Options& options, const Secrets& secrets, const pa::Digest& c
     int result = SRT_ERROR, error = 0, reject = 0;
     if (!configured) {
         error = srt_getlasterror(nullptr);
-    } else if (::inet_pton(AF_INET, options.relay_host.c_str(), &relay.sin_addr) != 1) {
+    } else if (::inet_pton(AF_INET, options.relay_host.c_str(), &relay.sin_addr)
+        != 1) {
         error = SRT_EINVPARAM;
     } else {
-        result = srt_connect(socket, reinterpret_cast<const sockaddr*>(&relay), sizeof(relay));
+        result = srt_connect(
+            socket, reinterpret_cast<const sockaddr*>(&relay), sizeof(relay));
         if (result != 0) {
             error = srt_getlasterror(nullptr);
             reject = srt_getrejectreason(socket);
         }
     }
-    member.connected = result == 0 && srt_getsockstate(socket) == SRTS_CONNECTED;
-    const bool unconfirmed = member.connected && srt_groupof(socket) == SRT_INVALID_SOCK;
+    member.connected =
+        result == 0 && srt_getsockstate(socket) == SRTS_CONNECTED;
+    const bool unconfirmed =
+        member.connected && srt_groupof(socket) == SRT_INVALID_SOCK;
     if (member.connected) {
-        if (const auto record = compat::SocketRegistry::instance().find(socket)) {
+        if (const auto record =
+                compat::SocketRegistry::instance().find(socket)) {
             std::lock_guard lock(record->mutex);
             if (record->live_ag1_caller_ids)
                 member.incarnation = record->live_ag1_caller_ids->incarnation;
@@ -308,7 +366,8 @@ bool connect(const Options& options, const Secrets& secrets, const pa::Digest& c
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
         if (options.no_resend) {
             std::shared_ptr<compat::ConnectionRuntime> runtime;
-            if (const auto record = compat::SocketRegistry::instance().find(socket)) {
+            if (const auto record =
+                    compat::SocketRegistry::instance().find(socket)) {
                 std::lock_guard lock(record->mutex);
                 runtime = record->runtime;
             }
@@ -326,18 +385,18 @@ bool connect(const Options& options, const Secrets& secrets, const pa::Digest& c
     };
     std::string line = "{\"event\":\"member\",\"role\":\"";
     line += member.role;
-    line += "\",\"slot\":" + std::to_string(member.slot)
-        + ",\"attempt\":" + std::to_string(attempt)
-        + ",\"socket\":" + std::to_string(socket)
-        + ",\"configured\":" + (configured ? "true" : "false")
-        + ",\"proof\":" + tri(member.connected || traced, proof)
-        + ",\"initial_km\":" + (member.connected ? "true" : "false")
-        + ",\"state\":\"" + (unconfirmed ? "connected_unconfirmed"
-                             : member.connected ? "connected" : "failed") + "\""
-        + ",\"incarnation\":\"" + (member.connected ? to_hex(member.incarnation) : "") + "\""
-        + ",\"error\":" + std::to_string(error)
-        + ",\"reject_reason\":" + std::to_string(reject)
-        + ",\"started_ns\":" + std::to_string(started)
+    line += "\",\"slot\":" + std::to_string(member.slot) + ",\"attempt\":"
+        + std::to_string(attempt) + ",\"socket\":" + std::to_string(socket)
+        + ",\"configured\":" + (configured ? "true" : "false") + ",\"proof\":"
+        + tri(member.connected || traced, proof) + ",\"initial_km\":"
+        + (member.connected ? "true" : "false") + ",\"state\":\""
+        + (unconfirmed             ? "connected_unconfirmed"
+                : member.connected ? "connected"
+                                   : "failed")
+        + "\"" + ",\"incarnation\":\""
+        + (member.connected ? to_hex(member.incarnation) : "") + "\""
+        + ",\"error\":" + std::to_string(error) + ",\"reject_reason\":"
+        + std::to_string(reject) + ",\"started_ns\":" + std::to_string(started)
         + ",\"finished_ns\":" + std::to_string(now_ns()) + "}";
     emit(line);
     if (!member.connected) {
@@ -355,22 +414,24 @@ bool connect(const Options& options, const Secrets& secrets, const pa::Digest& c
 
 void contribute(const Options& options, Member& member)
 {
-    std::this_thread::sleep_for(std::chrono::milliseconds(options.start_delay_ms));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(options.start_delay_ms));
     for (int index = 0; index < options.messages; ++index) {
         const std::string payload = "AG1-FIXTURE marker=" + options.marker
-            + " slot=" + std::to_string(member.slot) + " index=" + std::to_string(index);
+            + " slot=" + std::to_string(member.slot)
+            + " index=" + std::to_string(index);
         const auto before = now_ns();
         const int result = srt_sendmsg2(member.socket, payload.data(),
             static_cast<int>(payload.size()), nullptr);
         const bool ok = result == static_cast<int>(payload.size());
         ok ? ++member.sent : ++member.send_errors;
         emit("{\"event\":\"data\",\"role\":\"" + std::string(member.role)
-            + "\",\"slot\":" + std::to_string(member.slot)
-            + ",\"index\":" + std::to_string(index)
-            + ",\"ok\":" + (ok ? "true" : "false")
+            + "\",\"slot\":" + std::to_string(member.slot) + ",\"index\":"
+            + std::to_string(index) + ",\"ok\":" + (ok ? "true" : "false")
             + ",\"error\":" + std::to_string(ok ? 0 : srt_getlasterror(nullptr))
             + ",\"sent_ns\":" + std::to_string(before) + "}");
-        std::this_thread::sleep_for(std::chrono::milliseconds(options.interval_ms));
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(options.interval_ms));
     }
 }
 
@@ -383,13 +444,14 @@ void finish(Member& member)
     SRT_TRACEBSTATS statistics {};
     const bool known = srt_bstats(member.socket, &statistics, 0) == 0;
     emit("{\"event\":\"summary\",\"role\":\"" + std::string(member.role)
-        + "\",\"slot\":" + std::to_string(member.slot)
-        + ",\"messages_sent\":" + std::to_string(member.sent)
-        + ",\"send_errors\":" + std::to_string(member.send_errors)
-        + ",\"packets_sent\":" + (known ? std::to_string(statistics.pktSentTotal) : "null")
+        + "\",\"slot\":" + std::to_string(member.slot) + ",\"messages_sent\":"
+        + std::to_string(member.sent) + ",\"send_errors\":"
+        + std::to_string(member.send_errors) + ",\"packets_sent\":"
+        + (known ? std::to_string(statistics.pktSentTotal) : "null")
         + ",\"packets_retransmitted\":"
         + (known ? std::to_string(statistics.pktRetransTotal) : "null")
-        + ",\"state_at_close\":" + std::to_string(srt_getsockstate(member.socket)) + "}");
+        + ",\"state_at_close\":"
+        + std::to_string(srt_getsockstate(member.socket)) + "}");
 }
 
 } // namespace
@@ -411,15 +473,18 @@ int main(int argc, char** argv)
     const auto key = read_file(options.key_file);
     const auto pin = read_file(options.pin_file);
     auto passphrase = read_file(options.passphrase_file);
-    if (!key || !pin || !passphrase || !hex(*key, secrets.key) || !hex(*pin, secrets.pin)) {
+    if (!key || !pin || !passphrase || !hex(*key, secrets.key)
+        || !hex(*pin, secrets.pin)) {
         std::cerr << "key, pin or passphrase file is missing or malformed\n";
         return 2;
     }
-    while (!passphrase->empty() && (passphrase->back() == '\n' || passphrase->back() == '\r'))
+    while (!passphrase->empty()
+        && (passphrase->back() == '\n' || passphrase->back() == '\r'))
         passphrase->pop_back();
     secrets.passphrase = std::move(*passphrase);
     if (!hex(options.context_hex, context)
-        || (!options.incarnation_hex.empty() && !hex(options.incarnation_hex, incarnation))) {
+        || (!options.incarnation_hex.empty()
+            && !hex(options.incarnation_hex, incarnation))) {
         std::cerr << "context or incarnation is not the expected hex length\n";
         return 2;
     }
@@ -435,23 +500,33 @@ int main(int argc, char** argv)
         ok = connect(options, secrets, context, first, true, {}, 1);
         if (ok) {
             incarnation = first.incarnation;
-            first.sender = std::thread([&] { contribute(options, first); });
+            first.sender = std::thread([&] {
+                contribute(options, first);
+            });
         }
     }
     if (ok && join) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(options.join_delay_ms));
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(options.join_delay_ms));
         bool joined = false;
-        for (int attempt = 1; attempt <= options.join_attempts && !joined; ++attempt) {
-            joined = connect(options, secrets, context, second, false, incarnation, attempt);
+        for (int attempt = 1; attempt <= options.join_attempts && !joined;
+            ++attempt) {
+            joined = connect(
+                options, secrets, context, second, false, incarnation, attempt);
             if (!joined && attempt < options.join_attempts)
-                std::this_thread::sleep_for(std::chrono::milliseconds(options.join_retry_ms));
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(options.join_retry_ms));
         }
         ok = joined;
         if (joined)
-            second.sender = std::thread([&] { contribute(options, second); });
+            second.sender = std::thread([&] {
+                contribute(options, second);
+            });
     }
-    if (first.sender.joinable()) first.sender.join();
-    if (second.sender.joinable()) second.sender.join();
+    if (first.sender.joinable())
+        first.sender.join();
+    if (second.sender.joinable())
+        second.sender.join();
     std::this_thread::sleep_for(std::chrono::milliseconds(options.linger_ms));
     for (auto* member : {&first, &second}) {
         finish(*member);

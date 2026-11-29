@@ -404,10 +404,10 @@ void set_subscription(
     // A group watch binds to the group's readiness source once the group
     // record is known; only a group subscribed before its record exists
     // stays a wildcard that any change refreshes.
-    replacement.watch =
-        std::make_unique<ReadinessWatch>(record.observer, socket,
-            is_group_handle(socket)
-                && GroupRegistry::instance().find_receive_group(socket) == nullptr);
+    replacement.watch = std::make_unique<ReadinessWatch>(record.observer,
+        socket,
+        is_group_handle(socket)
+            && GroupRegistry::instance().find_receive_group(socket) == nullptr);
     auto [entry, inserted] = record.user_sockets.try_emplace(socket);
     (void)inserted;
     remove_ready(record, entry->second);

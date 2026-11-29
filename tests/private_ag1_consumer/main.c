@@ -6,12 +6,14 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#define AT(type, field, offset) \
+#define AT(type, field, offset)                                                \
     _Static_assert(offsetof(type, field) == (offset), #type "." #field)
 
 _Static_assert(sizeof(SRTSOCKET) == 4, "SRTSOCKET is 32 bits");
-_Static_assert(sizeof(robotweax_srt_private_ag1_selection_v1) == 80, "selection size");
-_Static_assert(_Alignof(robotweax_srt_private_ag1_selection_v1) == 8, "selection alignment");
+_Static_assert(
+    sizeof(robotweax_srt_private_ag1_selection_v1) == 80, "selection size");
+_Static_assert(_Alignof(robotweax_srt_private_ag1_selection_v1) == 8,
+    "selection alignment");
 AT(robotweax_srt_private_ag1_selection_v1, relay_ticket_id, 0);
 AT(robotweax_srt_private_ag1_selection_v1, relay_ticket_deadline_ns, 8);
 AT(robotweax_srt_private_ag1_selection_v1, caller_group_id, 16);
@@ -24,8 +26,10 @@ AT(robotweax_srt_private_ag1_selection_v1, context, 28);
 AT(robotweax_srt_private_ag1_selection_v1, incarnation, 60);
 AT(robotweax_srt_private_ag1_selection_v1, reserved_tail, 76);
 
-_Static_assert(sizeof(robotweax_srt_private_ag1_snapshot_v1) == 160, "snapshot size");
-_Static_assert(_Alignof(robotweax_srt_private_ag1_snapshot_v1) == 8, "snapshot alignment");
+_Static_assert(
+    sizeof(robotweax_srt_private_ag1_snapshot_v1) == 160, "snapshot size");
+_Static_assert(
+    _Alignof(robotweax_srt_private_ag1_snapshot_v1) == 8, "snapshot alignment");
 AT(robotweax_srt_private_ag1_snapshot_v1, relay_ticket_id, 0);
 AT(robotweax_srt_private_ag1_snapshot_v1, attempt_id, 8);
 AT(robotweax_srt_private_ag1_snapshot_v1, member_generation, 16);
@@ -61,7 +65,8 @@ int main(void)
         (entry)robotweax_srt_private_ag1_watch_release_v1,
     };
     size_t resolved = 0;
-    for (size_t index = 0; index < sizeof(entries) / sizeof(entries[0]); ++index)
+    for (size_t index = 0; index < sizeof(entries) / sizeof(entries[0]);
+        ++index)
         resolved += entries[index] != NULL;
     if (resolved != 10)
         return 1;
@@ -79,6 +84,7 @@ int main(void)
         return 3;
     if (wrong_size != ROBOTWEAX_SRT_PRIVATE_AG1_INVALID)
         return 4;
-    printf("private AG1 consumer: 10 entries, selection 80/8, snapshot 160/8\n");
+    printf(
+        "private AG1 consumer: 10 entries, selection 80/8, snapshot 160/8\n");
     return 0;
 }

@@ -758,7 +758,8 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             return invalid_parameter();
 #endif
         bool enabled = false;
-        if (socket.state != SRTS_INIT || !read_boolean(value, value_size, enabled))
+        if (socket.state != SRTS_INIT
+            || !read_boolean(value, value_size, enabled))
             return invalid_parameter();
         socket.private_profile_callback = enabled;
         return 0;

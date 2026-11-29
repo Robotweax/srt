@@ -38,7 +38,9 @@ TEST(ag1_live_watch_cross_thread_poll_and_one_event)
     const int fd = watch->poll_fd();
     REQUIRE(fd >= 0);
     REQUIRE_EQ(readable(fd, 0), 0);
-    auto reader = std::async(std::launch::async, [fd] { return readable(fd, 1000); });
+    auto reader = std::async(std::launch::async, [fd] {
+        return readable(fd, 1000);
+    });
     const auto attempt = prepared(1, PreparedMember::Clock::now() + 5s);
     REQUIRE(attempt);
     REQUIRE_EQ(watch->enqueue(attempt), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
@@ -151,29 +153,35 @@ TEST(ag1_r6_leaf_contention_respects_original_deadline)
             const auto leaf = token->lock_leaf_for_testing();
             locked.store(true, std::memory_order_release);
             locked.notify_one();
-            std::this_thread::sleep_until(expire ? deadline + 10ms : deadline - 35ms);
+            std::this_thread::sleep_until(
+                expire ? deadline + 10ms : deadline - 35ms);
         });
         locked.wait(false, std::memory_order_acquire);
         const auto result = handle->commit();
         const auto returned = PreparedMember::Clock::now();
         holder.join();
-        REQUIRE_EQ(result, expire ? ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED
-                                  : ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(result,
+            expire ? ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED
+                   : ROBOTWEAX_SRT_PRIVATE_AG1_OK);
         // The deadline and both samples are in the library steady clock.
         const auto ns = [](PreparedMember::Clock::time_point at) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                at.time_since_epoch()).count();
+                at.time_since_epoch())
+                .count();
         };
-        std::cout << "R6_DEADLINE outcome=" << (expire ? "expired" : "committed")
+        std::cout << "R6_DEADLINE outcome="
+                  << (expire ? "expired" : "committed")
                   << " deadline_ns=" << ns(deadline) << " sample_ns="
-                  << ns(expire ? returned : handle->commit_time_for_testing()) << '\n';
+                  << ns(expire ? returned : handle->commit_time_for_testing())
+                  << '\n';
         if (expire) {
             REQUIRE(returned >= deadline);
             REQUIRE_EQ(handle->published_generation(), 0U);
             REQUIRE_EQ(handle->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED);
         } else {
             REQUIRE(handle->commit_time_for_testing() < deadline);
-            REQUIRE_EQ(handle->published_generation(), snapshot.member_generation);
+            REQUIRE_EQ(
+                handle->published_generation(), snapshot.member_generation);
         }
     }
 }
@@ -188,8 +196,9 @@ TEST(ag1_live_watch_close_racing_take_invalidates_pending)
     std::shared_ptr<PreparedMember> taken;
     PreparedMember::Snapshot snapshot {};
     snapshot.attempt_id = 999;
-    auto worker = std::async(std::launch::async,
-        [&] { return watch->take(taken, snapshot); });
+    auto worker = std::async(std::launch::async, [&] {
+        return watch->take(taken, snapshot);
+    });
     watch->close();
     const int result = worker.get();
     if (result == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
@@ -213,12 +222,15 @@ TEST(ag1_live_prepared_commit_racing_watch_stop)
     std::shared_ptr<PreparedMember> handle;
     PreparedMember::Snapshot snapshot {};
     REQUIRE_EQ(watch->take(handle, snapshot), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
-    auto worker = std::async(std::launch::async, [&] { return handle->commit(); });
+    auto worker = std::async(std::launch::async, [&] {
+        return handle->commit();
+    });
     watch->stop();
     const int outcome = worker.get();
     if (outcome == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
         REQUIRE_EQ(handle->published_generation(), snapshot.member_generation);
-        REQUIRE_EQ(handle->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED);
+        REQUIRE_EQ(
+            handle->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED);
     } else {
         REQUIRE_EQ(outcome, ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
         REQUIRE_EQ(handle->published_generation(), 0U);

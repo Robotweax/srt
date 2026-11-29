@@ -254,7 +254,8 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
             for (std::size_t index = 0; index < version.live.size(); ++index) {
                 if (version.live[index]) {
                     const auto& row = group->live_ag1_slots[index].row;
-                    result.push_back({.id = row.id, .generation = version.live[index],
+                    result.push_back({.id = row.id,
+                        .generation = version.live[index],
                         .weight = row.weight});
                 }
             }
@@ -293,12 +294,16 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
             if (group->live_ag1_receive) {
                 const auto& prepared = socket->live_ag1_prepared;
-                matches = prepared && prepared->published_generation() == member.generation
-                    && prepared->reservation().group_generation == group->generation
-                    && prepared->reservation().listener_group_socket == group->handle;
+                matches = prepared
+                    && prepared->published_generation() == member.generation
+                    && prepared->reservation().group_generation
+                        == group->generation
+                    && prepared->reservation().listener_group_socket
+                        == group->handle;
             }
 #endif
-            if ((socket->state != SRTS_CONNECTED && socket->state != SRTS_BROKEN)
+            if ((socket->state != SRTS_CONNECTED
+                    && socket->state != SRTS_BROKEN)
                 || socket->runtime == nullptr || !matches) {
                 continue;
             }
@@ -889,7 +894,8 @@ void fill_group_data(
             std::size_t output_index = 0;
             for (std::size_t index = 0; index < generations.size(); ++index)
                 if (generations[index])
-                    requested_data[output_index++] = group->live_ag1_slots[index].row;
+                    requested_data[output_index++] =
+                        group->live_ag1_slots[index].row;
             control->grpdata = requested_data;
         }
         return;
@@ -1987,7 +1993,8 @@ int receive_group_message_implementation(
                     const auto snapshot_current = [&] {
                         std::lock_guard lock(group->mutex);
                         return !group->closed
-                            && group_read_version_locked(*group) == snapshot_version
+                            && group_read_version_locked(*group)
+                            == snapshot_version
                             && group->next_receive_sequence
                             == result.next_sequence.value();
                     };

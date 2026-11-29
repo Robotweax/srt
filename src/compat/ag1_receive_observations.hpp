@@ -71,7 +71,8 @@ public:
                 | (static_cast<std::uint64_t>(value.message) << 32U),
             std::memory_order_relaxed);
         slot.ingress.store(value.ingress_ns, std::memory_order_relaxed);
-        slot.state.store(static_cast<std::uint64_t>(value.child) | (valid << 32U)
+        slot.state.store(static_cast<std::uint64_t>(value.child)
+                | (valid << 32U)
                 | (static_cast<std::uint64_t>(value.post_commit) << 33U)
                 | (static_cast<std::uint64_t>(value.kept) << 34U)
                 | (static_cast<std::uint64_t>(value.stage) << 35U)
@@ -84,7 +85,10 @@ public:
     {
         return next_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] bool overflowed() const noexcept { return offered() > capacity; }
+    [[nodiscard]] bool overflowed() const noexcept
+    {
+        return offered() > capacity;
+    }
     // False while a concurrent writer has claimed the slot but not finished.
     [[nodiscard]] bool read(std::size_t index, Record& out) const noexcept
     {
@@ -109,7 +113,8 @@ public:
     [[nodiscard]] static std::uint64_t stamp(Clock::time_point ingress) noexcept
     {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            ingress.time_since_epoch()).count();
+            ingress.time_since_epoch())
+                            .count();
         return ns > 0 ? static_cast<std::uint64_t>(ns) : 0U;
     }
 
@@ -132,14 +137,17 @@ enum class PromotionPhase : std::uint8_t {
     route_swapped, // runtime owns the route, routing lock held, queue not yet drained
 };
 struct PromotionHook {
-    using Function = void (*)(void*, PromotionPhase, std::uint32_t child) noexcept;
+    using Function = void (*)(
+        void*, PromotionPhase, std::uint32_t child) noexcept;
     Function function = nullptr;
     void* context = nullptr;
 };
 inline std::atomic<const PromotionHook*> promotion_hook_for_testing {nullptr};
-inline void run_promotion_hook(PromotionPhase phase, std::uint32_t child) noexcept
+inline void run_promotion_hook(
+    PromotionPhase phase, std::uint32_t child) noexcept
 {
-    if (const auto* hook = promotion_hook_for_testing.load(std::memory_order_acquire))
+    if (const auto* hook =
+            promotion_hook_for_testing.load(std::memory_order_acquire))
         hook->function(hook->context, phase, child);
 }
 
@@ -177,7 +185,8 @@ public:
     {
         return next_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] bool read(std::size_t index, AlignmentEvent& out) const noexcept
+    [[nodiscard]] bool read(
+        std::size_t index, AlignmentEvent& out) const noexcept
     {
         if (index >= capacity)
             return false;

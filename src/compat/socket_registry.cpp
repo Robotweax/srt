@@ -483,7 +483,8 @@ void shutdown_record(
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         ag1_configuration = std::move(record->ag1_configuration);
         ag1_observer = std::move(record->ag1_observer);
-        if (ag1_observer) ag1_observer->close(); // atomic-only invalidation under X
+        if (ag1_observer)
+            ag1_observer->close(); // atomic-only invalidation under X
         if (record->peer_setup_fixture) {
             auto& observation = *record->peer_setup_fixture;
             // A proof-only child closes immediately after verified M3.
@@ -493,7 +494,8 @@ void shutdown_record(
                 .crypto = {},
                 .gone = true,
                 .private_m3_verified = observation.private_m3_verified,
-                .private_changed_m1_refused = observation.private_changed_m1_refused,
+                .private_changed_m1_refused =
+                    observation.private_changed_m1_refused,
             };
         }
 #endif
@@ -519,7 +521,8 @@ void shutdown_record(
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_member) {
         (void)live_ag1_member->cancel();
-        GroupRegistry::instance().remove_live_member(live_ag1_member->reservation());
+        GroupRegistry::instance().remove_live_member(
+            live_ag1_member->reservation());
     }
     if (live_ag1_watch)
         live_ag1_watch->stop();

@@ -648,7 +648,7 @@ int srt_recvmsg2(
     }
     if (robotweax::srt::compat::is_group_handle(socket)) {
         const auto group = robotweax::srt::compat::GroupRegistry::instance()
-            .find_receive_group(socket);
+                               .find_receive_group(socket);
         return robotweax::srt::compat::receive_group_message(
             group, buffer, length, control);
     }
@@ -718,7 +718,8 @@ int srt_bistats(
     {
         std::lock_guard lock(record->mutex);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        if (record->live_ag1_selection && record->live_ag1_selection->profile == 1) {
+        if (record->live_ag1_selection
+            && record->live_ag1_selection->profile == 1) {
             if (!record->live_ag1_prepared
                 || record->live_ag1_prepared->published_generation() == 0) {
                 robotweax::srt::compat::set_last_error(SRT_EINVSOCK);

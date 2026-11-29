@@ -22,7 +22,8 @@ enum class ScheduleGuardMutant : int {
     // MG-KM-2: a schedule may be attached to a peer-authenticated session.
     attach_ignores_peer_authentication = 2,
 };
-inline std::atomic<ScheduleGuardMutant> schedule_guard_mutant {ScheduleGuardMutant::none};
+inline std::atomic<ScheduleGuardMutant> schedule_guard_mutant {
+    ScheduleGuardMutant::none};
 // Whether the schedule guard itself refused the most recent
 // start_peer_authentication call. Other state checks can refuse the same
 // call, so the return value alone does not show that this guard is kept.

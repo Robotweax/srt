@@ -168,13 +168,13 @@ Error append_message(std::span<const std::byte> input, Message expected,
 }
 template <std::size_t prefix_size>
 Error transcript(CryptoProvider& provider, std::string_view prefix,
-    std::span<const std::byte> offer,
-    std::span<const std::byte> response,
+    std::span<const std::byte> offer, std::span<const std::byte> response,
     std::span<const std::byte> confirmation, bool caller,
     std::span<std::byte, 32> output) noexcept
 {
     // Fixed stack bound: three largest supported handshake payloads + framing.
-    std::array<std::byte, prefix_size + 3 * (4 + maximum_payload_size)> buffer {};
+    std::array<std::byte, prefix_size + 3 * (4 + maximum_payload_size)>
+        buffer {};
     for (std::size_t i = 0; i < prefix_size; ++i)
         buffer[i] = std::byte {static_cast<unsigned char>(prefix[i])};
     std::size_t used = prefix_size;
@@ -493,15 +493,18 @@ bool ag1_live_extensions(std::span<const std::byte>& tail, Message message,
     const auto parameters = decode_handshake_parameters(extension);
     if (!parameters || (parameters.parameters.flags & ~ag1_live_flags) != 0
         || (parameters.parameters.flags
-               & static_cast<std::uint32_t>(HandshakeExtensionFlag::crypt)) == 0
+               & static_cast<std::uint32_t>(HandshakeExtensionFlag::crypt))
+            == 0
         || !take_extension(tail, HandshakeExtensionType::stream_id, extension))
         return false;
     const auto stream = decode_extension_text(extension);
     if (!stream || stream.size == 0
         || extension.content.size() != ((stream.size + 3U) & ~std::size_t {3})
         || !std::ranges::all_of(std::span {stream.text}.subspan(stream.size,
-                extension.content.size() - stream.size),
-            [](char byte) { return byte == '\0'; }))
+                                    extension.content.size() - stream.size),
+            [](char byte) {
+                return byte == '\0';
+            }))
         return false;
     flight.stream = extension.content;
     if (!take_extension(tail, HandshakeExtensionType::congestion, extension)
@@ -521,14 +524,16 @@ bool ag1_binding_matches(const HandshakeExtensionView& extension,
         || bytes[3] != (create ? std::byte {1} : std::byte {2})
         || bytes[4] != std::byte {2} || bytes[5] != std::byte(binding.slot)
         || !zero(bytes.subspan(6, 2)) || get16(bytes.subspan(40, 2)) != 32
-        || !zero(bytes.subspan(42, 6)) || !same(bytes.subspan(48), binding.context))
+        || !zero(bytes.subspan(42, 6))
+        || !same(bytes.subspan(48), binding.context))
         return false;
     flight.creation = bytes.subspan(8, 16);
     flight.incarnation = bytes.subspan(24, 16);
     if (create)
         return !zero(flight.creation)
             && zero(flight.incarnation) == (message == Message::offer);
-    return zero(flight.creation) && same(flight.incarnation, binding.incarnation);
+    return zero(flight.creation)
+        && same(flight.incarnation, binding.incarnation);
 }
 
 bool inspect_ag1(std::span<const std::byte> input, Message message,
@@ -550,21 +555,22 @@ bool inspect_ag1(std::span<const std::byte> input, Message message,
         return false;
     const auto group = decode_group_membership(extension);
     if (!group
-        || group.membership.group_id != (message == Message::response
-                ? binding.listener_group : binding.caller_group)
+        || group.membership.group_id
+            != (message == Message::response ? binding.listener_group
+                                             : binding.caller_group)
         || group.membership.type != GroupType::backup
         || group.membership.flags != 0 || group.membership.weight > 32767)
         return false;
     flight.group = extension.content;
     if (!take_extension(tail, ag1_record_type, extension)
         || !ag1_binding_matches(extension, message, binding, create, flight)
-        || !take_extension(tail, HandshakeExtensionType::peer_authentication,
-            extension))
+        || !take_extension(
+            tail, HandshakeExtensionType::peer_authentication, extension))
         return false;
     return tail.empty()
         || (!confirmation
-            && take_extension(tail, HandshakeExtensionType::implementation_identity,
-                extension)
+            && take_extension(tail,
+                HandshakeExtensionType::implementation_identity, extension)
             && tail.empty()
             && decode_implementation_identity(extension.content).available());
 }
@@ -687,7 +693,8 @@ Error Exchange::configure_ag1_create(std::span<const std::byte, 32> identity,
 }
 
 Error Exchange::configure_ag1_profile(std::span<const std::byte, 32> identity,
-    std::span<const std::byte> pins, const Ag1Binding& binding, bool create) noexcept
+    std::span<const std::byte> pins, const Ag1Binding& binding,
+    bool create) noexcept
 {
     const auto error = select_ag1(binding, create);
     return error == Error::none ? configure(identity, pins) : error;
@@ -724,20 +731,23 @@ Error Exchange::make_ag1_create_id() noexcept
     return Error::none;
 }
 
-std::optional<Ag1CreateIds> Exchange::ag1_create_ids(Message flight) const noexcept
+std::optional<Ag1CreateIds> Exchange::ag1_create_ids(
+    Message flight) const noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
     if (!ag1_create_ || state_ == State::failed || zero(ag1_local_id_))
         return std::nullopt;
     if (flight == Message::offer)
-        return caller_ ? std::optional {Ag1CreateIds {.creation = ag1_local_id_}}
-                       : std::nullopt;
+        return caller_
+            ? std::optional {Ag1CreateIds {.creation = ag1_local_id_}}
+            : std::nullopt;
     if ((caller_ && flight != Message::confirmation)
         || (!caller_ && flight != Message::response))
         return std::nullopt;
     Ag1Flight previous;
     if (!inspect_ag1(flights_[caller_ ? 1 : 0].view(),
-            caller_ ? Message::response : Message::offer, *ag1_, true, previous))
+            caller_ ? Message::response : Message::offer, *ag1_, true,
+            previous))
         return std::nullopt;
     Ag1CreateIds ids;
     std::ranges::copy(previous.creation, ids.creation.begin());
@@ -794,8 +804,8 @@ Error Exchange::encode_live_binding(Message flight,
 }
 #endif
 
-Error Exchange::inspect_flight(std::span<const std::byte> input, Message message,
-    Record& record, std::size_t& offset) const noexcept
+Error Exchange::inspect_flight(std::span<const std::byte> input,
+    Message message, Record& record, std::size_t& offset) const noexcept
 {
     const auto error = exchange_message(input, message, record, offset);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
@@ -824,7 +834,8 @@ Error Exchange::inspect_flight(std::span<const std::byte> input, Message message
                 if (!same(flight.incarnation, response.incarnation))
                     return Error::invalid_extension;
             }
-            if (message == Message::response && !same(offer.stream, flight.stream))
+            if (message == Message::response
+                && !same(offer.stream, flight.stream))
                 return Error::invalid_extension;
             // M3 echoes M1's Group and H, apart from request and extension flags.
             if (message == Message::confirmation
@@ -839,18 +850,20 @@ Error Exchange::inspect_flight(std::span<const std::byte> input, Message message
     return error;
 }
 
-Error Exchange::hash_flights(std::span<const std::byte> input,
-    bool caller_proof, Digest& hash) noexcept
+Error Exchange::hash_flights(
+    std::span<const std::byte> input, bool caller_proof, Digest& hash) noexcept
 {
     const auto offer = flights_[0].view();
     const auto response = caller_proof ? flights_[1].view() : input;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
     if (ag1_)
-        return transcript<ag1_label.size()>(provider_, ag1_label, offer, response,
-            caller_proof ? input : std::span<const std::byte> {}, caller_proof, hash);
+        return transcript<ag1_label.size()>(provider_, ag1_label, offer,
+            response, caller_proof ? input : std::span<const std::byte> {},
+            caller_proof, hash);
 #endif
-    return caller_proof ? caller_transcript(provider_, offer, response, input, hash)
-                        : listener_transcript(provider_, offer, response, hash);
+    return caller_proof
+        ? caller_transcript(provider_, offer, response, input, hash)
+        : listener_transcript(provider_, offer, response, hash);
 }
 Error Exchange::select_peer(const Digest& identifier) noexcept
 {

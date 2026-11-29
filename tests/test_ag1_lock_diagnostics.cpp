@@ -14,10 +14,11 @@
 #endif
 using namespace robotweax::srt::compat;
 namespace {
-template<class Action> void must_abort(Action action)
+template <class Action> void must_abort(Action action)
 {
 #if defined(_WIN32)
-    robotweax::srt::test::skip_unless(false, "LK-S subprocess failure probes require a Windows process harness");
+    robotweax::srt::test::skip_unless(false,
+        "LK-S subprocess failure probes require a Windows process harness");
 #else
     const auto child = fork();
     REQUIRE(child >= 0);
@@ -30,7 +31,9 @@ template<class Action> void must_abort(Action action)
     }
     int status = 0;
     pid_t waited;
-    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
     REQUIRE_EQ(waited, child);
     REQUIRE(WIFSIGNALED(status));
     REQUIRE_EQ(WTERMSIG(status), SIGABRT);
@@ -43,14 +46,23 @@ void logging_entry()
 }
 TEST(ag1_lks_rejects_both_blocking_T_B_orders)
 {
-    must_abort([] { lks::Mutex<lks::Kind::runtime> t; lks::Mutex<lks::Kind::group> b;
-        std::lock_guard held(t); std::lock_guard forbidden(b); });
-    must_abort([] { lks::Mutex<lks::Kind::group> b; lks::Mutex<lks::Kind::runtime> t;
-        std::lock_guard held(b); std::lock_guard forbidden(t); });
+    must_abort([] {
+        lks::Mutex<lks::Kind::runtime> t;
+        lks::Mutex<lks::Kind::group> b;
+        std::lock_guard held(t);
+        std::lock_guard forbidden(b);
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::group> b;
+        lks::Mutex<lks::Kind::runtime> t;
+        std::lock_guard held(b);
+        std::lock_guard forbidden(t);
+    });
 }
 TEST(ag1_lks_permits_try_B_under_T_and_tracks_scope)
 {
-    lks::Mutex<lks::Kind::runtime> t; lks::Mutex<lks::Kind::group> b;
+    lks::Mutex<lks::Kind::runtime> t;
+    lks::Mutex<lks::Kind::group> b;
     {
         std::lock_guard held(t);
         std::unique_lock tried(b, std::try_to_lock);
@@ -62,36 +74,87 @@ TEST(ag1_lks_permits_try_B_under_T_and_tracks_scope)
 }
 TEST(ag1_lks_logging_rejects_S_G_D_before_logging_mutex_or_handler)
 {
-    must_abort([] { lks::Mutex<lks::Kind::submission> m; std::lock_guard held(m); logging_entry(); });
-    must_abort([] { lks::Mutex<lks::Kind::eligibility> m; std::lock_guard held(m); logging_entry(); });
-    must_abort([] { lks::Mutex<lks::Kind::send> m; std::lock_guard held(m); logging_entry(); });
+    must_abort([] {
+        lks::Mutex<lks::Kind::submission> m;
+        std::lock_guard held(m);
+        logging_entry();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::eligibility> m;
+        std::lock_guard held(m);
+        logging_entry();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::send> m;
+        std::lock_guard held(m);
+        logging_entry();
+    });
 }
 TEST(ag1_lks_zero_depth_boundary_checks_all_categories)
 {
-    must_abort([] { lks::Mutex<> m; std::lock_guard held(m); lks::no_locks(); });
-    must_abort([] { lks::Mutex<lks::Kind::socket> m; std::lock_guard held(m); lks::no_locks(); });
-    must_abort([] { lks::Mutex<lks::Kind::group> m; std::lock_guard held(m); lks::no_locks(); });
-    must_abort([] { lks::Mutex<lks::Kind::runtime> m; std::lock_guard held(m); lks::no_locks(); });
-    must_abort([] { lks::Mutex<lks::Kind::send> m; std::lock_guard held(m); lks::no_locks(); });
-    must_abort([] { lks::Mutex<lks::Kind::submission> m; std::lock_guard held(m); lks::no_locks(); });
-    must_abort([] { lks::Mutex<lks::Kind::eligibility> m; std::lock_guard held(m); lks::no_locks(); });
+    must_abort([] {
+        lks::Mutex<> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::socket> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::group> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::runtime> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::send> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::submission> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::eligibility> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
 }
 TEST(ag1_lks_G_is_leaf_and_S_only_allows_try_G)
 {
-    must_abort([] { lks::Mutex<lks::Kind::eligibility> g; lks::Mutex<> m;
-        std::lock_guard held(g); (void)m.try_lock(); });
-    must_abort([] { lks::Mutex<lks::Kind::submission> s; lks::Mutex<lks::Kind::eligibility> g;
-        std::lock_guard held(s); g.lock(); });
+    must_abort([] {
+        lks::Mutex<lks::Kind::eligibility> g;
+        lks::Mutex<> m;
+        std::lock_guard held(g);
+        (void)m.try_lock();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::submission> s;
+        lks::Mutex<lks::Kind::eligibility> g;
+        std::lock_guard held(s);
+        g.lock();
+    });
     {
-        lks::Mutex<lks::Kind::submission> s; lks::Mutex<lks::Kind::eligibility> g;
-        std::lock_guard held(s); std::unique_lock tried(g, std::try_to_lock);
+        lks::Mutex<lks::Kind::submission> s;
+        lks::Mutex<lks::Kind::eligibility> g;
+        std::lock_guard held(s);
+        std::unique_lock tried(g, std::try_to_lock);
         REQUIRE(tried.owns_lock());
     }
     lks::no_locks();
 }
 TEST(ag1_lks_condition_wait_releases_and_restores_depth)
 {
-    lks::Mutex<> m; lks::ConditionVariable cv;
+    lks::Mutex<> m;
+    lks::ConditionVariable cv;
     {
         std::unique_lock lock(m);
         REQUIRE_EQ(lks::depth(lks::Kind::other), 1U);
@@ -104,12 +167,16 @@ TEST(ag1_lks_owned_gate_lease_and_job_release_require_zero_depth)
 {
     must_abort([] {
         auto gate = std::make_unique<Ag1SubmissionGate>();
-        lks::Mutex<> m; std::lock_guard held(m); gate.reset();
+        lks::Mutex<> m;
+        std::lock_guard held(m);
+        gate.reset();
     });
     must_abort([] {
         auto channel = std::make_shared<DatagramChannel>();
         auto lease = Ag1ChannelLease::acquire(channel);
-        lks::Mutex<> m; std::lock_guard held(m); lease.reset();
+        lks::Mutex<> m;
+        std::lock_guard held(m);
+        lease.reset();
     });
     must_abort([] {
         auto gate = std::make_shared<Ag1SubmissionGate>();
@@ -117,24 +184,29 @@ TEST(ag1_lks_owned_gate_lease_and_job_release_require_zero_depth)
         auto job = Ag1InitialRlJob::create(gate, {1, 0},
             Ag1SubmissionGate::Clock::now() + std::chrono::seconds(5),
             robotweax::srt::IpEndpoint::loopback(10000), bytes);
-        lks::Mutex<> m; std::lock_guard held(m); job.reset();
+        lks::Mutex<> m;
+        std::lock_guard held(m);
+        job.reset();
     });
 }
 namespace {
-template<lks::Kind K> void rejects_initial_rl_entry(bool submit)
+template <lks::Kind K> void rejects_initial_rl_entry(bool submit)
 {
     must_abort([submit] {
         auto channel = std::make_shared<DatagramChannel>();
         REQUIRE_EQ(channel->socket.bind(robotweax::srt::IpEndpoint::loopback()),
             robotweax::srt::Error::none);
         auto gate = std::make_shared<Ag1SubmissionGate>();
-        const auto deadline = Ag1SubmissionGate::Clock::now() + std::chrono::seconds(5);
-        REQUIRE_EQ(gate->commit({1, 0}, deadline), Ag1SubmissionGate::Result::committed);
+        const auto deadline =
+            Ag1SubmissionGate::Clock::now() + std::chrono::seconds(5);
+        REQUIRE_EQ(gate->commit({1, 0}, deadline),
+            Ag1SubmissionGate::Result::committed);
         std::array<std::byte, 1> bytes {};
         auto job = Ag1InitialRlJob::create(gate, {1, 0}, deadline,
             robotweax::srt::IpEndpoint::loopback(10000), bytes);
         auto lease = Ag1ChannelLease::acquire(channel);
-        REQUIRE(job); REQUIRE(lease);
+        REQUIRE(job);
+        REQUIRE(lease);
         lks::Mutex<K> forbidden;
         std::lock_guard held(forbidden);
         if (submit) {

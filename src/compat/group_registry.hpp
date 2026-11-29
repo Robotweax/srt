@@ -148,7 +148,9 @@ struct DispatchGroupState {
     std::uint32_t repeat_threshold = 0;
 };
 
-namespace ag1 { struct CallerConfiguration; }
+namespace ag1 {
+struct CallerConfiguration;
+}
 struct GroupRecord {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     // Protected by option_mutex then mutex when replaced; mutex for reads.
@@ -156,7 +158,9 @@ struct GroupRecord {
     std::shared_ptr<const ag1::CallerConfiguration> ag1_configuration;
     std::uint64_t ag1_configuration_generation = 0;
 #endif
-    mutable ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::group> mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::group>
+        mutex;
     GroupCategory category = GroupCategory::bonding;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     struct LiveSlot {
@@ -167,7 +171,8 @@ struct GroupRecord {
     // visible only through its exact member's atomic publication.
     bool live_ag1_receive = false;
     std::array<LiveSlot, 2> live_ag1_slots {};
-    [[nodiscard]] std::array<std::uint64_t, 2> live_generations_locked() const noexcept
+    [[nodiscard]] std::array<std::uint64_t, 2>
+    live_generations_locked() const noexcept
     {
         std::array<std::uint64_t, 2> generations {};
         for (std::size_t index = 0; index < live_ag1_slots.size(); ++index)
@@ -325,16 +330,19 @@ public:
         ag1::PreparedMember::Clock::time_point expiry,
         ag1::PreparedMember::RetireSocket retire,
         std::shared_ptr<ag1::PreparedMember>& member) noexcept;
-    [[nodiscard]] std::optional<LiveGroupView> live_group_view(SRTSOCKET group) noexcept;
-    void remove_live_member(const ag1::PreparedMember::Snapshot& snapshot) noexcept;
+    [[nodiscard]] std::optional<LiveGroupView> live_group_view(
+        SRTSOCKET group) noexcept;
+    void remove_live_member(
+        const ag1::PreparedMember::Snapshot& snapshot) noexcept;
     [[nodiscard]] std::shared_ptr<ReadinessSource> staged_live_readiness(
         const ag1::PreparedMember::Snapshot& snapshot) noexcept;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     // MG-E1A-2 only. Applies the released non-admitted alignment branch to
     // the reserved Group record and returns the sequence for the child.
     [[nodiscard]] bool align_pending_live_member_for_testing(
-        const ag1::PreparedMember::Snapshot& snapshot, std::uint32_t wire_sequence,
-        std::uint32_t& applied_sequence, bool& seeded) noexcept;
+        const ag1::PreparedMember::Snapshot& snapshot,
+        std::uint32_t wire_sequence, std::uint32_t& applied_sequence,
+        bool& seeded) noexcept;
 #endif
 #endif
 
@@ -344,7 +352,8 @@ public:
     [[nodiscard]] SRT_SOCKSTATUS state(SRTSOCKET group) noexcept;
     // Only receive, receive readiness and receive-side observations can
     // resolve an authenticated listener Group.
-    [[nodiscard]] std::shared_ptr<GroupRecord> find_receive_group(SRTSOCKET group) noexcept;
+    [[nodiscard]] std::shared_ptr<GroupRecord> find_receive_group(
+        SRTSOCKET group) noexcept;
     [[nodiscard]] int data(
         SRTSOCKET group, SRT_SOCKGROUPDATA* output,
         std::size_t* inout_size) noexcept;

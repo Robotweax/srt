@@ -11,20 +11,29 @@ static_assert(Gate::recording_enabled || sizeof(Gate) < sizeof(Gate::Evidence));
 namespace robotweax::srt::compat {
 struct Ag1SubmissionGateTestAccess {
     static void exhaust_attempts(Gate& gate)
-    { std::lock_guard lock(gate.submission_); gate.attempt_ = UINT64_MAX; }
+    {
+        std::lock_guard lock(gate.submission_);
+        gate.attempt_ = UINT64_MAX;
+    }
     static auto eligibility(Gate& gate)
-    { return std::unique_lock(gate.eligibility_); }
+    {
+        return std::unique_lock(gate.eligibility_);
+    }
 };
 }
 namespace {
-auto deadline() { return Gate::Clock::now() + std::chrono::seconds(5); }
+auto deadline()
+{
+    return Gate::Clock::now() + std::chrono::seconds(5);
+}
 }
 TEST(ag1_seam_commit_is_idempotent_and_stale_members_never_gain_authority)
 {
     Gate gate;
     REQUIRE_EQ(gate.acquire({1, 0}, deadline()).result, Gate::Result::stale);
     REQUIRE_EQ(gate.commit({1, 0}, deadline()), Gate::Result::committed);
-    REQUIRE_EQ(gate.commit({1, 0}, deadline()), Gate::Result::already_committed);
+    REQUIRE_EQ(
+        gate.commit({1, 0}, deadline()), Gate::Result::already_committed);
     REQUIRE_EQ(gate.commit({2, 0}, deadline()), Gate::Result::stale);
     REQUIRE_EQ(gate.commit({0, 1}, deadline()), Gate::Result::stale);
     REQUIRE_EQ(gate.commit({2, 2}, deadline()), Gate::Result::stale);
@@ -32,7 +41,8 @@ TEST(ag1_seam_commit_is_idempotent_and_stale_members_never_gain_authority)
     REQUIRE_EQ(gate.acquire({2, 0}, deadline()).result, Gate::Result::stale);
     REQUIRE_EQ(gate.commit({3, 1}, Gate::Clock::now()), Gate::Result::expired);
 }
-TEST(ag1_seam_fence_cannot_pass_an_owned_submission_and_denies_every_later_submit)
+TEST(
+    ag1_seam_fence_cannot_pass_an_owned_submission_and_denies_every_later_submit)
 {
     Gate gate;
     REQUIRE_EQ(gate.commit({1, 0}, deadline()), Gate::Result::committed);
@@ -41,7 +51,9 @@ TEST(ag1_seam_fence_cannot_pass_an_owned_submission_and_denies_every_later_submi
         REQUIRE(acquired.submission.has_value());
         // Different thread: do not try-lock a nonrecursive mutex already owned
         // by this thread. No sleeps or timing assumptions are used.
-        auto fence = std::async(std::launch::async, [&] { return gate.withdraw(); });
+        auto fence = std::async(std::launch::async, [&] {
+            return gate.withdraw();
+        });
         REQUIRE_EQ(fence.get(), Gate::Result::retry_later);
         REQUIRE_EQ(*acquired.submission->begin_attempt(), 1U);
         REQUIRE(!acquired.submission->begin_attempt().has_value());
@@ -65,13 +77,15 @@ TEST(ag1_seam_busy_G_cannot_partially_commit_or_fence_and_releases_S)
     auto released = release.get_future();
     std::thread holder([&] {
         auto g = Ag1SubmissionGateTestAccess::eligibility(gate);
-        locked.set_value(); released.wait();
+        locked.set_value();
+        released.wait();
     });
     locked.get_future().wait();
     const auto commit = gate.commit({1, 0}, deadline());
     const auto fence = gate.withdraw();
     const auto acquire = gate.acquire({1, 0}, deadline()).result;
-    release.set_value(); holder.join();
+    release.set_value();
+    holder.join();
     REQUIRE_EQ(commit, Gate::Result::retry_later);
     REQUIRE_EQ(fence, Gate::Result::retry_later);
     REQUIRE_EQ(acquire, Gate::Result::stale);
@@ -98,7 +112,8 @@ TEST(ag1_seam_expired_attempts_never_record_submission)
     REQUIRE_EQ(gate.commit({1, 0}, Gate::Clock::now()), Gate::Result::expired);
     REQUIRE_EQ(gate.evidence().size, 0U);
     REQUIRE_EQ(gate.commit({1, 0}, deadline()), Gate::Result::committed);
-    REQUIRE_EQ(gate.acquire({1, 0}, Gate::Clock::now()).result, Gate::Result::expired);
+    REQUIRE_EQ(
+        gate.acquire({1, 0}, Gate::Clock::now()).result, Gate::Result::expired);
     REQUIRE_EQ(gate.evidence().size, Gate::recording_enabled ? 1U : 0U);
 }
 TEST(ag1_seam_moved_guard_cannot_duplicate_submission_authority)
@@ -141,7 +156,8 @@ TEST(ag1_seam_idempotent_commit_and_retry_cannot_extend_stored_deadline)
     Gate gate;
     const auto expires = Gate::Clock::now() + std::chrono::milliseconds(20);
     REQUIRE_EQ(gate.commit({1, 0}, expires), Gate::Result::committed);
-    REQUIRE_EQ(gate.commit({1, 0}, deadline()), Gate::Result::already_committed);
+    REQUIRE_EQ(
+        gate.commit({1, 0}, deadline()), Gate::Result::already_committed);
     std::this_thread::sleep_until(expires);
     REQUIRE_EQ(gate.acquire({1, 0}, deadline()).result, Gate::Result::expired);
     REQUIRE_EQ(gate.withdraw(), Gate::Result::withdrawn);

@@ -17,17 +17,19 @@ using Snapshot = robotweax_srt_private_ag1_snapshot_v1;
 
 thread_local SRTSOCKET selection_child = SRT_INVALID_SOCK;
 
-template <std::size_t N>
-bool zero(const uint8_t (&bytes)[N]) noexcept
+template <std::size_t N> bool zero(const uint8_t (&bytes)[N]) noexcept
 {
-    return std::ranges::all_of(bytes, [](uint8_t byte) { return byte == 0; });
+    return std::ranges::all_of(bytes, [](uint8_t byte) {
+        return byte == 0;
+    });
 }
 
 std::uint64_t now_ns() noexcept
 {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
-            Clock::now().time_since_epoch()).count());
+            Clock::now().time_since_epoch())
+            .count());
 }
 
 void close_pending(SRTSOCKET child) noexcept
@@ -51,9 +53,11 @@ bool ag1::configure_live_caller(SRTSOCKET child,
     if (binding.slot > 1
         || !is_group_handle(static_cast<SRTSOCKET>(binding.caller_group))
         || !is_group_handle(static_cast<SRTSOCKET>(binding.listener_group))
-        || std::ranges::all_of(binding.incarnation, [](std::byte byte) {
-               return byte == std::byte {};
-           }) != create)
+        || std::ranges::all_of(binding.incarnation,
+               [](std::byte byte) {
+                   return byte == std::byte {};
+               })
+            != create)
         return false;
     const auto socket = SocketRegistry::instance().find(child);
     if (!socket)
@@ -63,7 +67,8 @@ bool ag1::configure_live_caller(SRTSOCKET child,
         || socket->live_ag1_caller || socket->live_ag1_listener_watch
         || socket->group_id != SRT_INVALID_SOCK)
         return false;
-    socket->live_ag1_caller = SocketRecord::LiveAg1CallerSelection {binding, create};
+    socket->live_ag1_caller =
+        SocketRecord::LiveAg1CallerSelection {binding, create};
     return true;
 }
 
@@ -79,8 +84,8 @@ ag1::LiveSelectionScope::~LiveSelectionScope()
 }
 
 int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
-    const Snapshot& snapshot, Clock::time_point setup_expiry, SRTSOCKET listener,
-    const std::shared_ptr<CryptoSession>& crypto) noexcept
+    const Snapshot& snapshot, Clock::time_point setup_expiry,
+    SRTSOCKET listener, const std::shared_ptr<CryptoSession>& crypto) noexcept
 {
     if (!child)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -89,26 +94,31 @@ int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
     {
         std::lock_guard guard(child->mutex);
         const auto& selection = child->live_ag1_selection;
-        if (child->state != SRTS_CONNECTING || !selection || selection->profile != 1
-            || child->live_ag1_prepared || !snapshot.member_generation
-            || !snapshot.attempt_id)
+        if (child->state != SRTS_CONNECTING || !selection
+            || selection->profile != 1 || child->live_ag1_prepared
+            || !snapshot.member_generation || !snapshot.attempt_id)
             return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
         watch = child->live_ag1_setup_watch.lock();
         if (!watch)
             return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
-        if (snapshot.member_socket != static_cast<SRTSOCKET>(child->protocol_socket_id)
+        if (snapshot.member_socket
+                != static_cast<SRTSOCKET>(child->protocol_socket_id)
             || snapshot.relay_ticket_id != selection->relay_ticket_id
             || snapshot.caller_group_id != selection->caller_group_id
             || snapshot.listener_group_id != selection->listener_group_id
-            || snapshot.operation != selection->operation || snapshot.slot != selection->slot
+            || snapshot.operation != selection->operation
+            || snapshot.slot != selection->slot
             || !std::ranges::equal(snapshot.context, selection->context)
             || zero(snapshot.verified_key_id) || zero(snapshot.incarnation)
             || (selection->operation == 1 ? zero(snapshot.creation_id)
-                 : !zero(snapshot.creation_id)
-                     || !std::ranges::equal(snapshot.incarnation, selection->incarnation)))
+                                          : !zero(snapshot.creation_id)
+                        || !std::ranges::equal(
+                            snapshot.incarnation, selection->incarnation)))
             return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
-        const auto deadline = Clock::time_point {std::chrono::duration_cast<Clock::duration>(
-            std::chrono::nanoseconds {selection->relay_ticket_deadline_ns})};
+        const auto deadline =
+            Clock::time_point {std::chrono::duration_cast<Clock::duration>(
+                std::chrono::nanoseconds {
+                    selection->relay_ticket_deadline_ns})};
         const auto expiry = std::min(setup_expiry, deadline);
         if (listener != SRT_INVALID_SOCK) {
             if (!crypto)
@@ -121,17 +131,19 @@ int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
             row.token = -1;
             int address_size = sizeof(row.peeraddr);
             if (write_ip_endpoint(child->peer_endpoint,
-                    reinterpret_cast<sockaddr*>(&row.peeraddr), &address_size) == SRT_ERROR)
+                    reinterpret_cast<sockaddr*>(&row.peeraddr), &address_size)
+                == SRT_ERROR)
                 return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
-            const auto status = GroupRegistry::instance().reserve_live_member(listener,
-                snapshot, row, child->peer_connection_initial_sequence,
-                child->public_options, expiry,
-                close_pending, member);
+            const auto status =
+                GroupRegistry::instance().reserve_live_member(listener,
+                    snapshot, row, child->peer_connection_initial_sequence,
+                    child->public_options, expiry, close_pending, member);
             if (status != ROBOTWEAX_SRT_PRIVATE_AG1_OK)
                 return status;
         } else {
             // Lifecycle-only fixtures have no reservation.
-            member = PreparedMember::prepare(snapshot, expiry, close_pending, false);
+            member =
+                PreparedMember::prepare(snapshot, expiry, close_pending, false);
             if (!member)
                 return ROBOTWEAX_SRT_PRIVATE_AG1_RESOURCE;
         }
@@ -143,7 +155,8 @@ int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
-int32_t ag1::offer_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child) noexcept
+int32_t ag1::offer_live_ag1_prepared(
+    const std::shared_ptr<SocketRecord>& child) noexcept
 {
     std::shared_ptr<PreparedWatch> watch;
     std::shared_ptr<PreparedMember> member;
@@ -161,7 +174,7 @@ uint64_t robotweax_srt_private_ag1_now_ns_v1(void)
 }
 
 int32_t robotweax_srt_private_ag1_watch_open_v1(SRTSOCKET listener,
-    robotweax_srt_private_ag1_watch_v1 **out, int32_t *poll_fd)
+    robotweax_srt_private_ag1_watch_v1** out, int32_t* poll_fd)
 {
     if (!out || !poll_fd)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -177,8 +190,8 @@ int32_t robotweax_srt_private_ag1_watch_open_v1(SRTSOCKET listener,
         {
             std::lock_guard guard(record->mutex);
             if ((record->state != SRTS_INIT && record->state != SRTS_OPENED)
-                || record->live_ag1_listener_watch || record->private_profile_callback
-                || record->live_ag1_caller)
+                || record->live_ag1_listener_watch
+                || record->private_profile_callback || record->live_ag1_caller)
                 return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
             record->live_ag1_listener_watch = handle->watch;
         }
@@ -190,8 +203,8 @@ int32_t robotweax_srt_private_ag1_watch_open_v1(SRTSOCKET listener,
     }
 }
 
-int32_t robotweax_srt_private_ag1_select_v1(SRTSOCKET child,
-    const Selection *selection, uint32_t selection_size)
+int32_t robotweax_srt_private_ag1_select_v1(
+    SRTSOCKET child, const Selection* selection, uint32_t selection_size)
 {
     if (!selection || selection_size != sizeof(Selection)
         || child == SRT_INVALID_SOCK || selection_child != child)
@@ -202,11 +215,12 @@ int32_t robotweax_srt_private_ag1_select_v1(SRTSOCKET child,
     if (value.profile == 0) {
         if (value.operation || value.slot || value.relay_ticket_id
             || value.relay_ticket_deadline_ns || value.caller_group_id
-            || value.listener_group_id || !zero(value.context) || !zero(value.incarnation))
+            || value.listener_group_id || !zero(value.context)
+            || !zero(value.incarnation))
             return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
     } else {
-        if ((value.operation != 1 && value.operation != 2)
-            || value.slot > 1 || value.relay_ticket_id == 0
+        if ((value.operation != 1 && value.operation != 2) || value.slot > 1
+            || value.relay_ticket_id == 0
             || !is_group_handle(static_cast<SRTSOCKET>(value.caller_group_id))
             || !is_group_handle(static_cast<SRTSOCKET>(value.listener_group_id))
             || zero(value.incarnation) != (value.operation == 1))
@@ -230,8 +244,10 @@ int32_t robotweax_srt_private_ag1_select_v1(SRTSOCKET child,
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
-int32_t robotweax_srt_private_ag1_take_prepared_v1(robotweax_srt_private_ag1_watch_v1 *watch,
-    robotweax_srt_private_ag1_prepared_v1 **out, Snapshot *snapshot, uint32_t snapshot_size)
+int32_t robotweax_srt_private_ag1_take_prepared_v1(
+    robotweax_srt_private_ag1_watch_v1* watch,
+    robotweax_srt_private_ag1_prepared_v1** out, Snapshot* snapshot,
+    uint32_t snapshot_size)
 {
     if (!watch || !out || !snapshot || snapshot_size != sizeof(Snapshot))
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -245,14 +261,16 @@ int32_t robotweax_srt_private_ag1_take_prepared_v1(robotweax_srt_private_ag1_wat
     return result;
 }
 
-int32_t robotweax_srt_private_ag1_commit_v1(robotweax_srt_private_ag1_prepared_v1 *member)
+int32_t robotweax_srt_private_ag1_commit_v1(
+    robotweax_srt_private_ag1_prepared_v1* member)
 {
     if (!member || selection_child != SRT_INVALID_SOCK)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
     return member->member->commit();
 }
 
-int32_t robotweax_srt_private_ag1_cancel_v1(robotweax_srt_private_ag1_prepared_v1 *member)
+int32_t robotweax_srt_private_ag1_cancel_v1(
+    robotweax_srt_private_ag1_prepared_v1* member)
 {
     if (!member)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -261,7 +279,8 @@ int32_t robotweax_srt_private_ag1_cancel_v1(robotweax_srt_private_ag1_prepared_v
     return result;
 }
 
-void robotweax_srt_private_ag1_release_v1(robotweax_srt_private_ag1_prepared_v1 *member)
+void robotweax_srt_private_ag1_release_v1(
+    robotweax_srt_private_ag1_prepared_v1* member)
 {
     if (member) {
         (void)robotweax_srt_private_ag1_cancel_v1(member);
@@ -270,7 +289,7 @@ void robotweax_srt_private_ag1_release_v1(robotweax_srt_private_ag1_prepared_v1 
 }
 
 int32_t robotweax_srt_private_ag1_watch_queue_full_count_v1(
-    robotweax_srt_private_ag1_watch_v1 *watch, uint64_t *out)
+    robotweax_srt_private_ag1_watch_v1* watch, uint64_t* out)
 {
     if (!watch || !out)
         return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
@@ -278,13 +297,15 @@ int32_t robotweax_srt_private_ag1_watch_queue_full_count_v1(
     return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
-void robotweax_srt_private_ag1_watch_close_v1(robotweax_srt_private_ag1_watch_v1 *watch)
+void robotweax_srt_private_ag1_watch_close_v1(
+    robotweax_srt_private_ag1_watch_v1* watch)
 {
     if (watch)
         watch->watch->close();
 }
 
-void robotweax_srt_private_ag1_watch_release_v1(robotweax_srt_private_ag1_watch_v1 *watch)
+void robotweax_srt_private_ag1_watch_release_v1(
+    robotweax_srt_private_ag1_watch_v1* watch)
 {
     robotweax_srt_private_ag1_watch_close_v1(watch);
     delete watch;

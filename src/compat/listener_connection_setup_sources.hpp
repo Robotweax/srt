@@ -141,7 +141,8 @@ struct ListenerConnectionSetupActorResult {
     std::size_t peer_datagram_count = 0;
     std::vector<DatagramEnvelope> early_data {};
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    std::optional<PeerAuthenticationHandshake::PreparedProof> live_ag1_prepared {};
+    std::optional<PeerAuthenticationHandshake::PreparedProof>
+        live_ag1_prepared {};
 #endif
 #endif
 };
@@ -191,7 +192,9 @@ public:
     // Call before start(); the actor reads it without synchronization.
     void set_ag1_observations_for_testing(
         std::shared_ptr<ag1::ReceiveObservations> observations) noexcept
-    { ag1_observations_ = std::move(observations); }
+    {
+        ag1_observations_ = std::move(observations);
+    }
 #endif
 
     [[nodiscard]] ListenerConnectionSetupActorResult wait() noexcept;

@@ -240,8 +240,8 @@ Error CryptoSession::start_peer_authentication(
     if (ag1_r6::schedule_guard_mutant.load(std::memory_order_acquire)
         == ag1_r6::ScheduleGuardMutant::start_ignores_schedule)
         schedule_attached = false;
-    ag1_r6::start_refused_by_schedule_guard.store(schedule_attached,
-        std::memory_order_release);
+    ag1_r6::start_refused_by_schedule_guard.store(
+        schedule_attached, std::memory_order_release);
 #endif
     if (!exchange.ready_for_key_exchange()
         || configuration_error_ != Error::none || !enabled()

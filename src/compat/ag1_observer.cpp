@@ -17,26 +17,36 @@ struct IdentitySpace {
     std::array<std::byte, 16> epoch {};
     std::atomic<std::uint64_t> next {1};
     bool valid = false;
-    IdentitySpace() noexcept {
+    IdentitySpace() noexcept
+    {
         valid = default_crypto_provider().random_bytes(epoch) == Error::none
-            && std::any_of(epoch.begin(), epoch.end(), [](std::byte b) { return b != std::byte{}; });
+            && std::any_of(epoch.begin(), epoch.end(), [](std::byte b) {
+                   return b != std::byte {};
+               });
     }
 };
-std::optional<OwnerId> mint() noexcept {
+std::optional<OwnerId> mint() noexcept
+{
     // Refuse inherited process state before touching the parent's static/mutex.
-    if (!stateful_process_available()) return std::nullopt;
+    if (!stateful_process_available())
+        return std::nullopt;
     static IdentitySpace space;
-    if (!space.valid) return std::nullopt;
+    if (!space.valid)
+        return std::nullopt;
     auto next = space.next.load(std::memory_order_relaxed);
     while (next != UINT64_MAX) {
-        if (space.next.compare_exchange_weak(next, next + 1, std::memory_order_relaxed))
-            return OwnerId{space.epoch, next, 1};
+        if (space.next.compare_exchange_weak(
+                next, next + 1, std::memory_order_relaxed))
+            return OwnerId {space.epoch, next, 1};
     }
     return std::nullopt;
 }
 }
 struct ObserverState {
-    struct Cell { ChildSnapshot value; std::size_t readers = 0; };
+    struct Cell {
+        ChildSnapshot value;
+        std::size_t readers = 0;
+    };
     struct Slot {
         std::atomic<std::uint32_t> gone {1};
         bool owned = false;
@@ -49,58 +59,92 @@ struct ObserverState {
         std::array<Cell, 2> cells;
         std::optional<std::size_t> current;
     };
-    explicit ObserverState(OwnerId value) : listener(value) {}
+    explicit ObserverState(OwnerId value)
+        : listener(value)
+    {
+    }
     const OwnerId listener;
     std::atomic<std::uint32_t> closed {0};
     lks::Mutex<> mutex;
     std::array<Slot, ListenerObserver::capacity> slots;
 };
-ListenerObserver::ListenerObserver(std::shared_ptr<ObserverState> state) noexcept
-    : state_(std::move(state)) {}
-ListenerObserver::~ListenerObserver() { lks::no_locks(); close(); }
+ListenerObserver::ListenerObserver(
+    std::shared_ptr<ObserverState> state) noexcept
+    : state_(std::move(state))
+{
+}
+ListenerObserver::~ListenerObserver()
+{
+    lks::no_locks();
+    close();
+}
 std::shared_ptr<ListenerObserver> ListenerObserver::register_listener(
     const std::shared_ptr<SocketRecord>& record)
 {
     lks::no_locks();
-    if (!record || !stateful_process_available()) return {};
+    if (!record || !stateful_process_available())
+        return {};
     // Only copy a live owner under X; never destroy an owner while X is held.
     {
         std::lock_guard lock(record->mutex);
-        if (record->state != SRTS_LISTENING) return {};
-        if (record->ag1_observer && !record->ag1_observer->closed()) return record->ag1_observer;
+        if (record->state != SRTS_LISTENING)
+            return {};
+        if (record->ag1_observer && !record->ag1_observer->closed())
+            return record->ag1_observer;
     }
     const auto id = mint();
-    if (!id) return {};
+    if (!id)
+        return {};
     std::shared_ptr<ListenerObserver> candidate;
-    try { candidate.reset(new ListenerObserver(std::make_shared<ObserverState>(*id))); }
-    catch (const std::bad_alloc&) { return {}; }
+    try {
+        candidate.reset(
+            new ListenerObserver(std::make_shared<ObserverState>(*id)));
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
     std::shared_ptr<ListenerObserver> old;
     std::shared_ptr<const ListenerConfiguration> old_configuration;
     {
         std::lock_guard lock(record->mutex);
-        if (record->state != SRTS_LISTENING) return {};
-        if (record->ag1_observer && !record->ag1_observer->closed()) return record->ag1_observer;
+        if (record->state != SRTS_LISTENING)
+            return {};
+        if (record->ag1_observer && !record->ag1_observer->closed())
+            return record->ag1_observer;
         old_configuration = std::move(record->ag1_configuration);
         old = std::move(record->ag1_observer);
         record->ag1_observer = candidate;
     }
     return candidate;
 }
-OwnerId ListenerObserver::id() const noexcept { return state_->listener; }
-bool ListenerObserver::closed() const noexcept { return state_->closed.load(std::memory_order_acquire) != 0; }
-void ListenerObserver::close() noexcept { state_->closed.store(1, std::memory_order_release); }
+OwnerId ListenerObserver::id() const noexcept
+{
+    return state_->listener;
+}
+bool ListenerObserver::closed() const noexcept
+{
+    return state_->closed.load(std::memory_order_acquire) != 0;
+}
+void ListenerObserver::close() noexcept
+{
+    state_->closed.store(1, std::memory_order_release);
+}
 ListenerObserver::Reservation ListenerObserver::reserve(ChildKind kind)
 {
     lks::no_locks();
-    if (kind == ChildKind::ordinary) return {ObserveStatus::not_applicable, {}};
-    if (kind != ChildKind::authenticated_group || closed()) return {ObserveStatus::gone, {}};
+    if (kind == ChildKind::ordinary)
+        return {ObserveStatus::not_applicable, {}};
+    if (kind != ChildKind::authenticated_group || closed())
+        return {ObserveStatus::gone, {}};
     const auto id = mint();
-    if (!id) return {ObserveStatus::unavailable, {}};
+    if (!id)
+        return {ObserveStatus::unavailable, {}};
     std::lock_guard lock(state_->mutex);
-    if (closed()) return {ObserveStatus::gone, {}};
+    if (closed())
+        return {ObserveStatus::gone, {}};
     for (std::size_t i = 0; i < state_->slots.size(); ++i) {
         auto& slot = state_->slots[i];
-        if (slot.owned || slot.cells[0].readers || slot.cells[1].readers || slot.generation == UINT64_MAX)
+        if (slot.owned || slot.cells[0].readers || slot.cells[1].readers
+            || slot.generation == UINT64_MAX)
             continue;
         ++slot.generation;
         slot.child = *id;
@@ -118,28 +162,39 @@ ListenerObserver::Reservation ListenerObserver::reserve(ChildKind kind)
     }
     return {ObserveStatus::full, {}};
 }
-ChildObserver::ChildObserver(std::shared_ptr<ObserverState> state, std::size_t slot) noexcept
-    : state_(std::move(state)), slot_(slot) {}
+ChildObserver::ChildObserver(
+    std::shared_ptr<ObserverState> state, std::size_t slot) noexcept
+    : state_(std::move(state))
+    , slot_(slot)
+{
+}
 ChildObserver::~ChildObserver()
 {
-    if (!state_) return;
+    if (!state_)
+        return;
     lks::no_locks();
     std::lock_guard lock(state_->mutex);
     auto& slot = state_->slots[slot_];
     slot.gone.store(1, std::memory_order_release);
     slot.owned = false;
 }
-OwnerId ChildObserver::id() const noexcept { return state_ ? state_->slots[slot_].child : OwnerId{}; }
-ObserveStatus ChildObserver::publish(const peer_authentication::Admission& admission)
+OwnerId ChildObserver::id() const noexcept
+{
+    return state_ ? state_->slots[slot_].child : OwnerId {};
+}
+ObserveStatus ChildObserver::publish(
+    const peer_authentication::Admission& admission)
 {
     lks::no_locks();
-    if (!state_) return ObserveStatus::gone;
+    if (!state_)
+        return ObserveStatus::gone;
     const auto selected = admission.selected_local_identity();
     const auto exchange = admission.exchange_object_id();
     const auto crypto = admission.crypto_object_id();
     std::lock_guard lock(state_->mutex);
     auto& slot = state_->slots[slot_];
-    if (state_->closed.load(std::memory_order_acquire) || slot.gone.load(std::memory_order_acquire))
+    if (state_->closed.load(std::memory_order_acquire)
+        || slot.gone.load(std::memory_order_acquire))
         return ObserveStatus::gone;
     if (!selected || !exchange || slot.revision == UINT64_MAX
         || (slot.bound_exchange && slot.bound_exchange != exchange)
@@ -153,17 +208,20 @@ ObserveStatus ChildObserver::publish(const peer_authentication::Admission& admis
     for (std::size_t i = 0; i < state_->slots.size(); ++i) {
         const auto& other = state_->slots[i];
         if (i != slot_ && other.bound_exchange == exchange
-            && (other.owned || other.cells[0].readers || other.cells[1].readers)) {
+            && (other.owned || other.cells[0].readers
+                || other.cells[1].readers)) {
             slot.blocked = true;
             return ObserveStatus::unavailable;
         }
     }
     for (std::size_t i = 0; i < slot.cells.size(); ++i) {
         auto& cell = slot.cells[i];
-        if (cell.readers) continue;
+        if (cell.readers)
+            continue;
         slot.bound_exchange = exchange;
         slot.bound_selected = selected;
-        if (crypto) slot.bound_crypto = crypto;
+        if (crypto)
+            slot.bound_crypto = crypto;
         cell.value = {};
         cell.value.listener = state_->listener;
         cell.value.child = slot.child;
@@ -182,33 +240,47 @@ ObserveStatus ChildObserver::publish(const peer_authentication::Admission& admis
 ChildObserver::Acquire ChildObserver::acquire() const
 {
     lks::no_locks();
-    if (!state_) return {ObserveStatus::gone, {}};
+    if (!state_)
+        return {ObserveStatus::gone, {}};
     std::lock_guard lock(state_->mutex);
     auto& slot = state_->slots[slot_];
-    if (state_->closed.load(std::memory_order_acquire) || slot.gone.load(std::memory_order_acquire))
+    if (state_->closed.load(std::memory_order_acquire)
+        || slot.gone.load(std::memory_order_acquire))
         return {ObserveStatus::gone, {}};
-    if (slot.blocked || !slot.current) return {ObserveStatus::unavailable, {}};
+    if (slot.blocked || !slot.current)
+        return {ObserveStatus::unavailable, {}};
     auto& cell = slot.cells[*slot.current];
-    if (cell.readers == std::numeric_limits<std::size_t>::max()) return {ObserveStatus::unavailable, {}};
+    if (cell.readers == std::numeric_limits<std::size_t>::max())
+        return {ObserveStatus::unavailable, {}};
     ++cell.readers;
-    return {ObserveStatus::available, SnapshotLease(state_, slot_, *slot.current)};
+    return {
+        ObserveStatus::available, SnapshotLease(state_, slot_, *slot.current)};
 }
-SnapshotLease::SnapshotLease(std::shared_ptr<ObserverState> state, std::size_t slot, std::size_t cell) noexcept
-    : state_(std::move(state)), slot_(slot), cell_(cell) {}
+SnapshotLease::SnapshotLease(std::shared_ptr<ObserverState> state,
+    std::size_t slot, std::size_t cell) noexcept
+    : state_(std::move(state))
+    , slot_(slot)
+    , cell_(cell)
+{
+}
 SnapshotLease::~SnapshotLease()
 {
-    if (!state_) return;
+    if (!state_)
+        return;
     lks::no_locks();
     std::lock_guard lock(state_->mutex);
     --state_->slots[slot_].cells[cell_].readers;
 }
 SnapshotRead SnapshotLease::read() const noexcept
 {
-    if (!state_) return {};
+    if (!state_)
+        return {};
     const auto& slot = state_->slots[slot_];
     // Lease pins the cell/generation until destruction outside R. A read may
     // linearize before concurrent close, but never revalidates admission authority.
-    if (state_->closed.load(std::memory_order_acquire) || slot.gone.load(std::memory_order_acquire)) return {};
+    if (state_->closed.load(std::memory_order_acquire)
+        || slot.gone.load(std::memory_order_acquire))
+        return {};
     return {ObserveStatus::available, slot.cells[cell_].value};
 }
 } // namespace robotweax::srt::compat::ag1

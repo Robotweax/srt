@@ -27,8 +27,16 @@ public:
         std::uint8_t slot = 0;
         friend bool operator==(Member, Member) = default;
     };
-    enum class Result { committed, already_committed, retry_later, stale,
-        expired, fenced, withdrawn, already_withdrawn };
+    enum class Result {
+        committed,
+        already_committed,
+        retry_later,
+        stale,
+        expired,
+        fenced,
+        withdrawn,
+        already_withdrawn
+    };
     enum class EventKind { commit, fence, submit };
     struct Event {
         EventKind kind {};
@@ -47,7 +55,10 @@ public:
 
     // One owner per incarnation; never reset/reuse a gate for another incarnation.
     Ag1SubmissionGate() = default;
-    ~Ag1SubmissionGate() { lks::no_locks(); }
+    ~Ag1SubmissionGate()
+    {
+        lks::no_locks();
+    }
     Ag1SubmissionGate(const Ag1SubmissionGate&) = delete;
     Ag1SubmissionGate& operator=(const Ag1SubmissionGate&) = delete;
 
@@ -56,17 +67,24 @@ public:
     [[nodiscard]] Result commit(Member member, Clock::time_point deadline)
     {
         std::unique_lock s(submission_, std::try_to_lock);
-        if (!s.owns_lock()) return Result::retry_later;
+        if (!s.owns_lock())
+            return Result::retry_later;
         std::unique_lock g(eligibility_, std::try_to_lock);
-        if (!g.owns_lock()) return Result::retry_later;
-        if (withdrawn_) return Result::fenced;
-        if (!valid(member)) return Result::stale;
-        if (Clock::now() >= deadline) return Result::expired;
+        if (!g.owns_lock())
+            return Result::retry_later;
+        if (withdrawn_)
+            return Result::fenced;
+        if (!valid(member))
+            return Result::stale;
+        if (Clock::now() >= deadline)
+            return Result::expired;
         auto& slot = members_[member.slot];
-        if (slot.generation == member.generation) return Result::already_committed;
+        if (slot.generation == member.generation)
+            return Result::already_committed;
         // Slot replacement belongs to the later owned member-removal contract.
         // Never silently overwrite a live member here.
-        if (slot.generation != 0) return Result::stale;
+        if (slot.generation != 0)
+            return Result::stale;
         slot = member;
         deadlines_[member.slot] = deadline;
         record(EventKind::commit, member);
@@ -75,10 +93,13 @@ public:
     [[nodiscard]] Result withdraw()
     {
         std::unique_lock s(submission_, std::try_to_lock);
-        if (!s.owns_lock()) return Result::retry_later;
+        if (!s.owns_lock())
+            return Result::retry_later;
         std::unique_lock g(eligibility_, std::try_to_lock);
-        if (!g.owns_lock()) return Result::retry_later;
-        if (withdrawn_) return Result::already_withdrawn;
+        if (!g.owns_lock())
+            return Result::retry_later;
+        if (withdrawn_)
+            return Result::already_withdrawn;
         withdrawn_ = true;
         members_ = {};
         record(EventKind::fence, {});
@@ -96,9 +117,12 @@ public:
         // Exactly one submission per guard, even when UDP returns would-block.
         [[nodiscard]] std::optional<std::uint64_t> begin_attempt()
         {
-            if (!lock_.owns_lock() || attempted_) return std::nullopt;
-            if (Clock::now() >= deadline_) return std::nullopt;
-            if (owner_->attempt_ == UINT64_MAX) return std::nullopt;
+            if (!lock_.owns_lock() || attempted_)
+                return std::nullopt;
+            if (Clock::now() >= deadline_)
+                return std::nullopt;
+            if (owner_->attempt_ == UINT64_MAX)
+                return std::nullopt;
             attempted_ = true;
             ++owner_->attempt_;
             owner_->record(EventKind::submit, member_);
@@ -109,7 +133,8 @@ public:
         void complete_attempt(UdpIoResult outcome)
         {
 #ifdef ROBOTWEAX_SRT_AG1_LOCK_DIAGNOSTICS
-            if (!lock_.owns_lock() || !attempted_) return;
+            if (!lock_.owns_lock() || !attempted_)
+                return;
             for (std::size_t i = 0; i < owner_->evidence_.size; ++i) {
                 auto& event = owner_->evidence_.events[i];
                 if (event.kind == EventKind::submit
@@ -124,15 +149,26 @@ public:
             (void)outcome;
 #endif
         }
+
     private:
         friend class Ag1SubmissionGate;
         Submission(Ag1SubmissionGate& owner, Member member,
-            Clock::time_point deadline, std::unique_lock<::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::submission>> lock)
-            : owner_(&owner), member_(member), deadline_(deadline), lock_(std::move(lock)) {}
+            Clock::time_point deadline,
+            std::unique_lock<::robotweax::srt::compat::lks::Mutex<
+                ::robotweax::srt::compat::lks::Kind::submission>>
+                lock)
+            : owner_(&owner)
+            , member_(member)
+            , deadline_(deadline)
+            , lock_(std::move(lock))
+        {
+        }
         Ag1SubmissionGate* owner_;
         Member member_;
         Clock::time_point deadline_;
-        std::unique_lock<::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::submission>> lock_;
+        std::unique_lock<::robotweax::srt::compat::lks::Mutex<
+            ::robotweax::srt::compat::lks::Kind::submission>>
+            lock_;
         bool attempted_ = false;
     };
     struct Acquisition {
@@ -143,13 +179,17 @@ public:
     [[nodiscard]] Acquisition acquire(Member member, Clock::time_point deadline)
     {
         std::unique_lock s(submission_, std::try_to_lock);
-        if (!s.owns_lock()) return {Result::retry_later, std::nullopt};
-        if (withdrawn_) return {Result::fenced, std::nullopt};
+        if (!s.owns_lock())
+            return {Result::retry_later, std::nullopt};
+        if (withdrawn_)
+            return {Result::fenced, std::nullopt};
         if (!valid(member) || members_[member.slot] != member)
             return {Result::stale, std::nullopt};
         deadline = std::min(deadline, deadlines_[member.slot]);
-        if (Clock::now() >= deadline) return {Result::expired, std::nullopt};
-        return {Result::committed, Submission(*this, member, deadline, std::move(s))};
+        if (Clock::now() >= deadline)
+            return {Result::expired, std::nullopt};
+        return {Result::committed,
+            Submission(*this, member, deadline, std::move(s))};
     }
     // Read outside relay/library gates; snapshots never call application code.
     [[nodiscard]] Evidence evidence()
@@ -161,9 +201,13 @@ public:
         return {}; // unavailable, never a successful zero-event observation
 #endif
     }
+
 private:
     friend struct Ag1SubmissionGateTestAccess;
-    static bool valid(Member m) { return m.generation != 0 && m.slot < 2; }
+    static bool valid(Member m)
+    {
+        return m.generation != 0 && m.slot < 2;
+    }
     void record(EventKind kind, Member member)
     {
 #ifdef ROBOTWEAX_SRT_AG1_LOCK_DIAGNOSTICS
@@ -179,8 +223,12 @@ private:
         (void)member;
 #endif
     }
-    ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::submission> submission_; // S
-    ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::eligibility> eligibility_; // G; only acquired after S, never held over send
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::submission>
+        submission_; // S
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::eligibility>
+        eligibility_; // G; only acquired after S, never held over send
     std::array<Member, 2> members_ {};
     std::array<Clock::time_point, 2> deadlines_ {};
     bool withdrawn_ = false;

@@ -54,7 +54,9 @@ struct SocketRecord {
     // Serialize option validation, mutation and runtime publication.
     // Acquire before mutex; never hold mutex while applying runtime options.
     mutable ::robotweax::srt::compat::lks::Mutex<> option_mutex;
-    mutable ::robotweax::srt::compat::lks::Mutex<::robotweax::srt::compat::lks::Kind::socket> mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::socket>
+        mutex;
     SRT_SOCKSTATUS state = SRTS_INIT;
     PublicSocketOptions public_options;
     SocketOptions native_options;

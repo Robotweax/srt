@@ -25,20 +25,27 @@ public:
     [[nodiscard]] static std::shared_ptr<PreparedMember> prepare(
         const Snapshot& snapshot, Clock::time_point expiry,
         RetireSocket retire = nullptr, bool can_commit = true) noexcept;
-    [[nodiscard]] const Snapshot& reservation() const noexcept { return snapshot_; }
+    [[nodiscard]] const Snapshot& reservation() const noexcept
+    {
+        return snapshot_;
+    }
     [[nodiscard]] int32_t commit() noexcept;
     [[nodiscard]] int32_t cancel() noexcept;
     void retire_socket() noexcept;
     [[nodiscard]] std::uint64_t published_generation() const noexcept;
-    [[nodiscard]] bool accepts_receipt(std::uint64_t generation,
-        Clock::time_point ingress
+    [[nodiscard]] bool accepts_receipt(
+        std::uint64_t generation, Clock::time_point ingress
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-        , Clock::time_point* checked = nullptr
+        ,
+        Clock::time_point* checked = nullptr
 #endif
-        ) const noexcept;
+    ) const noexcept;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     [[nodiscard]] Clock::time_point commit_time_for_testing() const noexcept;
-    [[nodiscard]] auto lock_leaf_for_testing() { return std::unique_lock(leaf_); }
+    [[nodiscard]] auto lock_leaf_for_testing()
+    {
+        return std::unique_lock(leaf_);
+    }
 #endif
 
 private:
@@ -71,15 +78,17 @@ public:
     using Snapshot = PreparedMember::Snapshot;
     using Clock = PreparedMember::Clock;
 
-    [[nodiscard]] static std::unique_ptr<PreparedWatch> open(bool monitor_expiry = false) noexcept;
+    [[nodiscard]] static std::unique_ptr<PreparedWatch> open(
+        bool monitor_expiry = false) noexcept;
     ~PreparedWatch();
     PreparedWatch(const PreparedWatch&) = delete;
     PreparedWatch& operator=(const PreparedWatch&) = delete;
 
     [[nodiscard]] int poll_fd() const noexcept;
-    [[nodiscard]] int32_t enqueue(const std::shared_ptr<PreparedMember>& member) noexcept;
-    [[nodiscard]] int32_t take(std::shared_ptr<PreparedMember>& member,
-        Snapshot& snapshot) noexcept;
+    [[nodiscard]] int32_t enqueue(
+        const std::shared_ptr<PreparedMember>& member) noexcept;
+    [[nodiscard]] int32_t take(
+        std::shared_ptr<PreparedMember>& member, Snapshot& snapshot) noexcept;
     [[nodiscard]] std::uint64_t queue_full_count() const noexcept;
     // Logical listener stop wakes the consumer without retiring the fd.
     void stop() noexcept;

@@ -64,34 +64,33 @@ typedef struct robotweax_srt_private_ag1_snapshot_v1 {
 SRT_API uint64_t robotweax_srt_private_ag1_now_ns_v1(void);
 // Open before listen. The fd is borrowed and poll-only, including across
 // threads. The relay detaches it from its poll set before watch_close.
-SRT_API int32_t robotweax_srt_private_ag1_watch_open_v1(
-    SRTSOCKET listener, robotweax_srt_private_ag1_watch_v1 **out,
-    int32_t *poll_fd);
+SRT_API int32_t robotweax_srt_private_ag1_watch_open_v1(SRTSOCKET listener,
+    robotweax_srt_private_ag1_watch_v1** out, int32_t* poll_fd);
 // Select once in the admission callback with relay locks released.
 // The callback can run again for a repeated M1 of an already admitted member,
 // because the listener treats that M1 as a new attempt. Such a call yields no
 // prepared event. Keep the callback idempotent: record admission, audit and
 // quota at the prepared event or at commit, never per callback.
-SRT_API int32_t robotweax_srt_private_ag1_select_v1(
-    SRTSOCKET child, const robotweax_srt_private_ag1_selection_v1 *selection,
+SRT_API int32_t robotweax_srt_private_ag1_select_v1(SRTSOCKET child,
+    const robotweax_srt_private_ag1_selection_v1* selection,
     uint32_t selection_size);
 SRT_API int32_t robotweax_srt_private_ag1_take_prepared_v1(
-    robotweax_srt_private_ag1_watch_v1 *watch,
-    robotweax_srt_private_ag1_prepared_v1 **out,
-    robotweax_srt_private_ag1_snapshot_v1 *snapshot, uint32_t snapshot_size);
+    robotweax_srt_private_ag1_watch_v1* watch,
+    robotweax_srt_private_ag1_prepared_v1** out,
+    robotweax_srt_private_ag1_snapshot_v1* snapshot, uint32_t snapshot_size);
 // Borrows the handle. This is the only call permitted under relay admission R.
 SRT_API int32_t robotweax_srt_private_ag1_commit_v1(
-    robotweax_srt_private_ag1_prepared_v1 *member);
+    robotweax_srt_private_ag1_prepared_v1* member);
 SRT_API int32_t robotweax_srt_private_ag1_cancel_v1(
-    robotweax_srt_private_ag1_prepared_v1 *member);
+    robotweax_srt_private_ag1_prepared_v1* member);
 SRT_API void robotweax_srt_private_ag1_release_v1(
-    robotweax_srt_private_ag1_prepared_v1 *member);
+    robotweax_srt_private_ag1_prepared_v1* member);
 SRT_API int32_t robotweax_srt_private_ag1_watch_queue_full_count_v1(
-    robotweax_srt_private_ag1_watch_v1 *watch, uint64_t *out);
+    robotweax_srt_private_ag1_watch_v1* watch, uint64_t* out);
 SRT_API void robotweax_srt_private_ag1_watch_close_v1(
-    robotweax_srt_private_ag1_watch_v1 *watch);
+    robotweax_srt_private_ag1_watch_v1* watch);
 SRT_API void robotweax_srt_private_ag1_watch_release_v1(
-    robotweax_srt_private_ag1_watch_v1 *watch);
+    robotweax_srt_private_ag1_watch_v1* watch);
 
 #ifdef __cplusplus
 }
