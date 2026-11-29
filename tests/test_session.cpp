@@ -795,6 +795,75 @@ TEST(session_group_queue_uses_coordinator_sequence_and_message_identity)
         Error::none);
 }
 
+TEST(session_group_live_input_accounts_only_accepted_fragments)
+{
+    // Same arithmetic as session_live_input_accounts_only_accepted_fragments:
+    // 80 bytes at a 32-byte payload are 3 fragments, each charged 32 bytes
+    // of framing here: 2 x (80 + 3 x 32) bytes over 100 ms.
+    ReliabilitySession session {{
+        .send_capacity_packets = 6,
+        .maximum_payload_size = 32,
+    }};
+    session.configure_live({}, 0, PacketTimestamp {0},
+        {.overhead_percent = 0});
+    const std::array<std::byte, 80> payload {};
+    const auto first = session.send_buffer().next_sequence();
+    REQUIRE_EQ(session.queue_group_message(payload, first, 1,
+                   PacketTimestamp {0}, true, 1, 0, 32),
+        Error::none);
+    // A group input refused for its identity contributes nothing.
+    const auto second = session.send_buffer().next_sequence();
+    REQUIRE_EQ(session.queue_group_message(payload, second, 7,
+                   PacketTimestamp {0}, true, 50'001, 0, 32),
+        Error::invalid_state);
+    // A group input refused for lack of space contributes nothing.
+    const std::array<std::byte, 97> too_large {};
+    REQUIRE_EQ(session.queue_group_message(too_large, second, 2,
+                   PacketTimestamp {0}, true, 60'001, 0, 32),
+        Error::buffer_too_small);
+    REQUIRE_EQ(session.queue_group_message(payload, second, 2,
+                   PacketTimestamp {0}, true, 100'001, 0, 32),
+        Error::none);
+    REQUIRE_EQ(session.live_pacing_rate_bytes_per_second(), 3'520U);
+
+    // Without framing (out-of-scope modes) the old payload-only rate stays.
+    ReliabilitySession unframed {{
+        .send_capacity_packets = 6,
+        .maximum_payload_size = 32,
+    }};
+    unframed.configure_live({}, 0, PacketTimestamp {0},
+        {.overhead_percent = 0});
+    const auto start = unframed.send_buffer().next_sequence();
+    REQUIRE_EQ(unframed.queue_group_message(payload, start, 1,
+                   PacketTimestamp {0}, true, 1, 0),
+        Error::none);
+    REQUIRE_EQ(unframed.queue_group_message(payload,
+                   unframed.send_buffer().next_sequence(), 2,
+                   PacketTimestamp {0}, true, 100'001, 0),
+        Error::none);
+    REQUIRE_EQ(unframed.live_pacing_rate_bytes_per_second(), 1'600U);
+}
+
+TEST(session_group_live_input_excludes_initial_sequence_gap)
+{
+    ReliabilitySession session {{
+        .send_capacity_packets = 2,
+        .maximum_payload_size = 32,
+    }};
+    session.configure_live({}, 0, PacketTimestamp {0},
+        {.overhead_percent = 0});
+    const std::array<std::byte, 32> payload {};
+    const auto first = session.send_buffer().next_sequence().advanced(1'000);
+    REQUIRE_EQ(session.queue_group_message(payload, first, 1,
+                   PacketTimestamp {0}, true, 1, 0, 16),
+        Error::none);
+    REQUIRE_EQ(session.queue_group_message(payload, first.advanced(1), 2,
+                   PacketTimestamp {0}, true, 100'001, 0, 16),
+        Error::none);
+    // Two 48-byte datagrams over 100 ms.
+    REQUIRE_EQ(session.live_pacing_rate_bytes_per_second(), 960U);
+}
+
 TEST(session_group_sequence_skip_queues_an_exact_dropreq)
 {
     ReliabilitySession session {{

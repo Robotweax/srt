@@ -371,9 +371,13 @@ Only `SRTO_MAXBW=0` uses `SRTO_INPUTBW` (or automatic estimation) plus
 without resetting the input estimator. This follows the
 [Haivision SRT 1.5.7 option contract](https://github.com/Haivision/srt/blob/899348d8318eb9a3c5a5b6ec43c4a1114288773a/docs/API/API-socket-options.md#srto_maxbw).
 
-On an unfiltered, standalone Live connection without null-packet deletion,
-the automatic estimate counts the SRT DATA header and any authentication tag
-for each queued packet. The estimate and the pacer both count SRT datagram
+On an unfiltered Live connection without null-packet deletion, the automatic
+estimate counts the SRT DATA header and any authentication tag for each queued
+packet. This applies to standalone connections and to Backup and Broadcast
+group members, including messages a member queues when it replays group
+history after it joins or takes over. Group originals imported from an
+external group transport keep payload-only accounting for now.
+The estimate and the pacer both count SRT datagram
 bytes, excluding IP and UDP headers. `SRTO_OHEADBW` still adds its percentage
 after applying any minimum input bandwidth.
 

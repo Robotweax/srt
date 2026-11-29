@@ -248,7 +248,8 @@ Error ReliabilitySession::queue_group_message(
     std::uint32_t message_number,
     PacketTimestamp timestamp, bool in_order,
     std::uint64_t enqueue_microseconds,
-    std::uint64_t expiration_microseconds) noexcept
+    std::uint64_t expiration_microseconds,
+    std::size_t input_framing_per_packet) noexcept
 {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
     if (experimental_error_ != Error::none)
@@ -271,13 +272,16 @@ Error ReliabilitySession::queue_group_message(
     } else if (next_message_number_ != normalized_message) {
         return Error::invalid_state;
     }
+    const auto initial_position = send_buffer_.next_sequence_position();
     const Error error = send_buffer_.enqueue_message(message,
         normalized_message, timestamp, peer_socket_id_, in_order,
         enqueue_microseconds, expiration_microseconds);
     if (error == Error::none) {
         if (live_rate_controller_.has_value()) {
-            live_rate_controller_->observe_input(
-                message.size(), enqueue_microseconds);
+            const auto packets =
+                send_buffer_.next_sequence_position() - initial_position;
+            live_rate_controller_->observe_input(message.size(),
+                enqueue_microseconds, packets * input_framing_per_packet);
         }
         next_message_number_ =
             (normalized_message + 1U) & 0x03ff'ffffU;

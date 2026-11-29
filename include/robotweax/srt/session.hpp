@@ -246,7 +246,8 @@ public:
         std::uint32_t message_number,
         PacketTimestamp timestamp, bool in_order = true,
         std::uint64_t enqueue_microseconds = 0,
-        std::uint64_t expiration_microseconds = 0) noexcept;
+        std::uint64_t expiration_microseconds = 0,
+        std::size_t input_framing_per_packet = 0) noexcept;
     [[nodiscard]] Error skip_group_sequences(
         SequenceNumber next_sequence) noexcept;
     // Single-datagram Live messages whose canonical body is already encoded
