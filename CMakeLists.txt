@@ -365,10 +365,18 @@ if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
         src/compat/ag1_live_member_abi.cpp
         src/compat/ag1_live_member_api.cpp
         src/compat/ag1_live_prepared.cpp)
-    target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
+    # Source-private headers change class layouts under this gate. Every
+    # in-tree target that includes them must see the same definition, or it
+    # disagrees with the library about object sizes. BUILD_INTERFACE keeps the
+    # definition out of the installed package.
+    target_compile_definitions(robotweax_srt
+        PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        INTERFACE $<BUILD_INTERFACE:ROBOTWEAX_SRT_PRIVATE_AG1_LIVE>)
 endif()
 if(ROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES)
-    target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_AG1_R6_FIXTURES)
+    target_compile_definitions(robotweax_srt
+        PRIVATE ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        INTERFACE $<BUILD_INTERFACE:ROBOTWEAX_SRT_AG1_R6_FIXTURES>)
 endif()
 target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_BUILDING)
 target_compile_definitions(robotweax_srt PRIVATE
