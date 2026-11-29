@@ -37,9 +37,11 @@ public:
         const Ag1Binding* ag1 = nullptr,
         Ag1Mode mode = Ag1Mode::proof_only_join) noexcept;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    [[nodiscard]] Error encode_create_response_binding(
+    [[nodiscard]] Error encode_live_binding(Message flight,
         std::span<std::byte, extension_header_size + 80> output) const noexcept
-    { return exchange_.encode_create_response_binding(output); }
+    { return exchange_.encode_live_binding(flight, output); }
+    [[nodiscard]] std::optional<Ag1CreateIds> create_confirmation_ids() const noexcept
+    { return exchange_.ag1_create_ids(Message::confirmation); }
     [[nodiscard]] std::optional<Ag1CreateIds> create_response_ids() const noexcept
     { return exchange_.ag1_create_ids(Message::response); }
 #endif

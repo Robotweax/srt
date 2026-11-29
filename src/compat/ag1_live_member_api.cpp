@@ -45,6 +45,28 @@ struct robotweax_srt_private_ag1_prepared_v1 {
     std::shared_ptr<PreparedMember> member;
 };
 
+bool ag1::configure_live_caller(SRTSOCKET child,
+    const peer_authentication::Ag1Binding& binding, bool create) noexcept
+{
+    if (binding.slot > 1
+        || !is_group_handle(static_cast<SRTSOCKET>(binding.caller_group))
+        || !is_group_handle(static_cast<SRTSOCKET>(binding.listener_group))
+        || std::ranges::all_of(binding.incarnation, [](std::byte byte) {
+               return byte == std::byte {};
+           }) != create)
+        return false;
+    const auto socket = SocketRegistry::instance().find(child);
+    if (!socket)
+        return false;
+    std::lock_guard lock(socket->mutex);
+    if ((socket->state != SRTS_INIT && socket->state != SRTS_OPENED)
+        || socket->live_ag1_caller || socket->live_ag1_listener_watch
+        || socket->group_id != SRT_INVALID_SOCK)
+        return false;
+    socket->live_ag1_caller = SocketRecord::LiveAg1CallerSelection {binding, create};
+    return true;
+}
+
 ag1::LiveSelectionScope::LiveSelectionScope(SRTSOCKET child) noexcept
     : previous_(selection_child)
 {
@@ -155,7 +177,8 @@ int32_t robotweax_srt_private_ag1_watch_open_v1(SRTSOCKET listener,
         {
             std::lock_guard guard(record->mutex);
             if ((record->state != SRTS_INIT && record->state != SRTS_OPENED)
-                || record->live_ag1_listener_watch || record->private_profile_callback)
+                || record->live_ag1_listener_watch || record->private_profile_callback
+                || record->live_ag1_caller)
                 return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
             record->live_ag1_listener_watch = handle->watch;
         }

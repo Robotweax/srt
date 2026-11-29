@@ -756,11 +756,23 @@ std::optional<Ag1CreateIds> Exchange::ag1_create_ids(Message flight) const noexc
 Error Exchange::encode_create_response_binding(
     std::span<std::byte, extension_header_size + 80> output) const noexcept
 {
-    if (state_ != State::response_prepared)
+    if (state_ != State::response_prepared || !ag1_create_)
         return Error::invalid_state;
-    const auto ids = ag1_create_ids(Message::response);
-    if (!ids)
+    return encode_live_binding(Message::response, output);
+}
+
+Error Exchange::encode_live_binding(Message flight,
+    std::span<std::byte, extension_header_size + 80> output) const noexcept
+{
+    if (!ag1_)
         return Error::invalid_state;
+    Ag1CreateIds ids {.incarnation = ag1_->incarnation};
+    if (ag1_create_) {
+        const auto selected = ag1_create_ids(flight);
+        if (!selected)
+            return Error::invalid_state;
+        ids = *selected;
+    }
 
     // The generic encoder deliberately does not recognize this private type.
     constexpr auto type = static_cast<std::uint16_t>(ag1_record_type);
@@ -770,12 +782,12 @@ Error Exchange::encode_create_response_binding(
     output[3] = std::byte {20};
     auto content = output.subspan<extension_header_size>();
     content[1] = std::byte {1}; // Binding revision.
-    content[2] = std::byte(static_cast<unsigned>(Message::response));
-    content[3] = std::byte {1}; // CREATE.
+    content[2] = std::byte(static_cast<unsigned>(flight));
+    content[3] = std::byte(ag1_create_ ? 1 : 2);
     content[4] = std::byte {2}; // Backup.
     content[5] = std::byte(ag1_->slot);
-    std::ranges::copy(ids->creation, content.begin() + 8);
-    std::ranges::copy(ids->incarnation, content.begin() + 24);
+    std::ranges::copy(ids.creation, content.begin() + 8);
+    std::ranges::copy(ids.incarnation, content.begin() + 24);
     content[41] = std::byte {32}; // Context length, big endian.
     std::ranges::copy(ag1_->context, content.begin() + 48);
     return Error::none;

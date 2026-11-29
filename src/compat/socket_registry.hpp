@@ -4,6 +4,7 @@
 #include "compat/ag1_child_profile.hpp"
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 #include "robotweax/srt/private/ag1_live_member_v1.h"
+#include "peer_authentication.hpp"
 #endif
 #include "compat/closed_handle_history.hpp"
 #include "compat/peer_setup_observation.hpp"
@@ -123,6 +124,12 @@ struct SocketRecord {
     bool private_profile_callback = false;
     std::optional<Ag1ChildProfile> selected_child_profile;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveAg1CallerSelection {
+        peer_authentication::Ag1Binding binding;
+        bool create = false;
+    };
+    std::optional<LiveAg1CallerSelection> live_ag1_caller;
+    std::optional<peer_authentication::Ag1CreateIds> live_ag1_caller_ids;
     std::shared_ptr<ag1::PreparedWatch> live_ag1_listener_watch;
     std::weak_ptr<ag1::PreparedWatch> live_ag1_setup_watch;
     std::optional<robotweax_srt_private_ag1_selection_v1> live_ag1_selection;

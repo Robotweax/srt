@@ -130,7 +130,14 @@ Error PeerAuthenticationHandshake::insert_ag1_response_record(
 {
     constexpr std::size_t content_size = 80;
     constexpr std::size_t added = extension_header_size + content_size;
-    auto tail = offer.subspan(handshake_size);
+    std::span<const std::byte> tail;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (create_binding.empty())
+#endif
+    {
+    if (offer.size() < handshake_size)
+        return Error::invalid_extension;
+    tail = offer.subspan(handshake_size);
     while (!tail.empty()) {
         const auto decoded = decode_extension(tail);
         if (!decoded)
@@ -144,6 +151,7 @@ Error PeerAuthenticationHandshake::insert_ag1_response_record(
     }
     if (tail.empty())
         return Error::invalid_extension;
+    }
     if (mtu < 48 || output.size + added > mtu - 48
         || output.size + added > output.bytes.size())
         return Error::buffer_too_small;
@@ -180,6 +188,19 @@ Error PeerAuthenticationHandshake::insert_ag1_response_record(
 void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
     const pa::Record& record, Result& result, Time now) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (caller_ && live_ag1()) {
+        action.has_group_membership = true;
+        action.group_membership = {.group_id = ag1_->caller_group, .type = GroupType::backup};
+        if (record.message == pa::Message::offer) {
+            action.extension_parameters.flags &= pa::ag1_live_flags;
+            action.has_stream_id_extension = true;
+            action.stream_id = configuration_.stream_id;
+            action.has_congestion_extension = true;
+            action.congestion_controller = CongestionController::live;
+        }
+    }
+#endif
     action.has_peer_authentication = true;
     action.packet.extension_field |= handshake_extension_flag_config;
     action.packet.encryption_field = record.key_length / 8;
@@ -197,8 +218,8 @@ void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         std::array<std::byte, extension_header_size + 80> encoded_binding {};
         std::span<const std::byte> create_binding;
-        if (ag1_mode_ == pa::Admission::Ag1Mode::live_create) {
-            error = admission_.encode_create_response_binding(encoded_binding);
+        if (caller_ || ag1_mode_ == pa::Admission::Ag1Mode::live_create) {
+            error = admission_.encode_live_binding(record.message, encoded_binding);
             if (error != Error::none) {
                 fail(result, error);
                 return;
@@ -297,7 +318,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::start(
         return finish(result);
     }
     if (deadline <= now || !options_.peer_authentication_required()
-        || (ag1_ && caller_)
+        || (ag1_ && caller_
+            && ag1_mode_ == pa::Admission::Ag1Mode::proof_only_join)
         || configuration_.local_socket_id == 0
         || configuration_.has_group_membership
         || configuration_.group_membership_negotiator
@@ -543,6 +565,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
     } else if (caller_ && state_ == State::proofs
         && message.packet.request == HandshakeRequest::conclusion) {
         message.has_peer_authentication = false;
+        if (ag1_)
+            message.has_group_membership = false;
         const auto actions = transport_.receive(message);
         if (!transport_result(actions, result))
             return finish(result);
@@ -554,6 +578,20 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             fail(result, result.error);
             return finish(result);
         }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (live_ag1()) {
+            if (ag1_mode_ == pa::Admission::Ag1Mode::live_create) {
+                const auto ids = admission_.create_confirmation_ids();
+                if (!ids) {
+                    fail(result, Error::invalid_state);
+                    return finish(result);
+                }
+                live_proof_.ids = *ids;
+            } else {
+                live_proof_.ids.incarnation = ag1_->incarnation;
+            }
+        }
+#endif
         peer_socket_id_ = message.packet.socket_id;
         HandshakeAction action {
             .kind = HandshakeActionKind::send, .packet = offer_header_};

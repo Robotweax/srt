@@ -2268,7 +2268,7 @@ MessageIoResult ConnectionRuntime::queue_message(
     std::int32_t ttl_milliseconds) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_)
+    if (live_ag1_ && live_ag1_->member)
         return {.status = MessageIoStatus::invalid_state};
 #endif
     std::unique_lock lock(mutex_);
@@ -2556,7 +2556,7 @@ MessageIoResult ConnectionRuntime::try_receive_message_locked(
     std::span<std::byte> destination, std::uint64_t now) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_ && live_ag1_->member->published_generation() == 0)
+    if (live_ag1_ && (!live_ag1_->member || live_ag1_->member->published_generation() == 0))
         return {.status = MessageIoStatus::invalid_state};
 #endif
     if (!service_receiver_tlpktdrop_locked(now)) {
@@ -3926,7 +3926,7 @@ bool ConnectionRuntime::send_data(
     std::uint64_t now) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_)
+    if (live_ag1_ && live_ag1_->member)
         return false;
 #endif
     if (packet.canonical_group) {
@@ -5135,6 +5135,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_ && incoming_packet.kind == PacketKind::data) {
+        if (!live_ag1_->member)
+            return; // Contributors never receive application DATA.
         const auto& member = *live_ag1_->member;
         if (provenance != PacketIngress::unicast_session || peer != peer_ || !ingress
             || incoming_packet.data.destination_socket_id
@@ -5225,7 +5227,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                 if (authentication && authentication->open(false, incoming_packet.payload, material)) {
                     if (!std::ranges::equal(material, live_ag1_->initial_request.view())) {
                         lock.unlock();
-                        (void)live_ag1_->member->cancel();
+                        if (live_ag1_->member)
+                            (void)live_ag1_->member->cancel();
                         return;
                     }
                     (void)send_key_material(key_material_response_subtype, material,
@@ -5234,7 +5237,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             }
             return;
         }
-        if (live_ag1_->member->published_generation() == 0) {
+        if (live_ag1_->member && live_ag1_->member->published_generation() == 0) {
             if (control.type == ControlType::shutdown) {
                 lock.unlock();
                 (void)live_ag1_->member->cancel();
@@ -5767,7 +5770,7 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         return {.receive_wait_safe = true};
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_ && live_ag1_->member->published_generation() == 0)
+    if (live_ag1_ && live_ag1_->member && live_ag1_->member->published_generation() == 0)
         return {.receive_wait_safe = true};
 #endif
     if (*poll_send_budget_ == 0U) {
@@ -6711,7 +6714,7 @@ SocketReadinessSnapshot ConnectionRuntime::readiness_snapshot(
 bool ConnectionRuntime::writable() const noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_)
+    if (live_ag1_ && live_ag1_->member)
         return false;
 #endif
     std::lock_guard lock(mutex_);

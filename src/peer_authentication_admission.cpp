@@ -60,7 +60,7 @@ Error Admission::configure(
     }
     auto error = Error::none;
     if (ag1) {
-        error = caller_ ? Error::invalid_state
+        error = caller_ && mode == Ag1Mode::proof_only_join ? Error::invalid_state
                         : exchange_.select_ag1(*ag1, mode == Ag1Mode::live_create);
         proof_only_ = error == Error::none && mode == Ag1Mode::proof_only_join;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE

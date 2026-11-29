@@ -173,6 +173,8 @@ public:
     // IDs for encoding a locally prepared CREATE flight. No admission result.
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     // Encode the private CREATE binding extension for a prepared listener M2.
+    [[nodiscard]] Error encode_live_binding(Message flight,
+        std::span<std::byte, extension_header_size + 80> output) const noexcept;
     [[nodiscard]] Error encode_create_response_binding(
         std::span<std::byte, extension_header_size + 80> output) const noexcept;
 #endif

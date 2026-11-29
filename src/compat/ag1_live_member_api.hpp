@@ -5,11 +5,16 @@
 
 namespace robotweax::srt {
 class CryptoSession;
+namespace peer_authentication { struct Ag1Binding; }
 }
 namespace robotweax::srt::compat {
 struct SocketRecord;
 
 namespace ag1 {
+
+// Non-installed entry used by the pinned synthetic caller fixture.
+[[nodiscard]] bool configure_live_caller(SRTSOCKET child,
+    const peer_authentication::Ag1Binding& binding, bool create) noexcept;
 
 class LiveSelectionScope {
 public:

@@ -18,6 +18,7 @@
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 #include "robotweax/srt/private/ag1_live_member_v1.h"
 #include "compat/group_registry.hpp"
+#include "compat/ag1_live_member_api.hpp"
 #include <poll.h>
 #endif
 
@@ -7214,6 +7215,77 @@ TEST(ag1_live_group_receive_discards_incumbent_sequence_repeated_by_join)
     const auto joined = live_ag1_prepares_after_initial_keys(listener,
         live_join_binding(first), &first, false, false, true);
     REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
+}
+
+TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
+{
+    LiveAg1Listener listener;
+    auto connect = [&](SRTSOCKET socket, bool create, const Fa2Binding& binding) {
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = create;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context,
+            create ? std::array<std::byte, 16> {} : binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)), 0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID,
+            child_ag1_channel.data(), child_ag1_channel.size()), 0);
+        REQUIRE(compat::ag1::configure_live_caller(socket, selected, create));
+        REQUIRE(!compat::ag1::configure_live_caller(socket, selected, create));
+        REQUIRE_EQ(srt_connect(socket, reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+            sizeof(listener.sockets.address)), 0);
+        REQUIRE_EQ(srt_getsockstate(socket), SRTS_CONNECTED);
+        REQUIRE_EQ(srt_groupof(socket), SRT_INVALID_SOCK);
+
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch, &member,
+            &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const auto release = &robotweax_srt_private_ag1_release_v1;
+        const std::unique_ptr<robotweax_srt_private_ag1_prepared_v1, decltype(release)>
+            prepared(member, release);
+        REQUIRE_EQ(srt_getsockstate(snapshot.member_socket), SRTS_CONNECTING);
+        const auto record = compat::SocketRegistry::instance().find(socket);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            REQUIRE(record->live_ag1_caller_ids);
+            REQUIRE(std::ranges::equal(record->live_ag1_caller_ids->incarnation,
+                std::as_bytes(std::span {snapshot.incarnation})));
+        }
+        if (create) {
+            require_unknown_ag1_group(snapshot.listener_group_socket);
+            REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+            constexpr std::string_view contribution = "private application contribution";
+            REQUIRE_EQ(srt_sendmsg2(socket, contribution.data(), contribution.size(), nullptr),
+                static_cast<int>(contribution.size()));
+            const int readable = SRT_EPOLL_IN;
+            REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, snapshot.listener_group_socket,
+                &readable), 0);
+            SRT_EPOLL_EVENT ready {};
+            REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+            std::array<char, 1500> output {};
+            REQUIRE_EQ(srt_recvmsg2(snapshot.listener_group_socket, output.data(), output.size(), nullptr),
+                static_cast<int>(contribution.size()));
+            REQUIRE_EQ(std::string_view(output.data(), contribution.size()), contribution);
+        } else {
+            REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        }
+        return snapshot;
+    };
+    const auto first = connect(listener.sockets.caller, true, {});
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    const auto join = connect(listener.sockets.child, false, live_join_binding(first));
+    REQUIRE_EQ(join.listener_group_socket, first.listener_group_socket);
+    require_ag1_rows(first.listener_group_socket, {first.member_socket});
+    REQUIRE_EQ(srt_close(first.listener_group_socket), 0);
 }
 
 TEST(ag1_live_denied_create_keeps_reserved_identifiers_private)
