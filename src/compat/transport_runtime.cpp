@@ -2354,7 +2354,7 @@ MessageIoResult ConnectionRuntime::queue_group_message(
             origin_epoch_microseconds_, ttl_milliseconds);
     const Error queued = session_.queue_group_message(message, first_sequence,
         message_number, packet_timestamp(source_time_microseconds), in_order,
-        now, expiration_microseconds);
+        now, expiration_microseconds, live_input_framing_per_packet());
     if (queued == Error::buffer_too_small) {
         note_not_ready(SRT_EPOLL_OUT);
         return {.status = MessageIoStatus::would_block};
