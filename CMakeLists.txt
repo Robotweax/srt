@@ -1965,6 +1965,23 @@ if(ROBOTWEAX_SRT_BUILD_BENCHMARKS)
     endif()
 endif()
 
+# Synthetic caller for the private live AG1 profile. It uses source-private
+# entry points, so it exists only in a static gate-ON build and is never
+# installed.
+if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE AND NOT BUILD_SHARED_LIBS AND UNIX)
+    add_executable(robotweax_srt_ag1_caller_fixture tools/ag1_caller_fixture.cpp)
+    target_include_directories(robotweax_srt_ag1_caller_fixture
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(robotweax_srt_ag1_caller_fixture
+        PRIVATE RobotweaxSRT::srt Threads::Threads)
+    target_compile_features(robotweax_srt_ag1_caller_fixture PRIVATE cxx_std_20)
+    if(TARGET robotweax_srt_tests)
+        add_dependencies(robotweax_srt_tests robotweax_srt_ag1_caller_fixture)
+        target_compile_definitions(robotweax_srt_tests PRIVATE
+            ROBOTWEAX_SRT_AG1_CALLER_FIXTURE_PATH="$<TARGET_FILE:robotweax_srt_ag1_caller_fixture>")
+    endif()
+endif()
+
 if(ROBOTWEAX_SRT_BUILD_TOOLS)
     add_executable(robotweax_srt_handshake_probe tools/handshake_probe.cpp)
     target_link_libraries(robotweax_srt_handshake_probe PRIVATE RobotweaxSRT::srt)

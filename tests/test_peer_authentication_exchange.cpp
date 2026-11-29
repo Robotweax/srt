@@ -24,6 +24,9 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <csignal>
+#include <cstdio>
+#include <sys/wait.h>
 #endif
 
 #include <algorithm>
@@ -8059,6 +8062,200 @@ TEST(ag1_live_repeated_m1_and_key_retry_yield_one_prepared_event)
     listener.require_empty();
     require_ag1_rows(group, {first.member_socket});
 }
+
+#ifdef ROBOTWEAX_SRT_AG1_CALLER_FIXTURE_PATH
+// Runs the command-line caller fixture as its own process against this
+// test's listener. Key, pin and passphrase reach it through files only.
+struct CallerFixtureProcess {
+    std::string directory = "/tmp/ag1-caller-fixture-XXXXXX";
+    std::string key_hex, pin_hex, output_file;
+    std::vector<std::string> files;
+    pid_t child = -1;
+    bool reaped = false;
+    static constexpr std::string_view passphrase = "public peer socket test passphrase";
+
+    static std::string to_hex(std::span<const std::byte> bytes)
+    {
+        constexpr std::string_view digits = "0123456789abcdef";
+        std::string text;
+        for (const auto byte : bytes) {
+            text += digits[std::to_integer<unsigned>(byte) >> 4U];
+            text += digits[std::to_integer<unsigned>(byte) & 15U];
+        }
+        return text;
+    }
+
+    CallerFixtureProcess(const LiveAg1Listener& listener, unsigned trusted_listener_key,
+        std::vector<std::string> extra)
+    {
+        REQUIRE(::mkdtemp(directory.data()) != nullptr);
+        key_hex = to_hex(scalar(1));
+        pin_hex = to_hex(public_key(trusted_listener_key));
+        const auto write = [&](const char* name, std::string_view text) {
+            files.push_back(directory + "/" + name);
+            std::FILE* file = std::fopen(files.back().c_str(), "w");
+            REQUIRE(file != nullptr);
+            REQUIRE_EQ(std::fwrite(text.data(), 1, text.size(), file), text.size());
+            REQUIRE_EQ(std::fclose(file), 0);
+            return files.back();
+        };
+        const auto key_file = write("caller.key", key_hex + "\n");
+        const auto pin_file = write("listener.pin", pin_hex + "\n");
+        const auto passphrase_file = write("passphrase", std::string(passphrase) + "\n");
+        output_file = directory + "/output.jsonl";
+        files.push_back(output_file);
+        const Fa2Binding binding;
+        std::vector<std::string> arguments {ROBOTWEAX_SRT_AG1_CALLER_FIXTURE_PATH,
+            "--relay", "127.0.0.1:" + std::to_string(ntohs(listener.sockets.address.sin_port)),
+            "--stream-id", std::string(child_ag1_channel),
+            "--key-file", key_file, "--pin-file", pin_file,
+            "--passphrase-file", passphrase_file, "--context-hex", to_hex(binding.context),
+            "--caller-group", "0x40000011", "--listener-group", "0x40000022"};
+        arguments.insert(arguments.end(), extra.begin(), extra.end());
+        child = ::fork();
+        REQUIRE(child >= 0);
+        if (child == 0) {
+            if (std::freopen(output_file.c_str(), "w", stdout) == nullptr)
+                ::_exit(97);
+            std::vector<char*> argv;
+            for (auto& argument : arguments)
+                argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            ::execv(argv[0], argv.data());
+            ::_exit(98);
+        }
+    }
+    ~CallerFixtureProcess()
+    {
+        if (!reaped) {
+            (void)::kill(child, SIGKILL);
+            (void)::waitpid(child, nullptr, 0);
+        }
+        for (const auto& path : files)
+            (void)::unlink(path.c_str());
+        (void)::rmdir(directory.c_str());
+    }
+    CallerFixtureProcess(const CallerFixtureProcess&) = delete;
+    CallerFixtureProcess& operator=(const CallerFixtureProcess&) = delete;
+
+    // Waits for the tool, prints what it wrote and returns its exit status.
+    int finish(std::string& output)
+    {
+        int status = 0;
+        REQUIRE_EQ(::waitpid(child, &status, 0), child);
+        reaped = true;
+        std::FILE* file = std::fopen(output_file.c_str(), "r");
+        REQUIRE(file != nullptr);
+        std::array<char, 4096> chunk {};
+        for (std::size_t size; (size = std::fread(chunk.data(), 1, chunk.size(), file)) > 0;)
+            output.append(chunk.data(), size);
+        (void)std::fclose(file);
+        std::cout << output;
+        REQUIRE(WIFEXITED(status));
+        // Nothing secret is echoed.
+        REQUIRE(output.find(key_hex) == std::string::npos);
+        REQUIRE(output.find(pin_hex) == std::string::npos);
+        REQUIRE(output.find(passphrase) == std::string::npos);
+        return WEXITSTATUS(status);
+    }
+
+    // The member result line for one role, or empty.
+    static std::string_view member_line(std::string_view output, std::string_view role)
+    {
+        const auto wanted = "\"role\":\"" + std::string(role) + "\"";
+        std::string_view found;
+        for (std::size_t begin = 0; begin < output.size();) {
+            const auto end = std::min(output.find('\n', begin), output.size());
+            const auto line = output.substr(begin, end - begin);
+            begin = end + 1;
+            if (line.find("\"event\":\"member\"") != std::string_view::npos
+                && line.find(wanted) != std::string_view::npos)
+                found = line;
+        }
+        return found;
+    }
+};
+
+TEST(ag1_live_caller_fixture_tool_creates_joins_and_contributes)
+{
+    LiveAg1Listener listener;
+    CallerFixtureProcess tool(listener, 2, {"--marker", "e2e", "--messages", "8",
+        "--interval-ms", "25", "--join-delay-ms", "400", "--join-attempts", "3",
+        "--linger-ms", "200"});
+
+    // This test plays the relay: one prepared event per member, then commit.
+    const auto admit = [&](int operation, std::uint8_t slot) {
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 4000), 1);
+        robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch, &member,
+            &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(snapshot.operation, operation);
+        REQUIRE_EQ(snapshot.slot, slot);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        robotweax_srt_private_ag1_release_v1(member);
+        return snapshot;
+    };
+    const auto first = admit(1, 0);
+    const auto group = first.listener_group_socket;
+    const int readable = SRT_EPOLL_IN;
+    REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = live_join_binding(first);
+    }
+    const auto second = admit(2, 1);
+    REQUIRE_EQ(second.listener_group_socket, group);
+    require_ag1_rows(group, {first.member_socket, second.member_socket});
+
+    // Marked contribution reaches the Group reader.
+    std::size_t marked = 0;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < until) {
+        std::array<char, 1500> bytes {};
+        const auto size = srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr);
+        if (size < 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        const std::string_view data(bytes.data(), static_cast<std::size_t>(size));
+        REQUIRE(data.starts_with("AG1-FIXTURE marker=e2e slot="));
+        ++marked;
+    }
+    REQUIRE(marked >= 1);
+
+    std::string output;
+    REQUIRE_EQ(tool.finish(output), 0);
+    // One result per member: proof, initial keys, connected but unconfirmed.
+    for (const std::string_view role : {"create", "join"}) {
+        const auto line = CallerFixtureProcess::member_line(output, role);
+        REQUIRE(line.find("\"state\":\"connected_unconfirmed\"") != std::string_view::npos);
+        REQUIRE(line.find("\"proof\":true") != std::string_view::npos);
+        REQUIRE(line.find("\"initial_km\":true") != std::string_view::npos);
+    }
+    REQUIRE(output.find("\"incarnation\":\"" + CallerFixtureProcess::to_hex(std::as_bytes(
+        std::span {first.incarnation})) + "\"") != std::string::npos);
+}
+
+TEST(ag1_live_caller_fixture_tool_reports_a_failed_proof)
+{
+    LiveAg1Listener listener;
+    // The caller trusts a key the listener does not hold, so it cannot
+    // accept the listener's proof.
+    CallerFixtureProcess tool(listener, 3, {"--mode", "create", "--messages", "2",
+        "--connect-timeout-ms", "1500"});
+    std::string output;
+    REQUIRE_EQ(tool.finish(output), 1);
+    const auto line = CallerFixtureProcess::member_line(output, "create");
+    REQUIRE(line.find("\"state\":\"failed\"") != std::string_view::npos);
+    REQUIRE(line.find("\"proof\":false") != std::string_view::npos);
+    REQUIRE(line.find("\"initial_km\":false") != std::string_view::npos);
+    REQUIRE(output.find("\"event\":\"data\"") == std::string::npos);
+    listener.require_empty();
+}
+#endif
 
 TEST(ag1_live_join_prepared_after_mutual_initial_keys)
 {
