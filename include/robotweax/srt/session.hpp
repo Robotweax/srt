@@ -240,10 +240,8 @@ public:
         std::uint64_t enqueue_microseconds = 0,
         std::uint64_t expiration_microseconds = 0,
         std::size_t input_framing_per_packet = 0) noexcept;
-    [[nodiscard]] Error queue_group_message(
-        std::span<const std::byte> message,
-        SequenceNumber first_sequence,
-        std::uint32_t message_number,
+    [[nodiscard]] Error queue_group_message(std::span<const std::byte> message,
+        SequenceNumber first_sequence, std::uint32_t message_number,
         PacketTimestamp timestamp, bool in_order = true,
         std::uint64_t enqueue_microseconds = 0,
         std::uint64_t expiration_microseconds = 0,

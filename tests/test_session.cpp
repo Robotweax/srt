@@ -804,12 +804,11 @@ TEST(session_group_live_input_accounts_only_accepted_fragments)
         .send_capacity_packets = 6,
         .maximum_payload_size = 32,
     }};
-    session.configure_live({}, 0, PacketTimestamp {0},
-        {.overhead_percent = 0});
+    session.configure_live({}, 0, PacketTimestamp {0}, {.overhead_percent = 0});
     const std::array<std::byte, 80> payload {};
     const auto first = session.send_buffer().next_sequence();
-    REQUIRE_EQ(session.queue_group_message(payload, first, 1,
-                   PacketTimestamp {0}, true, 1, 0, 32),
+    REQUIRE_EQ(session.queue_group_message(
+                   payload, first, 1, PacketTimestamp {0}, true, 1, 0, 32),
         Error::none);
     // A group input refused for its identity contributes nothing.
     const auto second = session.send_buffer().next_sequence();
@@ -831,11 +830,11 @@ TEST(session_group_live_input_accounts_only_accepted_fragments)
         .send_capacity_packets = 6,
         .maximum_payload_size = 32,
     }};
-    unframed.configure_live({}, 0, PacketTimestamp {0},
-        {.overhead_percent = 0});
+    unframed.configure_live(
+        {}, 0, PacketTimestamp {0}, {.overhead_percent = 0});
     const auto start = unframed.send_buffer().next_sequence();
-    REQUIRE_EQ(unframed.queue_group_message(payload, start, 1,
-                   PacketTimestamp {0}, true, 1, 0),
+    REQUIRE_EQ(unframed.queue_group_message(
+                   payload, start, 1, PacketTimestamp {0}, true, 1, 0),
         Error::none);
     REQUIRE_EQ(unframed.queue_group_message(payload,
                    unframed.send_buffer().next_sequence(), 2,
@@ -850,12 +849,11 @@ TEST(session_group_live_input_excludes_initial_sequence_gap)
         .send_capacity_packets = 2,
         .maximum_payload_size = 32,
     }};
-    session.configure_live({}, 0, PacketTimestamp {0},
-        {.overhead_percent = 0});
+    session.configure_live({}, 0, PacketTimestamp {0}, {.overhead_percent = 0});
     const std::array<std::byte, 32> payload {};
     const auto first = session.send_buffer().next_sequence().advanced(1'000);
-    REQUIRE_EQ(session.queue_group_message(payload, first, 1,
-                   PacketTimestamp {0}, true, 1, 0, 16),
+    REQUIRE_EQ(session.queue_group_message(
+                   payload, first, 1, PacketTimestamp {0}, true, 1, 0, 16),
         Error::none);
     REQUIRE_EQ(session.queue_group_message(payload, first.advanced(1), 2,
                    PacketTimestamp {0}, true, 100'001, 0, 16),

@@ -5839,7 +5839,8 @@ TEST(compat_runtime_sparse_gcm_group_member_auto_bandwidth_keeps_up_and_drains)
     CapturedDatagrams caller_output;
     CapturedDatagrams listener_output;
     caller_channel->set_send_hook_for_testing(capture_datagram, &caller_output);
-    listener_channel->set_send_hook_for_testing(capture_datagram, &listener_output);
+    listener_channel->set_send_hook_for_testing(
+        capture_datagram, &listener_output);
 
     const auto caller_endpoint = IpEndpoint::loopback(14'331);
     const auto listener_endpoint = IpEndpoint::loopback(14'332);
@@ -5850,7 +5851,8 @@ TEST(compat_runtime_sparse_gcm_group_member_auto_bandwidth_keeps_up_and_drains)
         .key_length = 32,
     };
     auto caller_crypto = std::make_shared<CryptoSession>(crypto_configuration);
-    auto listener_crypto = std::make_shared<CryptoSession>(crypto_configuration);
+    auto listener_crypto =
+        std::make_shared<CryptoSession>(crypto_configuration);
     REQUIRE_EQ(caller_crypto->start_initiator(), Error::none);
     REQUIRE_EQ(listener_crypto->accept_key_material(
                    caller_crypto->pending_key_material(), true),
@@ -5865,7 +5867,8 @@ TEST(compat_runtime_sparse_gcm_group_member_auto_bandwidth_keeps_up_and_drains)
     REQUIRE_EQ(options.set(SocketOption::maximum_bandwidth_bytes_per_second, 0),
         Error::none);
     REQUIRE_EQ(options.set(SocketOption::send_buffer_packets, 64), Error::none);
-    REQUIRE_EQ(options.set(SocketOption::receive_buffer_packets, 64), Error::none);
+    REQUIRE_EQ(
+        options.set(SocketOption::receive_buffer_packets, 64), Error::none);
     const auto origin = ConnectionRuntime::Clock::now();
     std::uint64_t now = 1'000'000;
     ConnectionRuntime caller {{
@@ -5903,12 +5906,12 @@ TEST(compat_runtime_sparse_gcm_group_member_auto_bandwidth_keeps_up_and_drains)
     SequenceNumber group_sequence {1'000};
     std::uint32_t group_message = 1;
     for (std::size_t tick = 0; tick < messages * cadence_ticks + idle_ticks;
-         ++tick, now += 5'000U) {
+        ++tick, now += 5'000U) {
         if (tick < messages * cadence_ticks && tick % cadence_ticks == 0U) {
             payload.front() = static_cast<std::byte>(tick / cadence_ticks);
             // The group path names the sequence and message identity.
-            const auto queued = caller.queue_group_message(payload,
-                group_sequence, group_message, 0, true, -1);
+            const auto queued = caller.queue_group_message(
+                payload, group_sequence, group_message, 0, true, -1);
             REQUIRE_EQ(queued.status, MessageIoStatus::success);
             group_sequence = queued.next_sequence;
             ++group_message;

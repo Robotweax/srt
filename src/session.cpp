@@ -243,12 +243,9 @@ Error ReliabilitySession::queue_message(std::span<const std::byte> message,
 }
 
 Error ReliabilitySession::queue_group_message(
-    std::span<const std::byte> message,
-    SequenceNumber first_sequence,
-    std::uint32_t message_number,
-    PacketTimestamp timestamp, bool in_order,
-    std::uint64_t enqueue_microseconds,
-    std::uint64_t expiration_microseconds,
+    std::span<const std::byte> message, SequenceNumber first_sequence,
+    std::uint32_t message_number, PacketTimestamp timestamp, bool in_order,
+    std::uint64_t enqueue_microseconds, std::uint64_t expiration_microseconds,
     std::size_t input_framing_per_packet) noexcept
 {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
