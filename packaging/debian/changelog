@@ -1,3 +1,9 @@
+robotweax-srt (0.3.6-1) resolute; urgency=medium
+
+  * Package sparse Live and listener fixes from the v0.3.6 commit.
+
+ -- Robotweax GmbH <srtpioneer@proton.me>  Sun, 29 Nov 2026 20:00:00 +0100
+
 robotweax-srt (0.3.5-1) resolute; urgency=medium
 
   * Package mobile timer pacing and transport reliability changes from

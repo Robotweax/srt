@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-echo "d0874116bd14f27eaf5f9a3fba523e3f32d6f579896009b540de1c08e95a9336  /source.tar.gz" | sha256sum --check -
+echo "939b02bcb20c1eb96628e8f7c4addfeaa55436ffb43afc833d0ad0a05dc3a881  /source.tar.gz" | sha256sum --check -
 
 apt-get update
 apt-get install -y --no-install-recommends build-essential cmake debhelper dpkg-dev lintian libssl-dev pkgconf
 mkdir -p /build /out
 cd /build
-cp /source.tar.gz robotweax-srt_0.3.5.orig.tar.gz
+cp /source.tar.gz robotweax-srt_0.3.6.orig.tar.gz
 tar -xf /source.tar.gz
-mv srt-3415d7c155d393755c8e49f88db4e68789fdf1b6 robotweax-srt-0.3.5
-cp -R /work/packaging/debian robotweax-srt-0.3.5/debian
-cd robotweax-srt-0.3.5
+mv srt-5bb3e24cd13473438eee4ebd5d03d2dbcc66ee25 robotweax-srt-0.3.6
+cp -R /work/packaging/debian robotweax-srt-0.3.6/debian
+cd robotweax-srt-0.3.6
 dpkg-buildpackage -S -us -uc
 cd /build
-dpkg-source -x robotweax-srt_0.3.5-1.dsc /build/source-reextract
-cmp robotweax-srt_0.3.5.orig.tar.gz /source.tar.gz
-lintian --tag-display-limit 0 robotweax-srt_0.3.5-1.dsc
+dpkg-source -x robotweax-srt_0.3.6-1.dsc /build/source-reextract
+cmp robotweax-srt_0.3.6.orig.tar.gz /source.tar.gz
+lintian --tag-display-limit 0 robotweax-srt_0.3.6-1.dsc
 cp /build/*.dsc /build/*_source.changes /build/*_source.buildinfo /build/*.debian.tar.xz /build/*.orig.tar.gz /out/
-cd robotweax-srt-0.3.5
+cd robotweax-srt-0.3.6
 dpkg-buildpackage -b -us -uc
 cp /build/*.deb /out/
 
-apt-get install -y /build/librobotweax-srt0.3_0.3.5-1_*.deb /build/librobotweax-srt-dev_0.3.5-1_*.deb
-test "$(pkg-config --modversion robotweax-srt)" = 0.3.5
+apt-get install -y /build/librobotweax-srt0.3_0.3.6-1_*.deb /build/librobotweax-srt-dev_0.3.6-1_*.deb
+test "$(pkg-config --modversion robotweax-srt)" = 0.3.6
 cmake -S /work/packaging/tests -B /build/standalone -DTEST_HAIVISION=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build /build/standalone
 ctest --test-dir /build/standalone --output-on-failure

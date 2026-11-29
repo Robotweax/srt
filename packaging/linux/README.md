@@ -1,9 +1,9 @@
 # Ubuntu and Fedora package prototypes
 
-These distribution recipes build the immutable Robotweax SRT 0.3.5 source
-revision `3415d7c155d393755c8e49f88db4e68789fdf1b6`, not the repository
+These distribution recipes build the immutable Robotweax SRT 0.3.6 source
+revision `5bb3e24cd13473438eee4ebd5d03d2dbcc66ee25`, not the repository
 checkout. The source archive SHA-256 is
-`d0874116bd14f27eaf5f9a3fba523e3f32d6f579896009b540de1c08e95a9336`.
+`939b02bcb20c1eb96628e8f7c4addfeaa55436ffb43afc833d0ad0a05dc3a881`.
 The CI workflow verifies this hash before starting a container.
 
 Ubuntu 26.04 produces `librobotweax-srt0.3` and
@@ -15,7 +15,7 @@ Robotweax consumers before and after installing Haivision, then remove
 Robotweax and rerun the Haivision consumer.
 
 The Ubuntu recipe targets the `resolute` series. Its test also creates an
-unsigned `robotweax-srt_0.3.5-1_source.changes`, `.dsc`, packaging diff
+unsigned `robotweax-srt_0.3.6-1_source.changes`, `.dsc`, packaging diff
 and the original tarball. Lintian checks the source package, and extraction
 checks that the original tarball is byte-for-byte the pinned upstream archive.
 The Fedora test creates an SRPM, checks its MIT license metadata and extracts
