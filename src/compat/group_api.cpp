@@ -338,8 +338,12 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
     }
 
     std::vector<SRTSOCKET> spawned;
+    // Members that failed setup. Closing one stops its channel, which must
+    // not run under the group option lock, so they close after its release.
+    std::vector<SRTSOCKET> failed;
     try {
         spawned.reserve(static_cast<std::size_t>(endpoint_count));
+        failed.reserve(static_cast<std::size_t>(endpoint_count));
     } catch (...) {
         set_last_error(SRT_ENOBUF);
         return SRT_ERROR;
@@ -401,14 +405,14 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
             configured = false;
         }
         if (!configured) {
-            SocketRegistry::instance().close(socket);
+            failed.push_back(socket);
             continue;
         }
         if (native_sockets != nullptr) {
             if (bind_acquired_socket(record.get(), native_sockets[index])
                 == SRT_ERROR) {
                 endpoint.errorcode = last_error().code;
-                SocketRegistry::instance().close(socket);
+                failed.push_back(socket);
                 continue;
             }
             // Adoption is the ownership boundary, even if enrollment or
@@ -420,7 +424,7 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
                    storage_size(endpoint.srcaddr.ss_family))
                 == SRT_ERROR) {
             endpoint.errorcode = last_error().code;
-            SocketRegistry::instance().close(socket);
+            failed.push_back(socket);
             continue;
         }
 
@@ -434,7 +438,7 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
                 group_generation, member_generation, nullptr,
                 record->public_options.path_identifier, true)) {
             endpoint.errorcode = SRT_EINVSOCK;
-            SocketRegistry::instance().close(socket);
+            failed.push_back(socket);
             continue;
         }
         {
@@ -479,7 +483,7 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
                 record->group_type = SRT_GTYPE_UNDEFINED;
                 record->group_weight = 0U;
             }
-            SocketRegistry::instance().close(socket);
+            failed.push_back(socket);
             continue;
         }
         GroupRegistry::instance().mark_opened(
@@ -488,6 +492,8 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
     }
 
     option_lock.unlock();
+    for (const SRTSOCKET socket : failed)
+        SocketRegistry::instance().close(socket);
     if (result == SRT_INVALID_SOCK) {
         if (endpoint_count > 0 && endpoints[0].errorcode == SRT_ESECFAIL) {
             bool all_secfail = true;
