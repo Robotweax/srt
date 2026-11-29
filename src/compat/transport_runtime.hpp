@@ -643,6 +643,9 @@ public:
     };
     [[nodiscard]] AppliedReceiveAlignment ag1_receive_alignment_for_testing() const noexcept
     { return ag1_receive_alignment_; }
+    // Offers a shared Group transmit schedule to this runtime's own session.
+    [[nodiscard]] Error attach_shared_schedule_for_testing(
+        std::shared_ptr<SharedTransmitKeySchedule> schedule) noexcept;
 #endif
 #endif
     struct Configuration {

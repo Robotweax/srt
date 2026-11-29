@@ -1,4 +1,5 @@
 #include "compat/ag1_lock_diagnostics.hpp"
+#include "ag1_r6_crypto_fixtures.hpp"
 #include "robotweax/srt/crypto.hpp"
 
 #include "robotweax/srt/codec.hpp"
@@ -234,12 +235,20 @@ CryptoSession::CryptoSession(
 Error CryptoSession::start_peer_authentication(
     const peer_authentication::Exchange& exchange) noexcept
 {
+    bool schedule_attached = shared_schedule_ != nullptr;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::schedule_guard_mutant.load(std::memory_order_acquire)
+        == ag1_r6::ScheduleGuardMutant::start_ignores_schedule)
+        schedule_attached = false;
+    ag1_r6::start_refused_by_schedule_guard.store(schedule_attached,
+        std::memory_order_release);
+#endif
     if (!exchange.ready_for_key_exchange()
         || configuration_error_ != Error::none || !enabled()
         || peer_authentication_ || session_authentication_
         || configured_mode_ != CryptoMode::aes_gcm || !aes_gcm_enabled_
         || negotiation_context_ != CryptoNegotiationContext::caller_listener
-        || shared_schedule_ || sender_state_ != CryptoState::unsecured
+        || schedule_attached || sender_state_ != CryptoState::unsecured
         || receiver_state_ != CryptoState::unsecured)
         return Error::invalid_state;
     const auto transmit = exchange.wrapping_key(exchange.is_caller());
@@ -1086,7 +1095,13 @@ Error CryptoSession::attach_shared_transmit_schedule(
     std::shared_ptr<SharedTransmitKeySchedule> schedule) noexcept
 {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    if (peer_authentication_)
+    bool authenticated = peer_authentication_;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::schedule_guard_mutant.load(std::memory_order_acquire)
+        == ag1_r6::ScheduleGuardMutant::attach_ignores_peer_authentication)
+        authenticated = false;
+#endif
+    if (authenticated)
         return Error::invalid_state;
 #endif
 

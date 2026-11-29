@@ -19,6 +19,7 @@
 #include "robotweax/srt/private/ag1_live_member_v1.h"
 #include "compat/group_registry.hpp"
 #include "compat/ag1_live_member_api.hpp"
+#include "ag1_r6_crypto_fixtures.hpp"
 #include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -6728,6 +6729,8 @@ struct LiveAg1Listener {
     std::mutex selection_mutex;
     Fa2Binding binding;
     bool create = true;
+    // When set, the next raw caller reaches the listener through this address.
+    const sockaddr_in* via = nullptr;
 
     int group_poll = -1;
 
@@ -7047,6 +7050,140 @@ void require_no_r6_alignment(const robotweax_srt_private_ag1_snapshot_v1& snapsh
     REQUIRE_EQ(events, 0U);
     REQUIRE_EQ(applied.wire, wire.value());
     REQUIRE_EQ(applied.applied, applied.wire);
+}
+
+// MG-KM-1 and MG-KM-2 are selected from the environment, one at a time.
+struct R6ScheduleGuardMutant {
+    R6ScheduleGuardMutant()
+    {
+        const auto set = [](const char* name) {
+            const auto value = std::getenv(name);
+            return value && std::string_view(value) == "1";
+        };
+        auto mutant = ag1_r6::ScheduleGuardMutant::none;
+        if (set("ROBOTWEAX_AG1_R6_MG_KM_1"))
+            mutant = ag1_r6::ScheduleGuardMutant::start_ignores_schedule;
+        else if (set("ROBOTWEAX_AG1_R6_MG_KM_2"))
+            mutant = ag1_r6::ScheduleGuardMutant::attach_ignores_peer_authentication;
+        ag1_r6::schedule_guard_mutant.store(mutant);
+    }
+    ~R6ScheduleGuardMutant()
+    {
+        ag1_r6::schedule_guard_mutant.store(ag1_r6::ScheduleGuardMutant::none);
+    }
+};
+
+// Offers one shared schedule to every live session as its keys start, and
+// requires that none took it.
+struct R6SetupScheduleOffer {
+    std::uint64_t offered, accepted;
+    R6SetupScheduleOffer()
+        : offered(ag1_r6::setup_schedule_probe.offered.load())
+        , accepted(ag1_r6::setup_schedule_probe.accepted.load())
+    {
+        auto schedule = std::make_shared<SharedTransmitKeySchedule>(
+            SharedTransmitKeySchedule::Configuration {
+                .key_length = 32, .mode = CryptoMode::aes_gcm,
+                .refresh_rate_packets = 64, .preannouncement_packets = 16,
+                .origin = SequenceNumber {1}});
+        std::lock_guard lock(ag1_r6::setup_schedule_probe.mutex);
+        ag1_r6::setup_schedule_probe.schedule = std::move(schedule);
+    }
+    ~R6SetupScheduleOffer()
+    {
+        std::lock_guard lock(ag1_r6::setup_schedule_probe.mutex);
+        ag1_r6::setup_schedule_probe.schedule.reset();
+    }
+    void require_refused(std::uint64_t members) const
+    {
+        const auto now_offered = ag1_r6::setup_schedule_probe.offered.load() - offered;
+        const auto now_accepted = ag1_r6::setup_schedule_probe.accepted.load() - accepted;
+        std::cout << "R6_SETUP_SCHEDULE_OFFER offered=" << now_offered
+                  << " accepted=" << now_accepted << '\n';
+        REQUIRE(now_offered >= members);
+        REQUIRE_EQ(now_accepted, 0U);
+    }
+};
+
+// Judged while the JOIN is held beside a contributing incumbent, in the one
+// live incarnation both belong to.
+void require_r6_key_isolation(CryptoSession& held_caller, compat::ConnectionRuntime& held,
+    const robotweax_srt_private_ag1_snapshot_v1& incumbent, const IncumbentContribution& continued)
+{
+    // The held member's own keys do not open the incumbent's contribution.
+    const auto decoded = decode_packet(continued.wire);
+    REQUIRE(decoded && decoded.packet.kind == PacketKind::data);
+    const auto budget = SocketOptions {}.payload_budget(
+        IpAddressFamily::ipv4, CryptoMode::aes_gcm);
+    const auto protected_payload = decode_protected_payload(decoded.packet.payload, budget);
+    REQUIRE(protected_payload);
+    std::array<std::byte, 1500> plain {};
+    const auto opened = held_caller.open(decoded.packet.data,
+        protected_payload.payload.ciphertext, protected_payload.payload.authentication_tag,
+        std::span {plain}.first(protected_payload.payload.ciphertext.size()));
+    REQUIRE(opened != Error::none);
+
+    // Neither live listener child accepts a shared Group transmit schedule.
+    const auto record = compat::SocketRegistry::instance().find(incumbent.member_socket);
+    REQUIRE(record);
+    std::shared_ptr<compat::ConnectionRuntime> established;
+    {
+        std::lock_guard lock(record->mutex);
+        established = record->runtime;
+    }
+    REQUIRE(established);
+    auto schedule = std::make_shared<SharedTransmitKeySchedule>(
+        SharedTransmitKeySchedule::Configuration {
+            .key_length = 32, .mode = CryptoMode::aes_gcm,
+            .refresh_rate_packets = 64, .preannouncement_packets = 16,
+            .origin = SequenceNumber {1}});
+    const auto held_attach = held.attach_shared_schedule_for_testing(schedule);
+    const auto incumbent_attach = established->attach_shared_schedule_for_testing(schedule);
+    std::cout << "R6_KEY_ISOLATION incumbent=" << incumbent.member_socket
+              << " held_opens_incumbent_data=" << (opened == Error::none)
+              << " held_schedule_refused=" << (held_attach == Error::invalid_state)
+              << " incumbent_schedule_refused=" << (incumbent_attach == Error::invalid_state)
+              << '\n';
+    REQUIRE_EQ(held_attach, Error::invalid_state);
+    REQUIRE_EQ(incumbent_attach, Error::invalid_state);
+}
+
+// What the listener sent a member, as the shim saw it. Before the commit, or
+// for a member that was never committed, only setup, the authenticated key
+// exchange, keepalive and shutdown are allowed. DATA is never allowed.
+void require_r6_held_controls(R6WireShim& shim,
+    std::optional<R6WireShim::Clock::time_point> commit)
+{
+    std::size_t handshakes = 0, requests = 0, responses = 0, held = 0;
+    for (const auto& entry : shim.snapshot()) {
+        if (entry.to_listener)
+            continue;
+        const bool before = !commit || entry.at < *commit;
+        std::cout << "R6_HELD_CONTROL data=" << entry.data << " control=0x" << std::hex
+                  << entry.control << " subtype=0x" << entry.subtype << std::dec
+                  << " captured_ns=" << R6WireShim::ns(entry.at)
+                  << " held=" << before << '\n';
+        REQUIRE(!entry.data);
+        if (!before)
+            continue;
+        ++held;
+        const auto type = static_cast<ControlType>(entry.control);
+        const bool request = type == ControlType::user_defined
+            && entry.subtype == authenticated_key_request_subtype;
+        const bool response = type == ControlType::user_defined
+            && entry.subtype == authenticated_key_response_subtype;
+        handshakes += type == ControlType::handshake;
+        requests += request;
+        responses += response;
+        REQUIRE(type == ControlType::handshake || type == ControlType::keepalive
+            || type == ControlType::shutdown || request || response);
+    }
+    std::cout << "R6_HELD_CONTROLS held=" << held << " handshake=" << handshakes
+              << " key_request=" << requests << " key_response=" << responses << '\n';
+    // Not vacuous: the held window carried the proof and both key controls.
+    REQUIRE(handshakes >= 1);
+    REQUIRE(requests >= 1);
+    REQUIRE(responses >= 2); // the initial response and the exact retry
 }
 
 // Holds the setup-to-runtime handoff open while one more datagram arrives.
@@ -7457,7 +7594,8 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
         listener.create = create;
         listener.binding = expected;
     }
-    Ag1ChildCaller caller(listener.sockets.address, true, create, expected,
+    Ag1ChildCaller caller(listener.via ? *listener.via : listener.sockets.address,
+        true, create, expected,
         SequenceNumber {overlap ? 1U : 41U});
     caller.bind();
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
@@ -7626,6 +7764,8 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     // Private alignment observation, judged while the member is still held.
     require_no_r6_alignment(snapshot, *runtime, caller.header.initial_sequence);
+    if (incumbent && continued)
+        require_r6_key_isolation(crypto, *runtime, *incumbent, *continued);
 #endif
     const auto held_stamp = std::chrono::steady_clock::now();
     REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
@@ -7694,6 +7834,12 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
             REQUIRE_EQ(srt_close(target), 0);
             REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
                 ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+        }
+        if (incumbent && expire) {
+            // A refused JOIN leaves the incumbent's Group exactly as it was.
+            require_unknown_ag1_statistics(snapshot.member_socket, SRTGROUP_MASK);
+            require_ag1_rows(group, {incumbent->member_socket});
+            return snapshot;
         }
         require_unknown_ag1_statistics(snapshot.member_socket, group);
         require_unknown_ag1_group(group);
@@ -7877,6 +8023,7 @@ TEST(ag1_live_group_receive_discards_incumbent_sequence_repeated_by_join)
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
 TEST(ag1_r6_private_crypto_refuses_shared_schedule_in_both_orders)
 {
+    const R6ScheduleGuardMutant guard_mutant;
     CreateExchange exchange;
     exchange.complete();
     const CryptoConfiguration configuration {
@@ -7894,8 +8041,12 @@ TEST(ag1_r6_private_crypto_refuses_shared_schedule_in_both_orders)
     REQUIRE_EQ(normal.attach_shared_transmit_schedule(schedule), Error::none);
     REQUIRE_EQ(normal.start_peer_authentication(exchange.caller), Error::invalid_state);
     REQUIRE(!normal.session_authentication());
+    // The session's key state refuses this call as well, so the return value
+    // cannot show the schedule guard is kept. Its own refusal is observed.
+    REQUIRE(ag1_r6::start_refused_by_schedule_guard.load());
     CryptoSession authenticated(configuration);
     REQUIRE_EQ(authenticated.start_peer_authentication(exchange.caller), Error::none);
+    REQUIRE(!ag1_r6::start_refused_by_schedule_guard.load());
     REQUIRE_EQ(authenticated.attach_shared_transmit_schedule(schedule), Error::invalid_state);
     REQUIRE(authenticated.session_authentication());
 }
@@ -8151,6 +8302,65 @@ TEST(ag1_r6_no_resend_black_box_discards_held_marker)
         rx->ag1_playout_deadline_for_testing(PacketTimestamp {wire.back().timestamp});
     REQUIRE(fresh_deadline && fresh_playout);
     REQUIRE(*fresh_playout >= *fresh_deadline);
+}
+
+TEST(ag1_r6_held_join_keys_and_controls_are_isolated_beside_incumbent)
+{
+    const R6ScheduleGuardMutant guard_mutant;
+    const R6SetupScheduleOffer offer;
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    // Only the joining member goes through the shim; the incumbent keeps its
+    // own path and keeps contributing while the JOIN is held.
+    R6WireShim shim(listener.sockets.address);
+    listener.via = &shim.address;
+    const auto joined = live_ag1_prepares_after_initial_keys(
+        listener, live_join_binding(first), &first, false, false, false, &continued);
+    listener.via = nullptr;
+    const auto record = compat::SocketRegistry::instance().find(joined.member_socket);
+    REQUIRE(record);
+    std::shared_ptr<compat::ag1::PreparedMember> prepared;
+    {
+        std::lock_guard lock(record->mutex);
+        prepared = record->live_ag1_prepared;
+    }
+    REQUIRE(prepared);
+    offer.require_refused(2);
+    require_r6_held_controls(shim, prepared->commit_time_for_testing());
+}
+
+TEST(ag1_r6_refused_join_keys_and_controls_are_isolated_beside_incumbent)
+{
+    const R6ScheduleGuardMutant guard_mutant;
+    const R6SetupScheduleOffer offer;
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    R6WireShim shim(listener.sockets.address);
+    listener.via = &shim.address;
+    // The JOIN expires at its ticket deadline and is never committed.
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, live_join_binding(first), &first, false, true, false, &continued);
+    listener.via = nullptr;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    offer.require_refused(2);
+    require_r6_held_controls(shim, std::nullopt);
+    // The incumbent still contributes after the refusal.
+    const auto group = first.listener_group_socket;
+    const auto before = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(before);
+    REQUIRE(continued.udp.send_to(continued.following, continued.listener));
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    std::array<char, 1500> bytes {};
+    REQUIRE(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr) > 0);
+    const auto after = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(after);
+    REQUIRE_EQ(after->receive_sequence,
+        SequenceNumber {before->receive_sequence}.advanced(1).value());
 }
 
 TEST(ag1_r6_held_join_applies_no_alignment_beside_active_incumbent)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "peer_authentication_admission.hpp"
+#include "ag1_r6_crypto_fixtures.hpp"
 
 #include <algorithm>
 
@@ -144,6 +145,20 @@ Error Admission::install_keys() noexcept
         abort();
         return error;
     }
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    {
+        std::shared_ptr<SharedTransmitKeySchedule> offered;
+        {
+            std::lock_guard lock(ag1_r6::setup_schedule_probe.mutex);
+            offered = ag1_r6::setup_schedule_probe.schedule;
+        }
+        if (offered) {
+            ag1_r6::setup_schedule_probe.offered.fetch_add(1U);
+            if (crypto_->attach_shared_transmit_schedule(std::move(offered)) == Error::none)
+                ag1_r6::setup_schedule_probe.accepted.fetch_add(1U);
+        }
+    }
+#endif
     // Cache only public wire bytes/identity, then erase the duplicate key
     // schedule and passphrase. CryptoSession now owns the sole runtime keys.
     for (unsigned i = 0; i < flights_.size(); ++i) {

@@ -5216,6 +5216,14 @@ ConnectionRuntime::ag1_playout_deadline_for_testing(PacketTimestamp timestamp) n
     return deadline_from_origin_microseconds(origin_, *delivery);
 }
 
+Error ConnectionRuntime::attach_shared_schedule_for_testing(
+    std::shared_ptr<SharedTransmitKeySchedule> schedule) noexcept
+{
+    std::lock_guard lock(mutex_);
+    return crypto_ ? crypto_->attach_shared_transmit_schedule(std::move(schedule))
+                   : Error::invalid_state;
+}
+
 bool ConnectionRuntime::release_ag1_retained_for_testing() noexcept
 {
     if (!live_ag1_ || !live_ag1_->member || !live_ag1_->member->published_generation())
