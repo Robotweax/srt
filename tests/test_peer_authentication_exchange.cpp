@@ -6857,10 +6857,153 @@ struct IncumbentContribution {
     Fa2Bytes wire;
 };
 
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+enum class R6ReceiptMode { measure, pause, race };
+
+struct R6Receipts {
+    using Clock = std::chrono::steady_clock;
+    struct Sample {
+        std::int32_t child;
+        std::uint32_t sequence, message;
+        Clock::time_point ingress, checked;
+        bool kept;
+    };
+    std::array<Sample, 512> samples {};
+    std::atomic<std::size_t> count {0};
+    std::atomic<bool> entered {false};
+    std::atomic<bool> resume {false};
+
+    static void pause(void* opaque) noexcept
+    {
+        auto& trace = *static_cast<R6Receipts*>(opaque);
+        trace.entered.store(true, std::memory_order_release);
+        trace.resume.wait(false, std::memory_order_acquire);
+    }
+
+    static void observe(void* opaque, std::int32_t child, std::uint32_t sequence,
+        std::uint32_t message, Clock::time_point ingress, Clock::time_point checked,
+        bool kept) noexcept
+    {
+        auto& trace = *static_cast<R6Receipts*>(opaque);
+        const auto index = trace.count.load(std::memory_order_relaxed);
+        if (index < trace.samples.size()) {
+            trace.samples[index] = {child, sequence, message, ingress, checked, kept};
+            trace.count.store(index + 1, std::memory_order_release);
+        }
+    }
+    void require_count(std::size_t target)
+    {
+        const auto limit = Clock::now() + std::chrono::milliseconds(450);
+        while (count.load(std::memory_order_acquire) < target && Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        REQUIRE_EQ(count.load(std::memory_order_acquire), target);
+    }
+};
+
+void exercise_r6_receipts(R6ReceiptMode mode, Ag1ChildCaller& caller,
+    const Fa2Bytes& datagram, const std::shared_ptr<compat::ConnectionRuntime>& runtime,
+    const std::shared_ptr<compat::ag1::PreparedMember>& prepared,
+    robotweax_srt_private_ag1_prepared_v1* member, SRTSOCKET group)
+{
+    auto trace = std::make_shared<R6Receipts>();
+    struct Unblock {
+        R6Receipts& trace;
+        ~Unblock()
+        {
+            trace.resume.store(true, std::memory_order_release);
+            trace.resume.notify_all();
+        }
+    } unblock {*trace};
+    const auto probe = std::make_shared<compat::ConnectionRuntime::ReceiptProbe>();
+    if (mode == R6ReceiptMode::pause)
+        probe->before = R6Receipts::pause;
+    probe->after = R6Receipts::observe;
+    probe->context = trace;
+    runtime->set_ag1_receipt_probe(probe);
+
+    const auto send = [&] { return static_cast<bool>(caller.udp.send_to(datagram, caller.endpoint)); };
+    const auto cutoff = [&] {
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        return prepared->commit_time_for_testing();
+    };
+    R6Receipts::Clock::time_point commit;
+    std::size_t expected = 0;
+    if (mode == R6ReceiptMode::measure) {
+        for (std::size_t end = 32; end <= trace->samples.size(); end += 32) {
+            for (std::size_t index = end - 32; index < end; ++index)
+                REQUIRE(send());
+            trace->require_count(end);
+        }
+        expected = trace->samples.size();
+        commit = cutoff();
+    } else if (mode == R6ReceiptMode::pause) {
+        REQUIRE(send());
+        const auto limit = R6Receipts::Clock::now() + std::chrono::milliseconds(400);
+        while (!trace->entered.load(std::memory_order_acquire) && R6Receipts::Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        REQUIRE(trace->entered.load(std::memory_order_acquire));
+        commit = cutoff();
+        trace->resume.store(true, std::memory_order_release);
+        trace->resume.notify_all();
+        trace->require_count(1);
+        REQUIRE(!runtime->has_received_data());
+        REQUIRE(!prepared->accepts_receipt(prepared->reservation().member_generation, commit));
+        REQUIRE(send());
+        trace->require_count(2);
+        expected = 2;
+    } else {
+        std::atomic<bool> sent {true};
+        std::jthread sender([&] {
+            for (unsigned i = 0; i < 256; ++i) {
+                if (!send())
+                    sent.store(false);
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        });
+        const auto limit = R6Receipts::Clock::now() + std::chrono::milliseconds(450);
+        while (trace->count.load(std::memory_order_acquire) < 32 && R6Receipts::Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        REQUIRE(trace->count.load(std::memory_order_acquire) >= 32);
+        commit = cutoff();
+        sender.join();
+        REQUIRE(sent.load());
+        expected = 256;
+        trace->require_count(expected);
+    }
+    runtime->set_ag1_receipt_probe({});
+    std::size_t pre = 0, post = 0;
+    for (const auto& sample : std::span {trace->samples}.first(expected)) {
+        const bool eligible = sample.ingress > commit;
+        REQUIRE_EQ(sample.kept, eligible);
+        REQUIRE(sample.checked >= sample.ingress);
+        pre += !eligible;
+        post += eligible;
+        std::cout << "R6_DATA child=" << sample.child << " sequence=" << sample.sequence
+                  << " message=" << sample.message
+                  << " classification=" << (eligible ? "post_commit" : "pre_commit")
+                  << " action=" << (sample.kept ? "kept" : "dropped")
+                  << " delay_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           sample.checked - sample.ingress).count() << '\n';
+    }
+    REQUIRE(pre > 0);
+    if (mode == R6ReceiptMode::measure) {
+        REQUIRE_EQ(post, 0U);
+        REQUIRE(!runtime->has_received_data());
+    } else {
+        REQUIRE(post > 0);
+    }
+    REQUIRE_EQ(srt_close(group), 0);
+}
+#endif
+
 robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     LiveAg1Listener& listener, Fa2Binding expected = {},
     const robotweax_srt_private_ag1_snapshot_v1* incumbent = nullptr, bool deny = false,
-    bool expire = false, bool overlap = false, IncumbentContribution* continued = nullptr)
+    bool expire = false, bool overlap = false, IncumbentContribution* continued = nullptr
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    , std::optional<R6ReceiptMode> receipt_mode = std::nullopt
+#endif
+    )
 {
     const bool create = incumbent == nullptr;
     {
@@ -7016,6 +7159,18 @@ robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
     std::array<std::byte, 1500> held_read {};
     REQUIRE_EQ(runtime->receive_message(held_read, false, -1).status,
         compat::MessageIoStatus::invalid_state);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (receipt_mode) {
+        std::shared_ptr<compat::ag1::PreparedMember> exact;
+        {
+            std::lock_guard lock(child->mutex);
+            exact = child->live_ag1_prepared;
+        }
+        REQUIRE(exact);
+        exercise_r6_receipts(*receipt_mode, caller, media_wire, runtime, exact, member, group);
+        return snapshot;
+    }
+#endif
     std::array<char, 1500> contributed {};
     REQUIRE_EQ(srt_recvmsg2(group, contributed.data(), contributed.size(), nullptr), SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), incumbent ? SRT_EASYNCRCV : SRT_EINVSOCK);
@@ -7216,6 +7371,29 @@ TEST(ag1_live_group_receive_discards_incumbent_sequence_repeated_by_join)
         live_join_binding(first), &first, false, false, true);
     REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
 }
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_r6_measure_native_receipt_to_leaf)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::measure);
+}
+
+TEST(ag1_r6_native_receipt_paused_across_commit)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::pause);
+}
+
+TEST(ag1_r6_native_receipt_races_commit_under_load)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, nullptr, R6ReceiptMode::race);
+}
+#endif
 
 TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
 {

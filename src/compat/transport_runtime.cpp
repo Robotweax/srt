@@ -5138,10 +5138,29 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         if (!live_ag1_->member)
             return; // Contributors never receive application DATA.
         const auto& member = *live_ag1_->member;
+        const auto& data = incoming_packet.data;
         if (provenance != PacketIngress::unicast_session || peer != peer_ || !ingress
-            || incoming_packet.data.destination_socket_id
-                != static_cast<std::uint32_t>(member.reservation().member_socket)
-            || !member.accepts_receipt(member.reservation().member_generation, *ingress))
+            || data.destination_socket_id
+                != static_cast<std::uint32_t>(member.reservation().member_socket))
+            return;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        const auto probe = ag1_receipt_probe_.load(std::memory_order_acquire);
+        if (probe && probe->before)
+            probe->before(probe->context.get());
+        Clock::time_point checked {};
+#endif
+        const bool accepted = member.accepts_receipt(member.reservation().member_generation,
+            *ingress
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            , probe ? &checked : nullptr
+#endif
+        );
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (probe && probe->after)
+            probe->after(probe->context.get(), member.reservation().member_socket,
+                data.sequence.value(), data.message_number, *ingress, checked, accepted);
+#endif
+        if (!accepted)
             return;
     }
 #endif

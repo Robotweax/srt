@@ -78,6 +78,11 @@ if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
         message(FATAL_ERROR "Private live AG1 requires macOS or Linux")
     endif()
 endif()
+option(ROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES
+    "Build synthetic live AG1 receipt and race fixtures" OFF)
+if(ROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES AND NOT ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
+    message(FATAL_ERROR "AG1 r6 fixtures require the private live AG1 build")
+endif()
 option(ROBOTWEAX_SRT_WINDOWS_TIMER_PERIOD
     "On Windows, hold a one millisecond timer period while the runtime scheduler exists" ON)
 option(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL
@@ -361,6 +366,9 @@ if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
         src/compat/ag1_live_member_api.cpp
         src/compat/ag1_live_prepared.cpp)
     target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
+endif()
+if(ROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES)
+    target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_AG1_R6_FIXTURES)
 endif()
 target_compile_definitions(robotweax_srt PRIVATE ROBOTWEAX_SRT_BUILDING)
 target_compile_definitions(robotweax_srt PRIVATE
@@ -843,6 +851,9 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             target_sources(robotweax_srt_tests PRIVATE
                 tests/test_ag1_live_prepared.cpp tests/test_ag1_live_member_api.cpp)
             target_compile_definitions(robotweax_srt_tests PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_LIVE)
+        endif()
+        if(ROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES)
+            target_compile_definitions(robotweax_srt_tests PRIVATE ROBOTWEAX_SRT_AG1_R6_FIXTURES)
         endif()
         if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
             target_compile_definitions(robotweax_srt_tests PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_P1)

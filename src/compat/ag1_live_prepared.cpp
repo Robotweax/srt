@@ -112,12 +112,28 @@ std::uint64_t PreparedMember::published_generation() const noexcept
 }
 
 bool PreparedMember::accepts_receipt(std::uint64_t generation,
-    Clock::time_point ingress) const noexcept
+    Clock::time_point ingress
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    , Clock::time_point* checked
+#endif
+    ) const noexcept
 {
     std::lock_guard lock(leaf_);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (checked)
+        *checked = Clock::now();
+#endif
     return state_.load(std::memory_order_relaxed) == State::committed
         && generation == snapshot_.member_generation && ingress > commit_time_;
 }
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+PreparedMember::Clock::time_point PreparedMember::commit_time_for_testing() const noexcept
+{
+    std::lock_guard lock(leaf_);
+    return commit_time_;
+}
+#endif
 
 bool PreparedMember::pending_at(Clock::time_point now) const noexcept
 {

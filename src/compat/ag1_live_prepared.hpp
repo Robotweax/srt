@@ -31,7 +31,14 @@ public:
     void retire_socket() noexcept;
     [[nodiscard]] std::uint64_t published_generation() const noexcept;
     [[nodiscard]] bool accepts_receipt(std::uint64_t generation,
-        Clock::time_point ingress) const noexcept;
+        Clock::time_point ingress
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        , Clock::time_point* checked = nullptr
+#endif
+        ) const noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    [[nodiscard]] Clock::time_point commit_time_for_testing() const noexcept;
+#endif
 
 private:
     friend class PreparedWatch;

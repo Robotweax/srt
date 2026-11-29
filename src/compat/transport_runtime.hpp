@@ -587,6 +587,20 @@ public:
         Clock::time_point km_expiry {};
         std::shared_ptr<ReadinessSource> receive_readiness {};
     };
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    struct ReceiptProbe {
+        using Before = void (*)(void*) noexcept;
+        using After = void (*)(void*, std::int32_t, std::uint32_t, std::uint32_t,
+            Clock::time_point, Clock::time_point, bool) noexcept;
+        Before before = nullptr;
+        After after = nullptr;
+        std::shared_ptr<void> context;
+    };
+    void set_ag1_receipt_probe(std::shared_ptr<const ReceiptProbe> probe) noexcept
+    {
+        ag1_receipt_probe_.store(std::move(probe), std::memory_order_release);
+    }
+#endif
 #endif
     struct Configuration {
         std::weak_ptr<DatagramChannel> channel;
@@ -1118,6 +1132,9 @@ private:
     Acp1CallerTranscript acp1_caller_transcript_ {};
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     const std::optional<LiveAg1> live_ag1_;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::atomic<std::shared_ptr<const ReceiptProbe>> ag1_receipt_probe_;
+#endif
 #endif
     std::shared_ptr<CryptoSession> crypto_;
     CryptoState receiver_key_state_ = CryptoState::unsecured;
