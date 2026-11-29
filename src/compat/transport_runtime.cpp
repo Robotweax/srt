@@ -2975,6 +2975,10 @@ ConnectionRuntime::next_receive_wakeup_locked(
 
 bool ConnectionRuntime::retransmission_ready(std::uint64_t now) noexcept
 {
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_never_resend_.load(std::memory_order_acquire))
+        return false;
+#endif
     // Examine each queued repair once, across as many bounded polls as
     // needed. A refused unicast repair rotates to the tail; it must not
     // prevent later multicast/skip decisions, nor start another busy pass.
@@ -3925,6 +3929,10 @@ bool ConnectionRuntime::send_data(
     const OutboundPacket& packet,
     std::uint64_t now) noexcept
 {
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_never_resend_.load(std::memory_order_acquire) && packet.header.retransmitted)
+        std::abort(); // Final fixture assertion: no retransmission reaches UDP.
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_ && live_ag1_->member)
         return false;
@@ -5127,6 +5135,27 @@ ConnectionRuntime::hybrid_multicast_coverage(
     return coverage;
 }
 #endif
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+bool ConnectionRuntime::release_ag1_retained_for_testing() noexcept
+{
+    if (!live_ag1_ || !live_ag1_->member || !live_ag1_->member->published_generation())
+        return false;
+    std::optional<DatagramEnvelope> saved;
+    {
+        std::lock_guard lock(mutex_);
+        saved = std::exchange(ag1_retained_for_testing_, std::nullopt);
+    }
+    if (!saved)
+        return false;
+    const auto decoded = decode_packet(std::span {saved->bytes}.first(saved->size));
+    if (!decoded)
+        return false;
+    const auto release = Clock::now();
+    process_packet(decoded.packet, saved->peer, release);
+    return true;
+}
+#endif
+
 void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
     IpEndpoint peer, std::optional<Clock::time_point> ingress,
     PacketIngress provenance,
@@ -5157,6 +5186,20 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
 #endif
         );
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (!accepted && ag1_retain_precommit_.load(std::memory_order_acquire)) {
+            std::lock_guard lock(mutex_);
+            if (!ag1_retained_for_testing_) {
+                DatagramEnvelope saved;
+                const auto encoded = encode_packet(
+                    {.kind = PacketKind::data, .data = data, .payload = incoming_packet.payload},
+                    saved.bytes);
+                if (encoded) {
+                    saved.size = encoded.bytes_written;
+                    saved.peer = peer;
+                    ag1_retained_for_testing_ = std::move(saved);
+                }
+            }
+        }
         if (probe && probe->after)
             probe->after(probe->context.get(), member.reservation().member_socket,
                 data.sequence.value(), data.message_number, *ingress, checked, accepted);

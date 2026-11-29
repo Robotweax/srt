@@ -6866,7 +6866,7 @@ struct R6Receipts {
         std::int32_t child;
         std::uint32_t sequence, message;
         Clock::time_point ingress, checked;
-        bool kept;
+        bool eligible;
     };
     std::array<Sample, 512> samples {};
     std::atomic<std::size_t> count {0};
@@ -6974,14 +6974,14 @@ void exercise_r6_receipts(R6ReceiptMode mode, Ag1ChildCaller& caller,
     std::size_t pre = 0, post = 0;
     for (const auto& sample : std::span {trace->samples}.first(expected)) {
         const bool eligible = sample.ingress > commit;
-        REQUIRE_EQ(sample.kept, eligible);
+        REQUIRE_EQ(sample.eligible, eligible);
         REQUIRE(sample.checked >= sample.ingress);
         pre += !eligible;
         post += eligible;
-        std::cout << "R6_DATA child=" << sample.child << " sequence=" << sample.sequence
+        std::cout << "R6_GUARD_SAMPLE child=" << sample.child << " sequence=" << sample.sequence
                   << " message=" << sample.message
                   << " classification=" << (eligible ? "post_commit" : "pre_commit")
-                  << " action=" << (sample.kept ? "kept" : "dropped")
+                  << " eligible=" << sample.eligible
                   << " delay_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(
                            sample.checked - sample.ingress).count() << '\n';
     }
@@ -7433,6 +7433,101 @@ TEST(ag1_r6_private_crypto_isolates_create_incarnations)
     REQUIRE_EQ(other_listener.open(header, ciphertext, tag, recovered), Error::authentication_failure);
     REQUIRE_EQ(first_listener.open(header, ciphertext, tag, recovered), Error::none);
     REQUIRE_EQ(recovered, payload);
+}
+
+TEST(ag1_r6_no_resend_black_box_discards_held_marker)
+{
+    LiveAg1Listener listener;
+    const auto socket = listener.sockets.caller;
+    const int key_length = 32, latency_ms = 240;
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)), 0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_LATENCY, &latency_ms, sizeof(latency_ms)), 0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID,
+        child_ag1_channel.data(), child_ag1_channel.size()), 0);
+    auto binding = p1_binding();
+    binding.incarnation = {};
+    REQUIRE(compat::ag1::configure_live_caller(socket, binding, true));
+    REQUIRE_EQ(listener.sockets.connect(), 0);
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 snap {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+        listener.watch, &handle, &snap, sizeof(snap)), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto release = &robotweax_srt_private_ag1_release_v1;
+    const std::unique_ptr<robotweax_srt_private_ag1_prepared_v1, decltype(release)>
+        owned(handle, release);
+
+    const auto sender = compat::SocketRegistry::instance().find(socket);
+    const auto child = compat::SocketRegistry::instance().find(snap.member_socket);
+    REQUIRE(sender && child);
+    std::shared_ptr<compat::ConnectionRuntime> tx, rx;
+    std::shared_ptr<compat::ag1::PreparedMember> prepared;
+    {
+        std::lock_guard lock(sender->mutex);
+        tx = sender->runtime;
+    }
+    {
+        std::lock_guard lock(child->mutex);
+        rx = child->runtime;
+        prepared = child->live_ag1_prepared;
+    }
+    REQUIRE(tx && rx && prepared);
+    tx->disable_ag1_resends_for_testing();
+    const auto mutant = std::getenv("ROBOTWEAX_AG1_R6_MG_E1A_1");
+    const bool retain = mutant && std::string_view(mutant) == "1";
+    if (retain)
+        rx->retain_ag1_data_for_testing();
+    const auto trace = std::make_shared<R6Receipts>();
+    const auto probe = std::make_shared<compat::ConnectionRuntime::ReceiptProbe>();
+    probe->after = R6Receipts::observe;
+    probe->context = trace;
+    rx->set_ag1_receipt_probe(probe);
+
+    constexpr std::string_view marker = "held-r6-marker", fresh = "fresh-r6-control";
+    const auto began = R6Receipts::Clock::now();
+    REQUIRE_EQ(srt_sendmsg2(socket, marker.data(), marker.size(), nullptr),
+        static_cast<int>(marker.size()));
+    trace->require_count(1);
+    REQUIRE(!trace->samples[0].eligible);
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(handle), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto commit = prepared->commit_time_for_testing();
+    const auto hold = std::chrono::duration_cast<std::chrono::microseconds>(commit - began);
+    REQUIRE(hold < std::chrono::milliseconds(80));
+    REQUIRE_EQ(rx->release_ag1_retained_for_testing(), retain);
+    REQUIRE_EQ(srt_sendmsg2(socket, fresh.data(), fresh.size(), nullptr),
+        static_cast<int>(fresh.size()));
+
+    bool fresh_delivered = false, marker_delivered = false;
+    const auto end = commit + std::chrono::milliseconds(latency_ms + 1000);
+    while (R6Receipts::Clock::now() < end) {
+        std::array<char, 1500> bytes {};
+        const auto size = srt_recvmsg2(snap.listener_group_socket, bytes.data(),
+            bytes.size(), nullptr);
+        if (size < 0) {
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+        const std::string_view data(bytes.data(), static_cast<std::size_t>(size));
+        REQUIRE(data == marker || data == fresh);
+        marker_delivered |= data == marker;
+        fresh_delivered |= data == fresh;
+    }
+    SRT_TRACEBSTATS stats {};
+    REQUIRE_EQ(srt_bstats(socket, &stats, 0), 0);
+    REQUIRE_EQ(stats.pktSentTotal, 2);
+    REQUIRE_EQ(stats.pktRetransTotal, 0);
+    const auto samples = trace->count.load(std::memory_order_acquire);
+    REQUIRE_EQ(samples, retain ? 3U : 2U);
+    REQUIRE_EQ(trace->samples[0].sequence, trace->samples[retain ? 2 : 1].sequence - 1);
+    std::cout << "R6_NO_RESEND hold_us=" << hold.count() << " negotiated_ms=" << latency_ms
+              << " arrivals=" << samples << " sent=" << stats.pktSentTotal
+              << " retrans=" << stats.pktRetransTotal << " fresh_delivered=" << fresh_delivered
+              << " marker_delivered=" << marker_delivered << '\n';
+    REQUIRE_EQ(srt_close(snap.listener_group_socket), 0);
+    REQUIRE(fresh_delivered);
+    REQUIRE(!marker_delivered);
 }
 
 TEST(ag1_r6_measure_native_receipt_to_leaf)

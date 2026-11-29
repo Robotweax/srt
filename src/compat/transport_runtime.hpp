@@ -601,6 +601,11 @@ public:
         std::atomic_store_explicit(&ag1_receipt_probe_, std::move(probe),
             std::memory_order_release);
     }
+    void disable_ag1_resends_for_testing() noexcept
+    { ag1_never_resend_.store(true, std::memory_order_release); }
+    void retain_ag1_data_for_testing() noexcept
+    { ag1_retain_precommit_.store(true, std::memory_order_release); }
+    [[nodiscard]] bool release_ag1_retained_for_testing() noexcept;
 #endif
 #endif
     struct Configuration {
@@ -1135,6 +1140,10 @@ private:
     const std::optional<LiveAg1> live_ag1_;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     std::shared_ptr<const ReceiptProbe> ag1_receipt_probe_;
+    std::atomic<bool> ag1_never_resend_ {false};
+    std::atomic<bool> ag1_retain_precommit_ {false};
+    // One marked DATA packet is sufficient for the black-box mutant.
+    std::optional<DatagramEnvelope> ag1_retained_for_testing_;
 #endif
 #endif
     std::shared_ptr<CryptoSession> crypto_;
