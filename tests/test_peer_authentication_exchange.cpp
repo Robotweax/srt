@@ -7288,6 +7288,77 @@ TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
     REQUIRE_EQ(srt_close(first.listener_group_socket), 0);
 }
 
+TEST(ag1_live_application_caller_waits_for_matching_authenticated_initial_response)
+{
+    PublicPeerCallback callback;
+    LiveAg1Listener listener;
+    const auto listener_record = compat::SocketRegistry::instance().find(listener.sockets.listener);
+    REQUIRE(listener_record);
+    struct WithheldResponse {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::atomic<bool> allow {false};
+        std::atomic<unsigned> withheld {0};
+
+        explicit WithheldResponse(std::shared_ptr<compat::DatagramChannel> source)
+            : channel(std::move(source))
+        {
+            channel->set_send_hook_for_testing(send, this);
+        }
+        ~WithheldResponse() { channel->set_send_hook_for_testing(nullptr, nullptr); }
+
+        static UdpIoResult send(std::span<const std::byte> bytes, IpEndpoint peer,
+            void* opaque) noexcept
+        {
+            auto& test = *static_cast<WithheldResponse*>(opaque);
+            const auto packet = decode_packet(bytes);
+            if (packet && packet.packet.kind == PacketKind::control
+                && packet.packet.control.type == ControlType::user_defined
+                && packet.packet.control.subtype == authenticated_key_response_subtype
+                && !test.allow.load()) {
+                if (test.withheld.fetch_add(1) == 0) {
+                    std::array<std::byte, 1500> changed {};
+                    std::ranges::copy(bytes, changed.begin());
+                    changed[bytes.size() - 1] ^= std::byte {1};
+                    return test.channel->socket.send_to(std::span {changed}.first(bytes.size()), peer);
+                }
+                return {.bytes_transferred = bytes.size()};
+            }
+            return test.channel->socket.send_to(bytes, peer);
+        }
+    } held(listener_record->channel);
+
+    const auto socket = listener.sockets.caller;
+    const int key_length = 32, async = 0;
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)), 0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_RCVSYN, &async, sizeof(async)), 0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID,
+        child_ag1_channel.data(), child_ag1_channel.size()), 0);
+    auto binding = p1_binding();
+    binding.incarnation = {};
+    REQUIRE(compat::ag1::configure_live_caller(socket, binding, true));
+    auto completed = callback.promise.get_future();
+    REQUIRE_EQ(srt_connect_callback(socket, PublicPeerCallback::observe, &callback), 0);
+    REQUIRE_EQ(listener.sockets.connect(), 0);
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    REQUIRE(held.withheld.load() != 0);
+    REQUIRE_EQ(srt_getsockstate(socket), SRTS_CONNECTING);
+    REQUIRE(completed.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+    REQUIRE_EQ(srt_sendmsg2(socket, "x", 1, nullptr), SRT_ERROR);
+
+    held.allow.store(true);
+    REQUIRE(completed.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    const auto result = completed.get();
+    REQUIRE_EQ(result.error, SRT_SUCCESS);
+    REQUIRE(result.authenticated);
+    robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch, &member,
+        &snapshot, sizeof(snapshot)), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    require_unknown_ag1_group(snapshot.listener_group_socket);
+    robotweax_srt_private_ag1_release_v1(member);
+}
+
 TEST(ag1_live_denied_create_keeps_reserved_identifiers_private)
 {
     LiveAg1Listener listener;

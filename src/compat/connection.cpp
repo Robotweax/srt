@@ -1565,7 +1565,8 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     // may have changed meanwhile.
     const auto validate_locked = [&]() -> int {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        if (socket->live_ag1_listener_watch && !socket->listen_callback)
+        if (socket->live_ag1_caller
+            || (socket->live_ag1_listener_watch && !socket->listen_callback))
             return fail(SRT_EINVOP);
 #endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH

@@ -135,7 +135,7 @@ private:
     void emit_proof(HandshakeAction action,
         const peer_authentication::Record& record, Result& result,
         Time now) noexcept;
-    [[nodiscard]] Error insert_ag1_response_record(
+    [[nodiscard]] Error insert_ag1_binding_record(
         Datagram& output, std::span<const std::byte> offer,
         std::uint32_t mtu
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE

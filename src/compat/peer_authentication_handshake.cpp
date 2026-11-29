@@ -121,10 +121,10 @@ void PeerAuthenticationHandshake::emit_action(
     output.size = encoded.bytes_written;
     ++result.size;
 }
-Error PeerAuthenticationHandshake::insert_ag1_response_record(
+Error PeerAuthenticationHandshake::insert_ag1_binding_record(
     Datagram& output, std::span<const std::byte> offer, std::uint32_t mtu
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    , std::span<const std::byte> create_binding
+    , std::span<const std::byte> binding
 #endif
 ) noexcept
 {
@@ -132,25 +132,25 @@ Error PeerAuthenticationHandshake::insert_ag1_response_record(
     constexpr std::size_t added = extension_header_size + content_size;
     std::span<const std::byte> tail;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (create_binding.empty())
+    if (binding.empty())
 #endif
     {
-    if (offer.size() < handshake_size)
-        return Error::invalid_extension;
-    tail = offer.subspan(handshake_size);
-    while (!tail.empty()) {
-        const auto decoded = decode_extension(tail);
-        if (!decoded)
-            return decoded.error;
-        if (decoded.extension.type == pa::ag1_record_type) {
-            if (decoded.extension.content.size() != content_size)
-                return Error::invalid_extension;
-            break;
+        if (offer.size() < handshake_size)
+            return Error::invalid_extension;
+        tail = offer.subspan(handshake_size);
+        while (!tail.empty()) {
+            const auto decoded = decode_extension(tail);
+            if (!decoded)
+                return decoded.error;
+            if (decoded.extension.type == pa::ag1_record_type) {
+                if (decoded.extension.content.size() != content_size)
+                    return Error::invalid_extension;
+                break;
+            }
+            tail = tail.subspan(decoded.bytes_consumed);
         }
-        tail = tail.subspan(decoded.bytes_consumed);
-    }
-    if (tail.empty())
-        return Error::invalid_extension;
+        if (tail.empty())
+            return Error::invalid_extension;
     }
     if (mtu < 48 || output.size + added > mtu - 48
         || output.size + added > output.bytes.size())
@@ -166,8 +166,8 @@ Error PeerAuthenticationHandshake::insert_ag1_response_record(
                 output.bytes.begin() + output.size,
                 output.bytes.begin() + output.size + added);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-            if (!create_binding.empty()) {
-                std::ranges::copy(create_binding, output.bytes.begin() + offset);
+            if (!binding.empty()) {
+                std::ranges::copy(binding, output.bytes.begin() + offset);
             } else
 #endif
             {
@@ -227,7 +227,7 @@ void PeerAuthenticationHandshake::emit_proof(HandshakeAction action,
             create_binding = encoded_binding;
         }
 #endif
-        error = insert_ag1_response_record(output, admission_.cached(pa::Message::offer, now),
+        error = insert_ag1_binding_record(output, admission_.cached(pa::Message::offer, now),
             action.packet.maximum_transmission_unit
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
             , create_binding
