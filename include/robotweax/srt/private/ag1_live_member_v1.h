@@ -68,6 +68,10 @@ SRT_API int32_t robotweax_srt_private_ag1_watch_open_v1(
     SRTSOCKET listener, robotweax_srt_private_ag1_watch_v1 **out,
     int32_t *poll_fd);
 // Select once in the admission callback with relay locks released.
+// The callback can run again for a repeated M1 of an already admitted member,
+// because the listener treats that M1 as a new attempt. Such a call yields no
+// prepared event. Keep the callback idempotent: record admission, audit and
+// quota at the prepared event or at commit, never per callback.
 SRT_API int32_t robotweax_srt_private_ag1_select_v1(
     SRTSOCKET child, const robotweax_srt_private_ag1_selection_v1 *selection,
     uint32_t selection_size);
