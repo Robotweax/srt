@@ -1268,10 +1268,15 @@ void DatagramChannel::set_idle_wait_for_testing(
 
 void DatagramChannel::stop() noexcept
 {
-    lks::no_locks();
+    // Stop may run under registry, binding and option locks: bind discards an
+    // unshared channel inside the binding registry, and the deferred-close
+    // service releases retired channels under its service lock. It must not
+    // run under any lock the r6 order ranks, because it takes D below and
+    // waits for this channel's active task.
+    lks::no_ordered_locks();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    // Stop is invoked without caller-held locks. Retire the lease authority
-    // before cancellation/wait; a sender already holding D completes first.
+    // Retire the lease authority before cancellation/wait; a sender already
+    // holding D completes first.
     {
         std::lock_guard send_lock(send_mutex_);
         ag1_sends_retired_ = true;

@@ -128,6 +128,42 @@ TEST(ag1_lks_zero_depth_boundary_checks_all_categories)
         lks::no_locks();
     });
 }
+TEST(ag1_lks_channel_stop_boundary_rejects_ordered_kinds_only)
+{
+    // Registry, binding and option locks are not ranked by the r6 order.
+    {
+        lks::Mutex<> other;
+        lks::Mutex<lks::Kind::socket> socket;
+        std::lock_guard held_other(other);
+        std::lock_guard held_socket(socket);
+        lks::no_ordered_locks();
+    }
+    must_abort([] {
+        lks::Mutex<lks::Kind::group> m;
+        std::lock_guard held(m);
+        lks::no_ordered_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::runtime> m;
+        std::lock_guard held(m);
+        lks::no_ordered_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::send> m;
+        std::lock_guard held(m);
+        lks::no_ordered_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::submission> m;
+        std::lock_guard held(m);
+        lks::no_ordered_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::eligibility> m;
+        std::lock_guard held(m);
+        lks::no_ordered_locks();
+    });
+}
 TEST(ag1_lks_G_is_leaf_and_S_only_allows_try_G)
 {
     must_abort([] {

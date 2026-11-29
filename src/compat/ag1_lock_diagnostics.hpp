@@ -59,6 +59,14 @@ inline void before_lock(Kind kind, bool blocking) noexcept
     if (depth(Kind::submission))
         require(kind == Kind::eligibility && !blocking);
 }
+// Every kind the order above constrains: group, runtime, send (D),
+// submission (S) and eligibility (G). Kind::other and Kind::socket cover
+// registry, binding and option locks, which the r6 order does not rank.
+inline void no_ordered_locks() noexcept
+{
+    require(!depth(Kind::group) && !depth(Kind::runtime) && !depth(Kind::send)
+        && !depth(Kind::submission) && !depth(Kind::eligibility));
+}
 template <Kind K = Kind::other, class Native = std::mutex> class TrackedMutex {
 public:
     void lock()
@@ -122,6 +130,7 @@ using RecursiveMutex = TrackedMutex<Kind::other, std::recursive_mutex>;
 using ConditionVariable = std::condition_variable_any;
 #else
 inline void no_locks() noexcept { }
+inline void no_ordered_locks() noexcept { }
 inline void no_logging() noexcept { }
 inline void initial_rl_d_entry() noexcept { }
 template <Kind = Kind::other> using Mutex = std::mutex;
