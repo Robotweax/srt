@@ -235,6 +235,10 @@ struct GroupRecord {
     std::uint64_t probe_send_generation = 0;
     std::uint64_t probe_send_since_microseconds = 0;
     std::uint32_t probe_send_start_sequence = 0;
+    // Protected by mutex. At most one Backup response re-check is pending on
+    // the process scheduler; it runs the send-path failover decision when the
+    // application does not send again before the active member's deadline.
+    bool backup_recheck_scheduled = false;
     std::vector<GroupMemberSnapshot> members;
 };
 

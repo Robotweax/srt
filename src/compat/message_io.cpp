@@ -5,6 +5,8 @@
 #include "compat/group_registry.hpp"
 #include "compat/group_send_coordinator.hpp"
 #include "compat/readiness.hpp"
+#include "compat/runtime_scheduler_service.hpp"
+#include "compat/runtime_work_executor_service.hpp"
 
 #include <algorithm>
 #include <thread>
@@ -1028,6 +1030,183 @@ int receive_message(
     return map_receive_result(result, control);
 }
 
+namespace {
+
+// Response deadline of the current Backup authority, measured from now. Zero
+// when nothing is outstanding or no authority exists, so no re-check is due.
+[[nodiscard]] std::uint64_t backup_recheck_delay(
+    std::span<GroupIoMember> members,
+    const std::shared_ptr<GroupRecord>& group) noexcept
+{
+    SRTSOCKET active_id = SRT_INVALID_SOCK;
+    std::uint64_t active_generation = 0;
+    std::uint64_t active_since = 0;
+    {
+        std::lock_guard lock(group->mutex);
+        active_id = group->active_send_member;
+        active_generation = group->active_send_generation;
+        active_since = group->active_send_since_microseconds;
+    }
+    const auto active = std::find_if(members.begin(), members.end(),
+        [active_id, active_generation](const auto& member) {
+            return member.id == active_id
+                && member.generation == active_generation;
+        });
+    if (active == members.end() || active->runtime == nullptr) {
+        return 0U;
+    }
+    active->response_health = active->runtime->response_health();
+    const auto& health = active->response_health;
+    if (!health.outstanding_since_microseconds.has_value()) {
+        return 0U;
+    }
+    const std::uint64_t reference =
+        std::max({active_since, health.last_response_microseconds,
+            *health.outstanding_since_microseconds});
+    const std::uint64_t deadline =
+        reference + backup_stability_timeout(*active);
+    // A missed deadline was already acted on by the caller's own decision.
+    // Otherwise wake one millisecond after it: the decision uses "exceeded".
+    return deadline > health.now_microseconds
+        ? deadline - health.now_microseconds + 1'000U
+        : 0U;
+}
+
+void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
+    std::uint64_t delay_microseconds) noexcept;
+
+} // namespace
+
+// Runs the Backup failover decision without new application data. When the
+// active member has missed its response deadline, the parallel probe starts
+// now and receives the retained, still unacknowledged messages, instead of
+// waiting for the next group send. A concurrent send already performs the
+// same decision, so a busy send lock skips this turn.
+void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
+{
+    if (group == nullptr) {
+        return;
+    }
+    std::unique_lock io_lock(group->send_mutex, std::try_to_lock);
+    {
+        std::lock_guard lock(group->mutex);
+        group->backup_recheck_scheduled = false;
+        if (group->closed || group->type != SRT_GTYPE_BACKUP
+            || group->dispatch != nullptr) {
+            return;
+        }
+    }
+    if (!io_lock.owns_lock()) {
+        return;
+    }
+    auto members = group_members(group);
+    if (members.empty()) {
+        return;
+    }
+    acknowledge_backup_replay(members.view(), group);
+    SequenceNumber target {};
+    {
+        std::lock_guard lock(group->mutex);
+        if (group->closed) {
+            return;
+        }
+        target = SequenceNumber {group->next_send_sequence};
+    }
+    const BackupSendPlan plan =
+        order_backup_members(members.view(), group, target);
+    if (plan.probe_member != SRT_INVALID_SOCK) {
+        const auto probe = std::find_if(
+            members.begin(), members.end(), [&plan](const auto& member) {
+                return member.id == plan.probe_member
+                    && member.generation == plan.probe_generation;
+            });
+        if (probe != members.end()) {
+            const auto result = prepare_backup_member(*probe, group, target);
+            if (result.status != MessageIoStatus::success
+                && result.status != MessageIoStatus::would_block) {
+                // Leave fallback to the next send, which owns member
+                // retirement; only withdraw a probe that cannot catch up.
+                std::lock_guard lock(group->mutex);
+                if (group->probe_send_member == plan.probe_member
+                    && group->probe_send_generation == plan.probe_generation) {
+                    clear_backup_probe(*group);
+                }
+            }
+        }
+    }
+    const std::uint64_t delay = backup_recheck_delay(members.view(), group);
+    io_lock.unlock();
+    if (delay != 0U) {
+        schedule_backup_recheck(group, delay);
+    }
+}
+
+namespace {
+
+struct BackupRecheckContext {
+    std::weak_ptr<GroupRecord> group;
+};
+
+void run_backup_recheck(void* context) noexcept
+{
+    const auto* recheck = static_cast<BackupRecheckContext*>(context);
+    recheck_backup_group(recheck->group.lock());
+}
+
+void dispatch_backup_recheck(void* context) noexcept
+{
+    // Scheduler shards must not block on group or member locks. Move the
+    // decision to the process work executor.
+    const auto* recheck = static_cast<BackupRecheckContext*>(context);
+    const auto group = recheck->group.lock();
+    if (group == nullptr) {
+        return;
+    }
+    const auto executor = acquire_runtime_work_executor();
+    auto work = std::make_shared<BackupRecheckContext>(*recheck);
+    if (executor == nullptr
+        || executor->submit(
+               {.function = run_backup_recheck, .context = std::move(work)})
+            != RuntimeWorkExecutor::SubmitStatus::accepted) {
+        std::lock_guard lock(group->mutex);
+        group->backup_recheck_scheduled = false;
+    }
+}
+
+void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
+    std::uint64_t delay_microseconds) noexcept
+{
+    {
+        std::lock_guard lock(group->mutex);
+        if (group->closed || group->backup_recheck_scheduled) {
+            return;
+        }
+        group->backup_recheck_scheduled = true;
+    }
+    const auto scheduler = acquire_runtime_scheduler();
+    bool scheduled = false;
+    if (scheduler != nullptr) {
+        auto context = std::make_shared<BackupRecheckContext>(
+            BackupRecheckContext {.group = group});
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::microseconds {delay_microseconds};
+        scheduled = scheduler
+                        ->schedule_at(static_cast<std::uint64_t>(group->handle),
+                            deadline,
+                            {.function = dispatch_backup_recheck,
+                                .context = std::move(context)})
+                        .status
+            == RuntimeScheduler::SubmitStatus::accepted;
+    }
+    if (!scheduled) {
+        // Fail open to the send-driven decision.
+        std::lock_guard lock(group->mutex);
+        group->backup_recheck_scheduled = false;
+    }
+}
+
+} // namespace
+
 int send_group_message_implementation(
     const std::shared_ptr<GroupRecord>& group,
     const char* buffer, int length,
@@ -1537,6 +1716,13 @@ int send_group_message_implementation(
                             member.generation, SRT_GST_IDLE,
                             SRT_SUCCESS);
                     }
+                }
+            }
+            if (group_type == SRT_GTYPE_BACKUP) {
+                const std::uint64_t delay =
+                    backup_recheck_delay(members.view(), group);
+                if (delay != 0U) {
+                    schedule_backup_recheck(group, delay);
                 }
             }
             {

@@ -5335,6 +5335,51 @@ TEST(
     }
 }
 
+TEST(compat_backup_recheck_starts_probe_without_a_new_send)
+{
+    // 20 ms peer latency caps the response timeout at 20 ms.
+    BackupProbeDecisionFixture fixture {20, 10, true, 20};
+    fixture.clock.now_microseconds = 1'000;
+    fixture.send();
+    fixture.expect(fixture.original, SRT_INVALID_SOCK);
+
+    // Before the deadline the re-check keeps one path.
+    fixture.clock.now_microseconds = 1'000U + 19'000U;
+    robotweax::srt::compat::recheck_backup_group(fixture.record);
+    fixture.expect(fixture.original, SRT_INVALID_SOCK);
+    REQUIRE_EQ(fixture.candidate_runtime->response_health().next_send_sequence,
+        fixture.initial);
+
+    // Past the deadline with the send unanswered, the re-check starts the
+    // probe and replays the retained message to it without new data.
+    fixture.clock.now_microseconds = 1'000U + 20'001U;
+    robotweax::srt::compat::recheck_backup_group(fixture.record);
+    fixture.expect(fixture.original, fixture.candidate);
+    REQUIRE_EQ(fixture.candidate_runtime->response_health().next_send_sequence,
+        fixture.initial.advanced(1U));
+
+    // The next send continues on both paths from the same sequence.
+    fixture.send();
+    fixture.expect(fixture.original, fixture.candidate);
+    REQUIRE_EQ(fixture.candidate_runtime->response_health().next_send_sequence,
+        fixture.initial.advanced(2U));
+}
+
+TEST(compat_backup_recheck_keeps_one_path_when_sends_are_acknowledged)
+{
+    BackupProbeDecisionFixture fixture {20, 10, true, 20};
+    fixture.clock.now_microseconds = 1'000;
+    fixture.send();
+    fixture.clock.now_microseconds = 2'000;
+    deliver_lite_ack(fixture.original_runtime, fixture.initial.advanced(1U));
+    REQUIRE(fixture.original_runtime->response_health().send_buffer_empty);
+    fixture.clock.now_microseconds = 200'000;
+    robotweax::srt::compat::recheck_backup_group(fixture.record);
+    fixture.expect(fixture.original, SRT_INVALID_SOCK);
+    REQUIRE_EQ(fixture.candidate_runtime->response_health().next_send_sequence,
+        fixture.initial);
+}
+
 TEST(compat_backup_sparse_cadence_with_acknowledged_sends_keeps_one_path)
 {
     // 20 ms peer latency caps the response timeout at 20 ms. A 50 ms cadence
