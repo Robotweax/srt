@@ -12,23 +12,13 @@ depending on implementation-specific C++ internals.
 
 ## Release status
 
-Version **0.3.5** makes timer pacing the default for Android and iOS builds,
-improves short-interval pacing and File rate control, and rechecks isolated
-receive gaps before sending a NAK. It also updates group option validation,
-string option resets and Windows process-exit handling.
-See the [0.3.5 release notes](docs/release-notes-0.3.5.md) for changes and migration,
-and [GitHub releases](https://github.com/Robotweax/srt/releases) for published
-artifacts, signed Windows SDK installers, checksums and tag provenance.
-The preceding [v0.3.4](https://github.com/Robotweax/srt/releases/tag/v0.3.4)
-has its own [release notes](docs/release-notes-0.3.4.md) and qualification limits.
+Version **0.3.6** fixes sparse Live pacing, Broadcast acknowledgments, Backup
+probing and listener setup. Connection groups remain off by default.
+See the [release notes](docs/release-notes-0.3.6.md) for details.
 
-The Homebrew 0.3.4 ARM64 bottle for macOS 15 (`arm64_sequoia`) was published
-on 20 November 2026. See the [tap publication run](https://github.com/Robotweax/homebrew-tap/actions/runs/44772229425).
-Other bottle platforms require their own qualification.
-
-| Axis | Robotweax SRT 0.3.5 |
+| Axis | Robotweax SRT 0.3.6 |
 | --- | --- |
-| Project release | `0.3.5` |
+| Project release | `0.3.6` |
 | Shared-library ABI | `0.3` |
 | Default public API target | SRT `1.5.7` |
 | `srt_getversion()` | `1.5.7` |

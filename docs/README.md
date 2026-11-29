@@ -1,7 +1,7 @@
 # Robotweax SRT documentation
 
 This directory contains the public documentation for building, integrating,
-operating, and evaluating Robotweax SRT 0.3.5.
+operating, and evaluating Robotweax SRT 0.3.6.
 It is written for application
 developers and transport integrators using the installed public API.
 
@@ -145,6 +145,7 @@ named as public contracts may change between pre-1.0 releases.
 
 ## Releases and migration
 
+- [Robotweax SRT 0.3.6 release notes](release-notes-0.3.6.md) — sparse Live pacing, group behavior and listener setup.
 - [0.3.5 security-sensitive delta review](security-delta-0.3.5.md) — reviewed changes and open dispositions.
 - [Robotweax SRT 0.3.5 release notes](release-notes-0.3.5.md) — mobile timer pacing, timing and reliability changes.
 - [Release process for 0.3.5](release-process-0.3.5.md) — scope, qualification, signing and publication checklist.
