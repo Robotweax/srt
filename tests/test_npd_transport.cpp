@@ -237,7 +237,8 @@ TEST(npd_socket_clear_ctr_fec_and_authenticated_round_trips)
                 // Bound the burst of source and parity packets on loopback.
                 const std::int64_t bytes_per_second = 2'000'000;
                 REQUIRE_EQ(srt_setsockflag(s, SRTO_MAXBW, &bytes_per_second,
-                               sizeof(bytes_per_second)), 0);
+                               sizeof(bytes_per_second)),
+                    0);
                 set(s, SRTO_LATENCY, 20);
                 if (*filter)
                     REQUIRE_EQ(srt_setsockflag(s, SRTO_PACKETFILTER, filter,
