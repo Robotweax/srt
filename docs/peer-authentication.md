@@ -732,7 +732,7 @@ Public-key work is placed after every cheaper check:
 
 1. INDUCTION stays stateless and does no peer-authentication work.
 2. A CONCLUSION must carry a valid cookie, which the listener binds to the
-   caller endpoint, socket ID, initial sequence number, MSS and flow window
+   caller endpoint, socket ID, MSS and flow window
    ([Protocol edge cases](protocol-edge-cases.md)). This is the proof of
    reachability.
 3. The record is parsed and the caller key identifier is checked against the
