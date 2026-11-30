@@ -321,3 +321,13 @@ an interoperability requirement: black-box observation of gosrt 0.11.0 as
 caller shows initial sequence 0 in INDUCTION and the caller's real initial
 sequence in CONCLUSION, which Haivision 1.5.7 listeners accept. The value does
 not contribute to the return-routability proof the cookie provides.
+
+## Caller cookie continuity
+
+After INDUCTION a caller ignores setup input whose SYN cookie differs from the
+learned cookie, with one exception: a CONCLUSION response may carry cookie 0.
+This is an interoperability requirement: black-box observation of gosrt 0.11.0
+as listener shows cookie 0 in its CONCLUSION response, which Haivision 1.5.7
+callers accept. A rejection and any nonzero cookie must still match. A zero
+cookie CONCLUSION response is therefore bound only by the peer endpoint filter
+and the destination socket ID.
