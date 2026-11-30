@@ -310,9 +310,14 @@ No upstream implementation text is incorporated here.
 ## Listener cookie continuity
 
 The stateless listener cookie is bound to the caller endpoint (address, port
-and scope), socket ID, initial sequence number, MSS and flow window. Those
-values must remain unchanged between INDUCTION and CONCLUSION. Cookies use
-60-second windows; the current and previous windows are accepted. HSv5 and
-ambiguous discovery use separate cookie domains. This binding is stricter
-than the draft's endpoint/time description; third-party callers must retain
-their original handshake fields.
+and scope), socket ID, MSS and flow window. Those values must remain unchanged
+between INDUCTION and CONCLUSION. Cookies use 60-second windows; the current
+and previous windows are accepted. HSv5 and ambiguous discovery use separate
+cookie domains. This binding is stricter than the draft's endpoint/time
+description; third-party callers must retain these handshake fields.
+
+The initial sequence number is not bound and is taken from CONCLUSION. This is
+an interoperability requirement: black-box observation of gosrt 0.11.0 as
+caller shows initial sequence 0 in INDUCTION and the caller's real initial
+sequence in CONCLUSION, which Haivision 1.5.7 listeners accept. The value does
+not contribute to the return-routability proof the cookie provides.

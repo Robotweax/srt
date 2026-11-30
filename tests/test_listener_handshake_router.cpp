@@ -196,10 +196,6 @@ TEST(listener_handshake_router_cookie_is_bounded_and_context_bound)
     ++changed_socket.packet.socket_id;
     REQUIRE_EQ(make_router().route(changed_socket, peer, window).kind,
                ListenerHandshakeRouteKind::ignore);
-    auto changed_sequence = conclusion;
-    changed_sequence.packet.initial_sequence = SequenceNumber{1'235U};
-    REQUIRE_EQ(make_router().route(changed_sequence, peer, window).kind,
-               ListenerHandshakeRouteKind::ignore);
 
     auto changed_mtu = conclusion;
     changed_mtu.packet.maximum_transmission_unit = 1'400U;
@@ -209,6 +205,38 @@ TEST(listener_handshake_router_cookie_is_bounded_and_context_bound)
     changed_window.packet.flow_window = 8'192U;
     REQUIRE_EQ(make_router().route(changed_window, peer, window).kind,
                ListenerHandshakeRouteKind::ignore);
+}
+
+// Observed with gosrt 0.11.0 as caller: INDUCTION carries initial sequence 0
+// and CONCLUSION carries the caller's real initial sequence. The cookie proves
+// that the caller receives at its endpoint; the sequence is not part of that
+// proof and is taken from CONCLUSION.
+TEST(listener_handshake_router_admits_initial_sequence_first_sent_in_conclusion)
+{
+    constexpr std::uint64_t window = 100U;
+    const auto peer = IpEndpoint::loopback(9'004U);
+    auto request = induction();
+    request.packet.initial_sequence = SequenceNumber {0U};
+    const auto response = make_router().route(request, peer, window);
+    REQUIRE_EQ(
+        response.kind, ListenerHandshakeRouteKind::send_induction_response);
+
+    auto conclusion = conclusion_from(request, response.validated_cookie);
+    conclusion.packet.initial_sequence = SequenceNumber {1'705'690'765U};
+    const auto admitted = make_router().route(conclusion, peer, window);
+    REQUIRE_EQ(admitted.kind, ListenerHandshakeRouteKind::admit_conclusion);
+    REQUIRE_EQ(admitted.reconstructed_induction.packet.initial_sequence,
+        conclusion.packet.initial_sequence);
+
+    // The endpoint and the caller socket ID stay bound.
+    REQUIRE_EQ(make_router()
+                   .route(conclusion, IpEndpoint::loopback(9'005U), window)
+                   .kind,
+        ListenerHandshakeRouteKind::ignore);
+    auto other_socket = conclusion;
+    ++other_socket.packet.socket_id;
+    REQUIRE_EQ(make_router().route(other_socket, peer, window).kind,
+        ListenerHandshakeRouteKind::ignore);
 }
 
 TEST(listener_handshake_router_separates_protocol_cookie_domains)
