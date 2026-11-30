@@ -234,6 +234,11 @@ TEST(npd_socket_clear_ctr_fec_and_authenticated_round_trips)
                     ROBOTWEAX_SRT_EXTENSION_REQUIRED);
                 set(s, SRTO_RCVTIMEO, 2000);
                 set(s, SRTO_SNDTIMEO, 2000);
+                // Bound the burst of source and parity packets on loopback.
+                const std::int64_t bytes_per_second = 2'000'000;
+                REQUIRE_EQ(srt_setsockflag(s, SRTO_MAXBW, &bytes_per_second,
+                               sizeof(bytes_per_second)),
+                    0);
                 set(s, SRTO_LATENCY, 20);
                 if (*filter)
                     REQUIRE_EQ(srt_setsockflag(s, SRTO_PACKETFILTER, filter,
