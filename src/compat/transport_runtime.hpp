@@ -593,6 +593,11 @@ private:
     bool send_work_notification_pending_ = false;
     bool receive_release_pending_ = false;
     std::atomic_bool running_ = false;
+#ifdef ROBOTWEAX_SRT_AG1_LOCK_DIAGNOSTICS
+    // Diagnostics only: set by the first start attempt and never cleared.
+    // lks::channel_stop_boundary grants some locks only while it is false.
+    std::atomic_bool ag1_start_attempted_ = false;
+#endif
 };
 
 class ConnectionRuntime {

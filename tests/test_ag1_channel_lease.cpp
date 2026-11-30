@@ -23,6 +23,12 @@ struct Ag1ChannelTestAccess {
         return c.task_active_;
     }
 };
+// Lets the lock diagnostics tests reach the private stop() directly.
+void ag1_test_stop_channel(DatagramChannel& channel);
+void ag1_test_stop_channel(DatagramChannel& channel)
+{
+    Ag1ChannelTestAccess::stop(channel);
+}
 }
 namespace {
 using Gate = Ag1SubmissionGate;

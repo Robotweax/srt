@@ -12,6 +12,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+namespace robotweax::srt::compat {
+// Defined in test_ag1_channel_lease.cpp, next to Ag1ChannelTestAccess.
+void ag1_test_stop_channel(DatagramChannel& channel);
+}
 using namespace robotweax::srt::compat;
 namespace {
 template <class Action> void must_abort(Action action)
@@ -158,41 +162,137 @@ TEST(ag1_lks_zero_depth_boundary_checks_all_categories)
         lks::no_locks();
     });
 }
-TEST(ag1_lks_channel_stop_boundary_rejects_ordered_kinds_only)
+TEST(ag1_lks_channel_stop_boundary_grants_only_the_listed_kinds)
 {
-    // Registry, binding and option locks are not ranked by the r6 order.
+    using K = lks::Kind;
+    // close_service is granted whether or not the channel was started.
     {
-        lks::Mutex<> other;
-        lks::Mutex<lks::Kind::socket> socket;
-        std::lock_guard held_other(other);
+        lks::Mutex<K::close_service> service;
+        std::lock_guard held(service);
+        lks::channel_stop_boundary(true);
+        lks::channel_stop_boundary(false);
+    }
+    // binding and socket are granted only for a never-started channel.
+    {
+        lks::Mutex<K::socket> socket;
+        lks::Mutex<K::binding> binding;
         std::lock_guard held_socket(socket);
-        lks::no_ordered_locks();
+        std::lock_guard held_binding(binding);
+        lks::channel_stop_boundary(true);
     }
     must_abort([] {
-        lks::Mutex<lks::Kind::group> m;
+        lks::Mutex<K::binding> m;
         std::lock_guard held(m);
-        lks::no_ordered_locks();
+        lks::channel_stop_boundary(false);
     });
     must_abort([] {
-        lks::Mutex<lks::Kind::runtime> m;
+        lks::Mutex<K::socket> m;
         std::lock_guard held(m);
-        lks::no_ordered_locks();
+        lks::channel_stop_boundary(false);
+    });
+    // Every other kind is refused in both states.
+    for (const bool never_started : {true, false}) {
+        must_abort([never_started] {
+            lks::Mutex<> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::group> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::runtime> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::send> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::submission> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::eligibility> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::socket_option> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::group_option> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::socket_registry> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+        must_abort([never_started] {
+            lks::Mutex<K::group_registry> m;
+            std::lock_guard held(m);
+            lks::channel_stop_boundary(never_started);
+        });
+    }
+}
+TEST(ag1_lks_channel_stop_aborts_under_refused_locks)
+{
+    using K = lks::Kind;
+    // A never-started channel may stop under a socket mutex and the binding
+    // lock, as the bind paths do.
+    {
+        auto channel = std::make_shared<DatagramChannel>();
+        lks::Mutex<K::socket> socket;
+        lks::Mutex<K::binding> binding;
+        std::lock_guard held_socket(socket);
+        std::lock_guard held_binding(binding);
+        ag1_test_stop_channel(*channel);
+    }
+    // Under the group option lock or an untagged lock it aborts, even
+    // though it was never started.
+    must_abort([] {
+        auto channel = std::make_shared<DatagramChannel>();
+        lks::Mutex<K::group_option> m;
+        std::lock_guard held(m);
+        ag1_test_stop_channel(*channel);
     });
     must_abort([] {
-        lks::Mutex<lks::Kind::send> m;
+        auto channel = std::make_shared<DatagramChannel>();
+        lks::Mutex<> m;
         std::lock_guard held(m);
-        lks::no_ordered_locks();
+        ag1_test_stop_channel(*channel);
     });
-    must_abort([] {
-        lks::Mutex<lks::Kind::submission> m;
+    // A started channel aborts under a socket mutex and under the binding
+    // lock. It is started here, so the child only reaches the check.
+    auto started = std::make_shared<DatagramChannel>();
+    REQUIRE_EQ(started->socket.bind(robotweax::srt::IpEndpoint::loopback()),
+        robotweax::srt::Error::none);
+    REQUIRE(started->start());
+    must_abort([started] {
+        lks::Mutex<K::socket> m;
         std::lock_guard held(m);
-        lks::no_ordered_locks();
+        ag1_test_stop_channel(*started);
     });
-    must_abort([] {
-        lks::Mutex<lks::Kind::eligibility> m;
+    must_abort([started] {
+        lks::Mutex<K::binding> m;
         std::lock_guard held(m);
-        lks::no_ordered_locks();
+        ag1_test_stop_channel(*started);
     });
+    // The deferred-close service lock stays granted for a started channel.
+    {
+        lks::Mutex<K::close_service> service;
+        std::lock_guard held(service);
+        ag1_test_stop_channel(*started);
+    }
 }
 TEST(ag1_lks_G_is_leaf_and_S_only_allows_try_G)
 {

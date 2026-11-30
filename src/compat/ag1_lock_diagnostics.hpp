@@ -67,13 +67,37 @@ inline void before_lock(Kind kind, bool blocking) noexcept
     if (depth(Kind::submission))
         require(kind == Kind::eligibility && !blocking);
 }
-// Every kind the order above constrains: group, runtime, send (D),
-// submission (S) and eligibility (G). Kind::other and Kind::socket cover
-// registry, binding and option locks, which the r6 order does not rank.
-inline void no_ordered_locks() noexcept
+// The locks DatagramChannel::stop() may run under. stop() takes D and the
+// channel lifecycle lock and waits for the channel's active task, so a caller
+// may hold a lock only where no holder of those two acquires it and no task
+// of this channel needs it. Every kind not granted here is refused: the five
+// ranked kinds, Kind::other, group_option, socket_option and both registries.
+inline void channel_stop_boundary(bool never_started) noexcept
 {
-    require(!depth(Kind::group) && !depth(Kind::runtime) && !depth(Kind::send)
-        && !depth(Kind::submission) && !depth(Kind::eligibility));
+    for (unsigned i = 0; i < depths.size(); ++i) {
+        const auto kind = static_cast<Kind>(i);
+        // close_service, always. DeferredCloseManager::service and
+        // finish_all release retired channels under service_mutex_
+        // (socket_registry.cpp, release_channels). Only those two functions
+        // take that lock and no channel task does, so the wait cannot block
+        // on it.
+        if (kind == Kind::close_service)
+            continue;
+        // binding, only for a channel that was never started.
+        // BindingRegistry::bind_new (socket_io.cpp) destroys the candidate
+        // channel it created in the same call when the bind fails. The
+        // channel has no task and no other thread can reach it.
+        if (kind == Kind::binding && never_started)
+            continue;
+        // socket, only for a channel that was never started. bind_socket
+        // and bind_acquired_socket (socket_io.cpp) hold the mutex of a
+        // socket still in SRTS_INIT while bind_new or adopt_endpoint
+        // discards the unstarted channel. A started channel's task may need
+        // a socket mutex, so that case stays refused.
+        if (kind == Kind::socket && never_started)
+            continue;
+        require(depths[i] == 0);
+    }
 }
 template <Kind K = Kind::other, class Native = std::mutex> class TrackedMutex {
 public:
@@ -138,7 +162,6 @@ using RecursiveMutex = TrackedMutex<Kind::other, std::recursive_mutex>;
 using ConditionVariable = std::condition_variable_any;
 #else
 inline void no_locks() noexcept { }
-inline void no_ordered_locks() noexcept { }
 inline void no_logging() noexcept { }
 inline void initial_rl_d_entry() noexcept { }
 template <Kind = Kind::other> using Mutex = std::mutex;
