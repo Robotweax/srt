@@ -296,6 +296,12 @@ typedef enum SRT_SOCKOPT {
     /** Read-only on a connected socket: the 64-byte public key the peer
      * authenticated with. */
     SRTO_ROBOTWEAX_PEERAUTH_PEER = 0x01000021,
+    /** PRE int32_t, 0 (default) or 1. With 1 an encrypted caller/listener
+     * connection uses the handshake key in both directions, as reference
+     * libsrt does, and announces no separate transmit key. Use it for peers
+     * that keep one key state per connection. Groups and Rendezvous are
+     * unsupported. See docs/encryption.md. */
+    SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY = 0x01000022,
     /* PRE int32_t optional MPEG-TS null deletion; OFF/REQUIRED/IF_OFFERED.
      * IF_OFFERED is listener-only; groups and Rendezvous are unsupported.
      * A non-OFF policy lowers the SRTO_PAYLOADSIZE ceiling by one byte and

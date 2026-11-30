@@ -214,6 +214,7 @@ CryptoSession::CryptoSession(
     , configured_key_length_(configuration.key_length)
     , refresh_rate_packets_(configuration.refresh_rate_packets)
     , preannouncement_packets_(configuration.preannouncement_packets)
+    , shared_handshake_key_(configuration.shared_handshake_key)
 {
     if (configuration.passphrase.size() > passphrase_.size()) {
         configuration_error_ = Error::invalid_state;
@@ -927,6 +928,25 @@ Error CryptoSession::clone_transmit_keys_to_receive() noexcept
     return Error::none;
 }
 
+Error CryptoSession::clone_receive_keys_to_transmit() noexcept
+{
+    Error result = clone_key(receive_even_, transmit_even_);
+    if (result != Error::none)
+        return result;
+    result = clone_key(receive_odd_, transmit_odd_);
+    if (result != Error::none)
+        return result;
+    active_sender_key_ =
+        transmit_even_.ready() ? EncryptionKey::even : EncryptionKey::odd;
+    packets_on_active_key_ = 0;
+    rotation_prepared_ = false;
+    directional_key_pending_ = false;
+    key_material_pending_ = false;
+    pending_acknowledged_ = true;
+    sender_state_ = CryptoState::secured;
+    return Error::none;
+}
+
 Error CryptoSession::prepare_bidirectional_sender(
     std::size_t key_length) noexcept
 {
@@ -1416,8 +1436,16 @@ Error CryptoSession::accept_key_material(
         }
         return false;
     };
-    if ((has_even && reflects_transmit_key(even_key))
-        || (has_odd && reflects_transmit_key(odd_key))
+    // With a shared handshake key the peer legitimately re-announces the key
+    // both ends already hold when it adds its successor.
+    const auto shared_current = [&](EncryptionKey selector,
+                                    std::span<const std::byte> key) {
+        return shared_handshake_key_ && matches_current(selector, key);
+    };
+    if ((has_even && reflects_transmit_key(even_key)
+            && !shared_current(EncryptionKey::even, even_key))
+        || (has_odd && reflects_transmit_key(odd_key)
+            && !shared_current(EncryptionKey::odd, odd_key))
         || (has_even && changes_identity(EncryptionKey::even, even_key))
         || (has_odd && changes_identity(EncryptionKey::odd, odd_key))
         || (has_even && has_odd
@@ -1492,7 +1520,9 @@ Error CryptoSession::accept_key_material(
     if (clone_for_bidirectional_sender
         && !transmit_even_.ready()
         && !transmit_odd_.ready()) {
-        result = prepare_bidirectional_sender(key_length());
+        result = shared_handshake_key_
+            ? clone_receive_keys_to_transmit()
+            : prepare_bidirectional_sender(key_length());
         if (result != Error::none) {
             provider_.secure_erase(kek);
             provider_.secure_erase(plaintext);
@@ -1563,6 +1593,14 @@ Error CryptoSession::acknowledge_key_material(
     if (clone_for_bidirectional_receiver
         && !receive_even_.ready()
         && !receive_odd_.ready()) {
+        if (shared_handshake_key_) {
+            const Error result = clone_transmit_keys_to_receive();
+            if (result == Error::none) {
+                remember_key_material(received_key_material_history_,
+                    received_key_material_history_size_, response);
+            }
+            return result;
+        }
         sender_state_ = CryptoState::securing;
         directional_key_pending_ = true;
         const std::size_t sender_key_length = key_length();

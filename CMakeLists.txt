@@ -680,6 +680,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         tests/test_string_option_reset.cpp
         tests/test_peer_handshake_metadata.cpp
         tests/test_implementation_identity.cpp
+        tests/test_shared_handshake_key.cpp
         tests/test_compat_key_negotiation.cpp
         tests/test_profile_admission.cpp
         tests/test_session_authentication_admission.cpp

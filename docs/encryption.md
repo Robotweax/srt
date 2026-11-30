@@ -225,6 +225,40 @@ This initial direction-separation behavior is included in the 0.2.3 source
 tree, not in previously released 0.2.2 binaries. See the
 [0.2.3 release notes](release-notes-0.2.3.md) for qualification status.
 
+### Shared handshake key for peers with one key state
+
+Direction separation relies on the peer keeping independent transmit and
+receive keys. Haivision SRT does. Black-box observation of two independent
+implementations shows one key state per connection instead:
+
+| Peer | Reaction to the directional KMREQ | Effect |
+| --- | --- | --- |
+| gosrt 0.11.0 | Ignored: the selector is already in use | Robotweax never releases DATA |
+| zsiec/srtgo 0.4.0 | Confirmed, then used for its own DATA | Robotweax decrypts received DATA with the wrong key. AES-CTR reports no error |
+
+`SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY` (`0x01000022`, pre-connect `int32_t`,
+default 0) set to 1 makes a caller/listener connection use the handshake key
+in both directions, as Haivision SRT itself does, and announce no separate
+transmit key. DATA is released as soon as the handshake completes. An accepted
+socket inherits the listener's value. Later rotations still proceed
+independently in each direction. A refresh request from the peer may repeat
+the shared handshake key next to its successor and is accepted.
+
+The option is local policy and is not negotiated. It may be set on one end
+only: a default Robotweax peer still announces its own transmit key, which the
+shared end installs for reception. The option gives up direction separation
+for that connection. Groups, Rendezvous, session authentication and ACP1
+refuse it with `SRT_EINVPARAM` at connect or listen.
+
+Qualified on macOS arm64 loopback with AES-128-CTR: 200-message echo in both
+roles against Haivision 1.5.7 and against default and shared Robotweax peers,
+with and without key rotation, and against a gosrt 0.11.0 listener without
+rotation. A 12-message echo against a zsiec/srtgo 0.4.0 listener was correct.
+Key rotation against gosrt fails with this option exactly as it does for a
+Haivision 1.5.7 caller: both stall when the caller rotates and both receive
+wrong bytes when gosrt rotates. Other key lengths, AES-GCM and a gosrt caller
+are not qualified.
+
 After initial encrypted key material has been confirmed, a local failure while
 preparing the independent direction rejects connection setup, even with
 `SRTO_ENFORCEDENCRYPTION=false`. It must not remove encryption and release

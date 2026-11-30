@@ -57,6 +57,7 @@ struct PublicSocketOptions {
     std::uint8_t bound_device_size = 0;
     StreamId stream_id {};
     std::int32_t identity_advertisement = ROBOTWEAX_SRT_IDENTITY_OFF;
+    bool shared_handshake_key = false;
     // `*_required` is the strict bilateral setting a connection negotiates.
     // `*_if_offered` is a Listener policy resolved per admission: it becomes
     // `required` when the peer offers the extension and is cleared otherwise,

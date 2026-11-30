@@ -131,6 +131,7 @@ template <typename Value>
         || option == SRTO_ROBOTWEAX_PATHID_POLICY
         || option == SRTO_ROBOTWEAX_PATHID
         || option == SRTO_ROBOTWEAX_IDENTITY_ADVERTISEMENT
+        || option == SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         // Without the build option these report SRT_EINVOP in every state.
         || option == SRTO_ROBOTWEAX_PEERAUTH_POLICY
@@ -402,6 +403,9 @@ int get_socket_option(
             static_cast<std::int32_t>(socket.peer_srt_version));
     case SRTO_ROBOTWEAX_IDENTITY_ADVERTISEMENT:
         return write_value(value, value_size, options.identity_advertisement);
+    case SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY:
+        return write_value(value, value_size,
+            static_cast<std::int32_t>(options.shared_handshake_key ? 1 : 0));
     case SRTO_ROBOTWEAX_NPD_STATS: {
         const auto snapshot = socket.runtime
             ? socket.runtime->npd_statistics()
@@ -1668,6 +1672,14 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             || parsed > ROBOTWEAX_SRT_IDENTITY_NAME_AND_RELEASE)
             return invalid_parameter();
         options.identity_advertisement = parsed;
+        return 0;
+    }
+    case SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY: {
+        std::int32_t parsed = 0;
+        if (!read_value(value, value_size, parsed)
+            || (parsed != 0 && parsed != 1))
+            return invalid_parameter();
+        options.shared_handshake_key = parsed == 1;
         return 0;
     }
     case SRTO_ROBOTWEAX_PEERAUTH_POLICY:

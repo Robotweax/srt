@@ -6,6 +6,8 @@
 
 _Static_assert(SRTO_ROBOTWEAX_IDENTITY_ADVERTISEMENT == 0x0100000a,
     "identity policy option");
+_Static_assert(SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY == 0x01000022,
+    "shared handshake key option id");
 _Static_assert(
     SRTO_ROBOTWEAX_PEER_IDENTITY == 0x0100000b, "peer identity option");
 _Static_assert(
