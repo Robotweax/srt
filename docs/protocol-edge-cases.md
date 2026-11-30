@@ -338,3 +338,17 @@ one connection attempt with a reason of its choice.
 
 A rejection is decoded for its reason only: its MSS and flow window are not
 validated. Every other handshake request still needs both.
+
+Both gosrt observations are exercised by a live transfer against the pinned
+gosrt 0.11.0 in each handshake orientation and data direction. The
+`gosrt interoperability` workflow runs it; it is informational and not part
+of the required CI gate. To run it locally with Go 1.25 or later:
+
+```sh
+(cd interop/gosrt && GOFLAGS=-mod=readonly go build -o /path/to/gosrt_peer .)
+./tools/python interop/run_gosrt_interop.py \
+  --robotweax-peer /path/to/robotweax_srt_interop_peer \
+  --gosrt-peer /path/to/gosrt_peer
+```
+
+The matrix is unencrypted. Encrypted sessions with gosrt are not covered.
