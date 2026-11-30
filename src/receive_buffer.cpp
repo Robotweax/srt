@@ -1005,6 +1005,10 @@ Error ReceiveBuffer::discard_before(
     advance_frontier(count);
     if (next_ack_sequence_.distance_from(next_sequence) < 0) {
         next_ack_sequence_ = next_sequence;
+        // DATA already held after the discarded gap is received. Without
+        // this walk, reading it later moves the frontier past the ACK point,
+        // which then can never advance again.
+        advance_acknowledgement();
     }
     refresh_first_buffered_timestamp();
     return Error::none;
