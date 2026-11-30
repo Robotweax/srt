@@ -80,6 +80,9 @@ from three rules:
   delivery are untouched; and
 - payloads that are not aligned MPEG-TS pass through unmodified.
 
+For finite Live bursts, see the [2×2 FEC terminal-loss observations](arq-first-fec.md#when-a-live-burst-ends-in-loss)
+with NPD on and off, including how an application can confirm completion.
+
 Private options:
 
 | Option | Contract |
