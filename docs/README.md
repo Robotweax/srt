@@ -30,8 +30,9 @@ developers and transport integrators using the installed public API.
   default-off capability codecs and session-bound control admission, without
   socket activation.
 
-- [Experimental remote identity](implementation-identity.md) — development-only,
-  default-off peer labels, disclosure policy and qualification boundaries.
+- [Remote implementation identity](implementation-identity.md) — supported opt-in
+  peer labels for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous
+  connections in v0.3.7. Advertising defaults to off.
 
 - [Getting started](getting-started.md) — prerequisites, first build, and the
   basic socket lifecycle.

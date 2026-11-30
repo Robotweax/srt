@@ -191,7 +191,8 @@ typedef enum SRT_SOCKOPT {
      * Socket-only; group handles and setters fail with SRT_EINVOP.
      */
     SRTO_ROBOTWEAX_PEER_HANDSHAKE = 0x01000009,
-    /** Provisional identity advertisement policy (int32_t, PRE, default OFF).
+    /** Identity advertisement policy (int32_t, PRE, default OFF).
+     * Supported for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous.
      * OFF/NAME/NAME_AND_RELEASE. Socket-only; listener children inherit policy.
      * No authentication or capability meaning; see docs/implementation-identity.md.
      */
