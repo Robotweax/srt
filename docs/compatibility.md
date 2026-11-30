@@ -66,6 +66,7 @@ instead of causing an automatic downgrade.
 | FileCC | Supported | Clear and AES-CTR transfer in the default compatibility profile; Robotweax-to-Robotweax AES-GCM transfer in an extension-enabled build; Caller/Listener and Rendezvous, loss recovery, delayed ACK/flow-window handling, runtime bandwidth changes, and rollover. Cross-implementation GCM File/Stream is not claimed. |
 | Packet filters and FEC | Supported | Row, Column, and recursive Matrix geometries, negotiation, recovery, rollover, clear and encrypted Live/Message operation |
 | Broadcast groups | Supported | Member admission, mirrored messages, late join, redundant receive suppression, member callbacks, and group metadata |
+| [Standby RTT monitoring](standby-rtt-foundation.md) | Supported opt-in in 0.3.7 | Robotweax-to-Robotweax Backup Live Message Caller/Listener groups with TSBPD in both directions. Off by default. |
 | Backup groups | Supported | Weighted selection, stable failover, bounded replay, path replacement, a shared group timestamp origin/receive clock, and member-local encryption |
 | ACK/NAK/KEEPALIVE | Supported | Periodic control, ACKACK/RTT sampling, receive-window updates, bounded loss reports, rollover-safe ranges, and stale-loss handling |
 | Per-message TTL | Foundation | Finite and infinite TTL, expiry, DROPREQ, rollover, and repeated-NAK handling |

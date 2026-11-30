@@ -4,6 +4,12 @@ All notable project changes are recorded in this file. Robotweax SRT uses
 semantic project versions independently from the compatible Haivision SRT API
 version returned by `srt_getversion()`.
 
+## 0.3.7 (unreleased)
+
+- Promote [standby RTT monitoring](docs/standby-rtt-foundation.md) to supported
+  opt-in status for Robotweax-to-Robotweax Backup Live Message Caller/Listener
+  groups with TSBPD in both directions. Monitoring defaults to off.
+
 ## 0.3.6 — Sparse Live pacing and listener setup
 
 - Standalone, unfiltered Live sends count the SRT DATA header and any AES-GCM
