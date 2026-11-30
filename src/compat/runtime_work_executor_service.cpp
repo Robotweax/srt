@@ -12,7 +12,7 @@ constexpr std::size_t runtime_work_executor_queue_capacity = 1'024U;
 
 class RuntimeWorkExecutorService {
 public:
-    ~RuntimeWorkExecutorService()
+    void retire_at_exit() noexcept
     {
         stop();
     }
@@ -22,6 +22,9 @@ public:
         std::lock_guard lock(mutex_);
         if (executor_ != nullptr) {
             return executor_;
+        }
+        if (process_state_retiring()) {
+            return {};
         }
         try {
             auto executor = std::make_shared<RuntimeWorkExecutor>(

@@ -1173,6 +1173,21 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         PROPERTIES TIMEOUT 5)
     endif()
 
+    # A thread of the application keeps calling the library while exit()
+    # runs static finalization without srt_cleanup().
+    add_executable(robotweax_srt_exit_finalization_tests
+        tests/exit_finalization_probe.cpp)
+    target_link_libraries(robotweax_srt_exit_finalization_tests
+        PRIVATE RobotweaxSRT::srt Threads::Threads)
+    target_compile_features(
+        robotweax_srt_exit_finalization_tests PRIVATE cxx_std_20)
+    foreach(mode IN ITEMS epoll-wait epoll-wait-socket socket-calls)
+        add_test(NAME robotweax_srt_exit_finalization_${mode}
+            COMMAND robotweax_srt_exit_finalization_tests ${mode})
+        set_tests_properties(robotweax_srt_exit_finalization_${mode}
+            PROPERTIES TIMEOUT 10)
+    endforeach()
+
     add_executable(
         robotweax_srt_global_lifecycle_tests
         tests/global_lifecycle_probe.cpp)

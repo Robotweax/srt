@@ -93,14 +93,23 @@ private:
 
     IdentityGenerator() = default;
 
-    ~IdentityGenerator()
+    // The provider outlives this call but not the rest of static teardown:
+    // drop the ciphers here and never seed again.
+    void retire_at_exit() noexcept
     {
+        std::lock_guard lock(mutex_);
         default_crypto_provider().secure_erase(keystream_);
         default_crypto_provider().secure_erase(counter_);
+        keystream_cipher_.reset();
+        permutation_cipher_.reset();
+        available_ = 0;
     }
 
     [[nodiscard]] bool seed_locked() noexcept
     {
+        if (process_state_retiring()) {
+            return false;
+        }
         if (keystream_cipher_ != nullptr && permutation_cipher_ != nullptr) {
             return true;
         }

@@ -23,6 +23,8 @@ struct ReadinessHub {
         static ProcessOwned<ReadinessHub> hub;
         return hub.get();
     }
+    // Observers unlink themselves; poll records can outlive static teardown.
+    void retire_at_exit() noexcept { }
     void notify(bool all) noexcept
     {
         if (!all && !has_wildcards.load(std::memory_order_acquire))
@@ -222,6 +224,7 @@ struct SignalState {
     std::condition_variable changed;
     std::atomic<std::uint64_t> generation {1};
     std::atomic<std::size_t> waiters {0};
+    void retire_at_exit() noexcept { }
 };
 
 [[nodiscard]] SignalState& signal_state()

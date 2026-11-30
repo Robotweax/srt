@@ -72,6 +72,7 @@ struct LoggingState {
     int flags = 0;
     void* handler_opaque = nullptr;
     SRT_LOG_HANDLER_FN* handler = nullptr;
+    void retire_at_exit() noexcept { }
 };
 
 [[nodiscard]] LoggingState& logging_state() noexcept

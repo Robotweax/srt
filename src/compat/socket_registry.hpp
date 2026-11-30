@@ -158,7 +158,8 @@ private:
     friend class ProcessOwned<SocketRegistry>;
 
     SocketRegistry() = default;
-    ~SocketRegistry();
+    ~SocketRegistry() = default;
+    void retire_at_exit() noexcept;
 
     std::mutex mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>> sockets_;

@@ -99,6 +99,9 @@ public:
         try {
             auto record = std::make_shared<PollRecord>();
             std::lock_guard lock(mutex_);
+            if (process_state_retiring()) {
+                return SRT_ERROR;
+            }
             const int first_candidate = next_id_;
             do {
                 const int candidate = next_id_;
@@ -161,6 +164,11 @@ public:
             entry.second->system_sockets.clear();
             entry.second->observer.wake();
         }
+    }
+
+    void retire_at_exit() noexcept
+    {
+        clear();
     }
 
 private:

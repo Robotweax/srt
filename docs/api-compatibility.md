@@ -238,6 +238,15 @@ process keeps normal reverse-order teardown, including when `srt_cleanup`
 is omitted. This defensive guard does not make general `exit` or C++ stack
 unwinding after a multithreaded fork safe; the child policy above still applies.
 
+That teardown releases sockets, groups, poll sets and runtime workers, but
+does not destroy the process-wide objects that hold them. An application that
+exits without `srt_cleanup` may still have a thread inside the library, for
+example in `srt_epoll_uwait`, or one that calls it again while `exit` runs.
+Such calls report that the socket or poll set no longer exists, and new
+sockets, groups and poll sets are refused; they do not abort the process. A
+later `srt_cleanup` from an application destructor still returns success.
+Calling `srt_cleanup` before exit remains the supported way to shut down.
+
 ## Addressing and UDP ownership
 
 The released boundary supports:
