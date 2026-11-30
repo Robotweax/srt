@@ -1,11 +1,14 @@
-# Experimental standby RTT protocol foundation
+# Standby RTT monitoring
 
-Since 0.2.9 the library provides explicitly enabled standby RTT monitoring for
+For v0.3.7, standby RTT monitoring is a supported, opt-in diagnostic for
 Robotweax-to-Robotweax Backup Live Message groups using Caller/Listener with
-both TSBPD directions. The default is disabled. File, Broadcast, Rendezvous and
-Striping are unsupported. Enabled reference-provider interoperability and WAN
-behavior have not been qualified. This feature is absent from published v0.2.8
-artifacts; discover the optional C API from the exact selected library.
+TSBPD enabled in both directions. Monitoring defaults to off. The public
+snapshot reports the elapsed time of a correlated request and echo. Echoes
+are unauthenticated, including when DATA is encrypted. DATA and ACK progress
+continue to govern sender selection and failover.
+
+The extension first appeared in 0.2.9 as experimental. Applications loading
+different library versions should discover the getter from the loaded library.
 
 Set `SRTO_ROBOTWEAX_STANDBYRTT_REQUIRED` (`0x01000008`, bool) before connecting
 the caller Backup group and before listening on the listener, which also needs
@@ -49,7 +52,7 @@ both TSBPD flags. The native transport draws a fresh nonce for every new member 
 cryptographically seeded identity generator, failing closed if randomness is
 unavailable. Reconnect does not reuse the negotiated identity.
 
-The experimental configuration extension is `0x7f12`, advertised under the
+The private Robotweax configuration extension is `0x7f12`, advertised under the
 existing configuration category bit. Its exact 40-byte content is:
 
 | Offset | Bytes | Meaning |
@@ -158,8 +161,7 @@ slot becomes available after the retained handle/runtime is closed and retired.
 The own implementation is independent of the public specification's ordinary
 ACK/ACKACK RTT exchange. The public protocol source used for the design was
 [the Internet-Draft at 461a1fea](https://github.com/Haivision/srt-rfc/blob/461a1fea85baaa4a928fa634d30c846dfd047ab8/draft-sharabayko-srt.md),
-not third-party implementation code. This extension is an independently authored
-experimental contract, not a requirement of that draft.
+not third-party implementation code. Robotweax defines the standby monitoring wire contract independently.
 
 Deterministic tests use serialized packet bytes, injected monotonic times and
 send outcomes. They cover malformed and duplicate extensions, negotiation
@@ -168,10 +170,27 @@ backpressure, old generations, deadline caps, retained sample age, overflow,
 responder limits and full admission/fairness/reuse. The native runtime tests additionally cover the isolated receive path, endpoint
 and destination admission, native send acceptance, backpressure, DATA/authority
 pauses, request floods, process fairness/capacity, unchanged idle expiry, retained
-history and handshake replay. Checked local group connections cover bilateral
-activation and one-sided rejection; these are loopback tests, not WAN or matched
-Network Lab qualification. Encryption/session-authentication profiles do not
-turn the new control into authenticated traffic.
+history and handshake replay. Local group tests cover bilateral activation and one-sided rejection.
+
+### Qualification for v0.3.7
+
+Both endpoints ran [main commit `663322a`](https://github.com/Robotweax/srt/commit/663322a44972be348e936ac260cfba99a7e1ecaa).
+On macOS arm64, the default Release build passed 37/37 standby and 36/36 Backup
+regression tests. The AEAD-enabled build passed 38/38 standby tests, including
+AES-GCM. The standby suites overlap.
+
+| Check | Observed result |
+| --- | --- |
+| Linux single-pair matrix | All five cases passed independent capture replay. With ordinary traffic suppressed and monitoring echoes still flowing, both endpoints reached BROKEN at idle expiry. |
+| Linux multi-group matrix | Each process admitted 256 of 258 connected members for monitoring. The other two reported the capacity limit. All 64 eligible members per endpoint received repeated service in the fairness case. Samples older than three seconds cleared FRESH. The DATA-pause case delivered all 537 messages on the selected path. |
+| RTT accuracy | All 31 new caller samples matched captured request/echo pairs under directional delay and jitter. The largest absolute difference from the forwarder's measurement was 1.152 ms. |
+| Sparse DATA and primary outage | A Linux VM caller sent 18 numbered messages at 500 ms intervals to a macOS listener. The healthy monitored run stayed on the primary. Each outage run switched once to the backup and delivered 18/18 messages in order: monitoring off, cleartext monitoring on, and monitoring on with AES-CTR or AES-GCM DATA. The three monitored outage runs still forwarded echoes on the impaired primary. |
+
+The single-pair and multi-group captures used the Network Lab observation v1
+and fleet v2 plans, repinned to the tested source and replayed on Linux and
+macOS. The accuracy and outage checks used separate kernels on one physical host
+with synthetic impairments. Physical-WAN accuracy and third-party peer
+interoperability remain unqualified.
 
 ## Native measurement and snapshot
 
