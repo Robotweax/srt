@@ -303,15 +303,14 @@ An IF_OFFERED listener preserves ordinary SRT for stock callers. The contract
 records the pinned black-box evidence and remaining qualification;
 there is no RIST or general relay-interoperability claim.
 
-## Development implementation identity
+## Remote implementation identity
 
-The provisional `0x7f13` CONFIG identity record is default-off and diagnostic.
-Local real-advertisement checks cover Robotweax Caller/Listener and Rendezvous,
-CTR/GCM rotation, and ordinary connections to the pinned Haivision 1.5.7 and AEAD
-reference builds. Reference peers remain unknown; they do not advertise this
-convention. No MistServer/older-version/independent-peer deployment or shared
-allocation is qualified. See [experimental identity](implementation-identity.md).
-Published 0.2.9 artifacts do not include the identity options or wire record.
+v0.3.7 supports opt-in remote implementation identity for Robotweax-to-Robotweax
+HSv5 Caller/Listener and Rendezvous connections. Advertising defaults to off.
+The peer snapshot reports unknown when the peer omits a valid label, including
+when connecting to Robotweax v0.2.9. The CONFIG identifier `0x7f13` remains
+provisional. Third-party identity exchange is outside the supported scope.
+See the [identity contract and qualification results](implementation-identity.md).
 
 ## Experimental ACP1 prototype
 
