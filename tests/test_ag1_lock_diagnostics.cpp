@@ -127,6 +127,36 @@ TEST(ag1_lks_zero_depth_boundary_checks_all_categories)
         std::lock_guard held(m);
         lks::no_locks();
     });
+    must_abort([] {
+        lks::Mutex<lks::Kind::binding> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::close_service> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::socket_option> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::group_option> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::socket_registry> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
+    must_abort([] {
+        lks::Mutex<lks::Kind::group_registry> m;
+        std::lock_guard held(m);
+        lks::no_locks();
+    });
 }
 TEST(ag1_lks_channel_stop_boundary_rejects_ordered_kinds_only)
 {

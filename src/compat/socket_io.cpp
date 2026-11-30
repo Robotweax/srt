@@ -500,7 +500,9 @@ private:
             entries_.end());
     }
 
-    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::binding>
+        mutex_;
     std::vector<BindingEntry> entries_;
 };
 

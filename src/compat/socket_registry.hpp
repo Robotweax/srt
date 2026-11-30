@@ -53,7 +53,9 @@ struct SocketRecord {
 
     // Serialize option validation, mutation and runtime publication.
     // Acquire before mutex; never hold mutex while applying runtime options.
-    mutable ::robotweax::srt::compat::lks::Mutex<> option_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::socket_option>
+        option_mutex;
     mutable ::robotweax::srt::compat::lks::Mutex<
         ::robotweax::srt::compat::lks::Kind::socket>
         mutex;
@@ -204,7 +206,9 @@ private:
     ~SocketRegistry() = default;
     void retire_at_exit() noexcept;
 
-    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::socket_registry>
+        mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>> sockets_;
     ClosedHandleHistory closed_handles_;
     // Allocation position in the handle permutation; never reset, so no

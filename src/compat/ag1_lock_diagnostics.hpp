@@ -15,6 +15,14 @@ enum class Kind {
     send,
     submission,
     eligibility,
+    // Unranked kinds. before_lock() gives them no order; they exist so a
+    // check can name which registry, binding or option lock a caller holds.
+    binding,
+    close_service,
+    socket_option,
+    group_option,
+    socket_registry,
+    group_registry,
     count
 };
 #ifdef ROBOTWEAX_SRT_AG1_LOCK_DIAGNOSTICS

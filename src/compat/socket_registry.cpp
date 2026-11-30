@@ -390,7 +390,9 @@ private:
     }
 
     ::robotweax::srt::compat::lks::Mutex<> mutex_;
-    ::robotweax::srt::compat::lks::Mutex<> service_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::close_service>
+        service_mutex_;
     ::robotweax::srt::compat::lks::ConditionVariable changed_;
     std::vector<DeferredClose> closes_;
     std::size_t payload_capacity_ = 0;

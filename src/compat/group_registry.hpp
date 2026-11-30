@@ -196,7 +196,9 @@ struct GroupRecord {
     // Group I/O is serialized independently from membership mutation. No
     // potentially blocking member operation may hold `mutex`.
     // Serialize option updates without holding metadata across member I/O.
-    mutable ::robotweax::srt::compat::lks::Mutex<> option_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::group_option>
+        option_mutex;
     mutable ::robotweax::srt::compat::lks::Mutex<> send_mutex;
     mutable ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
     // At most one bounded payload-copy staging batch per group during close.
@@ -488,7 +490,9 @@ private:
         clear();
     }
 
-    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::group_registry>
+        mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<GroupRecord>> groups_;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     // Private binding and lifetime stay separate from ordinary Group lookup.
