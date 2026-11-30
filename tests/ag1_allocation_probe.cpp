@@ -73,3 +73,52 @@ void operator delete[](
 {
     ::operator delete(p, alignment);
 }
+// The nothrow forms are replaced as well. A default nothrow operator new
+// forwards to the replaced throwing form, but a sanitizer runtime supplies
+// its own, and memory from that one must not reach the std::free above.
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    ag1_allocation_probe::note();
+    return std::malloc(size ? size : 1);
+}
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept
+{
+    return ::operator new(size, tag);
+}
+void operator delete(void* p, const std::nothrow_t&) noexcept
+{
+    std::free(p);
+}
+void operator delete[](void* p, const std::nothrow_t&) noexcept
+{
+    std::free(p);
+}
+void* operator new(std::size_t size, std::align_val_t alignment,
+    const std::nothrow_t&) noexcept
+{
+    ag1_allocation_probe::note();
+    void* p = nullptr;
+#ifdef _WIN32
+    p = _aligned_malloc(size ? size : 1, static_cast<std::size_t>(alignment));
+#else
+    if (posix_memalign(&p, static_cast<std::size_t>(alignment), size ? size : 1)
+        != 0)
+        p = nullptr;
+#endif
+    return p;
+}
+void* operator new[](std::size_t size, std::align_val_t alignment,
+    const std::nothrow_t& tag) noexcept
+{
+    return ::operator new(size, alignment, tag);
+}
+void operator delete(
+    void* p, std::align_val_t alignment, const std::nothrow_t&) noexcept
+{
+    ::operator delete(p, alignment);
+}
+void operator delete[](
+    void* p, std::align_val_t alignment, const std::nothrow_t&) noexcept
+{
+    ::operator delete(p, alignment);
+}
