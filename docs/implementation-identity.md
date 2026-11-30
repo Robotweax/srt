@@ -1,9 +1,9 @@
-# Experimental remote implementation identity
+# Remote implementation identity
 
-The development tree implements an **opt-in, provisional** identity exchange for
-[#313](https://github.com/Robotweax/srt/issues/313). Advertisement is off by
-default. Released 0.2.9 artifacts do not include it. This is a Robotweax experiment;
-the extension identifier has not been agreed with other SRT implementers.
+v0.3.7 supports opt-in remote implementation identity for **Robotweax-to-Robotweax
+HSv5 Caller/Listener and Rendezvous connections**. Advertising is **off by
+default**. Enable it only on sockets intended for Robotweax peers. A Caller
+can disclose its label before it learns the Listener’s implementation.
 
 An application can display the peer's implementation name and product release
 for diagnostics. These strings are **self-reported claims**. They do not prove
@@ -33,7 +33,7 @@ observation works even when local advertisement is off.
 int32_t policy = ROBOTWEAX_SRT_IDENTITY_NAME_AND_RELEASE;
 if (srt_setsockflag(socket, SRTO_ROBOTWEAX_IDENTITY_ADVERTISEMENT,
         &policy, sizeof(policy)) == SRT_ERROR) {
-    /* Older libraries may not implement this experimental option. */
+    /* Older libraries may not implement this option. */
 }
 ```
 
@@ -80,7 +80,7 @@ exported function or `SRTO_E_SIZE` value changes.
 
 ## Exchange and wire contract
 
-The experiment uses CONFIG extension type **`0x7f13`** with a discriminator and
+The exchange uses CONFIG extension type **`0x7f13`** with a discriminator and
 format version. This value is provisional, not a registered allocation or proof
 of a reserved private-use range. Robotweax's other private records occupy
 `0x7f10`–`0x7f12`. A shared allocation/convention must be discussed before any
@@ -142,29 +142,47 @@ general implementation/product-release exchange. MistServer uses Stream ID for
 [push tokens](https://docs.mistserver.org/howto/integration/stream_keys/), making
 automatic library additions inappropriate.
 
-Local macOS ARM64 evidence uses independently authored public API fixtures and
-black-box reference binaries. Reference pins:
+### v0.3.7 qualification
 
-- Haivision 1.5.7: `899348d8318eb9a3c5a5b6ec43c4a1114288773a`.
-- Frozen AEAD target: `d99d2e1a3b1a213b03c7dfbea5133898935fdeea`.
+Tests ran against [main at `4890b4e37871`](https://github.com/Robotweax/srt/commit/4890b4e378712449055ee48a957488f0d20986fb).
+Local library tests used macOS ARM64, a Release build with OpenSSL and AEAD
+preview enabled, and UDP loopback. Transfer checks verified both the payload
+and the identity fields observed through the Robotweax API.
 
-The initial investigation passed 24 UDP-relay probes (six baselines and eighteen
-mutated handshakes) with unfamiliar, future-version and duplicate candidate
-records. Subsequent actual advertisement qualification includes IPv4 and IPv6 and uses
-`interop/run_identity_interop.py`: all nine policies in Caller/Listener and
-Rendezvous, CTR/GCM with all AES key lengths and rotation, and real advertisements
-to each reference in both payload directions and endpoint roles. Reference peers
-remain unknown because they do not implement this identity convention. These
-reference identity cases use plaintext transport, including the AEAD-capable
-binary; they are not new GCM interoperability claims.
+| Robotweax check | Result |
+| --- | --- |
+| Identity-specific native tests | 10/10 passed, including wire bounds, optional omission, duplicate records, admission, retries and snapshot lifetime. |
+| Current peers on IPv4 and IPv6 | 60/60 passed across Caller/Listener and Rendezvous. Plaintext covered all nine advertisement-policy pairs. Encrypted runs advertised name and release on both ends and covered AES-CTR and AES-GCM at 128, 192 and 256 bits. |
+| Released peers on IPv4 | 12/12 plaintext cases passed against v0.3.6 and 12/12 against v0.2.9. Both endpoint orders and connection modes were exercised. v0.3.6 exchanged the expected fields. v0.2.9 appeared as unknown. |
+| Hosted macOS ARM64 Debug | 50 repetitions of the 18-case plaintext IPv4 self-peer matrix passed, 900/900 total. [Run log](https://github.com/Robotweax/srt/actions/runs/46402491242) |
 
-Unit tests cover malformed content, duplicates/order, byte vectors, bounded
-omission, admission/rejection, snapshots, retries, fixed C ABI, deterministic
-Rendezvous roles, and encrypted session-authentication confirmation. The handshake
-fuzzer exercises the identity content parser directly. Normal CI runs these units
-and the self-peer policy matrix; the required Mbed TLS Linux/macOS jobs also run
-the real-advertisement harness against both pinned reference builds. Hosted platform/reference qualification and
-external feedback remain required before expanding support claims.
+### Third-party observations
+
+The provisional identifier has no agreed cross-implementation allocation.
+These observations describe transport behavior. A successful transfer to a
+peer with no identity advertisement leaves the Robotweax snapshot unknown.
+
+- Haivision v1.5.5, v1.5.6, v1.5.7 and the frozen AEAD build passed 144/144
+  local transfers across IPv4 and IPv6. All four covered plaintext and
+  AES-128-CTR. v1.5.7 and the frozen build also covered AES-128-GCM. The
+  hosted Mbed TLS identity matrices passed 120/120 plaintext cases across
+  v1.5.7 (`899348d8318eb9a3c5a5b6ec43c4a1114288773a`) and the frozen AEAD
+  revision (`d99d2e1a3b1a213b03c7dfbea5133898935fdeea`), including the
+  self-peer controls. [Ubuntu job](https://github.com/Robotweax/srt/actions/runs/46402832288/job/141793559174),
+  [macOS job](https://github.com/Robotweax/srt/actions/runs/46402832288/job/141793559188)
+- MistServer 3.13 on Linux ARM64 selected the requested Stream ID under all
+  three policies. Playback delivered 48 consecutive source-matching frames,
+  followed by a damaged tail under each policy. The macOS connector timed out
+  even with advertising off.
+- GoSRT v0.13.0 completed 0/12 plaintext Caller/Listener transfers with
+  Robotweax, including advertising-off controls. Its public API returned EOF
+  or a timeout to the test program. GoSRT self and both directions against
+  Haivision v1.5.7 passed the IPv4 controls. These results leave the cause of
+  the pairing failure unresolved.
+
+Extending support to third-party peers requires implementer agreement on the
+identifier and disclosure policy, and a two-way exchange observed through an
+independent implementation. See the [original design review](https://github.com/Robotweax/srt/issues/313).
 
 Reproduce actual peer checks with a static tools build:
 
@@ -177,9 +195,3 @@ Reproduce actual peer checks with a static tools build:
 ```
 
 Add `--host ::1` for IPv6 loopback qualification.
-
-Keep advertisement **off by default**. Seek feedback on a reusable convention,
-identifier allocation, disclosure policy and deployed version matrix from
-MistServer and other implementers. Their feedback has not yet been obtained.
-Older versions, actual MistServer builds, independent peers, identifier
-collisions and a production deployment are not qualified by these local tests.

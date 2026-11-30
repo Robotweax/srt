@@ -39,9 +39,11 @@ not change the default v1.5.7 API claim. The upstream-preview
 `SRT_KM_S_BADCRYPTOMODE` and the `SRT_KM_S_E_SIZE = 6` sentinel are part of
 the unconditional v1.5.7 key-management enum.
 
-## Development identity API
+## Remote implementation identity API
 
-The development-only [identity experiment](implementation-identity.md) adds two
+In v0.3.7, [remote implementation identity](implementation-identity.md) is
+supported opt-in for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous
+connections. The API uses two
 private socket options and a fixed 132-byte C snapshot. It preserves existing
 version-option meanings, `SRTO_E_SIZE`, C layouts and exported function inventory.
 Advertisement is off by default; peer identity is always self-reported. This

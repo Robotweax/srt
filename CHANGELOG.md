@@ -6,6 +6,10 @@ version returned by `srt_getversion()`.
 
 ## 0.3.7 (unreleased)
 
+- Support opt-in [remote implementation identity](docs/implementation-identity.md)
+  for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous connections.
+  Advertising defaults to off. Peers can disclose their name alone or include
+  their product release for diagnostics.
 - Promote [standby RTT monitoring](docs/standby-rtt-foundation.md) to supported
   opt-in status for Robotweax-to-Robotweax Backup Live Message Caller/Listener
   groups with TSBPD in both directions. Monitoring defaults to off.
