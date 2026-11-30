@@ -1,11 +1,14 @@
 #include "test.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
+#include "robotweax/srt/packet_filter.hpp"
 #include "srt/srt.h"
 #include "null_packet_deletion.hpp"
 #include "compat/socket_registry.hpp"
 #include "compat/transport_runtime.hpp"
 #include "robotweax/srt/codec.hpp"
 #include <atomic>
+#include <bitset>
+#include <optional>
 #include <chrono>
 #include <thread>
 #include <mutex>
@@ -234,6 +237,11 @@ TEST(npd_socket_clear_ctr_fec_and_authenticated_round_trips)
                     ROBOTWEAX_SRT_EXTENSION_REQUIRED);
                 set(s, SRTO_RCVTIMEO, 2000);
                 set(s, SRTO_SNDTIMEO, 2000);
+                // Bound the burst of source and parity packets on loopback.
+                const std::int64_t bytes_per_second = 2'000'000;
+                REQUIRE_EQ(srt_setsockflag(s, SRTO_MAXBW, &bytes_per_second,
+                               sizeof(bytes_per_second)),
+                    0);
                 set(s, SRTO_LATENCY, 20);
                 if (*filter)
                     REQUIRE_EQ(srt_setsockflag(s, SRTO_PACKETFILTER, filter,
@@ -307,6 +315,213 @@ TEST(npd_socket_clear_ctr_fec_and_authenticated_round_trips)
                 REQUIRE_EQ(snapshot.restored_units, expected);
                 REQUIRE_EQ(snapshot.malformed_payloads, 0U);
             }
+        }
+    }
+}
+
+namespace {
+enum class BurstLoss { none, single, interior, terminal };
+constexpr int burst_messages = 140;
+
+struct BurstImpairment {
+    BurstLoss loss;
+    std::shared_ptr<compat::DatagramChannel> channel;
+    std::optional<SequenceNumber> first_sequence;
+    // For each ending sequence: original, row parity, column 0, column 1.
+    std::array<std::bitset<4>, burst_messages> omitted {};
+    int dropped_originals = 0;
+    int dropped_parity = 0;
+
+    ~BurstImpairment()
+    {
+        if (channel)
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+
+    bool missing(int message) const
+    {
+        switch (loss) {
+        case BurstLoss::none:
+            return false;
+        case BurstLoss::single:
+            return message == 64;
+        case BurstLoss::interior:
+            return message >= 64 && message <= 72;
+        case BurstLoss::terminal:
+            return message >= 132 && message <= burst_messages;
+        }
+        return false;
+    }
+
+    bool omit(const PacketView& packet)
+    {
+        if (packet.kind != PacketKind::data || packet.data.retransmitted)
+            return false;
+        const bool parity = packet.data.message_number == 0;
+        if (!first_sequence) {
+            if (parity)
+                return false;
+            first_sequence = packet.data.sequence;
+        }
+        const int index = packet.data.sequence.distance_from(*first_sequence);
+        if (index < 0 || index >= burst_messages)
+            return false;
+        const int message = index + 1;
+        int slot = 0;
+        bool drop = missing(message);
+        if (parity) {
+            if (loss == BurstLoss::single)
+                return false; // Leave both repair paths intact.
+            const auto repair = decode_fec_control_payload(packet.payload);
+            if (!repair || repair.header.group_index < -1
+                || repair.header.group_index > 1)
+                return false;
+            slot = 2 + repair.header.group_index;
+            // In a 2x2 matrix the other source is one position earlier for
+            // a row, or two positions earlier for a column.
+            drop = drop || missing(message - (slot == 1 ? 1 : 2));
+        }
+        if (!drop || omitted[index].test(slot))
+            return false;
+        omitted[index].set(slot);
+        if (parity)
+            ++dropped_parity;
+        else
+            ++dropped_originals;
+        return true;
+    }
+
+    static UdpIoResult send(std::span<const std::byte> bytes, IpEndpoint peer,
+        void* context) noexcept
+    {
+        auto& self = *static_cast<BurstImpairment*>(context);
+        const auto packet = decode_packet(bytes);
+        if (packet && self.omit(packet.packet))
+            return {.bytes_transferred = bytes.size()};
+        return self.channel->socket.send_to(bytes, peer);
+    }
+};
+
+std::vector<char> burst_payload(int message)
+{
+    auto payload = transport_stream(7);
+    payload[1] = 0;
+    payload[4] = static_cast<char>(message);
+    if (message % 3 == 0)
+        payload[188] = 0; // Include full-size pass-through messages.
+    return payload;
+}
+
+void check_burst(bool enable_npd, bool listener_sends, BurstLoss loss,
+    int expected_data_drops, int expected_parity_drops)
+{
+    Sockets sockets;
+    for (auto s : {sockets.caller, sockets.listener}) {
+        set(s, SRTO_LATENCY, 20);
+        set(s, SRTO_RCVTIMEO, 2000);
+        set(s, SRTO_SNDTIMEO, 2000);
+        const std::int64_t bytes_per_second = 2'000'000;
+        REQUIRE_EQ(srt_setsockflag(s, SRTO_MAXBW, &bytes_per_second,
+                       sizeof(bytes_per_second)),
+            0);
+        constexpr char filter[] = "fec,cols:2,rows:2";
+        REQUIRE_EQ(
+            srt_setsockflag(s, SRTO_PACKETFILTER, filter, sizeof(filter) - 1),
+            0);
+    }
+    if (enable_npd) {
+        set(sockets.caller, SRTO_ROBOTWEAX_NPD_POLICY,
+            ROBOTWEAX_SRT_EXTENSION_REQUIRED);
+        set(sockets.listener, SRTO_ROBOTWEAX_NPD_POLICY,
+            ROBOTWEAX_SRT_EXTENSION_IF_OFFERED);
+    }
+    const auto address = listen(sockets.listener);
+    REQUIRE_EQ(
+        srt_connect(sockets.caller, reinterpret_cast<const sockaddr*>(&address),
+            sizeof(address)),
+        0);
+    sockets.accepted = srt_accept(sockets.listener, nullptr, nullptr);
+    REQUIRE(sockets.accepted != SRT_INVALID_SOCK);
+    const auto sender = listener_sends ? sockets.accepted : sockets.caller;
+    const auto receiver = listener_sends ? sockets.caller : sockets.accepted;
+    REQUIRE_EQ(stats(sender).active, static_cast<unsigned>(enable_npd));
+    REQUIRE_EQ(stats(receiver).active, static_cast<unsigned>(enable_npd));
+
+    BurstImpairment impairment {
+        .loss = loss, .channel = {}, .first_sequence = {}};
+    {
+        auto record = compat::SocketRegistry::instance().find(sender);
+        std::lock_guard lock(record->mutex);
+        impairment.channel = record->channel;
+    }
+    impairment.channel->set_send_hook_for_testing(
+        BurstImpairment::send, &impairment);
+    for (int message = 1; message <= burst_messages; ++message) {
+        const auto payload = burst_payload(message);
+        REQUIRE_EQ(srt_sendmsg(sender, payload.data(),
+                       static_cast<int>(payload.size()), -1, true),
+            static_cast<int>(payload.size()));
+    }
+
+    const auto last_write = std::chrono::steady_clock::now();
+    const int last_expected =
+        loss == BurstLoss::terminal ? 131 : burst_messages;
+    std::array<char, 1500> buffer {};
+    int last = 0;
+    while (last < last_expected) {
+        const int size = srt_recvmsg(
+            receiver, buffer.data(), static_cast<int>(buffer.size()));
+        REQUIRE_EQ(size, 1316);
+        const int message = static_cast<unsigned char>(buffer[4]);
+        REQUIRE(message > last && message <= last_expected);
+        for (int skipped = last + 1; skipped < message; ++skipped)
+            REQUIRE(loss == BurstLoss::interior && impairment.missing(skipped));
+        const auto expected = burst_payload(message);
+        REQUIRE(std::equal(expected.begin(), expected.end(), buffer.begin()));
+        last = message;
+    }
+
+    if (loss == BurstLoss::terminal) {
+        // Keep the connection open without writing a sentinel. Only original
+        // submissions were suppressed; any probe or retransmission can arrive.
+        for (const auto window :
+            {std::chrono::seconds {2}, std::chrono::seconds {6}}) {
+            do {
+                REQUIRE_EQ(srt_recvmsg(receiver, buffer.data(),
+                               static_cast<int>(buffer.size())),
+                    SRT_ERROR);
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
+            } while (std::chrono::steady_clock::now() < last_write + window);
+            REQUIRE_EQ(srt_getsockstate(sender), SRTS_CONNECTED);
+            REQUIRE_EQ(srt_getsockstate(receiver), SRTS_CONNECTED);
+            SRT_TRACEBSTATS sent {};
+            REQUIRE_EQ(srt_bstats(sender, &sent, 0), 0);
+            REQUIRE_EQ(sent.pktFlightSize, expected_data_drops);
+            REQUIRE_EQ(sent.pktSndBuf, expected_data_drops);
+            REQUIRE_EQ(sent.pktRecvNAKTotal, 0);
+            REQUIRE_EQ(sent.pktRetransTotal, 0);
+        }
+    }
+    // Removing the hook synchronizes with the channel worker before reading counts.
+    impairment.channel->set_send_hook_for_testing(nullptr, nullptr);
+    REQUIRE_EQ(impairment.dropped_originals, expected_data_drops);
+    REQUIRE_EQ(impairment.dropped_parity, expected_parity_drops);
+    SRT_TRACEBSTATS received {};
+    REQUIRE_EQ(srt_bstats(receiver, &received, 0), 0);
+    if (loss != BurstLoss::interior)
+        REQUIRE_EQ(received.pktRcvFilterSupplyTotal,
+            loss == BurstLoss::single ? 1 : 0);
+}
+}
+
+TEST(npd_live_matrix_fec_terminal_burst_loss_and_controls)
+{
+    for (bool enable_npd : {false, true}) {
+        for (bool listener_sends : {false, true}) {
+            check_burst(enable_npd, listener_sends, BurstLoss::none, 0, 0);
+            check_burst(enable_npd, listener_sends, BurstLoss::single, 1, 0);
+            check_burst(enable_npd, listener_sends, BurstLoss::interior, 9, 10);
+            check_burst(enable_npd, listener_sends, BurstLoss::terminal, 9, 9);
         }
     }
 }

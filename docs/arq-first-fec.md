@@ -10,6 +10,36 @@ Available from Robotweax SRT 0.3.2. ARQ-first is a regular opt-in sender
 policy; existing applications retain always-on parity and no tail probes
 unless they explicitly enable these options.
 
+## When a Live burst ends in loss
+
+With default Live recovery and `fec,cols:2,rows:2`, the receiver can deliver
+an intact prefix and then time out while both sockets remain connected. If the
+last originals and all their covering parity are lost, the receiver has no
+later DATA sequence to reveal the gap. Applications that need confirmed
+completion should verify the expected sequence and message count or content
+digest at the receiver, acknowledge completion, and define what the sender
+does if that acknowledgement never arrives.
+
+On Linux ARM64, a paced plaintext Caller/Listener test sent 140 tagged
+messages, dropped originals 132–140 and the nine remaining parity packets
+once, then kept both sockets open without further application writes. Control
+packets and retransmissions could pass. Each direction was tested three times
+with NPD on and three times with NPD off. All 12 runs delivered exactly
+messages 1–131 at both the two- and six-second checkpoints. The final cumulative
+ACK pointed to message 132. Nine originals remained outstanding, keepalives
+continued, and the traces showed zero NAKs, retransmissions or FEC recoveries.
+These observations cover the six-second window with the default sender policy
+and tail probes off. [Tested revision](https://github.com/Robotweax/srt/commit/6864a7d21733e5afd828660e8ba1f8fc49c3eecd),
+[qualification results](https://github.com/Robotweax/srt/issues/459#issuecomment-7279305234)
+
+All four no-loss controls delivered 140/140. FEC also restored one missing
+interior original in all four runs when its parity was forwarded. When
+originals 64–72 and their covering parity were dropped, later DATA exposed
+the gap. All four receivers sent a NAK and delivered 1–63 and 73–140.
+
+To run the socket regression, use
+`build/robotweax_srt_tests npd_live_matrix_fec_terminal_burst_loss_and_controls`.
+
 ## Configuration
 
 Before connecting, configure a matrix `fec` filter with `arq:always`, then
