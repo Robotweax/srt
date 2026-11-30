@@ -325,9 +325,16 @@ not contribute to the return-routability proof the cookie provides.
 ## Caller cookie continuity
 
 After INDUCTION a caller ignores setup input whose SYN cookie differs from the
-learned cookie, with one exception: a CONCLUSION response may carry cookie 0.
-This is an interoperability requirement: black-box observation of gosrt 0.11.0
-as listener shows cookie 0 in its CONCLUSION response, which Haivision 1.5.7
-callers accept. A rejection and any nonzero cookie must still match. A zero
-cookie CONCLUSION response is therefore bound only by the peer endpoint filter
-and the destination socket ID.
+learned cookie, with one exception: a CONCLUSION response and a rejection may
+carry cookie 0. This is an interoperability requirement from black-box
+observation of two listeners, both of which Haivision 1.5.7 callers accept:
+gosrt 0.11.0 sends cookie 0 in its CONCLUSION response, and zsiec/srtgo 0.4.0
+sends a rejection that carries the reason and leaves cookie, MSS, flow window
+and socket ID zero. Any nonzero cookie must still match. A zero-cookie
+CONCLUSION response or rejection is therefore bound only by the peer endpoint
+filter and the destination socket ID. For a rejection this means that a sender
+who can spoof the listener's address and knows the caller's socket ID can end
+one connection attempt with a reason of its choice.
+
+A rejection is decoded for its reason only: its MSS and flow window are not
+validated. Every other handshake request still needs both.
