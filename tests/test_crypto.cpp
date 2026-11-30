@@ -697,7 +697,7 @@ TEST(crypto_session_confirms_distinct_initial_bidirectional_data_keys)
                 EncryptionKey selector = EncryptionKey::none;
                 DataHeader header {
                     .sequence = SequenceNumber {123456},
-                    .encryption_key = EncryptionKey::even,
+                    .encryption_key = EncryptionKey::odd,
                     .destination_socket_id = 111,
                 };
                 if (mode == CryptoMode::aes_gcm) {
@@ -1122,7 +1122,7 @@ TEST(crypto_session_seals_and_opens_every_gcm_key_size_for_caller_listener_data)
 
         std::array<std::byte, 16> plaintext;
         plaintext.fill(std::byte {0xa5});
-        REQUIRE_EQ(receiver.decrypt(EncryptionKey::even, SequenceNumber {7},
+        REQUIRE_EQ(receiver.decrypt(EncryptionKey::odd, SequenceNumber {7},
                        ciphertext, plaintext),
             Error::unsupported);
         REQUIRE(std::all_of(
@@ -1143,15 +1143,15 @@ TEST(crypto_session_seals_and_opens_every_gcm_key_size_for_caller_listener_data)
         std::array<std::byte, srt_gcm_authentication_tag_size> tag {};
         REQUIRE_EQ(sender.seal(header, clear, protected_ciphertext, tag, key),
             Error::none);
-        REQUIRE_EQ(key, EncryptionKey::even);
+        REQUIRE_EQ(key, EncryptionKey::odd);
         REQUIRE(!std::equal(
             clear.begin(), clear.end(), protected_ciphertext.begin()));
 
         DataHeader wrong_selector = header;
-        wrong_selector.encryption_key = EncryptionKey::odd;
+        wrong_selector.encryption_key = EncryptionKey::even;
         protected_ciphertext.fill(std::byte {0xa5});
         tag.fill(std::byte {0xa5});
-        key = EncryptionKey::odd;
+        key = EncryptionKey::even;
         REQUIRE_EQ(
             sender.seal(wrong_selector, clear, protected_ciphertext, tag, key),
             Error::invalid_state);
@@ -1404,7 +1404,7 @@ TEST(crypto_session_rotates_gcm_keys_and_handles_stale_control_messages)
                    receiver.key_material_response(), false),
         Error::none);
     REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
-    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
+    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::even);
     REQUIRE_EQ(sender.effective_mode(), CryptoMode::aes_gcm);
     REQUIRE_EQ(receiver.effective_mode(), CryptoMode::aes_gcm);
 
@@ -1451,7 +1451,7 @@ TEST(crypto_session_exchanges_bidirectional_keys_and_rotates)
     REQUIRE_EQ(initiator.encrypt(
                    SequenceNumber{77}, clear, encrypted, key),
         Error::none);
-    REQUIRE_EQ(key, EncryptionKey::even);
+    REQUIRE_EQ(key, EncryptionKey::odd);
     REQUIRE(encrypted != clear);
     REQUIRE_EQ(responder.decrypt(
                    key, SequenceNumber{77}, encrypted, decrypted),
@@ -1478,13 +1478,13 @@ TEST(crypto_session_exchanges_bidirectional_keys_and_rotates)
 
     REQUIRE_EQ(initiator.note_data_packet_sent(), Error::none);
     REQUIRE_EQ(initiator.note_data_packet_sent(), Error::none);
-    REQUIRE_EQ(initiator.active_sender_key(), EncryptionKey::odd);
+    REQUIRE_EQ(initiator.active_sender_key(), EncryptionKey::even);
     REQUIRE_EQ(initiator.packets_on_active_key(), 0U);
 
     REQUIRE_EQ(initiator.encrypt(
                    SequenceNumber{78}, clear, encrypted, key),
         Error::none);
-    REQUIRE_EQ(key, EncryptionKey::odd);
+    REQUIRE_EQ(key, EncryptionKey::even);
     REQUIRE_EQ(responder.decrypt(
                    key, SequenceNumber{78}, encrypted, decrypted),
         Error::none);
@@ -1518,7 +1518,7 @@ TEST(crypto_session_decrypts_old_retransmission_after_key_reuse)
     REQUIRE_EQ(sender.encrypt(
                    sequence, old_clear, old_ciphertext, old_key),
         Error::none);
-    REQUIRE_EQ(old_key, EncryptionKey::even);
+    REQUIRE_EQ(old_key, EncryptionKey::odd);
     REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
     sequence = sequence.next();
 
@@ -1556,7 +1556,7 @@ TEST(crypto_session_decrypts_old_retransmission_after_key_reuse)
     // The even selector has now been announced for a new generation, while
     // the stored Haivision-style retransmission still carries the old even
     // ciphertext and its original packet sequence.
-    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::even);
+    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
     REQUIRE_EQ(receiver.decrypt(
                    old_key, SequenceNumber{100},
                    old_ciphertext, decrypted),
@@ -1567,7 +1567,7 @@ TEST(crypto_session_decrypts_old_retransmission_after_key_reuse)
     REQUIRE_EQ(sender.encrypt(
                    sequence, clear, ciphertext, packet_key),
         Error::none);
-    REQUIRE_EQ(packet_key, EncryptionKey::even);
+    REQUIRE_EQ(packet_key, EncryptionKey::odd);
     REQUIRE_EQ(receiver.decrypt(
                    packet_key, sequence,
                    ciphertext, decrypted),
@@ -3442,13 +3442,13 @@ TEST(crypto_session_pauses_after_the_bounded_refresh_overrun)
     REQUIRE_EQ(sender.refresh_overrun_positions(), 0U);
     for (int packet = 0; packet < 4; ++packet) {
         REQUIRE(sender.ready_to_send_data());
-        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::even);
+        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
         REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
     }
     REQUIRE_EQ(sender.packets_on_active_key(), 7U);
     REQUIRE_EQ(sender.refresh_overrun_positions(), 3U);
     REQUIRE(!sender.ready_to_send_data());
-    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::even);
+    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
     REQUIRE_EQ(receiver.accept_key_material(
                    sender.pending_key_material(), false),
         Error::none);
@@ -3457,7 +3457,7 @@ TEST(crypto_session_pauses_after_the_bounded_refresh_overrun)
         Error::none);
     REQUIRE(sender.ready_to_send_data());
     REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
-    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
+    REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::even);
 }
 
 TEST(crypto_session_survives_repeated_rotation_and_sequence_rollover)
@@ -3492,8 +3492,7 @@ TEST(crypto_session_survives_repeated_rotation_and_sequence_rollover)
     for (std::size_t rotation = 0;
          rotation < rotation_count; ++rotation) {
         const EncryptionKey key_before_rotation =
-            rotation % 2U == 0U
-            ? EncryptionKey::even : EncryptionKey::odd;
+            rotation % 2U == 0U ? EncryptionKey::odd : EncryptionKey::even;
         REQUIRE_EQ(sender.active_sender_key(),
             key_before_rotation);
 
@@ -3571,8 +3570,8 @@ TEST(crypto_session_survives_repeated_rotation_and_sequence_rollover)
         }
 
         const EncryptionKey key_after_rotation =
-            key_before_rotation == EncryptionKey::even
-            ? EncryptionKey::odd : EncryptionKey::even;
+            key_before_rotation == EncryptionKey::odd ? EncryptionKey::even
+                                                      : EncryptionKey::odd;
         REQUIRE_EQ(sender.active_sender_key(),
             key_after_rotation);
         REQUIRE_EQ(sender.packets_on_active_key(), 0U);

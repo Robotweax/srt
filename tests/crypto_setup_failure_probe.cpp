@@ -187,8 +187,10 @@ int main(int argc, char** argv)
             require(first_capture.plaintext_packets == 0,
                 "the passphrase side must not emit plaintext DATA");
         } else {
-            require(key_random_calls == 6,
-                "initial plus two directional key pairs");
+            // A directional key reuses the handshake salt, so each
+            // direction draws one key and no salt.
+            require(key_random_calls == 4,
+                "initial salt and key plus one key per direction");
         }
     }
     srt_close(first);

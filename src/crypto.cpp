@@ -964,9 +964,33 @@ Error CryptoSession::prepare_bidirectional_sender(
     if (shared_schedule_ != nullptr) {
         return prepare_shared_sender();
     }
-    Error result = generate_initial_sender_key(key_length);
+    // Announce the key the way an ordinary refresh does: under the selector
+    // the handshake key does not use, and with the handshake salt. Peers
+    // that keep one key state per connection refuse a request for the
+    // selector in use (gosrt 0.11.0) or adopt its salt for the handshake key
+    // they keep sending with (zsiec/srtgo 0.4.0).
+    const KeySlot* handshake = receive_even_.ready() ? &receive_even_
+        : receive_odd_.ready()                       ? &receive_odd_
+                                                     : nullptr;
+    const EncryptionKey selector =
+        handshake == &receive_odd_ ? EncryptionKey::even : EncryptionKey::odd;
+    active_sender_key_ = selector;
+    std::array<std::byte, srt_salt_size> salt {};
+    std::array<std::byte, maximum_aes_key_size> key {};
+    Error result = provider_.random_bytes(std::span {key}.first(key_length));
+    if (result == Error::none && handshake == nullptr) {
+        result = provider_.random_bytes(salt);
+    } else if (result == Error::none) {
+        salt = handshake->salt;
+    }
     if (result == Error::none) {
-        result = build_sender_key_material(EncryptionKey::even);
+        result = install_key(*transmit_slot(selector),
+            std::span {key}.first(key_length), salt, effective_mode_);
+    }
+    provider_.secure_erase(key);
+    provider_.secure_erase(salt);
+    if (result == Error::none) {
+        result = build_sender_key_material(selector);
     }
     return result;
 }

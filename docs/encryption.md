@@ -209,8 +209,10 @@ IPv6/MSS 1280. FEC reserves its recovery header before the tag is subtracted.
 Transmit and receive directions own separate even/odd key pairs. The initiator
 creates the initial key; the responder installs and acknowledges it during the
 HSv5 exchange. Before sending DATA, each Robotweax endpoint then generates an
-independent transmit key and salt and confirms them using the existing runtime
-KMREQ/KMRSP exchange. The shared handshake material is retained only for
+independent transmit key and confirms it using the existing runtime
+KMREQ/KMRSP exchange. The request has the shape of an ordinary refresh: it
+names the selector the handshake key does not use (normally odd) and keeps the
+handshake salt. The shared handshake material is retained only for
 receiving from a legacy peer; it is not used as a bidirectional DATA key.
 Later rotations proceed independently in each direction.
 
@@ -231,10 +233,19 @@ Direction separation relies on the peer keeping independent transmit and
 receive keys. Haivision SRT does. Black-box observation of two independent
 implementations shows one key state per connection instead:
 
-| Peer | Reaction to the directional KMREQ | Effect |
+| Peer | Reaction to the directional KMREQ | Effect in the default mode |
 | --- | --- | --- |
-| gosrt 0.11.0 | Ignored: the selector is already in use | Robotweax never releases DATA |
-| zsiec/srtgo 0.4.0 | Confirmed, then used for its own DATA | Robotweax decrypts received DATA with the wrong key. AES-CTR reports no error |
+| gosrt 0.11.0 | Confirmed, then used for its own DATA under the same selector | DATA is sent to the peer. DATA from the peer is not delivered |
+| zsiec/srtgo 0.4.0 | Confirmed. Its own DATA stays on the handshake key | Works in both directions |
+
+Robotweax does not decrypt received DATA with its own transmit key. Such DATA
+is indistinguishable from a reflected copy of what this end sent, so it is
+never delivered.
+
+Releases through 0.3.6 announced the directional key under the handshake
+key's selector with a fresh salt. gosrt ignored that request, so no DATA was
+sent at all. zsiec applied the new salt to the handshake key it kept sending
+with, and Robotweax delivered wrong bytes without an error.
 
 `SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY` (`0x01000022`, pre-connect `int32_t`,
 default 0) set to 1 makes a caller/listener connection use the handshake key
@@ -250,10 +261,15 @@ shared end installs for reception. The option gives up direction separation
 for that connection. Groups, Rendezvous, session authentication and ACP1
 refuse it with `SRT_EINVPARAM` at connect or listen.
 
-Qualified on macOS arm64 loopback with AES-128-CTR: 200-message echo in both
-roles against Haivision 1.5.7 and against default and shared Robotweax peers,
-with and without key rotation, and against a gosrt 0.11.0 listener without
-rotation. A 12-message echo against a zsiec/srtgo 0.4.0 listener was correct.
+Use the option when DATA must also be received from a gosrt peer.
+
+Qualified on macOS arm64 loopback with AES-128-CTR. Default mode: 150-message
+echo in both roles against Haivision 1.5.7, a 0.3.6-level Robotweax build and
+itself, with and without key rotation; a 13-message echo against a
+zsiec/srtgo 0.4.0 listener was correct. With the option: 200-message echo in
+both roles against Haivision 1.5.7 and against default and shared Robotweax
+peers, with and without key rotation, and against a gosrt 0.11.0 listener
+without rotation.
 Key rotation against gosrt fails with this option exactly as it does for a
 Haivision 1.5.7 caller: both stall when the caller rotates and both receive
 wrong bytes when gosrt rotates. Other key lengths, AES-GCM and a gosrt caller

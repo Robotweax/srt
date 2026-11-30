@@ -3,6 +3,7 @@
 #include "robotweax/srt/crypto.hpp"
 #include "srt/srt.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -282,4 +283,69 @@ TEST(compat_shared_handshake_key_carries_data_in_both_directions)
         }
     }
     REQUIRE_EQ(srt_cleanup(), 0);
+}
+
+TEST(crypto_session_announces_the_directional_key_like_a_refresh)
+{
+    CryptoSession caller {configuration(false)};
+    CryptoSession listener {configuration(false)};
+    REQUIRE_EQ(caller.start_initiator(), Error::none);
+    const std::vector<std::byte> handshake_request(
+        caller.pending_key_material().begin(),
+        caller.pending_key_material().end());
+    const auto handshake_material = decode_key_material(handshake_request);
+    REQUIRE(handshake_material);
+    REQUIRE_EQ(handshake_material.key_material.keys, EncryptionKey::even);
+    REQUIRE_EQ(
+        listener.accept_key_material(handshake_request, true), Error::none);
+    REQUIRE_EQ(
+        caller.acknowledge_key_material(listener.key_material_response(), true),
+        Error::none);
+
+    // Observed with gosrt 0.11.0 and zsiec/srtgo 0.4.0, which keep one key
+    // state per connection: a request for the selector in use is refused, and
+    // a new salt is applied to the handshake key the peer keeps sending with.
+    // Each end therefore announces its transmit key under the other selector
+    // and with the handshake salt, as a refresh would.
+    for (auto* session : {&caller, &listener}) {
+        const auto directional =
+            decode_key_material(session->pending_key_material());
+        REQUIRE(directional);
+        REQUIRE_EQ(directional.key_material.keys, EncryptionKey::odd);
+        REQUIRE(std::equal(directional.key_material.salt.begin(),
+            directional.key_material.salt.end(),
+            handshake_material.key_material.salt.begin(),
+            handshake_material.key_material.salt.end()));
+        REQUIRE_EQ(session->active_sender_key(), EncryptionKey::odd);
+        REQUIRE(!session->ready_to_send_data());
+    }
+}
+
+TEST(crypto_session_does_not_accept_its_own_directional_key_on_receive)
+{
+    // The peer confirms the caller's directional key and never announces one
+    // of its own, then sends DATA under the caller's key and selector, as a
+    // peer with one key state does. A reflected caller packet looks the same,
+    // so the caller must not decrypt it.
+    CryptoSession caller {configuration(false)};
+    CryptoSession listener {configuration(true)};
+    handshake(caller, listener);
+    const std::vector<std::byte> directional(
+        caller.pending_key_material().begin(),
+        caller.pending_key_material().end());
+    REQUIRE_EQ(listener.accept_key_material(directional, false), Error::none);
+    REQUIRE_EQ(caller.acknowledge_key_material(
+                   listener.key_material_response(), false),
+        Error::none);
+
+    std::array<std::byte, 16> encrypted {}, opened {};
+    EncryptionKey selector = EncryptionKey::none;
+    REQUIRE_EQ(caller.encrypt(SequenceNumber {500}, clear, encrypted, selector),
+        Error::none);
+    REQUIRE_EQ(selector, EncryptionKey::odd);
+    REQUIRE_EQ(
+        caller.decrypt(selector, SequenceNumber {500}, encrypted, opened),
+        Error::cryptographic_failure);
+    // The peer's handshake-key DATA is still readable.
+    require_delivery(listener, caller, 500);
 }
