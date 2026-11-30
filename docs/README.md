@@ -101,8 +101,9 @@ and are not a source- or binary-compatibility contract.
 - [Reliable control-message profile](control-profile.md)
 - [Rendezvous](rendezvous.md)
 - [Connection groups and bonding](connection-groups.md)
-- [Experimental standby RTT monitoring](standby-rtt-foundation.md) — bilateral
-  Backup opt-in, bounded native measurement and separate public snapshot.
+- [Standby RTT monitoring](standby-rtt-foundation.md) — supported in 0.3.7 for
+  opt-in Robotweax-to-Robotweax Backup Live Message Caller/Listener groups with
+  TSBPD in both directions.
 - [Optional group path identifiers](group-path-identifiers.md) — development-branch
   bilateral labels, versioned metadata and reconnect scope.
 - [Packet-filter FEC](packet-filter.md)
