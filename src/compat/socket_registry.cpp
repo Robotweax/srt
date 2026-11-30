@@ -36,6 +36,8 @@ struct RuntimeLifecycle {
     std::condition_variable changed;
     std::uint32_t startup_count = 0;
     bool cleaning = false;
+    // A late srt_cleanup() from an application destructor still locks this.
+    void retire_at_exit() noexcept { }
 };
 
 thread_local std::uint32_t callback_depth = 0;
@@ -182,7 +184,7 @@ public:
         return accepting_ && !stopping_ ? generation_ : 0U;
     }
 
-    ~DeferredCloseManager()
+    void retire_at_exit() noexcept
     {
         {
             std::lock_guard lock(mutex_);
@@ -632,7 +634,7 @@ SocketRegistry& SocketRegistry::instance() noexcept
     return registry.get();
 }
 
-SocketRegistry::~SocketRegistry()
+void SocketRegistry::retire_at_exit() noexcept
 {
     clear();
 }
@@ -642,7 +644,7 @@ SRTSOCKET SocketRegistry::create() noexcept
     try {
         auto record = std::make_shared<SocketRecord>();
         std::lock_guard lock(mutex_);
-        if (clearing_) {
+        if (clearing_ || process_state_retiring()) {
             return SRT_INVALID_SOCK;
         }
 

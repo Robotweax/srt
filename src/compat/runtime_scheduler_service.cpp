@@ -23,7 +23,7 @@ constexpr std::size_t runtime_scheduler_service_capacity = 128U;
 
 class RuntimeSchedulerService {
 public:
-    ~RuntimeSchedulerService()
+    void retire_at_exit() noexcept
     {
         stop();
     }
@@ -33,6 +33,9 @@ public:
         std::lock_guard lock(mutex_);
         if (scheduler_ != nullptr) {
             return scheduler_;
+        }
+        if (process_state_retiring()) {
+            return {};
         }
 #if defined(_WIN32)
         char* setting = nullptr;

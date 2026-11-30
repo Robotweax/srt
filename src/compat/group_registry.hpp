@@ -417,6 +417,10 @@ private:
 
     GroupRegistry() = default;
     ~GroupRegistry() = default;
+    void retire_at_exit() noexcept
+    {
+        clear();
+    }
 
     std::mutex mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<GroupRecord>> groups_;

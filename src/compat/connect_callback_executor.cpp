@@ -166,7 +166,7 @@ ConnectCallbackExecutor::snapshot() const noexcept
 namespace {
 class Service {
 public:
-    ~Service()
+    void retire_at_exit() noexcept
     {
         const auto executor = retire();
         if (executor)
@@ -176,6 +176,8 @@ public:
     {
         std::lock_guard lock(mutex_);
         if (!executor_) {
+            if (process_state_retiring())
+                return {};
             try {
                 executor_ = std::make_shared<ConnectCallbackExecutor>(64);
             } catch (...) {

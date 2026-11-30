@@ -10,6 +10,13 @@ namespace robotweax::srt::compat {
 // the value. A fork child must leave the entire inherited graph intact: even
 // a no-op service destructor would still destroy its thread/lock members.
 // Inline union storage avoids an extra allocation or an at-fork handler.
+//
+// Teardown retires the value and never destroys it. exit() runs static
+// destructors while application threads may still be inside the library or
+// enter it again; a destroyed lock under such a thread aborts the process.
+// retire_at_exit() releases contents and joins workers like a destructor,
+// and leaves the object valid and empty, so that such calls fail or find
+// nothing. The storage is static, so nothing is leaked.
 template <typename T> class ProcessOwned {
 public:
     ProcessOwned()
@@ -20,7 +27,8 @@ public:
     ~ProcessOwned()
     {
         if (can_destroy_process_state(owner_process_id_)) {
-            value_.~T();
+            note_process_state_retiring();
+            value_.retire_at_exit();
         }
     }
     ProcessOwned(const ProcessOwned&) = delete;

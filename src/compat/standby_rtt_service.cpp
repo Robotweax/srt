@@ -7,6 +7,12 @@ namespace {
 struct Owner {
     std::mutex mutex;
     std::shared_ptr<StandbyRttService> service;
+    void retire_at_exit() noexcept
+    {
+        std::shared_ptr<StandbyRttService> retired;
+        std::lock_guard lock(mutex);
+        retired.swap(service);
+    }
 };
 Owner& owner()
 {

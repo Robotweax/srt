@@ -184,6 +184,12 @@ struct BindingEntry {
 
 class BindingRegistry {
 public:
+    void retire_at_exit() noexcept
+    {
+        std::lock_guard lock(mutex_);
+        entries_.clear();
+    }
+
     [[nodiscard]] int bind_new(
         SocketRecord& socket,
         IpEndpoint requested,

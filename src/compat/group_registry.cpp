@@ -191,7 +191,7 @@ SRTSOCKET GroupRegistry::create(SRT_GROUP_TYPE type) noexcept
         (void)record->member_native_options.set(
             SocketOption::maximum_payload_size, SRT_LIVE_DEF_PLSIZE);
         std::lock_guard lock(mutex_);
-        if (clearing_) {
+        if (clearing_ || process_state_retiring()) {
             return SRT_INVALID_SOCK;
         }
 

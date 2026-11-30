@@ -16,10 +16,11 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved)
     return TRUE;
 }
 #elif !defined(_WIN32)
-#  include <atomic>
 #  include <cstdint>
 #  include <unistd.h>
 #endif
+
+#include <atomic>
 
 namespace robotweax::srt::compat {
 namespace {
@@ -28,6 +29,9 @@ namespace {
 static_assert(std::atomic_uint32_t::is_always_lock_free);
 std::atomic_uint32_t owner_process_id = 0;
 #endif
+
+static_assert(std::atomic_bool::is_always_lock_free);
+std::atomic_bool retiring = false;
 
 } // namespace
 
@@ -47,6 +51,16 @@ bool can_destroy_process_state(std::uint32_t owner) noexcept
         return false;
 #endif
     return owner == current_process_id();
+}
+
+void note_process_state_retiring() noexcept
+{
+    retiring.store(true, std::memory_order_release);
+}
+
+bool process_state_retiring() noexcept
+{
+    return retiring.load(std::memory_order_acquire);
 }
 
 bool stateful_process_available() noexcept
