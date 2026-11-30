@@ -319,12 +319,14 @@ std::uint32_t StatelessListenerHandshakeRouter::cookie(
     constexpr std::uint32_t ambiguous_domain = 0x5544'5444U;
     const std::uint32_t protocol_domain =
         domain == CookieDomain::ambiguous ? ambiguous_domain : hsv5_domain;
-    std::array<std::byte, 51> message{};
+    // The initial sequence is deliberately not an input: deployed callers
+    // (gosrt 0.11.0) send 0 in INDUCTION and the real value in CONCLUSION,
+    // and the value adds nothing to the return-routability proof.
+    std::array<std::byte, 47> message {};
     std::size_t offset = 0;
     append_u32_le(message, offset, protocol_domain);
     append_u64_le(message, offset, time_window);
     append_u32_le(message, offset, packet.socket_id);
-    append_u32_le(message, offset, packet.initial_sequence.value());
     append_u32_le(message, offset, packet.maximum_transmission_unit);
     append_u32_le(message, offset, packet.flow_window);
     message[offset++] = static_cast<std::byte>(peer.family);

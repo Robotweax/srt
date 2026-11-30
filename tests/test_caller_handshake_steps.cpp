@@ -186,6 +186,39 @@ TEST(caller_handshake_steps_bind_terminal_input_without_pinning_induction_id)
     REQUIRE_EQ(caller.state(), HandshakeState::connected);
 }
 
+// Observed with gosrt 0.11.0 as listener: the CONCLUSION response carries SYN
+// cookie 0 instead of echoing the induction cookie. A zero cookie is accepted
+// on a CONCLUSION response only; any other value must still equal the learned
+// cookie, and a rejection must still carry it.
+TEST(caller_handshake_steps_accept_conclusion_response_with_zero_cookie)
+{
+    CallerHandshakeSteps caller {
+        {.role = ConnectionRole::caller, .local_socket_id = 100U}};
+    HandshakeMachine listener {{.role = ConnectionRole::listener,
+        .local_socket_id = 200U,
+        .cookie_generator = fixed_cookie}};
+    const auto start = caller.start();
+    const auto induction =
+        listener.receive(message_from(start.actions.values[0]));
+    const auto conclusion = caller.receive(message_from(induction.values[0]));
+    const auto response =
+        listener.receive(message_from(conclusion.actions.values[0]));
+    auto zero_cookie = message_from(response.values[0]);
+    zero_cookie.packet.syn_cookie = 0U;
+
+    auto zero_cookie_rejection = zero_cookie;
+    zero_cookie_rejection.packet.request = static_cast<HandshakeRequest>(1'004);
+    REQUIRE_EQ(caller.receive(zero_cookie_rejection).actions.size, 0U);
+    auto other_cookie = zero_cookie;
+    other_cookie.packet.syn_cookie = 0x1020'3041U;
+    REQUIRE_EQ(caller.receive(other_cookie).actions.size, 0U);
+    REQUIRE_EQ(caller.state(), HandshakeState::awaiting_conclusion_response);
+
+    REQUIRE_EQ(caller.receive(zero_cookie).actions.values[0].kind,
+        HandshakeActionKind::connected);
+    REQUIRE_EQ(caller.peer_socket_id(), 200U);
+}
+
 TEST(caller_handshake_steps_preserve_bound_rejection_reason)
 {
     CallerHandshakeSteps caller {

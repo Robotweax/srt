@@ -393,8 +393,12 @@ bool HandshakeMachine::ignores_setup_message(
     if (state_ == HandshakeState::awaiting_conclusion_response) {
         // INDUCTION may echo our ID (reference libsrt) or identify a listener,
         // not the accepted child. Do not pin that ID across CONCLUSION.
+        // Deployed listeners (gosrt 0.11.0) answer CONCLUSION with cookie 0
+        // instead of echoing it. Accept exactly that on the response; a
+        // rejection and any nonzero value must still carry the learned cookie.
         return (!rejection && packet.request != HandshakeRequest::conclusion)
-            || packet.syn_cookie != cookie_;
+            || !(packet.syn_cookie == cookie_
+                || (!rejection && packet.syn_cookie == 0U));
     }
     return true;
 }
@@ -941,7 +945,7 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
         }
         if (state_ == HandshakeState::awaiting_conclusion_response
             && incoming.request == HandshakeRequest::conclusion
-            && incoming.syn_cookie == cookie_) {
+            && (incoming.syn_cookie == cookie_ || incoming.syn_cookie == 0U)) {
             if (incoming.version != handshake_version_5) {
                 return reject_locally(version_rejection_reason);
             }

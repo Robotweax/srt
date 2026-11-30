@@ -1502,6 +1502,22 @@ TEST(control_profile_negotiates_and_transfers_ordered_loopback_commands)
 TEST(sensor_profile_crosses_a_real_udp_fault_relay_without_arq)
 {
     REQUIRE_EQ(srt_startup(), 0);
+    struct RuntimeCleanup {
+        bool pending = true;
+
+        int finish()
+        {
+            pending = false;
+            return srt_cleanup();
+        }
+
+        ~RuntimeCleanup()
+        {
+            if (pending)
+                (void)srt_cleanup();
+        }
+    } runtime_cleanup;
+
     constexpr char profile[] = "fec-sensor-v1,cols:4,rows:1,arq:never";
     constexpr std::int32_t timeout_milliseconds = 2'000;
 
@@ -1708,7 +1724,7 @@ TEST(sensor_profile_crosses_a_real_udp_fault_relay_without_arq)
     REQUIRE_EQ(srt_close(listener), 0);
     relay_thread.request_stop();
     relay_thread.join();
-    REQUIRE_EQ(srt_cleanup(), 0);
+    REQUIRE_EQ(runtime_cleanup.finish(), 0);
 }
 
 TEST(lifecycle_cleanup_bypasses_connected_socket_linger_deadlines)
