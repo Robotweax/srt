@@ -292,6 +292,41 @@ TEST(receive_buffer_discards_redundant_prefix_for_group_delivery)
     REQUIRE_EQ(stale.status, ReceiveStatus::older_than_window);
 }
 
+TEST(receive_buffer_discard_before_acknowledges_received_data_after_the_gap)
+{
+    // A group member can lose a run that another member delivered. Group
+    // retirement then discards the gap; the DATA this member already holds
+    // after it must become acknowledged, or the member's ACK stays below its
+    // own frontier once that DATA is read.
+    ReceiveBuffer buffer {SequenceNumber {100}, 16};
+    const std::array<std::byte, 1> payload {std::byte {'x'}};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.payload = payload;
+    for (const std::uint32_t sequence : {100U, 103U, 104U, 105U}) {
+        packet.data.sequence = SequenceNumber {sequence};
+        packet.data.message_number = sequence;
+        REQUIRE(buffer.insert(packet));
+    }
+    REQUIRE_EQ(buffer.next_ack_sequence(), SequenceNumber {101});
+
+    REQUIRE_EQ(buffer.discard_before(SequenceNumber {103}), Error::none);
+    REQUIRE_EQ(buffer.first_stored_sequence(), SequenceNumber {103});
+    REQUIRE_EQ(buffer.next_ack_sequence(), SequenceNumber {106});
+
+    std::array<std::byte, 8> destination {};
+    for (int message = 0; message < 3; ++message)
+        REQUIRE(buffer.pop_message(destination));
+    REQUIRE_EQ(buffer.first_stored_sequence(), SequenceNumber {106});
+    REQUIRE_EQ(buffer.next_ack_sequence(), SequenceNumber {106});
+
+    packet.data.sequence = SequenceNumber {106};
+    packet.data.message_number = 106;
+    REQUIRE(buffer.insert(packet));
+    REQUIRE_EQ(buffer.next_ack_sequence(), SequenceNumber {107});
+}
+
 TEST(receive_buffer_reassembles_fragmented_message_in_sequence_order)
 {
     ReceiveBuffer buffer{SequenceNumber{10}, 8};
