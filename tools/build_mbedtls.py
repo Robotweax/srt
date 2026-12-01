@@ -7,11 +7,41 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.error
 import urllib.request
 
 VERSION = "3.6.7"
 SHA256 = "a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6"
 URL = f"https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-{VERSION}/mbedtls-{VERSION}.tar.bz2"
+DOWNLOAD_ATTEMPTS = 4
+DOWNLOAD_TIMEOUT_SECONDS = 60
+
+def download(archive):
+    # Release downloads fail now and then on hosted runners. Fetch into a
+    # temporary file so a broken transfer never looks like the archive, and
+    # retry a few times before giving up. The checksum is verified by the
+    # caller in every case.
+    partial = archive.with_name(archive.name + '.part')
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(URL, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response, \
+                    open(partial, 'wb') as output:
+                while chunk := response.read(1 << 16):
+                    output.write(chunk)
+            if hashlib.sha256(partial.read_bytes()).hexdigest() != SHA256:
+                raise OSError('downloaded archive does not match the pinned checksum')
+            partial.replace(archive)
+            return
+        except (OSError, urllib.error.URLError) as error:
+            partial.unlink(missing_ok=True)
+            if attempt == DOWNLOAD_ATTEMPTS:
+                raise RuntimeError(
+                    f'mbedTLS download failed after {DOWNLOAD_ATTEMPTS} attempts: {error}') from error
+            delay = 5 * attempt
+            print(f'mbedTLS download attempt {attempt} failed ({error}); retrying in {delay} s',
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -22,7 +52,7 @@ def main():
     root.mkdir(parents=True,exist_ok=True)
     archive = root / f'mbedtls-{VERSION}.tar.bz2'
     if not archive.exists():
-        urllib.request.urlretrieve(URL,archive)
+        download(archive)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
         raise RuntimeError('mbedTLS archive checksum mismatch')
     with tarfile.open(archive) as bundle:

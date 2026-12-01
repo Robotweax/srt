@@ -37,7 +37,10 @@ jobs:
       matrix:
         os: [ubuntu-26.04, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # The cross-provider scenarios follow the host's timer wake-ups. On hosted
+    # macOS runners the job takes about 23 minutes (20 to 24 over 80 runs), so
+    # a limit of 25 cancelled it whenever the runner was a little slower.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

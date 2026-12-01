@@ -10,6 +10,18 @@ import subprocess
 
 from interop_common import reserved_udp_ports
 
+# One scenario exchanges 512 messages in each direction, one at a time, and its
+# duration follows the host's timer wake-ups rather than its CPU: about one
+# second on Linux runners and about 14 seconds on hosted macOS runners. The
+# limit leaves room for a slow host without hiding a stuck peer for long.
+SCENARIO_TIMEOUT_SECONDS=120
+
+def text(value):
+    # TimeoutExpired carries bytes even when the process ran in text mode.
+    if value is None:
+        return ''
+    return value.decode(errors='replace') if isinstance(value,bytes) else value
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--mbedtls-peer', type=Path, required=True)
@@ -62,9 +74,24 @@ def main():
                         ready=server.stdout.readline()
                         if ready.strip()!='ready':
                             raise RuntimeError('listener startup failed: '+server.stderr.read())
-                        client=subprocess.run([str(caller.resolve()),*client_args],env=environment,
-                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=40)
-                        output,error=server.communicate(timeout=40)
+                        try:
+                            client=subprocess.run([str(caller.resolve()),*client_args],env=environment,
+                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+                                timeout=SCENARIO_TIMEOUT_SECONDS)
+                        except subprocess.TimeoutExpired as expired:
+                            # Keep what both peers reported: without it a slow
+                            # transfer and a stuck peer look the same.
+                            listener_exit=server.poll()
+                            if listener_exit is None:
+                                server.kill()
+                            output,error=server.communicate()
+                            raise RuntimeError(
+                                f'caller did not finish within {SCENARIO_TIMEOUT_SECONDS} seconds: '
+                                f'listener_exit={"still running" if listener_exit is None else listener_exit} '
+                                f'caller_args={client_args} listener_args={server_args}\n'
+                                f'caller stdout:\n{text(expired.stdout)}\ncaller stderr:\n{text(expired.stderr)}\n'
+                                f'listener stdout:\n{output}\nlistener stderr:\n{error}') from None
+                        output,error=server.communicate(timeout=SCENARIO_TIMEOUT_SECONDS)
                         if client.returncode or server.returncode:
                             raise RuntimeError(f'backend transfer failed: caller_exit={client.returncode} listener_exit={server.returncode} caller_args={client_args} listener_args={server_args}\n{client.stdout}\n{client.stderr}\n{output}\n{error}')
                         client_result=json.loads(client.stdout.strip().splitlines()[-1])
