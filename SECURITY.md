@@ -96,8 +96,8 @@ when authenticated DATA is required.
 ### Optional session binding
 
 During caller setup, responses and rejections after induction must match the
-learned cookie. A CONCLUSION response with cookie 0 is also accepted because
-deployed listeners omit the echo (see
+learned cookie. A CONCLUSION response or a rejection with cookie 0 is also
+accepted because deployed listeners omit the echo (see
 [Caller cookie continuity](docs/protocol-edge-cases.md#caller-cookie-continuity)).
 The induction socket ID is not pinned: compatible listeners may
 echo the caller ID and then assign a child ID at conclusion. Rendezvous packets

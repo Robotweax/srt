@@ -64,6 +64,30 @@ TEST(handshake_payload_round_trip)
     REQUIRE_EQ(decoded.handshake.peer_address, source.peer_address);
 }
 
+// Observed with zsiec/srtgo 0.4.0 as listener on a wrong passphrase: the
+// rejection carries the version and the reason and leaves every other field
+// zero. Haivision 1.5.7 reports the reason from this packet.
+TEST(handshake_payload_decodes_rejection_without_size_fields)
+{
+    std::array<std::byte, handshake_size> bytes {};
+    bytes[3] = std::byte {5};
+    bytes[22] = std::byte {0x03};
+    bytes[23] = std::byte {0xf2};
+    const auto decoded = decode_handshake(bytes);
+    REQUIRE(decoded);
+    REQUIRE_EQ(static_cast<std::int32_t>(decoded.handshake.request), 1'010);
+
+    // Every other request still needs a usable MSS and flow window.
+    for (std::size_t index = 20; index < 24; ++index)
+        bytes[index] = std::byte {0xff};
+    REQUIRE(!decode_handshake(bytes));
+    bytes[14] = std::byte {0x05};
+    bytes[15] = std::byte {0xdc};
+    REQUIRE(!decode_handshake(bytes));
+    bytes[18] = std::byte {0x20};
+    REQUIRE(decode_handshake(bytes));
+}
+
 TEST(caller_and_listener_complete_foundation_handshake)
 {
     std::uint32_t cookie_salt = 0x9e37'79b9U;

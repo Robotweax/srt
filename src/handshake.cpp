@@ -90,11 +90,16 @@ HandshakePayloadDecodeResult decode_handshake_payload(
         packet.peer_address[index] = read_u32(payload.data() + 32 + index * 4);
     }
 
+    // A rejection is read for its reason only. Deployed listeners
+    // (zsiec/srtgo 0.4.0) send it with MSS and flow window zero.
+    const bool rejection = request >= 1'000;
     if ((packet.version != handshake_version_4
             && packet.version != handshake_version_5)
         || !valid_initial_sequence(initial_sequence)
-        || packet.maximum_transmission_unit < 76U
-        || !valid_flow_window(packet.flow_window) || !valid_request(request)) {
+        || (!rejection
+            && (packet.maximum_transmission_unit < 76U
+                || !valid_flow_window(packet.flow_window)))
+        || !valid_request(request)) {
         return {.error = Error::invalid_handshake_value};
     }
     return {
@@ -393,12 +398,12 @@ bool HandshakeMachine::ignores_setup_message(
     if (state_ == HandshakeState::awaiting_conclusion_response) {
         // INDUCTION may echo our ID (reference libsrt) or identify a listener,
         // not the accepted child. Do not pin that ID across CONCLUSION.
-        // Deployed listeners (gosrt 0.11.0) answer CONCLUSION with cookie 0
-        // instead of echoing it. Accept exactly that on the response; a
-        // rejection and any nonzero value must still carry the learned cookie.
+        // Deployed listeners answer CONCLUSION with cookie 0 instead of
+        // echoing it: gosrt 0.11.0 on the response, zsiec/srtgo 0.4.0 on a
+        // rejection. Accept exactly that; any nonzero value must still be the
+        // learned cookie.
         return (!rejection && packet.request != HandshakeRequest::conclusion)
-            || !(packet.syn_cookie == cookie_
-                || (!rejection && packet.syn_cookie == 0U));
+            || !(packet.syn_cookie == cookie_ || packet.syn_cookie == 0U);
     }
     return true;
 }
