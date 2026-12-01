@@ -3448,20 +3448,33 @@ void check_rendezvous_timeout(robotweax::srt::IpAddressFamily family)
         REQUIRE_EQ(result, SRT_ERROR);
         REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ENOSERVER);
         REQUIRE_EQ(srt_close(socket), 0);
-        const auto pending = peer.wait_readable(0);
-        REQUIRE(pending && pending.ready);
+        std::size_t handshakes = 0;
+        std::array<std::byte, 1'500> datagram {};
+        for (auto pending = peer.wait_readable(0); pending && pending.ready;
+            pending = peer.wait_readable(0)) {
+            REQUIRE(peer.receive_from(datagram));
+            ++handshakes;
+        }
 
         const auto expected = milliseconds {10 * timeout_ms};
         std::clog << (ipv6 ? "IPv6" : "IPv4")
                   << " Rendezvous CONNTIMEO=" << timeout_ms << " ms, elapsed="
-                  << duration_cast<milliseconds>(elapsed).count() << " ms\n";
-        // Allow timer rounding at the lower bound and scheduler delay at
-        // the upper bound, while excluding both 1x and an extra retry period
-        // (250 ms). The first connect after runtime start-up has measured up
-        // to 155 ms over on a hosted macOS runner, against at most 5 ms on an
-        // idle or loaded local Mac.
+                  << duration_cast<milliseconds>(elapsed).count()
+                  << " ms, handshakes=" << handshakes << "\n";
+        // The lower bound excludes a 1x multiplier, with room for timer
+        // rounding. An extra retry period (250 ms) is excluded by what the
+        // silent peer received, not by the clock: the 24 ms case must end
+        // before the first retransmission, however late the waiting thread
+        // is scheduled. The elapsed time is no measure of that. The first
+        // handshake after runtime start-up has left 155 ms late on a hosted
+        // macOS runner and under sanitizers, and a stalled runner delays the
+        // return by its stall. The upper bound only catches a hang.
         REQUIRE(elapsed >= expected - milliseconds {5});
-        REQUIRE(elapsed <= expected + milliseconds {200});
+        REQUIRE(handshakes >= 1U);
+        if (timeout_ms == 24) {
+            REQUIRE_EQ(handshakes, 1U);
+        }
+        REQUIRE(elapsed <= expected + milliseconds {2'000});
     }
 }
 
