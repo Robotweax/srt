@@ -293,12 +293,14 @@ struct FullListener {
     std::uint32_t sequence = 0;
     bool dispatch = false;
 
-    explicit FullListener(bool multicast = false)
-        : fixture(!multicast, false, multicast)
+    explicit FullListener(bool multicast = false, bool encrypted = false)
+        : fixture(!multicast, encrypted, multicast)
         , dispatch(multicast)
     {
         group = fixture.keep(srt_create_group(
             multicast ? ROBOTWEAX_SRT_GTYPE_MULTICAST : SRT_GTYPE_BROADCAST));
+        if (encrypted)
+            fixture.configure_key(group);
         if (multicast) {
             REQUIRE_EQ(fixture.connect(fixture.caller()), 0);
         } else {
@@ -476,6 +478,61 @@ TEST(listener_admission_unknown_bonding_group_drops_before_callback)
     REQUIRE_EQ(test.fixture.calls.load(), before);
     REQUIRE_EQ(SocketRegistry::instance().size(), registered);
     REQUIRE(!ListenerRuntimeTestAccess::actor(*test.runtime));
+}
+
+TEST(listener_admission_unknown_bonding_group_consumes_the_source_budget)
+{
+    FullListener test;
+    const auto unknown =
+        test.fixture.keep(srt_create_group(SRT_GTYPE_BROADCAST));
+    const auto now = std::chrono::steady_clock::time_point {};
+    const auto source = IpEndpoint::loopback(14100);
+    const auto before = test.fixture.calls.load();
+    // Each proposal for an unknown group is refused, and each costs a token.
+    for (unsigned index = 0; index < ListenerAdmissionBudget::source_burst;
+        ++index) {
+        REQUIRE_EQ(ListenerRuntimeTestAccess::admit(*test.runtime,
+                       test.listener, test.proposal(source, unknown), now),
+            SRT_INVALID_SOCK);
+        REQUIRE_EQ(last_error().code, SRT_EASYNCRCV);
+    }
+    REQUIRE_EQ(test.fixture.calls.load(), before);
+    // The same source has no token left, even for a group the listener knows.
+    test.rejected_attempt(source, now, false);
+    // Another address is not affected, and the first one recovers with time.
+    auto other = IpEndpoint::loopback(14101);
+    other.address[3] = 20;
+    test.rejected_attempt(other, now, true);
+    test.rejected_attempt(source, now + 1s, true);
+}
+
+TEST(
+    listener_admission_encrypted_bonding_overflow_charges_the_crypto_budget_once)
+{
+    FullListener test {false, true};
+    const auto unknown =
+        test.fixture.keep(srt_create_group(SRT_GTYPE_BROADCAST));
+    const auto now = std::chrono::steady_clock::time_point {};
+    // A known group: each token of the source admits exactly one proposal,
+    // so the overflow path and the crypto path do not both charge.
+    // The fixture's own member came from 127.0.0.1 and used a token there.
+    auto source = IpEndpoint::loopback(14200);
+    source.address[3] = 22;
+    for (unsigned index = 0; index < ListenerAdmissionBudget::source_burst;
+        ++index)
+        test.rejected_attempt(source, now, true);
+    test.rejected_attempt(source, now, false);
+    // An unknown group costs a token of the same budget.
+    auto other = IpEndpoint::loopback(14201);
+    other.address[3] = 21;
+    for (unsigned index = 0; index < ListenerAdmissionBudget::source_burst;
+        ++index) {
+        REQUIRE_EQ(ListenerRuntimeTestAccess::admit(*test.runtime,
+                       test.listener, test.proposal(other, unknown), now),
+            SRT_INVALID_SOCK);
+        REQUIRE_EQ(last_error().code, SRT_EASYNCRCV);
+    }
+    test.rejected_attempt(other, now, false);
 }
 
 TEST(listener_admission_existing_mirror_preflight_respects_listener_bonds)

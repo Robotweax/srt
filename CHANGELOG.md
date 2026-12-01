@@ -13,6 +13,9 @@ version returned by `srt_getversion()`.
 - Promote [standby RTT monitoring](docs/standby-rtt-foundation.md) to supported
   opt-in status for Robotweax-to-Robotweax Backup Live Message Caller/Listener
   groups with TSBPD in both directions. Monitoring defaults to off.
+- A group listener with a full accept queue now charges its admission budget
+  before it looks up the proposed group, so a proposal for an unknown group
+  costs a token like any other.
 
 ## 0.3.6 — Sparse Live pacing and listener setup
 
