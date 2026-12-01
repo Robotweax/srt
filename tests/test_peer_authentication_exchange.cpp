@@ -7128,6 +7128,9 @@ struct LiveAg1Listener {
     const sockaddr_in* via = nullptr;
     // Admission callbacks that reached a selection, one per accepted M1.
     std::atomic<unsigned> selections {0};
+    // When not zero, the admission callback sets this key refresh rate on
+    // the child before it selects the profile.
+    std::atomic<int> child_refresh_rate {0};
 
     int group_poll = -1;
 
@@ -7183,6 +7186,10 @@ struct LiveAg1Listener {
         const auto key = scalar(2);
         const auto pins = public_key(1);
         const int required = 1;
+        if (const int rate = listener.child_refresh_rate.load(); rate != 0
+            && srt_setsockflag(child, SRTO_KMREFRESHRATE, &rate, sizeof(rate))
+                != 0)
+            return -1;
         return robotweax_srt_private_ag1_select_v1(
                    child, &selection, sizeof(selection))
                     == ROBOTWEAX_SRT_PRIVATE_AG1_OK
@@ -9562,6 +9569,1097 @@ TEST(ag1_live_last_incumbent_close_cancels_held_join)
     (void)live_ag1_prepares_after_initial_keys(
         listener, live_join_binding(first), &first, true);
 }
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+// Key lifetime of a live AG1 member (compat/ag1_key_lifetime.hpp). The tests
+// lower E, W and M through the fixture seam so the end is reached with a few
+// dozen packets. Each scenario is run unchanged, where its check must hold,
+// and once with a mutant of the library, where the same check must fail.
+namespace {
+using KeyLifetimeMutant = ag1_r6::KeyLifetimeMutant;
+constexpr std::uint64_t test_lifetime_positions = 48;
+constexpr std::uint64_t test_lifetime_window = 8;
+constexpr std::uint64_t test_lifetime_margin_us = 150'000;
+
+struct KeyLifetimeSeam {
+    explicit KeyLifetimeSeam(KeyLifetimeMutant mutant = KeyLifetimeMutant::none,
+        std::uint64_t positions = test_lifetime_positions,
+        std::uint64_t window = test_lifetime_window,
+        std::uint64_t margin_us = test_lifetime_margin_us)
+    {
+        ag1_r6::key_lifetime_test_positions.store(positions);
+        ag1_r6::key_lifetime_test_window.store(window);
+        ag1_r6::key_lifetime_test_drain_margin_us.store(margin_us);
+        ag1_r6::key_lifetime_mutant.store(mutant);
+    }
+    ~KeyLifetimeSeam()
+    {
+        ag1_r6::key_lifetime_test_positions.store(0);
+        ag1_r6::key_lifetime_test_window.store(0);
+        ag1_r6::key_lifetime_test_drain_margin_us.store(0);
+        ag1_r6::key_lifetime_test_sender_overrun.store(false);
+        ag1_r6::key_lifetime_mutant.store(KeyLifetimeMutant::none);
+    }
+};
+
+using PreparedHandle = std::unique_ptr<robotweax_srt_private_ag1_prepared_v1,
+    void (*)(robotweax_srt_private_ag1_prepared_v1*)>;
+
+struct LifetimeMember {
+    SRTSOCKET caller = SRT_INVALID_SOCK;
+    robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+    PreparedHandle prepared {nullptr, &robotweax_srt_private_ag1_release_v1};
+    int32_t commit_result = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+};
+
+// Connects one live member and takes its prepared event. Commits it unless
+// the test wants to race or withhold the commit itself.
+LifetimeMember connect_lifetime_member(LiveAg1Listener& listener,
+    SRTSOCKET socket, bool create, const Fa2Binding& binding,
+    bool commit = true)
+{
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = create;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context,
+        create ? std::array<std::byte, 16> {} : binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID, child_ag1_channel.data(),
+                   child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(socket, selected, create));
+    REQUIRE_EQ(srt_connect(socket,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+    REQUIRE_EQ(srt_getsockstate(socket), SRTS_CONNECTED);
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    LifetimeMember member;
+    member.caller = socket;
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                   &handle, &member.snapshot, sizeof(member.snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    member.prepared.reset(handle);
+    if (commit) {
+        member.commit_result =
+            robotweax_srt_private_ag1_commit_v1(member.prepared.get());
+        REQUIRE_EQ(member.commit_result, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    }
+    return member;
+}
+
+int32_t lifetime_socket_reason(SRTSOCKET socket)
+{
+    int32_t reason = -99;
+    REQUIRE_EQ(robotweax_srt_private_ag1_socket_end_reason_v1(socket, &reason),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    return reason;
+}
+
+int32_t lifetime_member_reason(const LifetimeMember& member)
+{
+    int32_t reason = -99;
+    REQUIRE_EQ(robotweax_srt_private_ag1_member_end_reason_v1(
+                   member.prepared.get(), &reason),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    return reason;
+}
+
+std::uint64_t lifetime_remaining(SRTSOCKET socket)
+{
+    std::uint64_t remaining = ~std::uint64_t {0};
+    REQUIRE_EQ(
+        robotweax_srt_private_ag1_remaining_positions_v1(socket, &remaining),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    return remaining;
+}
+
+template <class Predicate>
+bool lifetime_wait(Predicate predicate, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
+// Every "ended" event that reaches the watch within the limit.
+std::vector<robotweax_srt_private_ag1_ended_v1> lifetime_take_ended(
+    LiveAg1Listener& listener, std::chrono::milliseconds limit,
+    std::size_t stop_after = 1)
+{
+    std::vector<robotweax_srt_private_ag1_ended_v1> events;
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (;;) {
+        robotweax_srt_private_ag1_ended_v1 event {};
+        const auto result = robotweax_srt_private_ag1_take_ended_v1(
+            listener.watch, &event, sizeof(event));
+        if (result == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
+            events.push_back(event);
+            if (events.size() >= stop_after)
+                return events;
+            continue;
+        }
+        REQUIRE_EQ(result, ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return events;
+        pollfd wait {listener.poll_fd, POLLIN, 0};
+        (void)::poll(&wait, 1,
+            static_cast<int>(std::min<std::int64_t>(20,
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now)
+                        .count()
+                    + 1)));
+    }
+}
+
+// Sends one-packet messages until the socket refuses one.
+unsigned lifetime_send(SRTSOCKET socket, unsigned count, unsigned base = 0)
+{
+    unsigned accepted = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        std::array<char, 16> payload {};
+        std::snprintf(payload.data(), payload.size(), "m%05u", base + i);
+        if (srt_sendmsg2(socket, payload.data(), 8, nullptr) != 8)
+            break;
+        ++accepted;
+    }
+    return accepted;
+}
+
+// Reads what the listener group delivers until it stays quiet.
+std::vector<unsigned> lifetime_receive(LiveAg1Listener& listener,
+    SRTSOCKET group, std::chrono::milliseconds quiet,
+    std::chrono::steady_clock::time_point* first_at = nullptr,
+    std::chrono::steady_clock::time_point* last_at = nullptr,
+    std::vector<std::chrono::steady_clock::time_point>* times = nullptr)
+{
+    std::vector<unsigned> delivered;
+    const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+    (void)srt_epoll_add_usock(listener.group_poll, group, &readable);
+    for (;;) {
+        SRT_EPOLL_EVENT ready {};
+        if (srt_epoll_uwait(
+                listener.group_poll, &ready, 1, static_cast<int>(quiet.count()))
+            != 1)
+            break;
+        std::array<char, 1500> output {};
+        const int size =
+            srt_recvmsg2(group, output.data(), output.size(), nullptr);
+        if (size != 8)
+            break;
+        unsigned index = 0;
+        if (std::sscanf(output.data(), "m%05u", &index) == 1) {
+            const auto now = std::chrono::steady_clock::now();
+            if (first_at && delivered.empty())
+                *first_at = now;
+            if (last_at)
+                *last_at = now;
+            if (times)
+                times->push_back(now);
+            delivered.push_back(index);
+        }
+    }
+    (void)srt_epoll_remove_usock(listener.group_poll, group);
+    return delivered;
+}
+
+struct LifetimeLimitRun {
+    int32_t caller_reason = -1;
+    int32_t member_reason = -1;
+    std::vector<robotweax_srt_private_ag1_ended_v1> events;
+    std::vector<unsigned> delivered;
+    unsigned accepted = 0;
+    std::uint64_t caller_remaining = 99;
+    bool caller_ended = false;
+
+    void print(const char* label) const
+    {
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"%s\",\"accepted\":%u,"
+            "\"delivered\":%zu,\"caller_ended\":%d,\"caller_reason\":%d,"
+            "\"member_reason\":%d,\"events\":%zu,\"event_reason\":%d,"
+            "\"event_positions\":%llu,\"caller_remaining\":%llu}\n",
+            label, accepted, delivered.size(), caller_ended ? 1 : 0,
+            caller_reason, member_reason, events.size(),
+            events.empty() ? -1 : events[0].reason,
+            static_cast<unsigned long long>(
+                events.empty() ? 0 : events[0].positions),
+            static_cast<unsigned long long>(caller_remaining));
+    }
+    [[nodiscard]] bool ends_at_the_limit_on_both_sides() const
+    {
+        return caller_ended
+            && caller_reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && member_reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && events[0].positions == test_lifetime_positions
+            && delivered.size() == test_lifetime_positions
+            && caller_remaining == 0;
+    }
+};
+
+// One committed member sends more messages than the key lifetime allows.
+LifetimeLimitRun run_lifetime_limit(KeyLifetimeMutant mutant)
+{
+    const KeyLifetimeSeam seam(mutant);
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    LifetimeLimitRun run;
+    run.accepted = lifetime_send(member.caller, test_lifetime_positions + 16);
+    run.delivered = lifetime_receive(listener,
+        member.snapshot.listener_group_socket, std::chrono::milliseconds(700));
+    run.caller_ended = lifetime_wait(
+        [&] {
+            return lifetime_socket_reason(member.caller)
+                != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        },
+        std::chrono::milliseconds(2000));
+    run.events = lifetime_take_ended(listener, std::chrono::milliseconds(2000));
+    run.caller_reason = lifetime_socket_reason(member.caller);
+    run.member_reason = lifetime_member_reason(member);
+    run.caller_remaining = lifetime_remaining(member.caller);
+    (void)srt_close(member.snapshot.listener_group_socket);
+    return run;
+}
+} // namespace
+
+TEST(ag1_key_lifetime_ends_both_sides_at_the_limit)
+{
+    const auto run = run_lifetime_limit(KeyLifetimeMutant::none);
+    run.print("limit");
+    REQUIRE(run.accepted >= test_lifetime_positions);
+    REQUIRE(run.ends_at_the_limit_on_both_sides());
+    // Exactly positions 1 to E were delivered, in order, nothing beyond.
+    for (unsigned i = 0; i < run.delivered.size(); ++i)
+        REQUIRE_EQ(run.delivered[i], i);
+    // MG-KL-1: a sender that does not end at E fails this check.
+    REQUIRE(!run_lifetime_limit(KeyLifetimeMutant::sender_ignores_limit)
+            .ends_at_the_limit_on_both_sides());
+}
+
+namespace {
+// Drops chosen control packets on one socket's channel.
+struct LifetimeDrop {
+    std::shared_ptr<compat::DatagramChannel> channel;
+    std::atomic<bool> shutdown {false};
+    std::atomic<bool> acknowledgements {false};
+    std::atomic<unsigned> dropped {0};
+
+    explicit LifetimeDrop(SRTSOCKET socket)
+    {
+        const auto record = compat::SocketRegistry::instance().find(socket);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            channel = record->channel;
+        }
+        REQUIRE(channel);
+        channel->set_send_hook_for_testing(send, this);
+    }
+    ~LifetimeDrop()
+    {
+        channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+    static UdpIoResult send(std::span<const std::byte> bytes, IpEndpoint peer,
+        void* opaque) noexcept
+    {
+        auto& test = *static_cast<LifetimeDrop*>(opaque);
+        const auto packet = decode_packet(bytes);
+        if (packet && packet.packet.kind == PacketKind::control) {
+            const auto type = packet.packet.control.type;
+            if ((type == ControlType::shutdown && test.shutdown.load())
+                || (type == ControlType::acknowledgement
+                    && test.acknowledgements.load())) {
+                test.dropped.fetch_add(1);
+                return {.bytes_transferred = bytes.size()};
+            }
+        }
+        return test.channel->socket.send_to(bytes, peer);
+    }
+};
+
+bool lifetime_watch_readable(const LiveAg1Listener& listener)
+{
+    pollfd wait {listener.poll_fd, POLLIN, 0};
+    return ::poll(&wait, 1, 0) == 1 && (wait.revents & POLLIN) != 0;
+}
+} // namespace
+
+TEST(ag1_key_lifetime_reason_survives_a_lost_shutdown)
+{
+    // The receiver must name the key lifetime from its own authenticated
+    // count. The caller's SHUTDOWN never arrives here.
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        LifetimeDrop caller_drop(member.caller);
+        caller_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(700));
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        const bool reported = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && delivered.size() == test_lifetime_positions;
+        const auto dropped = caller_drop.dropped.load();
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return std::pair {reported, dropped};
+    };
+    const auto kept = run(KeyLifetimeMutant::none);
+    REQUIRE(kept.first);
+    REQUIRE(kept.second >= 1U); // The caller did send a SHUTDOWN; it was lost.
+    // MG-KL-2: a receiver that waits for SHUTDOWN reports an ordinary end.
+    REQUIRE(!run(KeyLifetimeMutant::receiver_reason_from_shutdown).first);
+}
+
+TEST(ag1_key_lifetime_early_shutdown_is_ordinary)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        constexpr unsigned early = 10; // Well below E - W.
+        REQUIRE_EQ(lifetime_send(member.caller, early), early);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(500));
+        REQUIRE_EQ(delivered.size(), std::size_t {early});
+        REQUIRE_EQ(srt_close(member.caller), 0);
+        listener.sockets.caller = srt_create_socket();
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        const bool ordinary = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY
+            && events[0].positions == early
+            && lifetime_member_reason(member)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY;
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return ordinary;
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-3: without the window W every end is called "key lifetime".
+    REQUIRE(!run(KeyLifetimeMutant::receiver_ignores_window));
+}
+
+TEST(ag1_key_lifetime_drain_is_bounded_under_loss)
+{
+    // No acknowledgement and no SHUTDOWN reaches the caller, so only its own
+    // deadline D = peer latency + M can end the drain.
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        LifetimeDrop listener_drop(listener.sockets.listener);
+        listener_drop.acknowledgements.store(true);
+        listener_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_remaining(member.caller) == 0;
+            },
+            std::chrono::milliseconds(2000)));
+        const auto reached = std::chrono::steady_clock::now();
+        int latency_ms = 0;
+        int size = sizeof(latency_ms);
+        REQUIRE_EQ(srt_getsockflag(
+                       member.caller, SRTO_PEERLATENCY, &latency_ms, &size),
+            0);
+        const auto bound = std::chrono::milliseconds(latency_ms)
+            + std::chrono::microseconds(test_lifetime_margin_us)
+            + std::chrono::milliseconds(500); // Scheduling slack.
+        const bool ended = lifetime_wait(
+            [&] {
+                return lifetime_socket_reason(member.caller)
+                    != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+            },
+            std::chrono::duration_cast<std::chrono::milliseconds>(bound));
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - reached);
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"drain\",\"mutant\":%d,"
+            "\"peer_latency_ms\":%d,\"margin_ms\":%llu,\"ended\":%d,"
+            "\"drain_ms\":%lld,\"dropped\":%u}\n",
+            static_cast<int>(mutant), latency_ms,
+            static_cast<unsigned long long>(test_lifetime_margin_us / 1000),
+            ended ? 1 : 0, static_cast<long long>(took.count()),
+            listener_drop.dropped.load());
+        const bool bounded = ended
+            && lifetime_socket_reason(member.caller)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return bounded;
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-4: a drain without a deadline is still running at the bound.
+    REQUIRE(!run(KeyLifetimeMutant::drain_without_deadline));
+}
+
+TEST(ag1_key_lifetime_refuses_a_lower_refresh_rate)
+{
+    // With the profile constant E = 2^24 in force.
+    const auto refused = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant, 0, 0, 0);
+        PublicPeerSockets sockets;
+        const int below = 1 << 20;
+        REQUIRE_EQ(srt_setsockflag(sockets.caller, SRTO_KMREFRESHRATE, &below,
+                       sizeof(below)),
+            0);
+        const Fa2Binding binding;
+        const pa::Ag1Binding selected {binding.context,
+            std::array<std::byte, 16> {}, binding.caller_group,
+            binding.listener_group, binding.slot};
+        return !compat::ag1::configure_live_caller(
+            sockets.caller, selected, true);
+    };
+    REQUIRE(refused(KeyLifetimeMutant::none));
+    // MG-KL-6: without the check a member would run past its own setting.
+    REQUIRE(!refused(KeyLifetimeMutant::setup_accepts_low_refresh_rate));
+
+    // The default rate and a higher one are accepted; a rate lowered after
+    // configuration is refused at connect.
+    const KeyLifetimeSeam seam(KeyLifetimeMutant::none, 0, 0, 0);
+    LiveAg1Listener listener;
+    const Fa2Binding binding;
+    const pa::Ag1Binding selected {binding.context,
+        std::array<std::byte, 16> {}, binding.caller_group,
+        binding.listener_group, binding.slot};
+    const int key_length = 32;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.caller, selected, true));
+    const int below = 1 << 20;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_KMREFRESHRATE,
+                   &below, sizeof(below)),
+        0);
+    REQUIRE_EQ(srt_connect(listener.sockets.caller,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        SRT_ERROR);
+    REQUIRE_EQ(listener.selections.load(), 0U);
+
+    // F-1: the listener side is a separate entry point. A child whose
+    // refresh rate is below E is not staged: no prepared member appears.
+    const auto listener_refuses = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam inner(mutant, 0, 0, 0);
+        LiveAg1Listener side;
+        side.child_refresh_rate.store(1 << 20);
+        const Fa2Binding join;
+        const pa::Ag1Binding choice {join.context, std::array<std::byte, 16> {},
+            join.caller_group, join.listener_group, join.slot};
+        const int length = 32;
+        REQUIRE_EQ(srt_setsockflag(side.sockets.caller, SRTO_PBKEYLEN, &length,
+                       sizeof(length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(side.sockets.caller, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            side.sockets.caller, choice, true));
+        const int connected = srt_connect(side.sockets.caller,
+            reinterpret_cast<const sockaddr*>(&side.sockets.address),
+            sizeof(side.sockets.address));
+        pollfd event {side.poll_fd, POLLIN, 0};
+        const bool prepared = ::poll(&event, 1, 300) == 1;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        const auto taken = robotweax_srt_private_ag1_take_prepared_v1(
+            side.watch, &handle, &snapshot, sizeof(snapshot));
+        if (handle)
+            robotweax_srt_private_ag1_release_v1(handle);
+        // The caller may call itself connected: the first key response
+        // leaves before the member is staged and carries no admission
+        // meaning. A refusal is not signalled to it; it sees silence until
+        // its own idle timeout. Recorded, not required.
+        const bool caller_left = connected == SRT_ERROR
+            || srt_getsockstate(side.sockets.caller) != SRTS_CONNECTED;
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"listener_refusal\",\"mutant\":%d,"
+            "\"selections\":%u,\"connect_result\":%d,\"prepared\":%d,"
+            "\"taken\":%d,\"caller_left\":%d}\n",
+            static_cast<int>(mutant), side.selections.load(), connected,
+            prepared ? 1 : 0, taken, caller_left ? 1 : 0);
+        // The admission callback ran, so the refusal is the staging check.
+        return side.selections.load() >= 1U && !prepared
+            && taken == ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY;
+    };
+    REQUIRE(listener_refuses(KeyLifetimeMutant::none));
+    REQUIRE(
+        !listener_refuses(KeyLifetimeMutant::setup_accepts_low_refresh_rate));
+}
+
+TEST(ag1_key_lifetime_ended_event_arrives_exactly_once)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        (void)lifetime_receive(listener, member.snapshot.listener_group_socket,
+            std::chrono::milliseconds(700));
+        auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        REQUIRE_EQ(events.size(), std::size_t {1});
+        // Further terminal transitions of the same member: its socket and
+        // its group are closed.
+        (void)srt_close(member.snapshot.member_socket);
+        (void)srt_close(member.snapshot.listener_group_socket);
+        const auto later =
+            lifetime_take_ended(listener, std::chrono::milliseconds(400));
+        return later.empty();
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-8: an event on every terminal transition arrives twice.
+    REQUIRE(!run(KeyLifetimeMutant::event_on_every_transition));
+}
+
+TEST(ag1_key_lifetime_reason_is_set_once)
+{
+    // The member itself: a second terminal transition with another reason
+    // changes nothing and reports that it changed nothing.
+    const auto kept = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        snapshot.attempt_id = 1;
+        snapshot.member_generation = 1;
+        const auto member = compat::ag1::PreparedMember::prepare(snapshot,
+            std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        REQUIRE(member);
+        REQUIRE_EQ(member->end_reason(), ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+        REQUIRE(member->end(ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME, 5));
+        const bool changed =
+            member->end(ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY, 6);
+        return !changed
+            && member->end_reason()
+            == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+    };
+    REQUIRE(kept(KeyLifetimeMutant::none));
+    // MG-KL-9: a reason that can be overwritten becomes "ordinary".
+    REQUIRE(!kept(KeyLifetimeMutant::reason_overwritten));
+
+    // End to end: after the key-lifetime end, closing the member's group is
+    // another terminal transition. Both reasons stay as first set.
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+    (void)lifetime_receive(listener, member.snapshot.listener_group_socket,
+        std::chrono::milliseconds(700));
+    REQUIRE(lifetime_wait(
+        [&] {
+            return lifetime_member_reason(member)
+                != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        },
+        std::chrono::milliseconds(2500)));
+    REQUIRE_EQ(lifetime_member_reason(member),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+    REQUIRE_EQ(lifetime_socket_reason(member.snapshot.member_socket),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+    REQUIRE(lifetime_wait(
+        [&] {
+            return lifetime_socket_reason(member.caller)
+                != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        },
+        std::chrono::milliseconds(2500)));
+    (void)srt_close(member.snapshot.listener_group_socket);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE_EQ(lifetime_member_reason(member),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+    REQUIRE_EQ(lifetime_socket_reason(member.caller),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+}
+
+TEST(ag1_key_lifetime_watch_with_only_ended_events_returns_them)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        (void)lifetime_receive(listener, member.snapshot.listener_group_socket,
+            std::chrono::milliseconds(700));
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_member_reason(member)
+                    != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+            },
+            std::chrono::milliseconds(2500)));
+        // Only an "ended" event is waiting. The watch is readable, and it
+        // stays readable while a consumer asks only for prepared members.
+        bool holds = lifetime_wait(
+            [&] {
+                return lifetime_watch_readable(listener);
+            },
+            std::chrono::milliseconds(500));
+        listener.require_empty();
+        holds = holds && lifetime_watch_readable(listener);
+        robotweax_srt_private_ag1_ended_v1 event {};
+        // While readable, take_ended never reports EMPTY.
+        holds = holds
+            && robotweax_srt_private_ag1_take_ended_v1(
+                   listener.watch, &event, sizeof(event))
+                == ROBOTWEAX_SRT_PRIVATE_AG1_OK
+            && event.member_socket == member.snapshot.member_socket;
+        // Drained: EMPTY, and no longer readable.
+        const bool drained = robotweax_srt_private_ag1_take_ended_v1(
+                                 listener.watch, &event, sizeof(event))
+                == ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY
+            && !lifetime_watch_readable(listener);
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return holds && (mutant != KeyLifetimeMutant::none || drained);
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-11: EMPTY while the watch is readable.
+    REQUIRE(!run(KeyLifetimeMutant::ended_take_reports_empty));
+}
+
+TEST(ag1_key_lifetime_refuses_a_position_beyond_the_limit)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        // Both ends start with a large limit, so the sender's key allows the
+        // overrun. Then the profile limit is lowered and the sender is told
+        // to ignore it. The receiver is unchanged library code.
+        const KeyLifetimeSeam seam(KeyLifetimeMutant::none, 1'000);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        ag1_r6::key_lifetime_test_positions.store(test_lifetime_positions);
+        ag1_r6::key_lifetime_test_sender_overrun.store(true);
+        ag1_r6::key_lifetime_mutant.store(mutant);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 12);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(700));
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        const bool nothing_beyond = delivered.size() <= test_lifetime_positions
+            && std::ranges::all_of(delivered, [](unsigned index) {
+                   return index < test_lifetime_positions;
+               });
+        const bool refused = nothing_beyond && events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_LIMIT_EXCEEDED;
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return refused;
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-10: a receiver that accepts the position delivers it.
+    REQUIRE(!run(KeyLifetimeMutant::receiver_accepts_beyond_limit));
+}
+
+TEST(ag1_key_lifetime_base_isn_is_bound_by_the_transcript)
+{
+    // Positions count from the ISN in the handshake header of M1. That
+    // header is part of the transcript, so a changed ISN ends the proof.
+    CreateExchange control;
+    control.complete();
+
+    CreateExchange exchange;
+    auto changed = exchange.m1;
+    const auto before = decode_handshake_payload(changed);
+    REQUIRE(before);
+    changed[11] ^= std::byte {1}; // Lowest byte of the ISN field.
+    const auto after = decode_handshake_payload(changed);
+    REQUIRE(after);
+    REQUIRE(after.handshake.initial_sequence.value()
+        != before.handshake.initial_sequence.value());
+    // The listener answers the M1 it received, with the changed ISN.
+    pa::Record response;
+    REQUIRE_EQ(
+        exchange.listener.prepare_response(changed, 32, response), Error::none);
+    exchange.m2 = exchange.frame(exchange.listener, response);
+    REQUIRE_EQ(exchange.listener.seal_response(exchange.m2), Error::none);
+    // The caller hashed its own M1: the listener's proof does not verify.
+    pa::Record confirmation;
+    REQUIRE(exchange.caller.prepare_confirmation(exchange.m2, confirmation)
+        != Error::none);
+    REQUIRE(!exchange.caller.ready_for_key_exchange());
+    REQUIRE(!exchange.listener.ready_for_key_exchange());
+}
+
+TEST(ag1_key_lifetime_positions_agree_on_both_ends)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    REQUIRE_EQ(lifetime_remaining(member.caller), test_lifetime_positions);
+    REQUIRE_EQ(lifetime_remaining(member.snapshot.member_socket),
+        test_lifetime_positions);
+    constexpr unsigned sent = 10;
+    REQUIRE_EQ(lifetime_send(member.caller, sent), sent);
+    const auto delivered = lifetime_receive(listener,
+        member.snapshot.listener_group_socket, std::chrono::milliseconds(500));
+    REQUIRE_EQ(delivered.size(), std::size_t {sent});
+    // Both ends count from the ISN that M1 carried.
+    REQUIRE_EQ(
+        lifetime_remaining(member.caller), test_lifetime_positions - sent);
+    REQUIRE_EQ(lifetime_remaining(member.snapshot.member_socket),
+        test_lifetime_positions - sent);
+    REQUIRE_EQ(lifetime_socket_reason(member.caller),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+    REQUIRE_EQ(
+        lifetime_member_reason(member), ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+    (void)srt_close(member.snapshot.listener_group_socket);
+}
+
+TEST(ag1_key_lifetime_event_follows_commit_and_survives_races)
+{
+    // A member that never commits yields no "ended" event.
+    const auto silent_without_commit = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {}, false);
+        REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(500));
+        return events.empty()
+            && lifetime_member_reason(member)
+            != ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+    };
+    REQUIRE(silent_without_commit(KeyLifetimeMutant::none));
+    // MG-KL-5: an event queued without reading the commit state.
+    REQUIRE(!silent_without_commit(KeyLifetimeMutant::event_ignores_commit));
+
+    // Commit races the member's end, and cancel races commit. Whatever the
+    // order, a commit that succeeded is followed by exactly one event and a
+    // commit that did not succeed by none.
+    const KeyLifetimeSeam seam;
+    unsigned committed = 0, refused = 0;
+    for (unsigned round = 0; round < 24; ++round) {
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {}, false);
+        std::atomic<bool> go {false};
+        int32_t commit_result = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+        std::thread committer([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            // Vary the head start so that both orders occur.
+            std::this_thread::sleep_for(
+                std::chrono::microseconds((round % 4) * 150));
+            commit_result =
+                robotweax_srt_private_ag1_commit_v1(member.prepared.get());
+        });
+        std::thread other([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            std::this_thread::sleep_for(
+                std::chrono::microseconds(((round / 4) % 3) * 150));
+            if (round % 2 == 0) {
+                // The caller leaves: its SHUTDOWN ends the member.
+                (void)srt_close(member.caller);
+            } else {
+                (void)robotweax_srt_private_ag1_cancel_v1(
+                    member.prepared.get());
+            }
+        });
+        go.store(true);
+        committer.join();
+        other.join();
+        if (round % 2 == 0)
+            listener.sockets.caller = srt_create_socket();
+        else
+            (void)srt_close(member.caller), // Now end the member for sure.
+                listener.sockets.caller = srt_create_socket();
+        const bool ok = commit_result == ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+        (ok ? committed : refused) += 1;
+        const auto events = lifetime_take_ended(
+            listener, std::chrono::milliseconds(ok ? 2500 : 300), 2);
+        REQUIRE_EQ(events.size(), std::size_t {ok ? 1U : 0U});
+        if (ok) {
+            REQUIRE_EQ(events[0].member_socket, member.snapshot.member_socket);
+            REQUIRE_EQ(
+                events[0].reason, ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY);
+            (void)srt_close(member.snapshot.listener_group_socket);
+        }
+    }
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"race\",\"rounds\":24,\"committed\":%u,"
+        "\"refused\":%u}\n",
+        committed, refused);
+}
+
+TEST(ag1_key_lifetime_other_member_keeps_delivering)
+{
+    // Members of one group share its sequence space, and each member's
+    // lifetime is counted from its own ISN. The second member therefore
+    // joins at the sequence where the first one ends. Two members that
+    // joined at the same sequence would reach the limit together.
+    struct Result {
+        bool delivered_after_end = false;
+        unsigned first_accepted = 0;
+        std::size_t first_delivered = 0;
+        std::size_t second_delivered = 0;
+        long long gap_ms = -1;
+    };
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto first = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::uint32_t first_isn = 0;
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(first.caller);
+            REQUIRE(record);
+            std::lock_guard lock(record->mutex);
+            first_isn = record->connection_initial_sequence;
+        }
+        // The second member: JOIN, with its ISN at the first one's end.
+        listener.sockets.child = srt_create_socket();
+        REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+        PublicPeerSockets::configure(listener.sockets.child, true);
+        const auto binding = live_join_binding(first.snapshot);
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = false;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context, binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                       &key_length, sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            listener.sockets.child, selected, false));
+        const auto second_isn = static_cast<int>(
+            (first_isn + test_lifetime_positions) & 0x7fff'ffffU);
+        REQUIRE_EQ(
+            srt_connect_debug(listener.sockets.child,
+                reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                sizeof(listener.sockets.address), second_isn),
+            0);
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        LifetimeMember second;
+        second.caller = listener.sockets.child;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                       &handle, &second.snapshot, sizeof(second.snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        second.prepared.reset(handle);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(second.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const auto group = first.snapshot.listener_group_socket;
+        REQUIRE_EQ(second.snapshot.listener_group_socket, group);
+
+        Result result;
+        result.first_accepted =
+            lifetime_send(first.caller, test_lifetime_positions + 8);
+        std::chrono::steady_clock::time_point last_from_first {};
+        const auto from_first = lifetime_receive(listener, group,
+            std::chrono::milliseconds(600), nullptr, &last_from_first);
+        result.first_delivered = from_first.size();
+        // The device notices the end through the reason and switches.
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_socket_reason(first.caller)
+                    != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+            },
+            std::chrono::milliseconds(2500)));
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        constexpr unsigned after = 10;
+        const auto second_accepted = lifetime_send(second.caller, after);
+        std::chrono::steady_clock::time_point first_from_second {};
+        const auto from_second = lifetime_receive(listener, group,
+            std::chrono::milliseconds(600), &first_from_second);
+        result.second_delivered = from_second.size();
+        if (!from_first.empty() && !from_second.empty())
+            result.gap_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    first_from_second - last_from_first)
+                    .count();
+        result.delivered_after_end = events.size() == 1
+            && events[0].member_socket == first.snapshot.member_socket
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && second_accepted == after && from_second.size() == after
+            && lifetime_member_reason(second)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        (void)srt_close(group);
+        return result;
+    };
+    const auto kept = run(KeyLifetimeMutant::none);
+    // C-2: the figures of the switch, disclosed. Nothing here is hitless:
+    // messages the first member accepted beyond its limit are not sent, and
+    // the gap is the time from the first member's last delivery to the
+    // second member's first. In this test the device switches only after it
+    // has seen the first member's end, so the gap contains that wait.
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"switch\",\"first_accepted\":%u,"
+        "\"first_delivered\":%zu,\"accepted_but_never_sent\":%zu,"
+        "\"second_delivered\":%zu,\"delivery_gap_ms\":%lld}\n",
+        kept.first_accepted, kept.first_delivered,
+        static_cast<std::size_t>(kept.first_accepted) - kept.first_delivered,
+        kept.second_delivered, kept.gap_ms);
+    REQUIRE_EQ(kept.first_delivered, std::size_t {test_lifetime_positions});
+    REQUIRE(kept.delivered_after_end);
+    // MG-KL-7: ending one member must not close its group.
+    REQUIRE(!run(KeyLifetimeMutant::end_closes_group).delivered_after_end);
+}
+
+TEST(ag1_key_lifetime_replacement_before_the_limit)
+{
+    // Make before break. When the first member's remaining positions fall to
+    // T = E / 8, a fresh member joins at the sequence where the first one
+    // ends and is committed. The first member then runs to E, and the device
+    // continues on the fresh one without waiting for an end reason.
+    struct Result {
+        bool continuous = false;
+        std::size_t delivered = 0;
+        std::size_t lost = 0;
+        long long gap_ms = -1;
+        long long largest_step_ms = -1;
+    };
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        constexpr unsigned threshold = test_lifetime_positions / 8;
+        constexpr unsigned after = 12;
+        LiveAg1Listener listener;
+        auto first = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::uint32_t first_isn = 0;
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(first.caller);
+            REQUIRE(record);
+            std::lock_guard lock(record->mutex);
+            first_isn = record->connection_initial_sequence;
+        }
+        const auto group = first.snapshot.listener_group_socket;
+        const unsigned before = test_lifetime_positions - threshold;
+        REQUIRE_EQ(lifetime_send(first.caller, before), before);
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_remaining(first.caller) <= threshold;
+            },
+            std::chrono::milliseconds(2000)));
+
+        // The fresh member, while the first one still has positions left.
+        listener.sockets.child = srt_create_socket();
+        REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+        PublicPeerSockets::configure(listener.sockets.child, true);
+        const auto binding = live_join_binding(first.snapshot);
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = false;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context, binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                       &key_length, sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            listener.sockets.child, selected, false));
+        REQUIRE_EQ(
+            srt_connect_debug(listener.sockets.child,
+                reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                sizeof(listener.sockets.address),
+                static_cast<int>(
+                    (first_isn + test_lifetime_positions) & 0x7fff'ffffU)),
+            0);
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        LifetimeMember fresh;
+        fresh.caller = listener.sockets.child;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                       &handle, &fresh.snapshot, sizeof(fresh.snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        fresh.prepared.reset(handle);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(fresh.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        // Only now may the first member reach E.
+        REQUIRE(lifetime_remaining(first.caller) > 0);
+        REQUIRE_EQ(lifetime_send(first.caller, threshold, before), threshold);
+        const auto continued =
+            lifetime_send(fresh.caller, after, test_lifetime_positions);
+
+        std::vector<std::chrono::steady_clock::time_point> times;
+        const auto delivered = lifetime_receive(listener, group,
+            std::chrono::milliseconds(700), nullptr, nullptr, &times);
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+
+        Result result;
+        result.delivered = delivered.size();
+        const std::size_t expected = test_lifetime_positions + after;
+        result.lost =
+            expected > delivered.size() ? expected - delivered.size() : 0;
+        bool ordered = delivered.size() == expected;
+        for (std::size_t i = 0; ordered && i < delivered.size(); ++i)
+            ordered = delivered[i] == i;
+        for (std::size_t i = 1; i < times.size(); ++i) {
+            const auto step = static_cast<long long>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    times[i] - times[i - 1])
+                    .count());
+            result.largest_step_ms = std::max(result.largest_step_ms, step);
+            if (delivered[i] == test_lifetime_positions
+                && delivered[i - 1] == test_lifetime_positions - 1)
+                result.gap_ms = step;
+        }
+        result.continuous = ordered && continued == after && events.size() == 1
+            && events[0].member_socket == first.snapshot.member_socket
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && lifetime_member_reason(fresh)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        (void)srt_close(group);
+        return result;
+    };
+    const auto kept = run(KeyLifetimeMutant::none);
+    // Disclosed figures. No hitless claim: this is one loopback run with a
+    // 120 ms latency, and the device here already knows the first member's
+    // limit and does not offer it more than that.
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"replacement\",\"delivered\":%zu,"
+        "\"lost\":%zu,\"gap_at_switch_ms\":%lld,"
+        "\"largest_delivery_step_ms\":%lld}\n",
+        kept.delivered, kept.lost, kept.gap_ms, kept.largest_step_ms);
+    REQUIRE(kept.continuous);
+    // MG-KL-7: a group closed by the first member's end stops the fresh one.
+    REQUIRE(!run(KeyLifetimeMutant::end_closes_group).continuous);
+}
+#endif
 #endif
 
 TEST(ag1_child_profile_matching_ordinary_channel)
