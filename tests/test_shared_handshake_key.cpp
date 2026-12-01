@@ -117,8 +117,42 @@ TEST(crypto_session_shared_handshake_key_serves_both_directions)
         REQUIRE_EQ(session->receiver_state(), CryptoState::secured);
         REQUIRE_EQ(session->active_sender_key(), EncryptionKey::even);
     }
+    // Both directions use one key and one salt, and a reference listener
+    // starts at the caller's sequence number. Packets with the same sequence
+    // number therefore share key and IV, as in a Haivision session. AES-CTR
+    // carries that documented cost; AES-GCM refuses the option (below).
     require_delivery(caller, listener, 100);
     require_delivery(listener, caller, 100);
+}
+
+TEST(crypto_session_shared_handshake_key_refuses_aes_gcm)
+{
+    const auto gcm = [](bool shared, CryptoMode mode) {
+        auto result = configuration(shared);
+        result.mode = mode;
+        result.enable_aes_gcm = true;
+        return result;
+    };
+    // Configured on the shared end: a reused GCM nonce forfeits authenticity.
+    CryptoSession configured {gcm(true, CryptoMode::aes_gcm)};
+    REQUIRE_EQ(configured.start_initiator(), Error::unsupported);
+    REQUIRE_EQ(configured.sender_state(), CryptoState::bad_crypto_mode);
+    REQUIRE(configured.pending_key_material().empty());
+
+    // Selected by the peer while the shared end leaves the mode open.
+    CryptoSession caller {gcm(false, CryptoMode::aes_gcm)};
+    if (caller.start_initiator() != Error::none)
+        return; // The provider has no AES-GCM.
+    const std::vector<std::byte> request(caller.pending_key_material().begin(),
+        caller.pending_key_material().end());
+    CryptoSession listener {gcm(true, CryptoMode::automatic)};
+    REQUIRE_EQ(listener.accept_key_material(request, true), Error::unsupported);
+    REQUIRE_EQ(listener.receiver_state(), CryptoState::bad_crypto_mode);
+    REQUIRE(!listener.ready_to_send_data());
+
+    // The same request is accepted without the option.
+    CryptoSession separated {gcm(false, CryptoMode::automatic)};
+    REQUIRE_EQ(separated.accept_key_material(request, true), Error::none);
 }
 
 TEST(crypto_session_shared_handshake_key_survives_rotation_on_both_sides)
@@ -300,6 +334,46 @@ TEST(compat_shared_handshake_key_carries_data_in_both_directions)
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 
+#ifdef ENABLE_AEAD_API_PREVIEW
+TEST(compat_shared_handshake_key_refuses_aes_gcm_at_connect_and_listen)
+{
+    REQUIRE_EQ(srt_startup() >= 0, true);
+    for (const bool listen : {false, true}) {
+        const SRTSOCKET socket = srt_create_socket();
+        const char passphrase[] = "shared handshake key fixture";
+        const std::int32_t on = 1;
+        const std::int32_t gcm = 2;
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, passphrase,
+                       sizeof(passphrase) - 1),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(socket, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY,
+                       &on, sizeof(on)),
+            0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (listen) {
+            REQUIRE_EQ(
+                srt_bind(socket, reinterpret_cast<const sockaddr*>(&address),
+                    sizeof(address)),
+                0);
+            REQUIRE_EQ(srt_listen(socket, 1), SRT_ERROR);
+        } else {
+            address.sin_port = htons(9);
+            REQUIRE_EQ(
+                srt_connect(socket, reinterpret_cast<const sockaddr*>(&address),
+                    sizeof(address)),
+                SRT_ERROR);
+        }
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        REQUIRE_EQ(srt_close(socket), 0);
+    }
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+#endif
+
 TEST(compat_shared_handshake_key_is_rechecked_after_the_listen_callback)
 {
     REQUIRE_EQ(srt_startup() >= 0, true);
@@ -315,6 +389,10 @@ TEST(compat_shared_handshake_key_is_rechecked_after_the_listen_callback)
             {SRTO_ROBOTWEAX_SESSIONAUTH}},
         {SRTO_ROBOTWEAX_SESSIONAUTH, SRTO_ROBOTWEAX_SESSIONAUTH,
             {SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY}},
+#ifdef ENABLE_AEAD_API_PREVIEW
+        {SRTO_CRYPTOMODE, SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY,
+            {SRTO_CRYPTOMODE, 2}},
+#endif
     };
     for (auto& entry : cases) {
         const SRTSOCKET listener = srt_create_socket();

@@ -43,7 +43,8 @@ layout, upstream option value or `SRTO_E_SIZE` changes.
 Socket-only `SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY` (`0x01000022`, pre-connect
 `int32_t`, default 0) selects the handshake key for both directions of an
 encrypted caller/listener connection. It is meant for peers that keep one key
-state per connection. See
+state per connection, repeats key and IV across the two directions and is
+refused with AES-GCM. See
 [Encryption](encryption.md#shared-handshake-key-for-peers-with-one-key-state)
 for behavior, limits and qualification.
 

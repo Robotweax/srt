@@ -545,6 +545,11 @@ Error CryptoSession::validate_configuration() const noexcept
         && (!aes_gcm_enabled_ || !provider_.supports_aes_gcm())) {
         return Error::unsupported;
     }
+    // One key and salt in both directions repeat the IV for equal sequence
+    // numbers. A repeated AES-GCM nonce forfeits authenticity.
+    if (shared_handshake_key_ && configured_mode_ == CryptoMode::aes_gcm) {
+        return Error::unsupported;
+    }
     if (passphrase_size_ < minimum_passphrase_size
         || passphrase_size_ > maximum_passphrase_size
         || !valid_aes_key_size(configured_key_length_)
@@ -1360,7 +1365,8 @@ Error CryptoSession::accept_key_material(
         || (effective_mode_ != CryptoMode::automatic
             && effective_mode_ != selection.effective_mode)
         || (selection.effective_mode == CryptoMode::aes_gcm
-            && (!aes_gcm_enabled_ || !provider_.supports_aes_gcm()))) {
+            && (!aes_gcm_enabled_ || !provider_.supports_aes_gcm()
+                || shared_handshake_key_))) {
         return reject(Error::unsupported, CryptoState::bad_crypto_mode);
     }
     std::array<std::byte, maximum_aes_key_size> kek{};

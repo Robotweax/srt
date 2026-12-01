@@ -257,11 +257,33 @@ the shared handshake key next to its successor and is accepted.
 
 The option is local policy and is not negotiated. It may be set on one end
 only: a default Robotweax peer still announces its own transmit key, which the
-shared end installs for reception. The option gives up direction separation
-for that connection. Groups, Rendezvous, session authentication and ACP1
-refuse it with `SRT_EINVPARAM` at connect or listen.
+shared end installs for reception.
 
-Use the option when DATA must also be received from a gosrt peer.
+The option gives up direction separation for that connection, and with it IV
+uniqueness across the two directions. Both directions then use one key and
+one salt, a listener starts its DATA at the caller's initial sequence number,
+and the IV is formed from the salt and the sequence number alone. Two packets
+with the same sequence number, one in each direction, are encrypted with the
+same key and IV until that key is rotated. This is the wire behavior of a
+Haivision SRT session and of every session with a peer that keeps one key
+state, whichever end Robotweax is. With AES-CTR an observer of both
+directions learns the XOR of the two payloads at equal sequence numbers, and
+with it either payload once the other is known or guessable.
+
+- AES-GCM refuses the option, because a repeated GCM nonce forfeits
+  authenticity. `SRTO_CRYPTOMODE` 2 together with the option fails with
+  `SRT_EINVPARAM` at connect or listen, and a shared end that leaves the mode
+  open rejects a peer that selects AES-GCM with BADCRYPTOMODE.
+- Groups, Rendezvous, session authentication and ACP1 refuse it with
+  `SRT_EINVPARAM` at connect or listen.
+- A listener checks the accepted socket again after the listen callback. A
+  callback that completes the combination with session authentication, ACP1
+  or AES-GCM gets the caller rejected with `SRT_REJ_UNSECURE`. A group member
+  that the callback gives the option is not connected either.
+
+Use the option only when DATA must also be received from a peer that keeps
+one key state, such as gosrt. Two Robotweax peers never need it. The default
+mode keeps direction separation and sends to such a peer without it.
 
 Qualified on macOS arm64 loopback with AES-128-CTR. Default mode: 150-message
 echo in both roles against Haivision 1.5.7, a 0.3.6-level Robotweax build and

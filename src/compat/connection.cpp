@@ -51,6 +51,18 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// AES-GCM can only be configured in AEAD preview builds.
+[[nodiscard]] bool configured_aes_gcm(
+    [[maybe_unused]] const SocketOptions& native) noexcept
+{
+#ifdef ENABLE_AEAD_API_PREVIEW
+    return native.get(SocketOption::crypto_mode).value
+        == static_cast<std::int64_t>(CryptoMode::aes_gcm);
+#else
+    return false;
+#endif
+}
+
 void log_listener_rejection(SocketRecord& listener, IpEndpoint peer,
     std::uint32_t peer_socket_id, int reason) noexcept
 {
@@ -1551,7 +1563,8 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
             && (socket->public_options.group_connect
                 || socket->public_options.multicast_group_set
                 || socket->native_options.session_authentication()
-                || socket->native_options.experimental_acp1()))
+                || socket->native_options.experimental_acp1()
+                || configured_aes_gcm(socket->native_options)))
             return fail(SRT_EINVPARAM);
         if (socket->public_options.rendezvous) {
             return fail(SRT_ERDVNOSERV);
@@ -4661,7 +4674,8 @@ int connect_socket(
             && (socket->public_options.rendezvous
                 || socket->group_id != SRT_INVALID_SOCK
                 || socket->native_options.session_authentication()
-                || socket->native_options.experimental_acp1()))
+                || socket->native_options.experimental_acp1()
+                || configured_aes_gcm(socket->native_options)))
             return fail(SRT_EINVPARAM);
         if ((socket->native_options.requires_authenticated_data()
                 || socket->native_options.session_authentication())
@@ -5520,11 +5534,12 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         policy_error = SRT_ESECFAIL;
     }
     // connect() and listen() refuse the shared handshake key next to session
-    // authentication and ACP1. The callback can complete such a combination
-    // on the accepted socket, so its final options decide.
+    // authentication, ACP1 and AES-GCM. The callback can complete such a
+    // combination on the accepted socket, so its final options decide.
     if (!policy_rejected && public_options.shared_handshake_key
         && (native_options.session_authentication()
-            || native_options.experimental_acp1())) {
+            || native_options.experimental_acp1()
+            || configured_aes_gcm(native_options))) {
         policy_rejected = true;
         policy_rejection = SRT_REJ_UNSECURE;
         policy_error = SRT_ESECFAIL;
