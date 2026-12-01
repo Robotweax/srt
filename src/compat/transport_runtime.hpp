@@ -18,6 +18,9 @@
 #include "compat/statistics.hpp"
 #include "compat/submillisecond_pacing_platform.hpp"
 #include "compat/hybrid/hybrid_native.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_key_lifetime.hpp"
+#endif
 #ifdef ENABLE_MAXREXMITBW
 #include "compat/retransmission_budget.hpp"
 #endif
@@ -631,6 +634,8 @@ public:
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
         std::shared_ptr<ag1::ReceiveObservations> observations {};
 #endif
+        // Shared with the socket record; see compat/ag1_key_lifetime.hpp.
+        std::shared_ptr<ag1::LiveEndState> end {};
     };
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     struct ReceiptProbe {
@@ -1206,6 +1211,35 @@ private:
     Acp1CallerTranscript acp1_caller_transcript_ {};
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     const std::optional<LiveAg1> live_ag1_;
+    // Key lifetime of a live AG1 member (compat/ag1_key_lifetime.hpp). All
+    // but the pending flag are guarded by mutex_.
+    std::uint32_t ag1_send_base_ = 0;
+    std::uint32_t ag1_receive_base_ = 0;
+    std::uint64_t ag1_sent_position_ = 0;
+    std::uint64_t ag1_highest_position_ = 0;
+    bool ag1_send_ended_ = false;
+    bool ag1_limit_exceeded_ = false;
+    std::optional<std::uint64_t> ag1_drain_deadline_microseconds_;
+    std::optional<std::uint64_t> ag1_receive_end_deadline_microseconds_;
+    std::atomic<bool> ag1_end_pending_ {false};
+    // Declare one before any lock of an entry function: the member's
+    // "ended" event is then queued after mutex_ is released.
+    struct Ag1EndFlush {
+        ConnectionRuntime& runtime;
+        ~Ag1EndFlush()
+        {
+            runtime.flush_ag1_end();
+        }
+    };
+    // First terminal transition: fixes the end reason, once.
+    // False when the position is beyond the limit; the member is then
+    // broken and the packet must not be delivered.
+    [[nodiscard]] bool note_ag1_authenticated_position_locked(
+        SequenceNumber sequence) noexcept;
+    void note_ag1_terminal_locked(bool by_peer_shutdown) noexcept;
+    void begin_ag1_send_end_locked(std::uint64_t now) noexcept;
+    void service_ag1_key_lifetime_locked(RuntimePollResult& result) noexcept;
+    void flush_ag1_end() noexcept;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     std::shared_ptr<const ReceiptProbe> ag1_receipt_probe_;
     AppliedReceiveAlignment ag1_receive_alignment_ {};

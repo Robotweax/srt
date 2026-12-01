@@ -3234,6 +3234,9 @@ private:
             live_runtime.emplace();
             live_runtime->initial_request = proof->initial_request;
             live_runtime->km_expiry = proof->expiry;
+            live_runtime->end = ag1::make_live_end_state();
+            if (!live_runtime->end)
+                return fail_connect(*socket_, SRT_ENOBUF);
         }
 #endif
         auto crypto = peer_handshake_->release_crypto(now);
@@ -3244,6 +3247,10 @@ private:
             if (socket_->state != SRTS_CONNECTING)
                 return fail(SRT_ESCLOSED);
             socket_->crypto = std::move(crypto);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (live_runtime)
+                socket_->live_ag1_end = live_runtime->end;
+#endif
             socket_->receiver_key_state = CryptoState::secured;
             // A connected socket never signs or derives from passphrase again.
             socket_->native_options.forget_peer_authentication_key();
@@ -5314,6 +5321,10 @@ int connect_socket(
             socket->native_options.session_authentication();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         setup.live_ag1 = socket->live_ag1_caller;
+        // The option can change between configuration and connect.
+        if (setup.live_ag1
+            && !ag1::key_refresh_rate_allows_lifetime(socket->native_options))
+            return fail(SRT_EINVPARAM);
 #endif
         setup.options = socket->native_options;
         setup.enforced_encryption =
@@ -7161,17 +7172,24 @@ bool ListenerRuntime::process_setup_result(
             ag1::run_promotion_hook(ag1::PromotionPhase::actor_stopped,
                 context->accepted->protocol_socket_id);
 #endif
+        ConnectionRuntime::LiveAg1 live_member {prepared, proof.initial_request,
+            proof.expiry, std::move(receive_readiness)
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                              ,
+            std::move(ag1_observations)
+#endif
+        };
+        live_member.end = ag1::make_live_end_state();
+        if (!live_member.end)
+            return finish_setup_context(context, false, SRT_ENOBUF);
+        {
+            std::lock_guard lock(context->accepted->mutex);
+            context->accepted->live_ag1_end = live_member.end;
+        }
         if (attach_runtime(*context->accepted, context->channel,
                 context->origin, microseconds_since(context->origin),
                 result.peer_control.timestamp, nullptr, 0, context->setup_inbox,
-                {}, {}, false, nullptr,
-                ConnectionRuntime::LiveAg1 {prepared, proof.initial_request,
-                    proof.expiry, std::move(receive_readiness)
-#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-                                      ,
-                    std::move(ag1_observations)
-#endif
-                })
+                {}, {}, false, nullptr, std::move(live_member))
             == SRT_ERROR) {
             const auto error = last_error();
             return finish_setup_context(context, false,

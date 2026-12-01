@@ -2100,8 +2100,22 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
                 .live_rate_configuration());
         session_.set_message_api(configuration.options.message_api());
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        if (live_ag1_)
+        if (live_ag1_) {
             group_readiness_source_ = live_ag1_->receive_readiness;
+            // Position base on each side: the ISN that M1 carried.
+            ag1_send_base_ = configuration.initial_sequence.value();
+            ag1_receive_base_ =
+                (configuration.has_distinct_peer_initial_sequence
+                        ? configuration.peer_initial_sequence
+                        : configuration.initial_sequence)
+                    .value();
+            const auto limits = ag1::key_lifetime_limits();
+            if (crypto_)
+                crypto_->set_single_key_limit(limits.positions);
+            if (live_ag1_->end)
+                live_ag1_->end->limit.store(
+                    limits.positions, std::memory_order_release);
+        }
 #endif
         if (configuration.group) {
             group_readiness_source_ = configuration.group->readiness_source;
@@ -2416,6 +2430,12 @@ MessageIoResult ConnectionRuntime::try_queue_message_locked(
     if (locally_closed_) {
         return {.status = MessageIoStatus::local_closed};
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (ag1_send_ended_ && !peer_closed_ && !broken_) {
+        // The key lifetime is used up; only the drain is left.
+        return {.status = MessageIoStatus::broken};
+    }
+#endif
     if (peer_closed_) {
         return {.status = MessageIoStatus::peer_closed};
     }
@@ -4807,6 +4827,13 @@ bool ConnectionRuntime::process_reliability_packet_locked(
                 decrypted = crypto_->decrypt(packet.data.encryption_key,
                     packet.data.sequence, packet.payload, destination);
             }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (decrypted == Error::none
+                && crypto_->authenticated_data_enabled()
+                && !note_ag1_authenticated_position_locked(
+                    packet.data.sequence))
+                return false;
+#endif
             if (decrypted != Error::none) {
                 statistics_.note_receiver_undecryptable(
                     packet.payload.size());
@@ -5041,6 +5068,9 @@ bool ConnectionRuntime::process_reliability_packet_locked(
     if (packet.kind == PacketKind::control
         && packet.control.type == ControlType::shutdown) {
         terminate_standby_rtt();
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        note_ag1_terminal_locked(true);
+#endif
         peer_closed_ = true;
         broken_ = true;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -5293,6 +5323,9 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         }
     } ag1_arrival;
     bool retained_by_mutant = false;
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    Ag1EndFlush ag1_end_flush {*this};
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_ && incoming_packet.kind == PacketKind::data) {
@@ -5726,6 +5759,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                 statistics_.note_receiver_undecryptable(packet.payload.size());
                 return;
             }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (!note_ag1_authenticated_position_locked(packet.data.sequence))
+                return;
+#endif
             // Only authenticated source wire bytes may contribute to parity
             // recovery. Reuse the verified plaintext for the ordinary receive
             // path, while recovered packets still undergo their own open.
@@ -5970,9 +6007,15 @@ RuntimePollResult ConnectionRuntime::poll() noexcept
 RuntimePollResult ConnectionRuntime::poll(
     std::size_t& remaining_send_attempts) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    Ag1EndFlush ag1_end_flush {*this};
+#endif
     std::lock_guard lock(mutex_);
     poll_send_budget_ = &remaining_send_attempts;
     auto result = poll_locked();
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    service_ag1_key_lifetime_locked(result);
+#endif
     if (standby_rtt_ && standby_rtt_->live && !locally_closed_ && !broken_
         && !peer_closed_) {
         const auto now = now_microseconds();
@@ -6222,6 +6265,31 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         if (crypto_ != nullptr && crypto_->enabled()
             && !retransmission_ready(now_microseconds())) {
             const auto candidate = session_.send_buffer().peek_new_packet();
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (live_ag1_ && !live_ag1_->member && candidate.has_value()) {
+                const auto limits = ag1::key_lifetime_limits();
+                const auto position = ag1::key_lifetime_position(
+                    candidate->header.sequence.value(), ag1_send_base_);
+                bool enforce = true;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+                        == ag1_r6::KeyLifetimeMutant::sender_ignores_limit
+                    || ag1_r6::key_lifetime_test_sender_overrun.load(
+                        std::memory_order_acquire))
+                    enforce = false;
+#endif
+                if (enforce && position >= limits.positions)
+                    begin_ag1_send_end_locked(packet_time);
+                if (enforce && position > limits.positions)
+                    break; // Nothing beyond the limit is ever sent.
+                if (position > ag1_sent_position_) {
+                    ag1_sent_position_ = position;
+                    if (live_ag1_->end)
+                        live_ag1_->end->position.store(
+                            position, std::memory_order_release);
+                }
+            }
+#endif
             if (candidate.has_value() && !candidate->canonical_group) {
                 observe_key_sequence_position(
                     candidate->sequence_position, packet_time);
@@ -6579,8 +6647,172 @@ void ConnectionRuntime::notify_idle_expiry_locked(std::uint64_t now) noexcept
     }
 }
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+bool ConnectionRuntime::note_ag1_authenticated_position_locked(
+    SequenceNumber sequence) noexcept
+{
+    if (!live_ag1_ || !live_ag1_->member)
+        return true;
+    // Called only for DATA that AES-GCM authenticated.
+    const auto limits = ag1::key_lifetime_limits();
+    const auto position =
+        ag1::key_lifetime_position(sequence.value(), ag1_receive_base_);
+    bool beyond = position > limits.positions;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+        == ag1_r6::KeyLifetimeMutant::receiver_accepts_beyond_limit)
+        beyond = false;
+#endif
+    if (beyond) {
+        // Never deliver a position beyond the limit.
+        ag1_limit_exceeded_ = true;
+        notify_idle_expiry_locked(now_microseconds());
+        break_locked(0);
+        return false;
+    }
+    if (position > ag1_highest_position_) {
+        ag1_highest_position_ = position;
+        if (live_ag1_->end)
+            live_ag1_->end->position.store(position, std::memory_order_release);
+    }
+    if (position >= limits.positions
+        && !ag1_receive_end_deadline_microseconds_) {
+        // The last position arrived. Deliver what is buffered, then end
+        // without waiting for SHUTDOWN.
+        ag1_receive_end_deadline_microseconds_ = now_microseconds()
+            + static_cast<std::uint64_t>(
+                  session_.live_options().peer_receive_delay_milliseconds)
+                * 1'000U
+            + static_cast<std::uint64_t>(limits.drain_margin.count());
+        notify_readiness();
+    }
+    return true;
+}
+
+void ConnectionRuntime::note_ag1_terminal_locked(bool by_peer_shutdown) noexcept
+{
+    if (!live_ag1_ || !live_ag1_->end)
+        return;
+    const auto limits = ag1::key_lifetime_limits();
+    std::int32_t reason = ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    const auto mutant =
+        ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire);
+#endif
+    if (live_ag1_->member) {
+        // Receiver: the reason rests on its own authenticated count, never
+        // on the unauthenticated SHUTDOWN.
+        bool reached =
+            ag1_highest_position_ >= limits.positions - limits.window;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (mutant == ag1_r6::KeyLifetimeMutant::receiver_reason_from_shutdown)
+            reached = by_peer_shutdown;
+        else if (mutant == ag1_r6::KeyLifetimeMutant::receiver_ignores_window)
+            reached = true;
+#endif
+        if (ag1_limit_exceeded_)
+            reason = ROBOTWEAX_SRT_PRIVATE_AG1_END_LIMIT_EXCEEDED;
+        else if (reached)
+            reason = ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+    } else if (ag1_send_ended_) {
+        reason = ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+    }
+    (void)by_peer_shutdown;
+    std::int32_t expected = ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+    bool first = live_ag1_->end->reason.compare_exchange_strong(
+        expected, reason, std::memory_order_acq_rel);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (mutant == ag1_r6::KeyLifetimeMutant::reason_overwritten) {
+        live_ag1_->end->reason.store(reason, std::memory_order_release);
+        first = true;
+    } else if (mutant == ag1_r6::KeyLifetimeMutant::event_on_every_transition) {
+        first = true;
+    }
+#endif
+    if (first)
+        ag1_end_pending_.store(true, std::memory_order_release);
+}
+
+void ConnectionRuntime::begin_ag1_send_end_locked(std::uint64_t now) noexcept
+{
+    if (ag1_send_ended_)
+        return;
+    ag1_send_ended_ = true;
+    const auto limits = ag1::key_lifetime_limits();
+    // D: the peer latency plus the fixed margin.
+    ag1_drain_deadline_microseconds_ = now
+        + static_cast<std::uint64_t>(
+              session_.live_options().peer_receive_delay_milliseconds)
+            * 1'000U
+        + static_cast<std::uint64_t>(limits.drain_margin.count());
+    send_ready_.notify_all();
+    notify_readiness();
+}
+
+void ConnectionRuntime::service_ag1_key_lifetime_locked(
+    RuntimePollResult& result) noexcept
+{
+    if (!live_ag1_ || locally_closed_ || peer_closed_ || broken_)
+        return;
+    const std::uint64_t now = now_microseconds();
+    std::optional<std::uint64_t> deadline;
+    bool due = false;
+    if (ag1_send_ended_) {
+        deadline = ag1_drain_deadline_microseconds_;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+            == ag1_r6::KeyLifetimeMutant::drain_without_deadline)
+            deadline.reset();
+#endif
+        // Done early once everything up to the limit is acknowledged.
+        due = session_.send_buffer().size() == 0U
+            || (deadline && now >= *deadline);
+    } else if (ag1_receive_end_deadline_microseconds_) {
+        deadline = ag1_receive_end_deadline_microseconds_;
+        due = now >= *deadline;
+    }
+    if (due) {
+        notify_idle_expiry_locked(now); // One SHUTDOWN, never retried.
+        break_locked(0);
+        result = {};
+        return;
+    }
+    if (deadline) {
+        const auto delay = std::chrono::microseconds {
+            std::min<std::uint64_t>(*deadline - now, 1'000'000U)};
+        if (!result.next_work_delay || delay < *result.next_work_delay) {
+            result.next_work_delay = delay;
+            result.next_work_deadline.reset();
+        }
+    }
+}
+
+void ConnectionRuntime::flush_ag1_end() noexcept
+{
+    if (!live_ag1_ || !live_ag1_->end
+        || !ag1_end_pending_.exchange(false, std::memory_order_acq_rel))
+        return;
+    // mutex_ is released here. The member takes only its own leaf and the
+    // "ended" queue takes no lock.
+    if (live_ag1_->member) {
+        (void)live_ag1_->member->end(
+            live_ag1_->end->reason.load(std::memory_order_acquire),
+            live_ag1_->end->position.load(std::memory_order_acquire));
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+            == ag1_r6::KeyLifetimeMutant::end_closes_group)
+            GroupRegistry::instance().close(
+                live_ag1_->member->reservation().listener_group_socket);
+#endif
+    }
+}
+#endif
+
 void ConnectionRuntime::break_locked(int system_error) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    note_ag1_terminal_locked(false);
+#endif
     const std::uint64_t now = now_microseconds();
     statistics_.update_send_duration(
         now, session_.send_buffer().size() != 0U);
@@ -6622,12 +6854,18 @@ void ConnectionRuntime::notify_channel_receive_release() noexcept
 
 void ConnectionRuntime::mark_broken(int system_error) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    Ag1EndFlush ag1_end_flush {*this};
+#endif
     std::lock_guard lock(mutex_);
     break_locked(system_error);
 }
 
 void ConnectionRuntime::disconnect_peer() noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    Ag1EndFlush ag1_end_flush {*this};
+#endif
     std::lock_guard lock(mutex_);
     if (locally_closed_ || peer_closed_ || broken_)
         return;
@@ -6661,10 +6899,16 @@ void ConnectionRuntime::close() noexcept
 
 bool ConnectionRuntime::begin_close() noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    Ag1EndFlush ag1_end_flush {*this};
+#endif
     std::lock_guard lock(mutex_);
     if (locally_closed_) {
         return false;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    note_ag1_terminal_locked(false);
+#endif
     locally_closed_ = true;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (hybrid_service_)
