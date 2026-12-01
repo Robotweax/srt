@@ -779,22 +779,27 @@ affected. The serial setup slot predates peer authentication. In 0.3.4 to 0.3.6
 the wait was the whole connection deadline (`SRTO_CONNTIMEO`, 3 seconds by
 default) and could be repeated at once. Two measures now bound it:
 
-- **Proof wait.** The listener waits at most 1 second for M3 after it has sent
-  M2, or until the connection deadline if that is earlier. After a verified M3
-  the connection deadline applies again, so the key exchange that follows is
-  not shortened. A caller on a path with a round trip near 1 second can miss
-  the wait and must connect again.
+- **Proof wait.** After it has sent M2, the listener waits for M3 for half the
+  connection timeout, but at least 1 second and at most 3 seconds: 1.5 seconds
+  with the default `SRTO_CONNTIMEO`. After a verified M3 the connection
+  deadline applies again, so the key exchange that follows is not shortened. A
+  listener on a slow or lossy path gets a longer wait by raising
+  `SRTO_CONNTIMEO`. A caller that misses the wait must connect again.
 - **Source pause.** A source whose attempt held the listener in this way and
   did not connect is not admitted to peer authentication again for 2 seconds.
-  Each further failure doubles the pause, up to 64 seconds; 120 quiet seconds
-  or a successful connection reset it. IPv4 sources are counted by address,
-  IPv6 sources by /64 prefix. Callers behind one address share a pause. An
-  identifier that is not pinned is rejected at once and causes no pause.
+  Each further failure doubles the pause, up to 32 seconds; 120 quiet seconds
+  or a successful connection reset it. Attempts refused during a pause do not
+  lengthen it. IPv4 sources are counted by address, IPv6 sources by /64
+  prefix. Callers behind one address, for example behind a carrier NAT, share
+  a pause. An identifier that is not pinned is rejected at once and causes no
+  pause.
 
-This reduces the exposure and does not remove it: one address can hold the
-listener for about 1 second in every 3 at first and far less when it repeats,
-and a sender with many addresses can still keep the slot occupied. *Open* for a
-later version: several concurrent pending children.
+This reduces the exposure and does not remove it. With the default timeout one
+address can hold the listener for about 1.5 seconds in every 3.5 at first and
+for under 5 percent of the time when it repeats. A sender behind the same
+address as legitimate callers can keep those callers out, and a sender with
+many addresses can still keep the slot occupied. *Open* for a later version:
+several concurrent pending children.
 
 *Open:* whether public-key admissions should draw from their own budget
 instance or cost more than one token. At 64 admissions per second the work is

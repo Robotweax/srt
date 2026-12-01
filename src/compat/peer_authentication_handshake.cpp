@@ -224,6 +224,7 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::start(
         return finish(result);
     }
     origin_ = timestamp_origin_.value_or(now);
+    started_ = now;
     deadline_ = deadline;
     state_ = State::discovery;
     if (caller_) {
@@ -412,7 +413,11 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         offer_header_ = message.packet;
         key_length_ = record.key_length;
         state_ = State::proofs;
-        proof_deadline_ = std::min(deadline_, now + listener_proof_wait);
+        proof_deadline_ = std::min(deadline_,
+            now
+                + listener_proof_wait(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline_ - started_)));
         waited_for_proof_ = true;
         for (std::size_t i = 0; i < actions.size; ++i)
             if (actions.values[i].kind == HandshakeActionKind::send)

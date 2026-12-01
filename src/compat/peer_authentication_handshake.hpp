@@ -3,6 +3,8 @@
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "peer_authentication_admission.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
+#include <algorithm>
+#include <chrono>
 #include <optional>
 
 namespace robotweax::srt::compat {
@@ -19,11 +21,22 @@ class PeerAuthenticationHandshake {
 public:
     using Time = peer_authentication::Admission::Time;
     // How long a listener waits for the caller's proof after sending its
-    // own. The claim that started the exchange is unauthenticated, and the
-    // listener keeps one pending setup, so this wait is kept well below the
-    // connection timeout. Once the proof is verified the overall deadline
-    // applies again.
-    static constexpr std::chrono::milliseconds listener_proof_wait {1000};
+    // own: half the connection timeout, but at least one and at most three
+    // seconds. The claim that started the exchange is unauthenticated and the
+    // listener keeps one pending setup, so this wait stays below the
+    // connection timeout; it follows that timeout because applications raise
+    // it for slow or lossy paths. Once the proof is verified the overall
+    // deadline applies again.
+    static constexpr std::chrono::milliseconds listener_proof_wait_minimum {
+        1000};
+    static constexpr std::chrono::milliseconds listener_proof_wait_maximum {
+        3000};
+    [[nodiscard]] static constexpr std::chrono::milliseconds
+    listener_proof_wait(std::chrono::milliseconds connection_timeout) noexcept
+    {
+        return std::clamp(connection_timeout / 2, listener_proof_wait_minimum,
+            listener_proof_wait_maximum);
+    }
     struct Datagram {
         std::array<std::byte,
             packet_header_size + peer_authentication::maximum_payload_size>
@@ -119,7 +132,7 @@ private:
     // Socket owners share this origin with DATA; standalone adapters may
     // default to their start time. Deadline checks remain independent.
     std::optional<Time> timestamp_origin_;
-    Time origin_ {}, deadline_ {}, proof_deadline_ {};
+    Time origin_ {}, started_ {}, deadline_ {}, proof_deadline_ {};
     std::uint32_t peer_socket_id_ = 0;
     unsigned retries_ = 0;
     bool waited_for_proof_ = false;

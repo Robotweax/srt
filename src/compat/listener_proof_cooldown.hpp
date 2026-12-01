@@ -24,7 +24,7 @@ public:
     using Clock = std::chrono::steady_clock;
     static constexpr std::size_t capacity = 128;
     static constexpr std::chrono::seconds first_pause {2};
-    static constexpr std::chrono::seconds longest_pause {64};
+    static constexpr std::chrono::seconds longest_pause {32};
     // A source that stays quiet this long after its pause starts again with
     // the first pause.
     static constexpr std::chrono::seconds memory {120};
@@ -70,7 +70,7 @@ public:
     }
 
 private:
-    static constexpr unsigned maximum_strikes = 6;
+    static constexpr unsigned maximum_strikes = 5;
     struct Entry {
         IpEndpoint source {};
         Clock::time_point until {};

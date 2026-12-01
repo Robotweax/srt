@@ -2468,7 +2468,18 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
             REQUIRE_EQ(confirmation.size, 2U);
         }
     };
-    const auto wait = PeerHandshake::listener_proof_wait;
+    using std::chrono::milliseconds;
+    // Half the connection timeout, kept between one and three seconds.
+    REQUIRE_EQ(PeerHandshake::listener_proof_wait(milliseconds {500}),
+        milliseconds {1000});
+    REQUIRE_EQ(PeerHandshake::listener_proof_wait(milliseconds {3000}),
+        milliseconds {1500});
+    REQUIRE_EQ(PeerHandshake::listener_proof_wait(milliseconds {5000}),
+        milliseconds {2500});
+    REQUIRE_EQ(PeerHandshake::listener_proof_wait(milliseconds {30000}),
+        milliseconds {3000});
+    // The exchanges below run with a connection timeout of five seconds.
+    const auto wait = PeerHandshake::listener_proof_wait(milliseconds {5000});
 
     // A caller that stays silent releases the listener at the proof wait, long
     // before the connection deadline.
@@ -2492,7 +2503,8 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
         proven.listener->receive(proven.confirmation.outgoing[0].view(), before)
             .size,
         1U);
-    REQUIRE(!proven.listener->retry(proven.now + wait * 3).failed);
+    REQUIRE(!proven.listener->retry(proven.now + wait + milliseconds {1500})
+            .failed);
     REQUIRE(proven.listener->retry(proven.deadline).failed);
 }
 
@@ -2839,13 +2851,13 @@ TEST(peer_auth_public_listener_releases_a_silent_claim_and_pauses_its_source)
 
     UdpSocket udp;
     REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
-    // 1. A silent claim holds the listener for the proof wait only, not for
+    // 1. A silent claim holds the listener for the proof wait only, half of
     //    the connection timeout of three seconds.
     REQUIRE(
         attempt(udp, false, milliseconds {1000}) == Outcome::proof_withheld);
     const auto held = wait_for_release(udp);
-    const auto wait = std::chrono::duration_cast<milliseconds>(
-        PeerHandshake::listener_proof_wait);
+    // The listener runs with the default connection timeout.
+    const auto wait = PeerHandshake::listener_proof_wait(milliseconds {3000});
     REQUIRE(held >= wait - milliseconds {300});
     REQUIRE(held < wait + milliseconds {900});
     const auto released = Clock::now();
