@@ -86,6 +86,21 @@ void rotate(CryptoSession& sender, CryptoSession& receiver)
     REQUIRE(sender.active_sender_key() != before);
 }
 
+struct CallbackOption {
+    SRT_SOCKOPT option;
+    std::int32_t value = 1;
+    int result = SRT_ERROR;
+};
+
+int set_option_in_listen_callback(
+    void* opaque, SRTSOCKET accepted, int, const sockaddr*, const char*)
+{
+    auto& change = *static_cast<CallbackOption*>(opaque);
+    change.result = srt_setsockflag(
+        accepted, change.option, &change.value, sizeof(change.value));
+    return 0;
+}
+
 } // namespace
 
 TEST(crypto_session_shared_handshake_key_serves_both_directions)
@@ -282,6 +297,115 @@ TEST(compat_shared_handshake_key_carries_data_in_both_directions)
             REQUIRE_EQ(srt_close(listener), 0);
         }
     }
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+
+TEST(compat_shared_handshake_key_is_rechecked_after_the_listen_callback)
+{
+    REQUIRE_EQ(srt_startup() >= 0, true);
+    // The listen-time check sees one of two options that exclude each other.
+    // The callback then completes the combination on the accepted socket.
+    struct Case {
+        SRT_SOCKOPT caller_option;
+        SRT_SOCKOPT listener_option;
+        CallbackOption change;
+    };
+    std::vector<Case> cases {
+        {SRTO_ROBOTWEAX_SESSIONAUTH, SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY,
+            {SRTO_ROBOTWEAX_SESSIONAUTH}},
+        {SRTO_ROBOTWEAX_SESSIONAUTH, SRTO_ROBOTWEAX_SESSIONAUTH,
+            {SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY}},
+    };
+    for (auto& entry : cases) {
+        const SRTSOCKET listener = srt_create_socket();
+        const SRTSOCKET caller = srt_create_socket();
+        const char passphrase[] = "shared handshake key fixture";
+        const std::int32_t on = 1;
+        const std::int32_t timeout = 3000;
+        for (const SRTSOCKET socket : {listener, caller}) {
+            REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, passphrase,
+                           sizeof(passphrase) - 1),
+                0);
+        }
+        // The caller offers what the callback enables on the accepted socket.
+        REQUIRE_EQ(srt_setsockflag(caller, entry.caller_option,
+                       &entry.change.value, sizeof(entry.change.value)),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(caller, SRTO_CONNTIMEO, &timeout, sizeof(timeout)),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(listener, entry.listener_option, &on, sizeof(on)),
+            0);
+        REQUIRE_EQ(srt_listen_callback(
+                       listener, set_option_in_listen_callback, &entry.change),
+            0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(
+            srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                sizeof(address)),
+            0);
+        int length = sizeof(address);
+        REQUIRE_EQ(srt_getsockname(listener,
+                       reinterpret_cast<sockaddr*>(&address), &length),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 1), 0);
+        const int connected = srt_connect(caller,
+            reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+        REQUIRE_EQ(entry.change.result, 0);
+        REQUIRE_EQ(connected, SRT_ERROR);
+        REQUIRE_EQ(srt_getrejectreason(caller), SRT_REJ_UNSECURE);
+        REQUIRE_EQ(srt_close(caller), 0);
+        REQUIRE_EQ(srt_close(listener), 0);
+    }
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+
+TEST(compat_shared_handshake_key_from_the_callback_refuses_a_group_member)
+{
+    REQUIRE_EQ(srt_startup() >= 0, true);
+    const SRTSOCKET listener = srt_create_socket();
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BROADCAST);
+    REQUIRE(listener != SRT_INVALID_SOCK);
+    REQUIRE(group != SRT_INVALID_SOCK);
+    const char passphrase[] = "shared handshake key fixture";
+    const std::int32_t on = 1;
+    const std::int32_t timeout = 3000;
+    for (const SRTSOCKET socket : {listener, group}) {
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, passphrase,
+                       sizeof(passphrase) - 1),
+            0);
+    }
+    REQUIRE_EQ(
+        srt_setsockflag(group, SRTO_CONNTIMEO, &timeout, sizeof(timeout)), 0);
+    // listen() refuses the option on a listener that accepts groups, so only
+    // the callback can bring it to a joining member.
+    REQUIRE_EQ(
+        srt_setsockflag(listener, SRTO_GROUPCONNECT, &on, sizeof(on)), 0);
+    CallbackOption change {SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY};
+    REQUIRE_EQ(
+        srt_listen_callback(listener, set_option_in_listen_callback, &change),
+        0);
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                   sizeof(address)),
+        0);
+    int length = sizeof(address);
+    REQUIRE_EQ(srt_getsockname(
+                   listener, reinterpret_cast<sockaddr*>(&address), &length),
+        0);
+    REQUIRE_EQ(srt_listen(listener, 1), 0);
+    // A group member shares its transmit schedule with the other members.
+    REQUIRE_EQ(srt_connect(group, reinterpret_cast<const sockaddr*>(&address),
+                   sizeof(address)),
+        SRT_ERROR);
+    REQUIRE_EQ(change.result, 0);
+    REQUIRE_EQ(srt_close(group), 0);
+    REQUIRE_EQ(srt_close(listener), 0);
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 

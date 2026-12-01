@@ -5519,6 +5519,16 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         policy_rejection = SRT_REJ_UNSECURE;
         policy_error = SRT_ESECFAIL;
     }
+    // connect() and listen() refuse the shared handshake key next to session
+    // authentication and ACP1. The callback can complete such a combination
+    // on the accepted socket, so its final options decide.
+    if (!policy_rejected && public_options.shared_handshake_key
+        && (native_options.session_authentication()
+            || native_options.experimental_acp1())) {
+        policy_rejected = true;
+        policy_rejection = SRT_REJ_UNSECURE;
+        policy_error = SRT_ESECFAIL;
+    }
     if (!policy_rejected && !peer_enabled
         && (native_options.session_authentication()
                 != conclusion.has_session_authentication
