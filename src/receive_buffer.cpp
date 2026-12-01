@@ -373,7 +373,7 @@ void ReceiveBuffer::trim_dropped_prefix() noexcept
         remove_rejected_message(slot);
         slot.payload_size = 0;
         slot.payload_offset = 0;
-        slot.gap_deadline_microseconds = 0;
+        clear_gap_deadline(slot);
         advance_frontier(1);
     }
 }
@@ -423,7 +423,7 @@ ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
     slot.occupied = true;
     index_occupied((head_ + offset) % capacity(), true);
     slot.dropped = false;
-    slot.gap_deadline_microseconds = 0;
+    clear_gap_deadline(slot);
     if (occupied_ == 0U) {
         first_buffered_sequence_ = sequence;
         last_buffered_sequence_ = sequence;
@@ -712,7 +712,7 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
         slot.dropped = false;
         slot.payload_size = 0;
         slot.payload_offset = 0;
-        slot.gap_deadline_microseconds = 0;
+        clear_gap_deadline(slot);
     }
     advance_frontier(packet_count);
     occupied_ -= packet_count;
@@ -770,7 +770,7 @@ ReceivedMessageResult ReceiveBuffer::pop_message_unordered(
     slot->dropped = true;
     slot->payload_size = 0;
     slot->payload_offset = 0;
-    slot->gap_deadline_microseconds = 0;
+    clear_gap_deadline(*slot);
     advance_acknowledgement();
     trim_dropped_prefix();
     refresh_buffered_timestamp_bounds();
@@ -830,7 +830,7 @@ ReceivedMessageResult ReceiveBuffer::pop_stream(
         slot->dropped = false;
         slot->payload_size = 0;
         slot->payload_offset = 0;
-        slot->gap_deadline_microseconds = 0;
+        clear_gap_deadline(*slot);
         advance_frontier(1);
         --occupied_;
         removed_packet = true;
@@ -877,6 +877,7 @@ void ReceiveBuffer::mark_gap(
             if (!slot.occupied && !slot.dropped
                 && slot.gap_deadline_microseconds == 0U) {
                 slot.gap_deadline_microseconds = deadline_microseconds;
+                ++armed_gap_deadlines_;
             }
         }
         if (sequence == range.last) {
@@ -886,9 +887,21 @@ void ReceiveBuffer::mark_gap(
     }
 }
 
+void ReceiveBuffer::clear_gap_deadline(Slot& slot) noexcept
+{
+    if (slot.gap_deadline_microseconds != 0U) {
+        slot.gap_deadline_microseconds = 0;
+        --armed_gap_deadlines_;
+    }
+}
+
 std::optional<std::uint64_t> ReceiveBuffer::next_gap_deadline() const noexcept
 {
     std::optional<std::uint64_t> earliest;
+    // Callers ask on every service pass. Without an armed deadline there is
+    // nothing to find, whatever the capacity.
+    if (armed_gap_deadlines_ == 0U)
+        return earliest;
     for (const auto& slot : slots_) {
         if (slot.gap_deadline_microseconds != 0U
             && (!earliest.has_value()
@@ -911,6 +924,8 @@ std::optional<SequenceNumber> ReceiveBuffer::next_expired_gap(
     std::uint64_t now_microseconds, SequenceNumber& cursor,
     std::size_t& remaining_inspections) const noexcept
 {
+    if (armed_gap_deadlines_ == 0U)
+        return std::nullopt;
     if (cursor.distance_from(first_stored_sequence_) < 0)
         cursor = first_stored_sequence_;
     while (remaining_inspections != 0U) {
@@ -1299,7 +1314,7 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
             --occupied_;
         }
         slot.dropped = true;
-        slot.gap_deadline_microseconds = 0;
+        clear_gap_deadline(slot);
     }
 
     advance_acknowledgement();

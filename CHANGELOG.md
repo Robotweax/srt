@@ -6,6 +6,12 @@ version returned by `srt_getversion()`.
 
 ## 0.3.7 (unreleased)
 
+- Experimental peer authentication: a listener waits for the caller's proof
+  for half the connection timeout, between 1 and 3 seconds, and no longer for
+  the whole connection timeout. A silent caller that names a pinned key now
+  delays other admissions for that wait only. This is the first option of
+  [#406](https://github.com/Robotweax/srt/issues/406); see
+  [Listener cost and denial of service](docs/peer-authentication.md#listener-cost-and-denial-of-service).
 - Support opt-in [remote implementation identity](docs/implementation-identity.md)
   for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous connections.
   Advertising defaults to off. Peers can disclose their name alone or include

@@ -1226,6 +1226,50 @@ TEST(receive_buffer_changing_sparse_state_skips_empty_index_subtrees)
     }
 }
 
+TEST(receive_buffer_gap_expiry_inspects_nothing_without_an_armed_deadline)
+{
+    const std::size_t capacity = 8'192;
+    const SequenceNumber first {100};
+    ReceiveBuffer buffer {first, capacity};
+    const std::array<std::byte, 1> payload {};
+    const auto inspected = [&](std::uint64_t now) {
+        auto cursor = buffer.first_stored_sequence();
+        auto remaining = capacity;
+        const auto found = buffer.next_expired_gap(now, cursor, remaining);
+        return std::pair {found, capacity - remaining};
+    };
+
+    // Holes without a deadline are ordinary loss, not sensor gaps. The
+    // expiry runs on every service call and must not walk the buffer then.
+    REQUIRE(
+        buffer.insert(data_packet(first, 1, MessageBoundary::solo, payload)));
+    REQUIRE(buffer.insert(
+        data_packet(first.advanced(5), 2, MessageBoundary::solo, payload)));
+    REQUIRE_EQ(inspected(1'000U).second, 0U);
+    REQUIRE(!buffer.next_gap_deadline());
+
+    // An armed gap is found as before.
+    buffer.mark_gap(
+        {.first = first.advanced(1), .last = first.advanced(2)}, 500U);
+    REQUIRE_EQ(buffer.next_gap_deadline(), std::optional<std::uint64_t> {500U});
+    REQUIRE_EQ(inspected(500U).first,
+        std::optional<SequenceNumber> {first.advanced(1)});
+
+    // One gap is filled by its packet and the other is dropped. No deadline
+    // is left, and the walk stops again.
+    REQUIRE(buffer.insert(
+        data_packet(first.advanced(1), 3, MessageBoundary::solo, payload)));
+    REQUIRE_EQ(inspected(500U).first,
+        std::optional<SequenceNumber> {first.advanced(2)});
+    REQUIRE_EQ(buffer.drop_range(
+                   {.first = first.advanced(2), .last = first.advanced(2)}),
+        Error::none);
+    REQUIRE(!buffer.next_gap_deadline());
+    const auto after = inspected(1'000U);
+    REQUIRE(!after.first.has_value());
+    REQUIRE_EQ(after.second, 0U);
+}
+
 TEST(receive_buffer_sensor_expiration_inspects_each_slot_once_across_wrap)
 {
     for (const std::size_t capacity : {8U, 8192U}) {

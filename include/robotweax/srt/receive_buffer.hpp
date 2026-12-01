@@ -254,6 +254,7 @@ private:
     void add_rejected_message(std::uint32_t message) noexcept;
     void remove_rejected_message(Slot& slot) noexcept;
     void note_inserted(std::size_t offset) noexcept;
+    void clear_gap_deadline(Slot& slot) noexcept;
     std::optional<std::uint32_t> discarding_message_;
     detail::PayloadPool payloads_;
     std::vector<Slot> slots_;
@@ -277,6 +278,9 @@ private:
     // moving the frontier retires the corresponding prefix without rescanning.
     std::size_t classified_loss_prefix_ = 0;
     std::size_t occupied_ = 0;
+    // Slots whose gap_deadline_microseconds is set. Lets the sensor gap
+    // queries return without walking the buffer when none is.
+    std::size_t armed_gap_deadlines_ = 0;
     std::size_t buffered_payload_bytes_ = 0;
     SequenceNumber first_buffered_sequence_ {};
     SequenceNumber last_buffered_sequence_ {};
