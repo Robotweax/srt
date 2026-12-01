@@ -74,6 +74,9 @@ enum class KeyLifetimeMutant : int {
     receiver_accepts_beyond_limit = 10,
     // MG-KL-11: a watch holding only ended events reports itself empty.
     ended_take_reports_empty = 11,
+    // MG-KL-12: the receiver waits the reverse direction's latency, not its
+    // own, before it ends a member that reached E.
+    receiver_waits_peer_latency = 12,
 };
 inline std::atomic<KeyLifetimeMutant> key_lifetime_mutant {
     KeyLifetimeMutant::none};

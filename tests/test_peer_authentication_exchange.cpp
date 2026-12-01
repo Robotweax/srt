@@ -10659,6 +10659,107 @@ TEST(ag1_key_lifetime_replacement_before_the_limit)
     // MG-KL-7: a group closed by the first member's end stops the fresh one.
     REQUIRE(!run(KeyLifetimeMutant::end_closes_group).continuous);
 }
+
+TEST(ag1_key_lifetime_receiver_waits_for_its_own_latency)
+{
+    // The receiver's latency is longer than the sender's. The caller's
+    // SHUTDOWN is lost, so only the receiver's own deadline ends the member.
+    // Every position up to E has to be delivered before that end.
+    static const int receiver_latency_ms = 900;
+    struct Result {
+        std::size_t delivered = 0;
+        bool ordered = false;
+        bool key_lifetime = false;
+        int receiver_latency = 0;
+        int sender_latency = 0;
+        long long end_after_last_send_ms = -1;
+        long long last_delivery_after_last_send_ms = -1;
+    };
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        // The caller asks its peer to buffer longer than it does itself.
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERLATENCY,
+                       &receiver_latency_ms, sizeof(receiver_latency_ms)),
+            0);
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        Result result;
+        // The sender's own receive latency stays at its configured value.
+        // The receiver's is the one the caller asked for; the option getter
+        // on the member socket reports the configured value, not the
+        // negotiated one, so the test relies on the request itself.
+        int size = sizeof(int);
+        REQUIRE_EQ(srt_getsockflag(member.caller, SRTO_RCVLATENCY,
+                       &result.sender_latency, &size),
+            0);
+        result.receiver_latency = receiver_latency_ms;
+        LifetimeDrop caller_drop(member.caller);
+        caller_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        const auto sent = std::chrono::steady_clock::now();
+        std::vector<robotweax_srt_private_ag1_ended_v1> events;
+        std::chrono::steady_clock::time_point ended {};
+        std::thread watcher([&] {
+            events =
+                lifetime_take_ended(listener, std::chrono::milliseconds(4000));
+            ended = std::chrono::steady_clock::now();
+        });
+        std::chrono::steady_clock::time_point last_delivery {};
+        const auto delivered = lifetime_receive(listener,
+            member.snapshot.listener_group_socket,
+            std::chrono::milliseconds(receiver_latency_ms + 700), nullptr,
+            &last_delivery);
+        watcher.join();
+        if (!delivered.empty())
+            result.last_delivery_after_last_send_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    last_delivery - sent)
+                    .count();
+        result.delivered = delivered.size();
+        result.ordered = delivered.size() == test_lifetime_positions;
+        for (std::size_t i = 0; result.ordered && i < delivered.size(); ++i)
+            result.ordered = delivered[i] == i;
+        result.key_lifetime = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        if (!events.empty())
+            result.end_after_last_send_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ended - sent)
+                    .count();
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return result;
+    };
+    const auto kept = run(KeyLifetimeMutant::none);
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"receiver_latency\",\"receiver_ms\":%d,"
+        "\"sender_ms\":%d,\"delivered\":%zu,"
+        "\"last_delivery_after_last_send_ms\":%lld,"
+        "\"end_after_last_send_ms\":%lld}\n",
+        kept.receiver_latency, kept.sender_latency, kept.delivered,
+        kept.last_delivery_after_last_send_ms, kept.end_after_last_send_ms);
+    REQUIRE(kept.receiver_latency > kept.sender_latency);
+    REQUIRE(kept.ordered);
+    REQUIRE(kept.key_lifetime);
+    // Every position was delivered before the member ended, and the member
+    // did not end before the receiver's own delay had passed.
+    REQUIRE(kept.last_delivery_after_last_send_ms
+        <= kept.end_after_last_send_ms);
+    REQUIRE(kept.end_after_last_send_ms >= kept.receiver_latency);
+    // MG-KL-12: waiting the sender's shorter latency ends the member while
+    // its data is still in the receive buffer.
+    const auto mutant = run(KeyLifetimeMutant::receiver_waits_peer_latency);
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"receiver_latency_mutant\","
+        "\"delivered\":%zu,\"last_delivery_after_last_send_ms\":%lld,"
+        "\"end_after_last_send_ms\":%lld}\n",
+        mutant.delivered, mutant.last_delivery_after_last_send_ms,
+        mutant.end_after_last_send_ms);
+    REQUIRE(!(mutant.ordered
+        && mutant.last_delivery_after_last_send_ms
+            <= mutant.end_after_last_send_ms
+        && mutant.end_after_last_send_ms >= mutant.receiver_latency));
+}
 #endif
 #endif
 

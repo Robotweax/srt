@@ -6678,11 +6678,18 @@ bool ConnectionRuntime::note_ag1_authenticated_position_locked(
     if (position >= limits.positions
         && !ag1_receive_end_deadline_microseconds_) {
         // The last position arrived. Deliver what is buffered, then end
-        // without waiting for SHUTDOWN.
+        // without waiting for SHUTDOWN. The wait is this receiver's own
+        // delay: its buffer holds data that long before delivery.
+        auto delay_milliseconds =
+            session_.live_options().receive_delay_milliseconds;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+            == ag1_r6::KeyLifetimeMutant::receiver_waits_peer_latency)
+            delay_milliseconds =
+                session_.live_options().peer_receive_delay_milliseconds;
+#endif
         ag1_receive_end_deadline_microseconds_ = now_microseconds()
-            + static_cast<std::uint64_t>(
-                  session_.live_options().peer_receive_delay_milliseconds)
-                * 1'000U
+            + static_cast<std::uint64_t>(delay_milliseconds) * 1'000U
             + static_cast<std::uint64_t>(limits.drain_margin.count());
         notify_readiness();
     }
