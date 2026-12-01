@@ -5216,6 +5216,12 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         initial.message.packet.initial_sequence.value();
     const Clock::time_point origin = Clock::now();
 
+    bool crypto_budget_charged = false;
+    const auto charge_crypto_budget = [&] {
+        std::lock_guard lock(mutex_);
+        return crypto_budget_.admit(initial.peer, admitted_at);
+    };
+
     auto accept_reservation = accepts_.reserve();
     if (!accept_reservation) {
         const auto status = accept_reservation.acquire();
@@ -5229,30 +5235,35 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                 compatible_group_type(conclusion.group_membership.type);
             const bool dispatch_candidate = public_options.multicast_group_set
                 && type == ROBOTWEAX_SRT_GTYPE_MULTICAST;
-            const bool bonding_candidate = public_options.group_connect
-                && GroupRegistry::instance().has_existing_mirror(
-                    static_cast<SRTSOCKET>(listener_socket_id),
-                    static_cast<SRTSOCKET>(
-                        conclusion.group_membership.group_id),
-                    type);
-            if (!dispatch_candidate && !bonding_candidate)
+            const bool bonding_proposal = public_options.group_connect
+                && (type == SRT_GTYPE_BROADCAST || type == SRT_GTYPE_BACKUP);
+            if (!dispatch_candidate && !bonding_proposal)
                 return fail_accept(SRT_EASYNCRCV);
-            // A known peer group is not authentication. Keep the budget for every
-            // unreserved proposal; callback domain checks still authorize the join.
-            if (!native_options.encryption_enabled()) {
+            // Charge every unreserved proposal before the group registry is
+            // consulted, so a proposal for an unknown group costs a token like
+            // any other cookie-valid conclusion. A known peer group is not
+            // authentication either; callback domain checks still authorize
+            // the join.
+            if (native_options.encryption_enabled()) {
+                if (!charge_crypto_budget())
+                    return fail_accept(SRT_EASYNCRCV);
+                crypto_budget_charged = true;
+            } else {
                 std::lock_guard lock(mutex_);
                 if (!group_overflow_budget_.admit(initial.peer, admitted_at))
                     return fail_accept(SRT_EASYNCRCV);
             }
+            if (!dispatch_candidate
+                && !GroupRegistry::instance().has_existing_mirror(
+                    static_cast<SRTSOCKET>(listener_socket_id),
+                    static_cast<SRTSOCKET>(
+                        conclusion.group_membership.group_id),
+                    type))
+                return fail_accept(SRT_EASYNCRCV);
         }
     }
 
-    bool crypto_budget_charged = false;
-    const auto charge_crypto_budget = [&] {
-        std::lock_guard lock(mutex_);
-        return crypto_budget_.admit(initial.peer, admitted_at);
-    };
-    if (native_options.encryption_enabled()) {
+    if (native_options.encryption_enabled() && !crypto_budget_charged) {
         if (!charge_crypto_budget())
             return fail_accept(SRT_EASYNCRCV);
         crypto_budget_charged = true;
