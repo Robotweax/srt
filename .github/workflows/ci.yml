@@ -419,8 +419,6 @@ jobs:
     if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    container:
-      image: ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c
     env:
       CC: gcc-15
       CXX: g++-15
@@ -428,13 +426,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install GCC 15 and build dependencies
+      # The runner image ships GCC 15 and the build dependencies. Installing
+      # them into a container downloaded 116 MB per run and at times used up
+      # the time limit. An image without GCC 15 fails here, not silently.
+      - name: Check GCC 15 and build dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends g++-15 cmake make libssl-dev python3
           uname -m
           g++-15 --version
-          dpkg-query -W g++-15 cmake make libssl-dev python3
+          g++-15 -dumpfullversion | grep -E '^15\.'
+          dpkg-query -W g++-15 libssl-dev
+          cmake --version
+          python3 --version
       - name: Configure Release with warnings as errors
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
