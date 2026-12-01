@@ -357,7 +357,10 @@ TEST(peer_handshake_metadata_rejection_and_missing_extensions_clear_every_exit)
             : variant == 4              ? Exit::close
                                         : Exit::accept;
         const auto caller = sockets.create();
-        set_integer(caller, SRTO_CONNTIMEO, 500);
+        // Only the close variant ends by this timeout. The others end by
+        // the listener's rejection, which must not race a stalled runner:
+        // a caller that gives up first leaves the callback still running.
+        set_integer(caller, SRTO_CONNTIMEO, variant == 4 ? 500 : 10'000);
         sockaddr_in source = address;
         source.sin_port = 0;
         REQUIRE_EQ(srt_bind(caller, reinterpret_cast<const sockaddr*>(&source),
