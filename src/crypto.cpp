@@ -1877,9 +1877,11 @@ bool CryptoSession::ready_to_send_data() const noexcept
     // Runtime key negotiation can begin after the transport handshake.
     // SECURING therefore does not imply that a peer owns the first key. A
     // prepared rotation is different: its already-acknowledged active key
-    // remains usable until the refresh boundary.
+    // remains usable until the refresh boundary. That does not hold while
+    // the directional key itself is unconfirmed; a rotation prepared then
+    // only replaces the pending request.
     if (sender_state_ == CryptoState::securing
-        && !rotation_prepared_) {
+        && (!rotation_prepared_ || directional_key_pending_)) {
         return false;
     }
     const std::uint64_t next_packet_count =

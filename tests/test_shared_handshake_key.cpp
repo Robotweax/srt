@@ -487,6 +487,45 @@ TEST(compat_shared_handshake_key_from_the_callback_refuses_a_group_member)
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 
+TEST(crypto_session_holds_data_until_the_directional_key_is_confirmed)
+{
+    CryptoSession caller {configuration(false)};
+    CryptoSession listener {configuration(false)};
+    REQUIRE_EQ(caller.start_initiator(), Error::none);
+    const std::vector<std::byte> handshake_request(
+        caller.pending_key_material().begin(),
+        caller.pending_key_material().end());
+    REQUIRE_EQ(
+        listener.accept_key_material(handshake_request, true), Error::none);
+    REQUIRE_EQ(
+        caller.acknowledge_key_material(listener.key_material_response(), true),
+        Error::none);
+    // The directional key is announced and not yet confirmed.
+    REQUIRE(!caller.pending_key_material().empty());
+    REQUIRE(!caller.ready_to_send_data());
+
+    // Skipped sequence positions reach the announcement point of the next
+    // rotation (refresh 8, pre-announcement 2) before any confirmation. The
+    // combined request replaces the pending one. The active key is still
+    // unknown to the peer, so DATA must stay held.
+    REQUIRE_EQ(caller.prepare_data_packet(0), Error::none);
+    REQUIRE_EQ(caller.prepare_data_packet(6), Error::none);
+    const std::vector<std::byte> combined(caller.pending_key_material().begin(),
+        caller.pending_key_material().end());
+    const auto material = decode_key_material(combined);
+    REQUIRE(material);
+    REQUIRE_EQ(material.key_material.keys, EncryptionKey::reserved);
+    REQUIRE(!caller.ready_to_send_data());
+
+    // Confirming the combined request confirms the active key with it.
+    REQUIRE_EQ(listener.accept_key_material(combined, false), Error::none);
+    REQUIRE_EQ(caller.acknowledge_key_material(
+                   listener.key_material_response(), false),
+        Error::none);
+    REQUIRE(caller.ready_to_send_data());
+    require_delivery(caller, listener, 100);
+}
+
 TEST(crypto_session_announces_the_directional_key_like_a_refresh)
 {
     CryptoSession caller {configuration(false)};

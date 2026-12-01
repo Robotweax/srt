@@ -235,12 +235,34 @@ implementations shows one key state per connection instead:
 
 | Peer | Reaction to the directional KMREQ | Effect in the default mode |
 | --- | --- | --- |
-| gosrt 0.11.0 | Confirmed, then used for its own DATA under the same selector | DATA is sent to the peer. DATA from the peer is not delivered |
+| gosrt 0.11.0 | Confirmed, then used for its own DATA under the same selector | DATA is sent to the peer. DATA from the peer is not usable (see below) |
 | zsiec/srtgo 0.4.0 | Confirmed. Its own DATA stays on the handshake key | Works in both directions |
 
-Robotweax does not decrypt received DATA with its own transmit key. Such DATA
-is indistinguishable from a reflected copy of what this end sent, so it is
-never delivered.
+Robotweax does not install its own transmit key for receiving. DATA that a
+peer encrypts with that key is indistinguishable from a reflected copy of
+what this end sent and is never delivered as the peer's payload. What happens
+to it depends on the receive slot of the selector it names:
+
+- While that slot is empty, the DATA is refused and counted as
+  undecryptable. This is the case from setup until this end's first key
+  rotation, because the directional key uses the selector the handshake key
+  does not.
+- After a rotation the transmit key can sit on a selector whose receive slot
+  still holds the handshake key or a key the peer announced. AES-CTR has no
+  integrity check, so such DATA is then decrypted with that other key and
+  delivered as wrong bytes, without an error. AES-GCM rejects it.
+
+With the default refresh rate the first rotation comes after about 16.7
+million packets. An application that needs DATA from such a peer uses the
+option below.
+
+The default mode separates the directions only if the peer does. A peer with
+one key state that adopts the announced key and also sends DATA puts the same
+key, salt and sequence numbers on the wire in both directions, whether or not
+this end delivers what it receives. An observer of both directions then
+learns the XOR of the two payloads at equal sequence numbers, as described
+for the option below. Sending to such a peer keeps direction separation only
+while the peer sends no DATA of its own.
 
 Releases through 0.3.6 announced the directional key under the handshake
 key's selector with a fresh salt. gosrt ignored that request, so no DATA was
@@ -283,7 +305,8 @@ with it either payload once the other is known or guessable.
 
 Use the option only when DATA must also be received from a peer that keeps
 one key state, such as gosrt. Two Robotweax peers never need it. The default
-mode keeps direction separation and sends to such a peer without it.
+mode sends to such a peer without it; whether the two directions then stay
+separated depends on the peer, as described above.
 
 Qualified on macOS arm64 loopback with AES-128-CTR. Default mode: 150-message
 echo in both roles against Haivision 1.5.7, a 0.3.6-level Robotweax build and
