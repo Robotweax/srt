@@ -188,8 +188,8 @@ TEST(caller_handshake_steps_bind_terminal_input_without_pinning_induction_id)
 
 // Observed with gosrt 0.11.0 as listener: the CONCLUSION response carries SYN
 // cookie 0 instead of echoing the induction cookie. A zero cookie is accepted
-// on a CONCLUSION response only; any other value must still equal the learned
-// cookie, and a rejection must still carry it.
+// on a CONCLUSION response and on a rejection; any other value must still
+// equal the learned cookie.
 TEST(caller_handshake_steps_accept_conclusion_response_with_zero_cookie)
 {
     CallerHandshakeSteps caller {
@@ -206,17 +206,44 @@ TEST(caller_handshake_steps_accept_conclusion_response_with_zero_cookie)
     auto zero_cookie = message_from(response.values[0]);
     zero_cookie.packet.syn_cookie = 0U;
 
-    auto zero_cookie_rejection = zero_cookie;
-    zero_cookie_rejection.packet.request = static_cast<HandshakeRequest>(1'004);
-    REQUIRE_EQ(caller.receive(zero_cookie_rejection).actions.size, 0U);
     auto other_cookie = zero_cookie;
     other_cookie.packet.syn_cookie = 0x1020'3041U;
     REQUIRE_EQ(caller.receive(other_cookie).actions.size, 0U);
+    auto other_cookie_rejection = other_cookie;
+    other_cookie_rejection.packet.request =
+        static_cast<HandshakeRequest>(1'004);
+    REQUIRE_EQ(caller.receive(other_cookie_rejection).actions.size, 0U);
     REQUIRE_EQ(caller.state(), HandshakeState::awaiting_conclusion_response);
 
     REQUIRE_EQ(caller.receive(zero_cookie).actions.values[0].kind,
         HandshakeActionKind::connected);
     REQUIRE_EQ(caller.peer_socket_id(), 200U);
+}
+
+// Observed with zsiec/srtgo 0.4.0 as listener: a rejection after CONCLUSION
+// carries the reason and nothing else, so its SYN cookie is zero. Haivision
+// 1.5.7 reports that reason to the application; a caller that ignores the
+// packet repeats its CONCLUSION until the connection timeout.
+TEST(caller_handshake_steps_report_rejection_without_cookie)
+{
+    CallerHandshakeSteps caller {
+        {.role = ConnectionRole::caller, .local_socket_id = 100U}};
+    HandshakeMachine listener {{.role = ConnectionRole::listener,
+        .local_socket_id = 200U,
+        .cookie_generator = fixed_cookie}};
+    const auto start = caller.start();
+    const auto induction =
+        listener.receive(message_from(start.actions.values[0]));
+    (void)caller.receive(message_from(induction.values[0]));
+
+    HandshakeMessage rejection;
+    rejection.packet.version = handshake_version_5;
+    rejection.packet.request = static_cast<HandshakeRequest>(1'010);
+    const auto rejected = caller.receive(rejection);
+    REQUIRE_EQ(rejected.actions.size, 1U);
+    REQUIRE_EQ(rejected.actions.values[0].kind, HandshakeActionKind::rejected);
+    REQUIRE_EQ(rejected.actions.values[0].rejection_reason, 10);
+    REQUIRE_EQ(caller.state(), HandshakeState::rejected);
 }
 
 TEST(caller_handshake_steps_preserve_bound_rejection_reason)
