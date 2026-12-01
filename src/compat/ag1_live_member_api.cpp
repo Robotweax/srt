@@ -3,6 +3,8 @@
 #include "compat/socket_registry.hpp"
 #include "compat/socket_io.hpp"
 #include "compat/group_registry.hpp"
+#include "compat/ag1_key_lifetime.hpp"
+#include "robotweax/srt/crypto.hpp"
 
 #include <algorithm>
 #include <new>
@@ -47,6 +49,24 @@ struct robotweax_srt_private_ag1_prepared_v1 {
     std::shared_ptr<PreparedMember> member;
 };
 
+bool ag1::key_refresh_rate_allows_lifetime(
+    const SocketOptions& options) noexcept
+{
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (robotweax::srt::ag1_r6::key_lifetime_mutant.load(
+            std::memory_order_acquire)
+        == robotweax::srt::ag1_r6::KeyLifetimeMutant::
+            setup_accepts_low_refresh_rate)
+        return true;
+#endif
+    const auto configured = static_cast<std::uint64_t>(
+        options.get(SocketOption::key_refresh_rate_packets).value);
+    const std::uint64_t effective = configured == 0U
+        ? robotweax::srt::default_key_refresh_rate
+        : configured;
+    return effective >= key_lifetime_limits().positions;
+}
+
 bool ag1::configure_live_caller(SRTSOCKET child,
     const peer_authentication::Ag1Binding& binding, bool create) noexcept
 {
@@ -65,7 +85,8 @@ bool ag1::configure_live_caller(SRTSOCKET child,
     std::lock_guard lock(socket->mutex);
     if ((socket->state != SRTS_INIT && socket->state != SRTS_OPENED)
         || socket->live_ag1_caller || socket->live_ag1_listener_watch
-        || socket->group_id != SRT_INVALID_SOCK)
+        || socket->group_id != SRT_INVALID_SOCK
+        || !key_refresh_rate_allows_lifetime(socket->native_options))
         return false;
     socket->live_ag1_caller =
         SocketRecord::LiveAg1CallerSelection {binding, create};
@@ -96,7 +117,8 @@ int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
         const auto& selection = child->live_ag1_selection;
         if (child->state != SRTS_CONNECTING || !selection
             || selection->profile != 1 || child->live_ag1_prepared
-            || !snapshot.member_generation || !snapshot.attempt_id)
+            || !snapshot.member_generation || !snapshot.attempt_id
+            || !key_refresh_rate_allows_lifetime(child->native_options))
             return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
         watch = child->live_ag1_setup_watch.lock();
         if (!watch)
@@ -165,6 +187,8 @@ int32_t ag1::offer_live_ag1_prepared(
         watch = child->live_ag1_setup_watch.lock();
         member = child->live_ag1_prepared;
     }
+    if (watch && member)
+        member->bind_watch(watch);
     return watch ? watch->enqueue(member) : ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
 }
 
@@ -286,6 +310,65 @@ void robotweax_srt_private_ag1_release_v1(
         (void)robotweax_srt_private_ag1_cancel_v1(member);
         delete member;
     }
+}
+
+int32_t robotweax_srt_private_ag1_socket_end_reason_v1(
+    SRTSOCKET member, int32_t* reason)
+{
+    if (!reason)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    const auto record = SocketRegistry::instance().find(member);
+    if (!record)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    std::shared_ptr<ag1::LiveEndState> end;
+    {
+        std::lock_guard guard(record->mutex);
+        end = record->live_ag1_end;
+    }
+    if (!end)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    *reason = end->reason.load(std::memory_order_acquire);
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+int32_t robotweax_srt_private_ag1_member_end_reason_v1(
+    robotweax_srt_private_ag1_prepared_v1* member, int32_t* reason)
+{
+    if (!member || !reason)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    *reason = member->member->end_reason();
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+}
+
+int32_t robotweax_srt_private_ag1_take_ended_v1(
+    robotweax_srt_private_ag1_watch_v1* watch,
+    robotweax_srt_private_ag1_ended_v1* out, uint32_t out_size)
+{
+    if (!watch || !out
+        || out_size != sizeof(robotweax_srt_private_ag1_ended_v1))
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    return watch->watch->take_ended(*out);
+}
+
+int32_t robotweax_srt_private_ag1_remaining_positions_v1(
+    SRTSOCKET member, uint64_t* remaining)
+{
+    if (!remaining)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    const auto record = SocketRegistry::instance().find(member);
+    if (!record)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    std::shared_ptr<ag1::LiveEndState> end;
+    {
+        std::lock_guard guard(record->mutex);
+        end = record->live_ag1_end;
+    }
+    if (!end)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    const auto limit = end->limit.load(std::memory_order_acquire);
+    const auto used = end->position.load(std::memory_order_acquire);
+    *remaining = used >= limit ? 0 : limit - used;
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
 int32_t robotweax_srt_private_ag1_watch_queue_full_count_v1(

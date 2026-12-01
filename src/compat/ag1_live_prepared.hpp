@@ -20,6 +20,7 @@ class PreparedMember {
 public:
     using Clock = std::chrono::steady_clock;
     using Snapshot = robotweax_srt_private_ag1_snapshot_v1;
+    using Ended = robotweax_srt_private_ag1_ended_v1;
     using RetireSocket = void (*)(SRTSOCKET) noexcept;
 
     [[nodiscard]] static std::shared_ptr<PreparedMember> prepare(
@@ -32,6 +33,17 @@ public:
     [[nodiscard]] int32_t commit() noexcept;
     [[nodiscard]] int32_t cancel() noexcept;
     void retire_socket() noexcept;
+    // First terminal transition of the member's runtime. Sets the reason
+    // once; a later call changes nothing and returns false. A pending member
+    // is closed. A committed member queues its one "ended" event. Call with
+    // the runtime lock released; takes only this member's leaf.
+    bool end(int32_t reason, std::uint64_t positions) noexcept;
+    [[nodiscard]] int32_t end_reason() const noexcept
+    {
+        return end_reason_.load(std::memory_order_acquire);
+    }
+    // Before the member is offered: where its "ended" event goes.
+    void bind_watch(const std::shared_ptr<PreparedWatch>& watch) noexcept;
     [[nodiscard]] std::uint64_t published_generation() const noexcept;
     [[nodiscard]] bool accepts_receipt(
         std::uint64_t generation, Clock::time_point ingress
@@ -66,6 +78,8 @@ private:
     mutable lks::TimedMutex<lks::Kind::eligibility> leaf_;
     std::atomic<State> state_ = State::pending;
     std::atomic<bool> offered_ = false;
+    std::atomic<int32_t> end_reason_ = ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+    std::weak_ptr<PreparedWatch> watch_;
     Clock::time_point commit_time_ {};
     bool taken_ = false;
 };
@@ -76,6 +90,7 @@ class PreparedWatch {
 public:
     static constexpr std::size_t capacity = 64;
     using Snapshot = PreparedMember::Snapshot;
+    using Ended = PreparedMember::Ended;
     using Clock = PreparedMember::Clock;
 
     [[nodiscard]] static std::unique_ptr<PreparedWatch> open(
@@ -89,6 +104,10 @@ public:
         const std::shared_ptr<PreparedMember>& member) noexcept;
     [[nodiscard]] int32_t take(
         std::shared_ptr<PreparedMember>& member, Snapshot& snapshot) noexcept;
+    // Producer side of the "ended" queue. Takes no lock: it links one node
+    // and writes one byte to the pipe, so it may run under any caller lock.
+    void enqueue_ended(const Ended& event) noexcept;
+    [[nodiscard]] int32_t take_ended(Ended& event) noexcept;
     [[nodiscard]] std::uint64_t queue_full_count() const noexcept;
     // Logical listener stop wakes the consumer without retiring the fd.
     void stop() noexcept;
@@ -97,7 +116,15 @@ public:
 private:
     PreparedWatch() = default;
     void signal_locked() noexcept;
-    void clear_signal_locked() noexcept;
+    struct EndedNode {
+        Ended event {};
+        EndedNode* next = nullptr;
+    };
+    // Moves newly linked events, oldest first, into the consumer's list.
+    void collect_ended_locked() noexcept;
+    // Keeps the pipe readable exactly while a prepared member or an "ended"
+    // event is waiting.
+    void rearm_signal_locked() noexcept;
     void monitor_expiry() noexcept;
 
     mutable lks::Mutex<> mutex_;
@@ -106,6 +133,14 @@ private:
     std::thread expiry_worker_;
     std::vector<std::shared_ptr<PreparedMember>> queued_;
     std::vector<std::weak_ptr<PreparedMember>> attempts_;
+    std::atomic<EndedNode*> ended_incoming_ = nullptr;
+    // Written once at open and read without a lock by enqueue_ended.
+    std::atomic<int> ended_write_fd_ = -1;
+    // Producers inside enqueue_ended. close() waits for zero before it
+    // closes the pipe, so a late wake byte cannot reach a closed or reused fd.
+    std::atomic<unsigned> ended_writers_ = 0;
+    EndedNode* ended_head_ = nullptr;
+    EndedNode* ended_tail_ = nullptr;
     std::uint64_t queue_full_ = 0;
     int read_fd_ = -1;
     int write_fd_ = -1;

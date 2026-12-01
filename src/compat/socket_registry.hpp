@@ -4,6 +4,7 @@
 #include "compat/ag1_child_profile.hpp"
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 #include "robotweax/srt/private/ag1_live_member_v1.h"
+#include "compat/ag1_key_lifetime.hpp"
 #include "peer_authentication.hpp"
 #endif
 #include "compat/closed_handle_history.hpp"
@@ -138,6 +139,7 @@ struct SocketRecord {
     std::weak_ptr<ag1::PreparedWatch> live_ag1_setup_watch;
     std::optional<robotweax_srt_private_ag1_selection_v1> live_ag1_selection;
     std::shared_ptr<ag1::PreparedMember> live_ag1_prepared;
+    std::shared_ptr<ag1::LiveEndState> live_ag1_end;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     // Listener children only. Set once before the setup route is registered.
     std::shared_ptr<ag1::ReceiveObservations> ag1_receive_observations;

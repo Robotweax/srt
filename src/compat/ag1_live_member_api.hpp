@@ -2,6 +2,7 @@
 #pragma once
 
 #include "compat/ag1_live_prepared.hpp"
+#include "robotweax/srt/socket_options.hpp"
 
 namespace robotweax::srt {
 class CryptoSession;
@@ -14,6 +15,11 @@ struct SocketRecord;
 
 namespace ag1 {
 
+// A live member never refreshes its key, so its life ends at the profile's
+// key lifetime. A socket configured to refresh earlier than that is refused
+// at setup instead of running longer on one key than it asked for.
+[[nodiscard]] bool key_refresh_rate_allows_lifetime(
+    const SocketOptions& options) noexcept;
 // Non-installed entry used by the pinned synthetic caller fixture.
 [[nodiscard]] bool configure_live_caller(SRTSOCKET child,
     const peer_authentication::Ag1Binding& binding, bool create) noexcept;

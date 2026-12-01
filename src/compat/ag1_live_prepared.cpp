@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "compat/ag1_live_prepared.hpp"
+#include "ag1_r6_crypto_fixtures.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
+#include <new>
+#include <thread>
 #include <unistd.h>
 
 namespace robotweax::srt::compat::ag1 {
@@ -96,6 +99,61 @@ void PreparedMember::retire_socket() noexcept
         retire_(snapshot_.member_socket);
 }
 
+void PreparedMember::bind_watch(
+    const std::shared_ptr<PreparedWatch>& watch) noexcept
+{
+    std::lock_guard lock(leaf_);
+    watch_ = watch;
+}
+bool PreparedMember::end(int32_t reason, std::uint64_t positions) noexcept
+{
+    if (reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE)
+        return false;
+    bool committed = false;
+    std::shared_ptr<PreparedWatch> watch;
+    {
+        std::lock_guard lock(leaf_);
+        const bool first = end_reason_.load(std::memory_order_relaxed)
+            == ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        const auto mutant =
+            ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire);
+        const bool repeat_event =
+            mutant == ag1_r6::KeyLifetimeMutant::event_on_every_transition;
+        const bool overwrite =
+            mutant == ag1_r6::KeyLifetimeMutant::reason_overwritten;
+        if (!first && !repeat_event && !overwrite)
+            return false;
+        if (first || overwrite)
+            end_reason_.store(reason, std::memory_order_release);
+#else
+        if (!first)
+            return false;
+        end_reason_.store(reason, std::memory_order_release);
+#endif
+        const auto state = state_.load(std::memory_order_relaxed);
+        committed = state == State::committed;
+        // A member that ends before commit can no longer be committed.
+        if (state == State::pending)
+            state_.store(State::closed, std::memory_order_release);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (mutant == ag1_r6::KeyLifetimeMutant::event_ignores_commit)
+            committed = true;
+#endif
+        watch = watch_.lock();
+    }
+    // Leaf released. The queue takes no lock.
+    if (committed && watch) {
+        Ended event {};
+        event.relay_ticket_id = snapshot_.relay_ticket_id;
+        event.member_generation = snapshot_.member_generation;
+        event.positions = positions;
+        event.member_socket = snapshot_.member_socket;
+        event.reason = reason;
+        watch->enqueue_ended(event);
+    }
+    return true;
+}
 void PreparedMember::expire() noexcept
 {
     {
@@ -173,6 +231,7 @@ std::unique_ptr<PreparedWatch> PreparedWatch::open(bool monitor) noexcept
         watch->write_fd_ = fds[1];
         if (!prepare_pipe_end(fds[0]) || !prepare_pipe_end(fds[1]))
             return {};
+        watch->ended_write_fd_.store(fds[1]);
         if (monitor)
             watch->expiry_worker_ = std::thread([ptr = watch.get()] {
                 ptr->monitor_expiry();
@@ -186,6 +245,13 @@ std::unique_ptr<PreparedWatch> PreparedWatch::open(bool monitor) noexcept
 PreparedWatch::~PreparedWatch()
 {
     close();
+    for (auto* list : {ended_incoming_.exchange(nullptr), ended_head_}) {
+        while (list) {
+            auto* next = list->next;
+            delete list;
+            list = next;
+        }
+    }
 }
 
 int PreparedWatch::poll_fd() const noexcept
@@ -206,16 +272,94 @@ void PreparedWatch::signal_locked() noexcept
     signaled_ = result == 1 || (result < 0 && errno == EAGAIN);
 }
 
-void PreparedWatch::clear_signal_locked() noexcept
+void PreparedWatch::enqueue_ended(const Ended& event) noexcept
 {
-    if (!signaled_ || read_fd_ < 0)
+    auto* node = new (std::nothrow) EndedNode;
+    if (!node)
+        return; // The reason stays readable through the member handle.
+    node->event = event;
+    node->next = ended_incoming_.load(std::memory_order_relaxed);
+    while (!ended_incoming_.compare_exchange_weak(node->next, node,
+        std::memory_order_release, std::memory_order_relaxed)) {
+    }
+    // Wake the consumer. A full pipe is already readable.
+    ended_writers_.fetch_add(1);
+    const int fd = ended_write_fd_.load();
+    if (fd >= 0) {
+        constexpr char signal = 1;
+        ssize_t result;
+        do {
+            result = ::write(fd, &signal, 1);
+        } while (result < 0 && errno == EINTR);
+    }
+    ended_writers_.fetch_sub(1);
+}
+
+void PreparedWatch::collect_ended_locked() noexcept
+{
+    auto* incoming =
+        ended_incoming_.exchange(nullptr, std::memory_order_acquire);
+    // The stack is newest first; reverse it to keep arrival order.
+    EndedNode* ordered = nullptr;
+    while (incoming) {
+        auto* next = incoming->next;
+        incoming->next = ordered;
+        ordered = incoming;
+        incoming = next;
+    }
+    while (ordered) {
+        auto* next = ordered->next;
+        ordered->next = nullptr;
+        if (ended_tail_)
+            ended_tail_->next = ordered;
+        else
+            ended_head_ = ordered;
+        ended_tail_ = ordered;
+        ordered = next;
+    }
+}
+
+void PreparedWatch::rearm_signal_locked() noexcept
+{
+    if (read_fd_ < 0)
         return;
-    char signal;
+    // Drain every wake byte, then collect, then signal once if anything is
+    // waiting. An event linked after the collect writes its own byte.
+    char bytes[64];
     ssize_t result;
     do {
-        result = ::read(read_fd_, &signal, 1);
-    } while (result < 0 && errno == EINTR);
+        result = ::read(read_fd_, bytes, sizeof bytes);
+    } while (result > 0 || (result < 0 && errno == EINTR));
     signaled_ = false;
+    collect_ended_locked();
+    if (stopped_ || !queued_.empty() || ended_head_)
+        signal_locked();
+}
+
+int32_t PreparedWatch::take_ended(Ended& event) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (stopped_)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
+    collect_ended_locked();
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+        == ag1_r6::KeyLifetimeMutant::ended_take_reports_empty)
+        return ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY;
+#endif
+    if (!ended_head_) {
+        rearm_signal_locked();
+        if (!ended_head_)
+            return ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY;
+    }
+    auto* node = ended_head_;
+    ended_head_ = node->next;
+    if (!ended_head_)
+        ended_tail_ = nullptr;
+    event = node->event;
+    delete node;
+    rearm_signal_locked();
+    return ROBOTWEAX_SRT_PRIVATE_AG1_OK;
 }
 
 int32_t PreparedWatch::enqueue(
@@ -265,8 +409,7 @@ int32_t PreparedWatch::enqueue(
             throw;
         }
     } catch (...) {
-        if (queued_.empty())
-            clear_signal_locked();
+        rearm_signal_locked();
         lock.unlock();
         (void)member->cancel();
         member->retire_socket();
@@ -286,8 +429,7 @@ int32_t PreparedWatch::take(
     while (!queued_.empty()) {
         auto candidate = std::move(queued_.front());
         queued_.erase(queued_.begin());
-        if (queued_.empty())
-            clear_signal_locked();
+        rearm_signal_locked();
         if (candidate->take_snapshot(snapshot)
             == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
             member = std::move(candidate);
@@ -299,7 +441,7 @@ int32_t PreparedWatch::take(
         if (stopped_)
             return ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED;
     }
-    clear_signal_locked();
+    rearm_signal_locked();
     return ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY;
 }
 
@@ -326,8 +468,7 @@ void PreparedWatch::monitor_expiry() noexcept
                 due = std::move(member);
                 attempts_.erase(it);
                 std::erase(queued_, due);
-                if (queued_.empty())
-                    clear_signal_locked();
+                rearm_signal_locked();
                 break;
             }
             wake = std::min(wake, member->expiry_);
@@ -377,6 +518,10 @@ void PreparedWatch::close() noexcept
     stop();
     if (expiry_worker_.joinable())
         expiry_worker_.join();
+    // No producer may still hold the write end when it is closed.
+    ended_write_fd_.store(-1);
+    while (ended_writers_.load() != 0)
+        std::this_thread::yield();
     std::lock_guard lock(mutex_);
     if (read_fd_ >= 0) {
         ::close(read_fd_);
