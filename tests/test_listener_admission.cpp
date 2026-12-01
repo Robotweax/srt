@@ -478,6 +478,32 @@ TEST(listener_admission_unknown_bonding_group_drops_before_callback)
     REQUIRE(!ListenerRuntimeTestAccess::actor(*test.runtime));
 }
 
+TEST(listener_admission_unknown_bonding_group_consumes_the_source_budget)
+{
+    FullListener test;
+    const auto unknown =
+        test.fixture.keep(srt_create_group(SRT_GTYPE_BROADCAST));
+    const auto now = std::chrono::steady_clock::time_point {};
+    const auto source = IpEndpoint::loopback(14100);
+    const auto before = test.fixture.calls.load();
+    // Each proposal for an unknown group is refused, and each costs a token.
+    for (unsigned index = 0; index < ListenerAdmissionBudget::source_burst;
+        ++index) {
+        REQUIRE_EQ(ListenerRuntimeTestAccess::admit(*test.runtime,
+                       test.listener, test.proposal(source, unknown), now),
+            SRT_INVALID_SOCK);
+        REQUIRE_EQ(last_error().code, SRT_EASYNCRCV);
+    }
+    REQUIRE_EQ(test.fixture.calls.load(), before);
+    // The same source has no token left, even for a group the listener knows.
+    test.rejected_attempt(source, now, false);
+    // Another address is not affected, and the first one recovers with time.
+    auto other = IpEndpoint::loopback(14101);
+    other.address[3] = 20;
+    test.rejected_attempt(other, now, true);
+    test.rejected_attempt(source, now + 1s, true);
+}
+
 TEST(listener_admission_existing_mirror_preflight_respects_listener_bonds)
 {
     FullListener test;
