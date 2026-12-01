@@ -51,7 +51,8 @@ bool PeerAuthenticationHandshake::active(Time now) noexcept
     if (state_ == State::fresh || state_ == State::released
         || state_ == State::failed)
         return false;
-    if (now >= deadline_) {
+    if (now >= deadline_
+        || (!caller_ && state_ == State::proofs && now >= proof_deadline_)) {
         abort();
         return false;
     }
@@ -223,6 +224,7 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::start(
         return finish(result);
     }
     origin_ = timestamp_origin_.value_or(now);
+    started_ = now;
     deadline_ = deadline;
     state_ = State::discovery;
     if (caller_) {
@@ -365,9 +367,10 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         || message.has_multicast_dispatch || message.has_multicast_source
         || message.has_session_authentication
         || message.has_key_material_extension) {
-        // A listener child that has answered M1 ends only through its
-        // deadline, the unverified-M3 allowance or a failed confirmation; an
-        // unauthenticated flight without a usable proof record is dropped.
+        // A listener child that has answered M1 ends only through its proof
+        // wait or deadline, the unverified-M3 allowance or a failed
+        // confirmation; an unauthenticated flight without a usable proof
+        // record is dropped.
         // A caller treats one as the listener declining and fails promptly.
         if (caller_ || state_ == State::discovery) {
             const auto request =
@@ -411,6 +414,11 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         offer_header_ = message.packet;
         key_length_ = record.key_length;
         state_ = State::proofs;
+        proof_deadline_ = std::min(deadline_,
+            now
+                + listener_proof_wait(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline_ - started_)));
         for (std::size_t i = 0; i < actions.size; ++i)
             if (actions.values[i].kind == HandshakeActionKind::send)
                 emit_proof(actions.values[i], record, result, now);

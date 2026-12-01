@@ -569,7 +569,8 @@ any byte of an exchange in progress is ignored.
 
 **What ends a pending attempt.** The two roles differ on purpose:
 
-- A listener child that has answered M1 ends only through its deadline, four
+- A listener child that has answered M1 ends only through its proof wait or
+  deadline (see [Listener cost](#listener-cost-and-denial-of-service)), four
   M3 messages that cannot be verified, or a valid caller signature with a wrong
   confirmation tag. Everything else that reaches it unauthenticated is dropped
   and leaves it pending: a handshake without the record or with a legacy
@@ -769,16 +770,50 @@ The response record is 96 bytes larger than the offer record, and M2 is sent
 only to an address that returned a cookie, so the exchange adds no useful
 amplification.
 
-*Known limit, accepted for 0.3.4:* a listener completes one setup at a time, and a pending
+*Limit and mitigation:* a listener completes one setup at a time, and a pending
 peer-authentication child holds that slot until its third message arrives or
-its deadline (`SRTO_CONNTIMEO`, 3 seconds by default) passes. A caller that
-passes the cookie exchange, names a pinned key identifier, which is public, and
-then stays silent therefore delays every other admission on that listener,
-INDUCTION included, for that time, and can repeat it. Established connections
-are not affected. The serial setup slot predates peer authentication. The
-maintainer accepted this on 19 November 2026 as a documented limit of the
-experimental 0.3.4 profile; no mitigation is implemented. *Open* for a later
-version: a shorter proof deadline, or several concurrent pending children.
+its wait ends. A caller that passes the cookie exchange, names a pinned key
+identifier, which is public, and then stays silent therefore delays every other
+admission on that listener, INDUCTION included. Established connections are not
+affected. The serial setup slot predates peer authentication. In 0.3.4 to 0.3.6
+the wait was the whole connection deadline (`SRTO_CONNTIMEO`, 3 seconds by
+default). This is [issue #406](https://github.com/Robotweax/srt/issues/406),
+and its first option is implemented:
+
+- **Proof wait.** After it has sent M2, the listener waits for M3 for half the
+  connection timeout, but at least 1 second and at most 3 seconds, and never
+  beyond the connection deadline: 1.5 seconds with the default
+  `SRTO_CONNTIMEO`. The wait is checked on the 250 millisecond retry tick, so a
+  silent claim ends up to a quarter of a second later. After a verified M3 the
+  connection deadline applies again, so the key exchange that follows is not
+  shortened.
+- **Why half the timeout.** A complete exchange needs about three round trips
+  before the connection deadline, and M3 needs one of them after M2. Half the
+  timeout therefore admits every round trip the connection deadline itself
+  admits. Measured through a relay that adds delay and loss, an honest caller
+  connected at round trips up to 900 milliseconds with the default timeout and
+  up to 1,900 milliseconds with a timeout of 6 seconds, equally often with and
+  without this wait, at up to 15 percent loss. A listener on a slower path
+  gets a longer wait by raising `SRTO_CONNTIMEO`, up to the limit of 3
+  seconds.
+- **A late proof.** A caller whose M3 arrives after the wait receives the same
+  rejection as any failed exchange (`SRT_REJ_UNSECURE`), so its connect fails
+  at once instead of running into its own timeout. The listener keeps nothing
+  from the attempt; the caller's next connect is handled like a first one.
+
+This bounds the delay per silent claim and does not remove it:
+
+- Each silent claim that reaches the setup slot still costs the listener one
+  proof wait. An honest caller queued behind it is admitted when that wait
+  ends: after about 1.5 seconds by default, where it was 3.
+- Claims can be queued one behind the other, and each costs another wait: an
+  honest caller behind two of them waits about 3 seconds, which is its own
+  default connect timeout. The admission budget allows far more claims than
+  that, so a sender can still keep the slot occupied. Nothing here pauses or
+  ranks sources.
+
+*Open,* the fix for the cause: several concurrent pending children in a bounded
+table, the second option of issue #406.
 
 *Open:* whether public-key admissions should draw from their own budget
 instance or cost more than one token. At 64 admissions per second the work is
