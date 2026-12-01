@@ -777,7 +777,8 @@ identifier, which is public, and then stays silent therefore delays every other
 admission on that listener, INDUCTION included. Established connections are not
 affected. The serial setup slot predates peer authentication. In 0.3.4 to 0.3.6
 the wait was the whole connection deadline (`SRTO_CONNTIMEO`, 3 seconds by
-default) and could be repeated at once. Two measures now bound it:
+default). This is [issue #406](https://github.com/Robotweax/srt/issues/406),
+and its first option is implemented:
 
 - **Proof wait.** After it has sent M2, the listener waits for M3 for half the
   connection timeout, but at least 1 second and at most 3 seconds, and never
@@ -785,35 +786,34 @@ default) and could be repeated at once. Two measures now bound it:
   `SRTO_CONNTIMEO`. The wait is checked on the 250 millisecond retry tick, so a
   silent claim ends up to a quarter of a second later. After a verified M3 the
   connection deadline applies again, so the key exchange that follows is not
-  shortened. A listener on a slow or lossy path gets a longer wait by raising
-  `SRTO_CONNTIMEO`. A caller that misses the wait must connect again.
-- **Source pause.** A source is paused when its exchange ends while the
-  listener waits for M3: the wait or the retry allowance runs out, or M3 cannot
-  be verified. It is then not admitted to peer authentication for 2 seconds.
-  Each further such failure doubles the pause, up to 32 seconds. A successful
-  connection resets it, and so do 120 seconds without a failure after the
-  pause has ended. Attempts refused during a pause are dropped without a
-  reply, as attempts beyond the admission budget are, and do not lengthen the
-  pause. A listener that requires peer authentication refuses them before its
-  listen callback runs. An identifier that is not pinned, a closed listener or
-  socket, a local failure and anything after a verified M3 cause no pause.
-- **Who shares a pause.** IPv4 sources are counted by address and IPv6 sources
-  by /64 prefix. Callers behind one address, for example behind a carrier NAT,
-  and hosts in one /64 share a pause.
+  shortened.
+- **Why half the timeout.** A complete exchange needs about three round trips
+  before the connection deadline, and M3 needs one of them after M2. Half the
+  timeout therefore admits every round trip the connection deadline itself
+  admits. Measured through a relay that adds delay and loss, an honest caller
+  connected at round trips up to 900 milliseconds with the default timeout and
+  up to 1,900 milliseconds with a timeout of 6 seconds, equally often with and
+  without this wait, at up to 15 percent loss. A listener on a slower path
+  gets a longer wait by raising `SRTO_CONNTIMEO`, up to the limit of 3
+  seconds.
+- **A late proof.** A caller whose M3 arrives after the wait receives the same
+  rejection as any failed exchange (`SRT_REJ_UNSECURE`), so its connect fails
+  at once instead of running into its own timeout. The listener keeps nothing
+  from the attempt; the caller's next connect is handled like a first one.
 
-This reduces the exposure and does not remove it:
+This bounds the delay per silent claim and does not remove it:
 
-- With the default timeout one address can hold the listener for about 1.75
-  seconds in every 3.75 at first, and for about 5 percent of the time when it
-  repeats.
-- A sender that shares an address or a /64 with legitimate callers can keep
-  those callers out at low cost: one silent claim about every 34 seconds keeps
-  them paused almost all the time, and each of their refused attempts runs
-  into its connection timeout. Before this change the same sender kept every
-  caller out.
-- A sender with many addresses can still keep the slot occupied.
+- Each silent claim that reaches the setup slot still costs the listener one
+  proof wait. An honest caller queued behind it is admitted when that wait
+  ends: after about 1.5 seconds by default, where it was 3.
+- Claims can be queued one behind the other, and each costs another wait: an
+  honest caller behind two of them waits about 3 seconds, which is its own
+  default connect timeout. The admission budget allows far more claims than
+  that, so a sender can still keep the slot occupied. Nothing here pauses or
+  ranks sources.
 
-*Open* for a later version: several concurrent pending children.
+*Open,* the fix for the cause: several concurrent pending children in a bounded
+table, the second option of issue #406.
 
 *Open:* whether public-key admissions should draw from their own budget
 instance or cost more than one token. At 64 admissions per second the work is

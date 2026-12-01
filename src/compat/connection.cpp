@@ -5142,7 +5142,6 @@ struct ListenerRuntime::SetupContext {
     SocketOptions native_options;
     std::shared_ptr<CryptoSession> crypto;
     Clock::time_point origin {};
-    Clock::time_point admitted_at {};
     SRTSOCKET accepted_handle = SRT_INVALID_SOCK;
     std::uint32_t caller_socket_id = 0U;
     SRT_ERRNO policy_error = SRT_ECONNREJ;
@@ -5259,17 +5258,6 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         crypto_budget_charged = true;
     }
 
-#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    // A listener that requires peer authentication refuses a paused source
-    // here, before a child exists and before the listen callback runs. Its
-    // children cannot turn the requirement off.
-    if (native_options.peer_authentication_required()) {
-        std::lock_guard lock(mutex_);
-        if (proof_cooldown_.blocked(initial.peer, admitted_at))
-            return fail_accept(SRT_EASYNCRCV);
-    }
-#endif
-
     SocketRegistry& registry = SocketRegistry::instance();
     const SRTSOCKET accepted_handle = registry.create();
     if (accepted_handle == SRT_INVALID_SOCK) {
@@ -5304,7 +5292,6 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                 admission.conclusion.raw_size));
 #endif
     setup_context->origin = origin;
-    setup_context->admitted_at = admitted_at;
     setup_context->accepted_handle = accepted_handle;
     setup_context->caller_socket_id = caller_socket_id;
     setup_context->selected_protocol = selected_protocol;
@@ -5501,15 +5488,6 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     if (!policy_rejected && peer_enabled && !crypto_budget_charged
         && !charge_crypto_budget())
         return close_with_error(SRT_EASYNCRCV);
-    // A source whose last authenticated setup held the listener for its
-    // proof and ended without a connection waits before it may do so again.
-    // This second check covers a child that the listen callback switched to
-    // peer authentication.
-    if (!policy_rejected && peer_enabled) {
-        std::lock_guard lock(mutex_);
-        if (proof_cooldown_.blocked(initial.peer, admitted_at))
-            return close_with_error(SRT_EASYNCRCV);
-    }
 #endif
     group_admission.enabled = public_options.group_connect;
     group_admission.dispatch_enabled = public_options.multicast_group_set;
@@ -6662,21 +6640,6 @@ bool ListenerRuntime::finish_setup_context(
             return false;
         }
         setup_context_.reset();
-#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-        // Pause a source only when its exchange ended while the listener
-        // waited for the proof, or the setup timed out in that wait. A close,
-        // a local failure and anything after a verified proof do not count.
-        if (context->peer_authentication) {
-            const auto& exchange = *context->peer_authentication;
-            if (connected)
-                proof_cooldown_.record_success(context->initial.peer);
-            else if (!closed_
-                && (exchange.proof_wait_failed()
-                    || (exchange.awaiting_proof() && error == SRT_ENOSERVER)))
-                proof_cooldown_.record_failure(context->initial.peer,
-                    context->admitted_at + (Clock::now() - context->origin));
-        }
-#endif
         if (setup_actor_ == context->actor) {
             setup_actor_.reset();
         }

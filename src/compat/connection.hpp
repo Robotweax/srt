@@ -2,7 +2,6 @@
 
 #include "compat/listener_accept_queue.hpp"
 #include "compat/listener_admission_budget.hpp"
-#include "compat/listener_proof_cooldown.hpp"
 #include "compat/socket_registry.hpp"
 
 #include <chrono>
@@ -70,7 +69,6 @@ private:
     std::mutex mutex_;
     ListenerAdmissionBudget crypto_budget_;
     ListenerAdmissionBudget group_overflow_budget_;
-    ListenerProofCooldown proof_cooldown_;
     std::condition_variable result_idle_;
     bool closed_ = false;
     bool result_work_scheduled_ = false;

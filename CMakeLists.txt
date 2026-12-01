@@ -654,7 +654,6 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         tests/test_null_packet_deletion.cpp
         tests/test_standby_rtt.cpp
         tests/test_listener_admission.cpp
-        tests/test_listener_proof_cooldown.cpp
         tests/test_listener_accept_queue.cpp
         tests/test_listener_connection_setup.cpp
         tests/test_listener_connection_setup_sources.cpp

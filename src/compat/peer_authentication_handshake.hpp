@@ -85,21 +85,6 @@ public:
     {
         return peer_socket_id_;
     }
-    // True while a listener has sent its proof and has not yet verified the
-    // caller's. During that time an unauthenticated claim occupies the
-    // listener.
-    [[nodiscard]] bool awaiting_proof() const noexcept
-    {
-        return awaiting_proof_;
-    }
-    // True when the exchange itself ended during that wait: the wait or the
-    // retry allowance ran out, or the caller's proof could not be verified. A
-    // local failure, a close, or anything after a verified proof leaves it
-    // false.
-    [[nodiscard]] bool proof_wait_failed() const noexcept
-    {
-        return proof_wait_failed_;
-    }
 
 private:
     enum class State {
@@ -144,8 +129,6 @@ private:
     Time origin_ {}, started_ {}, deadline_ {}, proof_deadline_ {};
     std::uint32_t peer_socket_id_ = 0;
     unsigned retries_ = 0;
-    bool awaiting_proof_ = false;
-    bool proof_wait_failed_ = false;
     std::uint8_t key_length_ = 0;
     Handshake offer_header_ {};
 };

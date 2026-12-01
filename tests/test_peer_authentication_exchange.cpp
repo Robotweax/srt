@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include "compat/listener_proof_cooldown.hpp"
 #include "test.hpp"
 #include "peer_authentication.hpp"
 #include "peer_authentication_admission.hpp"
@@ -2457,13 +2456,10 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
                 };
             configuration.cookie_context = &route.validated_cookie;
             listener = std::make_unique<PeerHandshake>(configuration, lo, lp);
-            REQUIRE(!listener->awaiting_proof());
             auto response =
                 listener->start_admitted_listener(admitted, now, deadline);
             REQUIRE(!response.failed);
             REQUIRE_EQ(response.size, 1U);
-            REQUIRE(listener->awaiting_proof());
-            REQUIRE(!listener->proof_wait_failed());
             confirmation = caller.receive(response.outgoing[0].view(), now);
             REQUIRE(!confirmation.failed);
             REQUIRE_EQ(confirmation.size, 2U);
@@ -2489,7 +2485,6 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
             ->retry(silent.now + wait - std::chrono::milliseconds {1})
             .failed);
     REQUIRE(silent.listener->retry(silent.now + wait).failed);
-    REQUIRE(silent.listener->proof_wait_failed());
     REQUIRE_EQ(silent.lp.handles, 0U);
 
     // A proof that arrives after the wait is refused as well.
@@ -2497,7 +2492,6 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
     REQUIRE(late.listener
             ->receive(late.confirmation.outgoing[0].view(), late.now + wait)
             .failed);
-    REQUIRE(late.listener->proof_wait_failed());
 
     // Once the proof is verified, the overall deadline applies again.
     Exchange proven;
@@ -2508,15 +2502,15 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
         1U);
     REQUIRE(!proven.listener->retry(proven.now + wait + milliseconds {1500})
             .failed);
-    REQUIRE(!proven.listener->awaiting_proof());
     REQUIRE(proven.listener->retry(proven.deadline).failed);
-    // A failure after a verified proof is not a failed proof wait.
-    REQUIRE(!proven.listener->proof_wait_failed());
 
-    // Neither is an exchange that the owner aborts while it waits.
-    Exchange aborted;
-    aborted.listener->abort();
-    REQUIRE(!aborted.listener->proof_wait_failed());
+    // A caller whose proof came too late starts again and succeeds: the
+    // listener keeps nothing from the failed attempt.
+    Exchange again;
+    REQUIRE_EQ(
+        again.listener->receive(again.confirmation.outgoing[0].view(), before)
+            .size,
+        1U);
 }
 
 TEST(peer_auth_transport_adapter_retry_budget_cleans_pending_secrets)
@@ -2737,82 +2731,106 @@ TEST(peer_auth_public_listener_waits_for_both_keys_and_retains_early_data)
         }));
 }
 
-TEST(peer_auth_public_listener_releases_a_silent_claim_and_pauses_its_source)
-{
-    REQUIRE_EQ(srt_startup(), 0);
+namespace {
+// A public listener that requires peer authentication, and callers driven by
+// hand over UDP so that a test decides when, or whether, the proof is sent.
+struct ProofWaitListener {
+    using Clock = std::chrono::steady_clock;
+    using milliseconds = std::chrono::milliseconds;
+    enum class Outcome { proof_withheld, completed, unanswered, rejected };
     struct Cleanup {
+        Cleanup()
+        {
+            REQUIRE_EQ(srt_startup(), 0);
+        }
         ~Cleanup()
         {
             (void)srt_cleanup();
         }
     } cleanup;
-    const auto listener = srt_create_socket();
-    REQUIRE(listener != SRT_INVALID_SOCK);
-    struct Close {
-        SRTSOCKET id;
-        ~Close()
-        {
-            (void)srt_close(id);
-        }
-    } close {listener};
-    const int enabled = 1, gcm = 2, key_length = 16, timeout = 3000;
-    constexpr std::string_view password = "packet adapter test passphrase";
-    REQUIRE_EQ(srt_setsockflag(
-                   listener, SRTO_PASSPHRASE, password.data(), password.size()),
-        0);
-    REQUIRE_EQ(
-        srt_setsockflag(listener, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
-    REQUIRE_EQ(srt_setsockflag(
-                   listener, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
-        0);
-    REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_SESSIONAUTH, &enabled,
-                   sizeof(enabled)),
-        0);
-    REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
-                   &enabled, sizeof(enabled)),
-        0);
-    REQUIRE_EQ(srt_setsockflag(
-                   listener, SRTO_ROBOTWEAX_PEERAUTH_KEY, scalar(2).data(), 32),
-        0);
-    REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
-                   public_key(1).data(), 64),
-        0);
-    REQUIRE_EQ(
-        srt_setsockflag(listener, SRTO_RCVTIMEO, &timeout, sizeof(timeout)), 0);
-    sockaddr_in address {};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
-                   sizeof(address)),
-        0);
-    REQUIRE_EQ(srt_listen(listener, 8), 0);
-    int size = sizeof(address);
-    REQUIRE_EQ(
-        srt_getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size),
-        0);
-    const auto destination = IpEndpoint::loopback(ntohs(address.sin_port));
-    using Clock = std::chrono::steady_clock;
-    using std::chrono::milliseconds;
-    enum class Outcome { proof_withheld, completed, unanswered, rejected };
+    SRTSOCKET listener = SRT_INVALID_SOCK;
+    std::vector<SRTSOCKET> children;
+    IpEndpoint destination {};
+    // The listener runs with the default connection timeout.
+    static constexpr milliseconds connection_timeout {3000};
+    static constexpr milliseconds wait =
+        PeerHandshake::listener_proof_wait(connection_timeout);
+    // The wait is checked on the listener's 250 ms retry tick. Everything
+    // below is far from the connection timeout, which is what a held slot
+    // cost before.
+    static constexpr milliseconds bound = wait + milliseconds {1000};
 
-    // Drives a caller until the listener has proved itself. `complete` then
-    // sends the caller's proof and key flights; otherwise the caller stays
-    // silent. `patience` bounds the wait for the listener's proof.
-    const auto attempt = [&](UdpSocket& udp, bool complete,
-                             milliseconds patience) {
+    ProofWaitListener()
+    {
+        listener = srt_create_socket();
+        REQUIRE(listener != SRT_INVALID_SOCK);
+        const int enabled = 1, gcm = 2, key_length = 16, timeout = 8000;
+        constexpr std::string_view password = "packet adapter test passphrase";
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_PASSPHRASE, password.data(),
+                       password.size()),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(listener, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_PBKEYLEN, &key_length,
+                       sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_SESSIONAUTH,
+                       &enabled, sizeof(enabled)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                       &enabled, sizeof(enabled)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_KEY,
+                       scalar(2).data(), 32),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                       public_key(1).data(), 64),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(listener, SRTO_RCVTIMEO, &timeout, sizeof(timeout)),
+            0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(
+            srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                sizeof(address)),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 8), 0);
+        int size = sizeof(address);
+        REQUIRE_EQ(srt_getsockname(
+                       listener, reinterpret_cast<sockaddr*>(&address), &size),
+            0);
+        destination = IpEndpoint::loopback(ntohs(address.sin_port));
+    }
+    ~ProofWaitListener()
+    {
+        for (const auto child : children)
+            (void)srt_close(child);
+        (void)srt_close(listener);
+    }
+    // Drives one caller. It answers the listener's proof after `proof_delay`,
+    // or never when `complete` is false. `patience` bounds the whole attempt.
+    Outcome attempt(UdpSocket& udp, bool complete, milliseconds patience,
+        milliseconds proof_delay = milliseconds {0})
+    {
+        std::array<std::byte, 1500> wire {};
+        // A reused socket still holds the listener's answers to an earlier
+        // attempt: repeated proofs and the final rejection.
+        while (udp.wait_readable(0).ready)
+            REQUIRE(udp.receive_from(wire));
         auto options = peer_handshake_options(true);
         PeerHandshake caller(
             peer_handshake_configuration(true, options), options);
         const auto started = Clock::now();
-        const auto deadline = started + std::chrono::seconds {5};
+        const auto deadline = started + patience;
         auto initial = caller.start(started, deadline);
         REQUIRE_EQ(initial.size, 1U);
         REQUIRE(udp.send_to(initial.outgoing[0].view(), destination));
-        std::array<std::byte, 1500> wire {};
-        bool proved = false;
+        bool proof_sent = false;
         while (!caller.ready(Clock::now())) {
             const auto left = std::chrono::duration_cast<milliseconds>(
-                (proved ? deadline : started + patience) - Clock::now());
+                deadline - Clock::now());
             if (left.count() <= 0
                 || !udp.wait_readable(static_cast<int>(left.count())).ready)
                 return Outcome::unanswered;
@@ -2824,67 +2842,111 @@ TEST(peer_auth_public_listener_releases_a_silent_claim_and_pauses_its_source)
             if (result.failed)
                 return Outcome::rejected;
             // Two flights answer the listener's proof: the caller's own proof
-            // and its key request.
-            if (result.size == 2U) {
-                proved = true;
+            // and its key request. The listener repeats its proof meanwhile;
+            // the caller answers those repeats with nothing new.
+            if (result.size == 2U && !proof_sent) {
                 if (!complete)
                     return Outcome::proof_withheld;
+                std::this_thread::sleep_for(proof_delay);
+                proof_sent = true;
             }
             for (std::size_t i = 0; i < result.size; ++i)
                 REQUIRE(udp.send_to(result.outgoing[i].view(), destination));
         }
         return Outcome::completed;
-    };
-    // Waits for the listener's rejection of the pending claim and returns how
-    // long it took. The listener repeats its proof meanwhile.
-    const auto wait_for_release = [&](UdpSocket& udp) {
-        const auto started = Clock::now();
-        std::array<std::byte, 1500> wire {};
-        for (;;) {
-            const auto elapsed = std::chrono::duration_cast<milliseconds>(
-                Clock::now() - started);
-            REQUIRE(elapsed < milliseconds {4000});
-            if (!udp.wait_readable(200).ready)
-                continue;
-            const auto received = udp.receive_from(wire);
-            REQUIRE(received);
-            const auto decoded = decode_handshake_datagram(
-                std::span {wire}.first(received.bytes_transferred));
-            const auto request = decoded
-                ? static_cast<std::uint32_t>(decoded.message.packet.request)
-                : 0U;
-            // Rejections carry 1000 plus the reason; a conclusion is -1.
-            if (request >= 1000U && request <= 0x7fffffffU)
-                return std::chrono::duration_cast<milliseconds>(
-                    Clock::now() - started);
-        }
-    };
+    }
+    void accept_one()
+    {
+        const auto child = srt_accept(listener, nullptr, nullptr);
+        REQUIRE(child != SRT_INVALID_SOCK);
+        children.push_back(child);
+    }
+    [[nodiscard]] static milliseconds since(Clock::time_point start)
+    {
+        return std::chrono::duration_cast<milliseconds>(Clock::now() - start);
+    }
+};
+}
 
-    UdpSocket udp;
-    REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
-    // 1. A silent claim holds the listener for the proof wait only, half of
-    //    the connection timeout of three seconds.
+TEST(
+    peer_auth_public_listener_admits_an_honest_caller_while_a_silent_claim_waits)
+{
+    ProofWaitListener test;
+    using Outcome = ProofWaitListener::Outcome;
+    using std::chrono::milliseconds;
+    UdpSocket silent, honest;
+    REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
+    // A cookie-valid caller names the pinned key and never proves it.
+    REQUIRE(test.attempt(silent, false, milliseconds {1000})
+        == Outcome::proof_withheld);
+    const auto held = ProofWaitListener::Clock::now();
+    // The honest caller arrives while that claim holds the setup slot. It is
+    // admitted once the proof wait has passed, well before the connection
+    // timeout of three seconds that the claim used to cost.
     REQUIRE(
-        attempt(udp, false, milliseconds {1000}) == Outcome::proof_withheld);
-    const auto held = wait_for_release(udp);
-    // The listener runs with the default connection timeout.
-    const auto wait = PeerHandshake::listener_proof_wait(milliseconds {3000});
-    REQUIRE(held >= wait - milliseconds {300});
-    // The wait is checked on the 250 ms retry tick.
-    REQUIRE(held < wait + milliseconds {1200});
-    const auto released = Clock::now();
-    // 2. The same address is not answered again right away.
-    REQUIRE(attempt(udp, true, milliseconds {700}) != Outcome::completed);
-    REQUIRE_EQ(srt_getsockstate(listener), SRTS_LISTENING);
-    // 3. After the first pause the same address connects normally.
-    std::this_thread::sleep_until(released
-        + compat::ListenerProofCooldown::first_pause + milliseconds {300});
-    UdpSocket fresh;
-    REQUIRE_EQ(fresh.bind(IpEndpoint::loopback(0)), Error::none);
-    REQUIRE(attempt(fresh, true, milliseconds {2000}) == Outcome::completed);
-    const auto child = srt_accept(listener, nullptr, nullptr);
-    REQUIRE(child != SRT_INVALID_SOCK);
-    Close close_child {child};
+        test.attempt(honest, true, milliseconds {6000}) == Outcome::completed);
+    const auto waited = ProofWaitListener::since(held);
+    REQUIRE(waited < ProofWaitListener::bound);
+    REQUIRE(ProofWaitListener::bound < ProofWaitListener::connection_timeout);
+    // It did wait for the silent claim; the slot is still serial.
+    REQUIRE(waited >= ProofWaitListener::wait - milliseconds {300});
+    test.accept_one();
+}
+
+TEST(
+    peer_auth_public_listener_bounds_each_repeated_silent_claim_from_one_source)
+{
+    ProofWaitListener test;
+    using Outcome = ProofWaitListener::Outcome;
+    using std::chrono::milliseconds;
+    // One source repeats the silent claim; every time an honest caller that
+    // arrives behind it is admitted within the same bound.
+    UdpSocket silent;
+    REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+    for (unsigned round = 0; round < 3; ++round) {
+        REQUIRE(test.attempt(silent, false, milliseconds {3000})
+            == Outcome::proof_withheld);
+        const auto held = ProofWaitListener::Clock::now();
+        UdpSocket honest;
+        REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
+        REQUIRE(test.attempt(honest, true, milliseconds {6000})
+            == Outcome::completed);
+        REQUIRE(ProofWaitListener::since(held) < ProofWaitListener::bound);
+        test.accept_one();
+    }
+}
+
+TEST(
+    peer_auth_public_listener_takes_a_proof_inside_the_wait_and_lets_a_late_caller_retry)
+{
+    ProofWaitListener test;
+    using Outcome = ProofWaitListener::Outcome;
+    using std::chrono::milliseconds;
+    // A proof that arrives shortly before the wait ends is accepted.
+    UdpSocket slow;
+    REQUIRE_EQ(slow.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE(test.attempt(slow, true, milliseconds {6000},
+                ProofWaitListener::wait - milliseconds {400})
+        == Outcome::completed);
+    test.accept_one();
+    // A proof that arrives after the wait is too late. The caller is told so
+    // by a rejection; it is not left to run into its own timeout.
+    UdpSocket late;
+    REQUIRE_EQ(late.bind(IpEndpoint::loopback(0)), Error::none);
+    const auto started = ProofWaitListener::Clock::now();
+    REQUIRE(test.attempt(late, true, milliseconds {6000},
+                ProofWaitListener::wait + milliseconds {700})
+        == Outcome::rejected);
+    REQUIRE(ProofWaitListener::since(started)
+        < ProofWaitListener::connection_timeout);
+    REQUIRE_EQ(srt_getsockstate(test.listener), SRTS_LISTENING);
+    // The same caller connects on its next attempt, at once.
+    const auto again = ProofWaitListener::Clock::now();
+    REQUIRE(
+        test.attempt(late, true, milliseconds {6000}) == Outcome::completed);
+    REQUIRE(ProofWaitListener::since(again) < milliseconds {1000});
+    test.accept_one();
 }
 
 TEST(peer_auth_public_listener_rejects_wrong_password_and_untrusted_identity)

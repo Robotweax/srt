@@ -53,7 +53,6 @@ bool PeerAuthenticationHandshake::active(Time now) noexcept
         return false;
     if (now >= deadline_
         || (!caller_ && state_ == State::proofs && now >= proof_deadline_)) {
-        proof_wait_failed_ = awaiting_proof_;
         abort();
         return false;
     }
@@ -68,7 +67,6 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::finish(
 }
 void PeerAuthenticationHandshake::fail(Result& result, Error error) noexcept
 {
-    proof_wait_failed_ = proof_wait_failed_ || awaiting_proof_;
     abort();
     result.error = error;
     result.size = 0;
@@ -371,8 +369,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         || message.has_key_material_extension) {
         // A listener child that has answered M1 ends only through its proof
         // wait or deadline, the unverified-M3 allowance or a failed
-        // confirmation; an
-        // unauthenticated flight without a usable proof record is dropped.
+        // confirmation; an unauthenticated flight without a usable proof
+        // record is dropped.
         // A caller treats one as the listener declining and fails promptly.
         if (caller_ || state_ == State::discovery) {
             const auto request =
@@ -424,9 +422,6 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         for (std::size_t i = 0; i < actions.size; ++i)
             if (actions.values[i].kind == HandshakeActionKind::send)
                 emit_proof(actions.values[i], record, result, now);
-        // Only a proof that left counts as a wait; a local failure to build
-        // it is not the caller's doing.
-        awaiting_proof_ = state_ == State::proofs;
     } else if (caller_ && state_ == State::proofs
         && message.packet.request == HandshakeRequest::conclusion) {
         message.has_peer_authentication = false;
@@ -471,7 +466,6 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             return finish(result);
         }
         if (result.error == Error::none) {
-            awaiting_proof_ = false;
             if (state_ != State::ready)
                 state_ = State::keys;
             emit_key_request(result, now);
