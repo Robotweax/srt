@@ -7,6 +7,7 @@
 #include <array>
 #include <limits>
 #include <utility>
+#include <vector>
 #include <cstddef>
 
 using namespace robotweax::srt;
@@ -998,6 +999,141 @@ TEST(receive_buffer_cached_queries_follow_every_receive_state_transition)
     }
 }
 
+TEST(receive_buffer_message_search_work_is_linear_in_arriving_fragments)
+{
+    // One message of capacity - 1 fragments, queried after every packet as
+    // the runtime does. The search may not walk the fragments already held
+    // again for each arrival, in whatever order they come.
+    const std::size_t capacity = 8'192;
+    const auto fragments = static_cast<std::uint32_t>(capacity - 1U);
+    const std::array payload {std::byte {'f'}};
+    for (const int order : {0, 1, 2}) {
+        const SequenceNumber first {SequenceNumber::mask - 100U};
+        ReceiveBuffer buffer {first, capacity};
+        std::vector<std::uint32_t> arrival(fragments - 1U);
+        for (std::uint32_t index = 0; index < arrival.size(); ++index)
+            arrival[index] = index;
+        if (order == 1)
+            std::reverse(arrival.begin(), arrival.end());
+        if (order == 2) {
+            // A fixed permutation: 4099 is prime and coprime to the count.
+            for (std::uint32_t index = 0; index < arrival.size(); ++index)
+                arrival[index] = static_cast<std::uint32_t>(
+                    (std::uint64_t {index} * 4'099U) % arrival.size());
+        }
+        std::size_t inspected = 0;
+        for (const auto offset : arrival) {
+            REQUIRE(buffer.insert(data_packet(first.advanced(offset), 9,
+                offset == 0U ? MessageBoundary::first
+                             : MessageBoundary::subsequent,
+                payload)));
+            REQUIRE(
+                !detail::ReceiveBufferTestAccess::message(buffer, inspected));
+        }
+        REQUIRE(inspected <= 4U * capacity);
+        REQUIRE(buffer.insert(data_packet(first.advanced(fragments - 1U), 9,
+            MessageBoundary::last, payload)));
+        const auto complete =
+            detail::ReceiveBufferTestAccess::message(buffer, inspected);
+        REQUIRE(complete.has_value());
+        REQUIRE_EQ(complete->first_sequence, first);
+        REQUIRE_EQ(complete->last_sequence, first.advanced(fragments - 1U));
+        REQUIRE(inspected <= 4U * capacity);
+    }
+}
+
+TEST(receive_buffer_message_search_matches_a_fresh_search_after_any_operation)
+{
+    // The incremental result is compared with a buffer that replays the
+    // same operations and searches once, from scratch.
+    struct Operation {
+        enum class Kind { insert, drop, pop } kind;
+        std::uint32_t offset = 0;
+        std::uint32_t message = 0;
+        MessageBoundary boundary = MessageBoundary::solo;
+    };
+    const std::size_t capacity = 48;
+    const SequenceNumber origin {SequenceNumber::mask - 20U};
+    const std::array payload {std::byte {'d'}};
+    const auto apply = [&](ReceiveBuffer& buffer, const Operation& operation) {
+        std::array<std::byte, 64> output {};
+        switch (operation.kind) {
+        case Operation::Kind::insert:
+            (void)buffer.insert(data_packet(origin.advanced(operation.offset),
+                operation.message, operation.boundary, payload));
+            break;
+        case Operation::Kind::drop:
+            (void)buffer.drop_range({origin.advanced(operation.offset),
+                origin.advanced(operation.offset)});
+            break;
+        case Operation::Kind::pop:
+            (void)buffer.pop_message(output);
+            break;
+        }
+    };
+    std::uint32_t state = 0x1234'5678U;
+    const auto random = [&state](std::uint32_t bound) {
+        state = state * 1'664'525U + 1'013'904'223U;
+        return (state >> 8U) % bound;
+    };
+    // The replay makes the cost grow with the square of the steps; the
+    // sizes keep this short in sanitizer builds too.
+    for (int round = 0; round < 12; ++round) {
+        // Messages of one to six fragments laid out back to back.
+        std::vector<Operation> packets;
+        std::uint32_t offset = 0;
+        for (std::uint32_t message = 1; offset < 240U; ++message) {
+            const auto length = 1U + random(6U);
+            for (std::uint32_t part = 0; part < length; ++part, ++offset) {
+                packets.push_back({Operation::Kind::insert, offset, message,
+                    length == 1U              ? MessageBoundary::solo
+                        : part == 0U          ? MessageBoundary::first
+                        : part + 1U == length ? MessageBoundary::last
+                                              : MessageBoundary::subsequent});
+            }
+        }
+        ReceiveBuffer buffer {origin, capacity};
+        std::vector<Operation> history;
+        std::size_t next = 0;
+        for (int step = 0; step < 250 && next < packets.size(); ++step) {
+            Operation operation;
+            const auto choice = random(100U);
+            if (choice < 78U) {
+                // Mostly near the front of what is still to come, so that
+                // packets arrive out of order and gaps get filled later.
+                const auto pick = next
+                    + random(static_cast<std::uint32_t>(
+                        std::min<std::size_t>(12U, packets.size() - next)));
+                operation = packets[pick];
+                std::swap(packets[pick], packets[next]);
+                ++next;
+            } else if (choice < 86U) {
+                operation = {Operation::Kind::drop,
+                    static_cast<std::uint32_t>(
+                        buffer.first_stored_sequence().distance_from(origin))
+                        + random(static_cast<std::uint32_t>(capacity))};
+            } else {
+                operation = {Operation::Kind::pop};
+            }
+            apply(buffer, operation);
+            history.push_back(operation);
+
+            ReceiveBuffer fresh {origin, capacity};
+            for (const auto& past : history)
+                apply(fresh, past);
+            const auto expected = fresh.first_complete_message();
+            const auto actual = buffer.first_complete_message();
+            REQUIRE_EQ(actual.has_value(), expected.has_value());
+            if (expected) {
+                REQUIRE_EQ(actual->first_sequence, expected->first_sequence);
+                REQUIRE_EQ(actual->last_sequence, expected->last_sequence);
+            }
+            REQUIRE_EQ(
+                buffer.first_stored_sequence(), fresh.first_stored_sequence());
+        }
+    }
+}
+
 TEST(receive_buffer_cached_incomplete_message_is_invalidated_by_gap_fill)
 {
     ReceiveBuffer buffer {SequenceNumber {SequenceNumber::mask}, 8};
@@ -1046,11 +1182,31 @@ TEST(receive_buffer_changing_sparse_state_skips_empty_index_subtrees)
                 ++near_offset) {
                 REQUIRE(buffer.insert(data_packet(first.advanced(near_offset),
                     1, MessageBoundary::subsequent, payload)));
+                // An insert keeps the query current, so the buffer under
+                // test answers without a search after its first one. The
+                // cost of a full search over this sparse state is measured
+                // on a buffer that replays the same packets and has never
+                // been queried.
                 std::size_t inspected = 0;
                 const auto message =
                     detail::ReceiveBufferTestAccess::message(buffer, inspected);
                 REQUIRE(message);
                 REQUIRE_EQ(message->first_sequence, distant_sequence);
+                REQUIRE_EQ(inspected, near_offset == 1U ? 2U : 0U);
+                ReceiveBuffer replay {
+                    SequenceNumber {SequenceNumber::mask - 7U}, capacity};
+                REQUIRE_EQ(replay.discard_before(first), Error::none);
+                REQUIRE(replay.insert(data_packet(
+                    distant_sequence, 2, MessageBoundary::solo, payload)));
+                for (std::uint32_t held = 1; held <= near_offset; ++held) {
+                    REQUIRE(replay.insert(data_packet(first.advanced(held), 1,
+                        MessageBoundary::subsequent, payload)));
+                }
+                inspected = 0;
+                const auto searched =
+                    detail::ReceiveBufferTestAccess::message(replay, inspected);
+                REQUIRE(searched);
+                REQUIRE_EQ(searched->first_sequence, distant_sequence);
                 REQUIRE_EQ(
                     inspected, static_cast<std::size_t>(near_offset + 1U));
                 std::size_t words = 0;
