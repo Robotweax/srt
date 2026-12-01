@@ -573,8 +573,10 @@ bool parse_arguments(int argc, char** argv, Configuration& configuration)
             }
         } else if (option == "--source-pacing") {
             configuration.source_pacing = true;
+#ifdef ROBOTWEAX_SRT_VERSION_VALUE
         } else if (option == "--shared-handshake-key") {
             configuration.shared_handshake_key = true;
+#endif
         } else if (option == "--explicit-source-time") {
             configuration.explicit_source_time = true;
         } else if (option == "--measure-timing") {
@@ -822,11 +824,15 @@ bool configure_socket(SRTSOCKET socket, const Configuration& configuration)
         && !set_option(socket, SRTO_PBKEYLEN, configuration.pbkeylen)) {
         return false;
     }
+    // This peer is also built against the reference headers, which have no
+    // such option.
+#ifdef ROBOTWEAX_SRT_VERSION_VALUE
     if (configuration.shared_handshake_key
         && !set_option(
             socket, SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY, std::int32_t {1})) {
         return false;
     }
+#endif
 #ifdef ENABLE_AEAD_API_PREVIEW
     if (configuration.crypto_mode >= 0
         && !set_option(socket, SRTO_CRYPTOMODE, configuration.crypto_mode)) {
