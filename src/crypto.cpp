@@ -1752,6 +1752,12 @@ Error CryptoSession::prepare_rotation() noexcept
 {
     if (!enabled() || shared_schedule_ != nullptr)
         return Error::none;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U) {
+        // One key for the life of the session: never prepare a successor.
+        return Error::none;
+    }
+#endif
     if (unacknowledged_sending_) {
         // No peer can acknowledge a successor; rotation happens locally.
         return Error::none;
@@ -1825,6 +1831,13 @@ Error CryptoSession::prepare_data_packet(std::uint64_t position) noexcept
             || packets_on_active_key_ >= maximum_sequences_per_key - skipped) {
             return Error::cryptographic_failure;
         }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (single_key_limit_ != 0U
+            && (skipped >= single_key_limit_
+                || packets_on_active_key_ >= single_key_limit_ - skipped)) {
+            return Error::cryptographic_failure;
+        }
+#endif
         packets_on_active_key_ += skipped;
     }
     prepared_packet_sent_ = false;
@@ -1840,6 +1853,17 @@ Error CryptoSession::note_sequences_consumed(std::uint64_t count) noexcept
     if (packets_on_active_key_ > maximum_sequences_per_key - count) {
         return Error::cryptographic_failure;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U) {
+        // Fail closed at the limit instead of rotating.
+        if (count > single_key_limit_
+            || packets_on_active_key_ > single_key_limit_ - count) {
+            return Error::cryptographic_failure;
+        }
+        packets_on_active_key_ += count;
+        return Error::none;
+    }
+#endif
     const std::uint64_t refresh = effective_refresh_rate();
     const std::uint64_t before = packets_on_active_key_;
     packets_on_active_key_ += count;
@@ -1915,6 +1939,10 @@ bool CryptoSession::ready_to_send_data() const noexcept
         && (!rotation_prepared_ || directional_key_pending_)) {
         return false;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U)
+        return packets_on_active_key_ < single_key_limit_;
+#endif
     const std::uint64_t next_packet_count =
         packets_on_active_key_ + 1U;
     if (next_packet_count < effective_refresh_rate()

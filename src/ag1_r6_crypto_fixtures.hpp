@@ -41,5 +41,42 @@ struct SetupScheduleProbe {
 };
 inline SetupScheduleProbe setup_schedule_probe;
 
+// Key lifetime of a live AG1 member (compat/ag1_key_lifetime.hpp). Zero keeps
+// the profile constant. Tests lower E, W and M so the end is reached quickly.
+inline std::atomic<std::uint64_t> key_lifetime_test_positions {0};
+inline std::atomic<std::uint64_t> key_lifetime_test_window {0};
+inline std::atomic<std::uint64_t> key_lifetime_test_drain_margin_us {0};
+// Stimulus, not a mutant: lets a sender run past the limit so a test can
+// show what an unchanged receiver does with a position beyond it.
+inline std::atomic<bool> key_lifetime_test_sender_overrun {false};
+
+enum class KeyLifetimeMutant : int {
+    none = 0,
+    // MG-KL-1: the sender does not end at E.
+    sender_ignores_limit = 1,
+    // MG-KL-2: the receiver takes "key lifetime reached" from SHUTDOWN alone.
+    receiver_reason_from_shutdown = 2,
+    // MG-KL-3: the receiver ignores the window W.
+    receiver_ignores_window = 3,
+    // MG-KL-4: the sender drains without a deadline.
+    drain_without_deadline = 4,
+    // MG-KL-5: the "ended" event is queued without reading the commit state.
+    event_ignores_commit = 5,
+    // MG-KL-6: a refresh rate below E is accepted at setup.
+    setup_accepts_low_refresh_rate = 6,
+    // MG-KL-7: ending one member closes its group.
+    end_closes_group = 7,
+    // MG-KL-8: the "ended" event is queued on every terminal transition.
+    event_on_every_transition = 8,
+    // MG-KL-9: the reason may be overwritten after it was first set.
+    reason_overwritten = 9,
+    // MG-KL-10: the receiver delivers a position beyond E.
+    receiver_accepts_beyond_limit = 10,
+    // MG-KL-11: a watch holding only ended events reports itself empty.
+    ended_take_reports_empty = 11,
+};
+inline std::atomic<KeyLifetimeMutant> key_lifetime_mutant {
+    KeyLifetimeMutant::none};
+
 } // namespace robotweax::srt::ag1_r6
 #endif
