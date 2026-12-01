@@ -569,7 +569,8 @@ any byte of an exchange in progress is ignored.
 
 **What ends a pending attempt.** The two roles differ on purpose:
 
-- A listener child that has answered M1 ends only through its deadline, four
+- A listener child that has answered M1 ends only through its proof wait or
+  deadline (see [Listener cost](#listener-cost-and-denial-of-service)), four
   M3 messages that cannot be verified, or a valid caller signature with a wrong
   confirmation tag. Everything else that reaches it unauthenticated is dropped
   and leaves it pending: a handshake without the record or with a legacy
@@ -769,16 +770,31 @@ The response record is 96 bytes larger than the offer record, and M2 is sent
 only to an address that returned a cookie, so the exchange adds no useful
 amplification.
 
-*Known limit, accepted for 0.3.4:* a listener completes one setup at a time, and a pending
+*Limit and mitigation:* a listener completes one setup at a time, and a pending
 peer-authentication child holds that slot until its third message arrives or
-its deadline (`SRTO_CONNTIMEO`, 3 seconds by default) passes. A caller that
-passes the cookie exchange, names a pinned key identifier, which is public, and
-then stays silent therefore delays every other admission on that listener,
-INDUCTION included, for that time, and can repeat it. Established connections
-are not affected. The serial setup slot predates peer authentication. The
-maintainer accepted this on 19 November 2026 as a documented limit of the
-experimental 0.3.4 profile; no mitigation is implemented. *Open* for a later
-version: a shorter proof deadline, or several concurrent pending children.
+its wait ends. A caller that passes the cookie exchange, names a pinned key
+identifier, which is public, and then stays silent therefore delays every other
+admission on that listener, INDUCTION included. Established connections are not
+affected. The serial setup slot predates peer authentication. In 0.3.4 to 0.3.6
+the wait was the whole connection deadline (`SRTO_CONNTIMEO`, 3 seconds by
+default) and could be repeated at once. Two measures now bound it:
+
+- **Proof wait.** The listener waits at most 1 second for M3 after it has sent
+  M2, or until the connection deadline if that is earlier. After a verified M3
+  the connection deadline applies again, so the key exchange that follows is
+  not shortened. A caller on a path with a round trip near 1 second can miss
+  the wait and must connect again.
+- **Source pause.** A source whose attempt held the listener in this way and
+  did not connect is not admitted to peer authentication again for 2 seconds.
+  Each further failure doubles the pause, up to 64 seconds; 120 quiet seconds
+  or a successful connection reset it. IPv4 sources are counted by address,
+  IPv6 sources by /64 prefix. Callers behind one address share a pause. An
+  identifier that is not pinned is rejected at once and causes no pause.
+
+This reduces the exposure and does not remove it: one address can hold the
+listener for about 1 second in every 3 at first and far less when it repeats,
+and a sender with many addresses can still keep the slot occupied. *Open* for a
+later version: several concurrent pending children.
 
 *Open:* whether public-key admissions should draw from their own budget
 instance or cost more than one token. At 64 admissions per second the work is

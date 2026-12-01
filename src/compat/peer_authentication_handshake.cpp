@@ -51,7 +51,8 @@ bool PeerAuthenticationHandshake::active(Time now) noexcept
     if (state_ == State::fresh || state_ == State::released
         || state_ == State::failed)
         return false;
-    if (now >= deadline_) {
+    if (now >= deadline_
+        || (!caller_ && state_ == State::proofs && now >= proof_deadline_)) {
         abort();
         return false;
     }
@@ -411,6 +412,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         offer_header_ = message.packet;
         key_length_ = record.key_length;
         state_ = State::proofs;
+        proof_deadline_ = std::min(deadline_, now + listener_proof_wait);
+        waited_for_proof_ = true;
         for (std::size_t i = 0; i < actions.size; ++i)
             if (actions.values[i].kind == HandshakeActionKind::send)
                 emit_proof(actions.values[i], record, result, now);

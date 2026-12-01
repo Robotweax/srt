@@ -18,6 +18,12 @@ struct ListenerHandshakeAdmission;
 class PeerAuthenticationHandshake {
 public:
     using Time = peer_authentication::Admission::Time;
+    // How long a listener waits for the caller's proof after sending its
+    // own. The claim that started the exchange is unauthenticated, and the
+    // listener keeps one pending setup, so this wait is kept well below the
+    // connection timeout. Once the proof is verified the overall deadline
+    // applies again.
+    static constexpr std::chrono::milliseconds listener_proof_wait {1000};
     struct Datagram {
         std::array<std::byte,
             packet_header_size + peer_authentication::maximum_payload_size>
@@ -66,6 +72,12 @@ public:
     {
         return peer_socket_id_;
     }
+    // True once a listener has answered a pinned claim with its own proof.
+    // From then on the exchange occupies the listener until it ends.
+    [[nodiscard]] bool waited_for_proof() const noexcept
+    {
+        return waited_for_proof_;
+    }
 
 private:
     enum class State {
@@ -107,9 +119,10 @@ private:
     // Socket owners share this origin with DATA; standalone adapters may
     // default to their start time. Deadline checks remain independent.
     std::optional<Time> timestamp_origin_;
-    Time origin_ {}, deadline_ {};
+    Time origin_ {}, deadline_ {}, proof_deadline_ {};
     std::uint32_t peer_socket_id_ = 0;
     unsigned retries_ = 0;
+    bool waited_for_proof_ = false;
     std::uint8_t key_length_ = 0;
     Handshake offer_header_ {};
 };

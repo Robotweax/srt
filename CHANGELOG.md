@@ -13,6 +13,10 @@ version returned by `srt_getversion()`.
 - Promote [standby RTT monitoring](docs/standby-rtt-foundation.md) to supported
   opt-in status for Robotweax-to-Robotweax Backup Live Message Caller/Listener
   groups with TSBPD in both directions. Monitoring defaults to off.
+- Experimental peer authentication: a listener waits at most 1 second for the
+  caller's proof, and a source that let that wait run out is paused before it
+  is admitted again. See
+  [Listener cost and denial of service](docs/peer-authentication.md#listener-cost-and-denial-of-service).
 
 ## 0.3.6 — Sparse Live pacing and listener setup
 
