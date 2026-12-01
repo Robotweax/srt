@@ -214,6 +214,7 @@ CryptoSession::CryptoSession(
     , configured_key_length_(configuration.key_length)
     , refresh_rate_packets_(configuration.refresh_rate_packets)
     , preannouncement_packets_(configuration.preannouncement_packets)
+    , shared_handshake_key_(configuration.shared_handshake_key)
 {
     if (configuration.passphrase.size() > passphrase_.size()) {
         configuration_error_ = Error::invalid_state;
@@ -542,6 +543,11 @@ Error CryptoSession::validate_configuration() const noexcept
     }
     if (configured_mode_ == CryptoMode::aes_gcm
         && (!aes_gcm_enabled_ || !provider_.supports_aes_gcm())) {
+        return Error::unsupported;
+    }
+    // One key and salt in both directions repeat the IV for equal sequence
+    // numbers. A repeated AES-GCM nonce forfeits authenticity.
+    if (shared_handshake_key_ && configured_mode_ == CryptoMode::aes_gcm) {
         return Error::unsupported;
     }
     if (passphrase_size_ < minimum_passphrase_size
@@ -927,6 +933,25 @@ Error CryptoSession::clone_transmit_keys_to_receive() noexcept
     return Error::none;
 }
 
+Error CryptoSession::clone_receive_keys_to_transmit() noexcept
+{
+    Error result = clone_key(receive_even_, transmit_even_);
+    if (result != Error::none)
+        return result;
+    result = clone_key(receive_odd_, transmit_odd_);
+    if (result != Error::none)
+        return result;
+    active_sender_key_ =
+        transmit_even_.ready() ? EncryptionKey::even : EncryptionKey::odd;
+    packets_on_active_key_ = 0;
+    rotation_prepared_ = false;
+    directional_key_pending_ = false;
+    key_material_pending_ = false;
+    pending_acknowledged_ = true;
+    sender_state_ = CryptoState::secured;
+    return Error::none;
+}
+
 Error CryptoSession::prepare_bidirectional_sender(
     std::size_t key_length) noexcept
 {
@@ -944,9 +969,33 @@ Error CryptoSession::prepare_bidirectional_sender(
     if (shared_schedule_ != nullptr) {
         return prepare_shared_sender();
     }
-    Error result = generate_initial_sender_key(key_length);
+    // Announce the key the way an ordinary refresh does: under the selector
+    // the handshake key does not use, and with the handshake salt. Peers
+    // that keep one key state per connection refuse a request for the
+    // selector in use (gosrt 0.11.0) or adopt its salt for the handshake key
+    // they keep sending with (zsiec/srtgo 0.4.0).
+    const KeySlot* handshake = receive_even_.ready() ? &receive_even_
+        : receive_odd_.ready()                       ? &receive_odd_
+                                                     : nullptr;
+    const EncryptionKey selector =
+        handshake == &receive_odd_ ? EncryptionKey::even : EncryptionKey::odd;
+    active_sender_key_ = selector;
+    std::array<std::byte, srt_salt_size> salt {};
+    std::array<std::byte, maximum_aes_key_size> key {};
+    Error result = provider_.random_bytes(std::span {key}.first(key_length));
+    if (result == Error::none && handshake == nullptr) {
+        result = provider_.random_bytes(salt);
+    } else if (result == Error::none) {
+        salt = handshake->salt;
+    }
     if (result == Error::none) {
-        result = build_sender_key_material(EncryptionKey::even);
+        result = install_key(*transmit_slot(selector),
+            std::span {key}.first(key_length), salt, effective_mode_);
+    }
+    provider_.secure_erase(key);
+    provider_.secure_erase(salt);
+    if (result == Error::none) {
+        result = build_sender_key_material(selector);
     }
     return result;
 }
@@ -1316,7 +1365,8 @@ Error CryptoSession::accept_key_material(
         || (effective_mode_ != CryptoMode::automatic
             && effective_mode_ != selection.effective_mode)
         || (selection.effective_mode == CryptoMode::aes_gcm
-            && (!aes_gcm_enabled_ || !provider_.supports_aes_gcm()))) {
+            && (!aes_gcm_enabled_ || !provider_.supports_aes_gcm()
+                || shared_handshake_key_))) {
         return reject(Error::unsupported, CryptoState::bad_crypto_mode);
     }
     std::array<std::byte, maximum_aes_key_size> kek{};
@@ -1416,8 +1466,16 @@ Error CryptoSession::accept_key_material(
         }
         return false;
     };
-    if ((has_even && reflects_transmit_key(even_key))
-        || (has_odd && reflects_transmit_key(odd_key))
+    // With a shared handshake key the peer legitimately re-announces the key
+    // both ends already hold when it adds its successor.
+    const auto shared_current = [&](EncryptionKey selector,
+                                    std::span<const std::byte> key) {
+        return shared_handshake_key_ && matches_current(selector, key);
+    };
+    if ((has_even && reflects_transmit_key(even_key)
+            && !shared_current(EncryptionKey::even, even_key))
+        || (has_odd && reflects_transmit_key(odd_key)
+            && !shared_current(EncryptionKey::odd, odd_key))
         || (has_even && changes_identity(EncryptionKey::even, even_key))
         || (has_odd && changes_identity(EncryptionKey::odd, odd_key))
         || (has_even && has_odd
@@ -1492,7 +1550,9 @@ Error CryptoSession::accept_key_material(
     if (clone_for_bidirectional_sender
         && !transmit_even_.ready()
         && !transmit_odd_.ready()) {
-        result = prepare_bidirectional_sender(key_length());
+        result = shared_handshake_key_
+            ? clone_receive_keys_to_transmit()
+            : prepare_bidirectional_sender(key_length());
         if (result != Error::none) {
             provider_.secure_erase(kek);
             provider_.secure_erase(plaintext);
@@ -1563,6 +1623,14 @@ Error CryptoSession::acknowledge_key_material(
     if (clone_for_bidirectional_receiver
         && !receive_even_.ready()
         && !receive_odd_.ready()) {
+        if (shared_handshake_key_) {
+            const Error result = clone_transmit_keys_to_receive();
+            if (result == Error::none) {
+                remember_key_material(received_key_material_history_,
+                    received_key_material_history_size_, response);
+            }
+            return result;
+        }
         sender_state_ = CryptoState::securing;
         directional_key_pending_ = true;
         const std::size_t sender_key_length = key_length();

@@ -51,6 +51,18 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// AES-GCM can only be configured in AEAD preview builds.
+[[nodiscard]] bool configured_aes_gcm(
+    [[maybe_unused]] const SocketOptions& native) noexcept
+{
+#ifdef ENABLE_AEAD_API_PREVIEW
+    return native.get(SocketOption::crypto_mode).value
+        == static_cast<std::int64_t>(CryptoMode::aes_gcm);
+#else
+    return false;
+#endif
+}
+
 void log_listener_rejection(SocketRecord& listener, IpEndpoint peer,
     std::uint32_t peer_socket_id, int reason) noexcept
 {
@@ -1545,6 +1557,15 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
                 && (!socket->public_options.group_connect
                     || socket->public_options.transmission_type != SRTT_LIVE)))
             return fail(SRT_EINVPARAM);
+        // The shared handshake key is defined for one caller/listener
+        // connection; group members share a transmit schedule instead.
+        if (socket->public_options.shared_handshake_key
+            && (socket->public_options.group_connect
+                || socket->public_options.multicast_group_set
+                || socket->native_options.session_authentication()
+                || socket->native_options.experimental_acp1()
+                || configured_aes_gcm(socket->native_options)))
+            return fail(SRT_EINVPARAM);
         if (socket->public_options.rendezvous) {
             return fail(SRT_ERDVNOSERV);
         }
@@ -1732,6 +1753,7 @@ struct CallerSetup {
     std::shared_ptr<CryptoSession> crypto;
     std::size_t crypto_key_length = 0;
     bool enforced_encryption = true;
+    bool shared_handshake_key = false;
     bool data_sender = false;
     std::int32_t timeout_milliseconds = 0;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -2386,6 +2408,7 @@ private:
         try {
             auto configuration = setup_.options.crypto_configuration();
             configuration.key_length = peer_key_length;
+            configuration.shared_handshake_key = setup_.shared_handshake_key;
             replacement = std::make_shared<CryptoSession>(configuration);
         } catch (const std::bad_alloc&) {
             return fail_connect(socket_, SRT_ENOBUF, 0);
@@ -4647,6 +4670,13 @@ int connect_socket(
             && socket->group_id != SRT_INVALID_SOCK
             && !socket->native_options.experimental_acp1())
             return fail(SRT_EINVOP);
+        if (socket->public_options.shared_handshake_key
+            && (socket->public_options.rendezvous
+                || socket->group_id != SRT_INVALID_SOCK
+                || socket->native_options.session_authentication()
+                || socket->native_options.experimental_acp1()
+                || configured_aes_gcm(socket->native_options)))
+            return fail(SRT_EINVPARAM);
         if ((socket->native_options.requires_authenticated_data()
                 || socket->native_options.session_authentication())
             && !socket->native_options.encryption_enabled()) {
@@ -4967,6 +4997,8 @@ int connect_socket(
         setup.options = socket->native_options;
         setup.enforced_encryption =
             socket->native_options.enforced_encryption();
+        setup.shared_handshake_key =
+            socket->public_options.shared_handshake_key;
         setup.data_sender = socket->public_options.data_sender;
         socket->state = SRTS_CONNECTING;
         socket->peer_endpoint = peer;
@@ -4982,8 +5014,11 @@ int connect_socket(
 #endif
     if (!peer_enabled && setup.options.encryption_enabled()) {
         try {
-            setup.crypto = std::make_shared<CryptoSession>(
-                setup.options.crypto_configuration());
+            auto crypto_configuration = setup.options.crypto_configuration();
+            crypto_configuration.shared_handshake_key =
+                setup.shared_handshake_key;
+            setup.crypto =
+                std::make_shared<CryptoSession>(crypto_configuration);
         } catch (const std::bad_alloc&) {
             return fail_connect(*socket, SRT_ENOBUF);
         } catch (...) {
@@ -5498,6 +5533,17 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         policy_rejection = SRT_REJ_UNSECURE;
         policy_error = SRT_ESECFAIL;
     }
+    // connect() and listen() refuse the shared handshake key next to session
+    // authentication, ACP1 and AES-GCM. The callback can complete such a
+    // combination on the accepted socket, so its final options decide.
+    if (!policy_rejected && public_options.shared_handshake_key
+        && (native_options.session_authentication()
+            || native_options.experimental_acp1()
+            || configured_aes_gcm(native_options))) {
+        policy_rejected = true;
+        policy_rejection = SRT_REJ_UNSECURE;
+        policy_error = SRT_ESECFAIL;
+    }
     if (!policy_rejected && !peer_enabled
         && (native_options.session_authentication()
                 != conclusion.has_session_authentication
@@ -5606,8 +5652,11 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             if (!crypto_budget_charged && !charge_crypto_budget())
                 return close_with_error(SRT_EASYNCRCV);
             try {
-                crypto = std::make_shared<CryptoSession>(
-                    native_options.crypto_configuration());
+                auto crypto_configuration =
+                    native_options.crypto_configuration();
+                crypto_configuration.shared_handshake_key =
+                    public_options.shared_handshake_key;
+                crypto = std::make_shared<CryptoSession>(crypto_configuration);
             } catch (const std::bad_alloc&) {
                 return close_with_error(SRT_ENOBUF);
             } catch (...) {

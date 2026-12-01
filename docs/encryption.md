@@ -209,8 +209,10 @@ IPv6/MSS 1280. FEC reserves its recovery header before the tag is subtracted.
 Transmit and receive directions own separate even/odd key pairs. The initiator
 creates the initial key; the responder installs and acknowledges it during the
 HSv5 exchange. Before sending DATA, each Robotweax endpoint then generates an
-independent transmit key and salt and confirms them using the existing runtime
-KMREQ/KMRSP exchange. The shared handshake material is retained only for
+independent transmit key and confirms it using the existing runtime
+KMREQ/KMRSP exchange. The request has the shape of an ordinary refresh: it
+names the selector the handshake key does not use (normally odd) and keeps the
+handshake salt. The shared handshake material is retained only for
 receiving from a legacy peer; it is not used as a bidirectional DATA key.
 Later rotations proceed independently in each direction.
 
@@ -224,6 +226,76 @@ and the C ABI are unchanged; the extra key exchange can add startup latency.
 This initial direction-separation behavior is included in the 0.2.3 source
 tree, not in previously released 0.2.2 binaries. See the
 [0.2.3 release notes](release-notes-0.2.3.md) for qualification status.
+
+### Shared handshake key for peers with one key state
+
+Direction separation relies on the peer keeping independent transmit and
+receive keys. Haivision SRT does. Black-box observation of two independent
+implementations shows one key state per connection instead:
+
+| Peer | Reaction to the directional KMREQ | Effect in the default mode |
+| --- | --- | --- |
+| gosrt 0.11.0 | Confirmed, then used for its own DATA under the same selector | DATA is sent to the peer. DATA from the peer is not delivered |
+| zsiec/srtgo 0.4.0 | Confirmed. Its own DATA stays on the handshake key | Works in both directions |
+
+Robotweax does not decrypt received DATA with its own transmit key. Such DATA
+is indistinguishable from a reflected copy of what this end sent, so it is
+never delivered.
+
+Releases through 0.3.6 announced the directional key under the handshake
+key's selector with a fresh salt. gosrt ignored that request, so no DATA was
+sent at all. zsiec applied the new salt to the handshake key it kept sending
+with, and Robotweax delivered wrong bytes without an error.
+
+`SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY` (`0x01000022`, pre-connect `int32_t`,
+default 0) set to 1 makes a caller/listener connection use the handshake key
+in both directions, as Haivision SRT itself does, and announce no separate
+transmit key. DATA is released as soon as the handshake completes. An accepted
+socket inherits the listener's value. Later rotations still proceed
+independently in each direction. A refresh request from the peer may repeat
+the shared handshake key next to its successor and is accepted.
+
+The option is local policy and is not negotiated. It may be set on one end
+only: a default Robotweax peer still announces its own transmit key, which the
+shared end installs for reception.
+
+The option gives up direction separation for that connection, and with it IV
+uniqueness across the two directions. Both directions then use one key and
+one salt, a listener starts its DATA at the caller's initial sequence number,
+and the IV is formed from the salt and the sequence number alone. Two packets
+with the same sequence number, one in each direction, are encrypted with the
+same key and IV until that key is rotated. This is the wire behavior of a
+Haivision SRT session and of every session with a peer that keeps one key
+state, whichever end Robotweax is. With AES-CTR an observer of both
+directions learns the XOR of the two payloads at equal sequence numbers, and
+with it either payload once the other is known or guessable.
+
+- AES-GCM refuses the option, because a repeated GCM nonce forfeits
+  authenticity. `SRTO_CRYPTOMODE` 2 together with the option fails with
+  `SRT_EINVPARAM` at connect or listen, and a shared end that leaves the mode
+  open rejects a peer that selects AES-GCM with BADCRYPTOMODE.
+- Groups, Rendezvous, session authentication and ACP1 refuse it with
+  `SRT_EINVPARAM` at connect or listen.
+- A listener checks the accepted socket again after the listen callback. A
+  callback that completes the combination with session authentication, ACP1
+  or AES-GCM gets the caller rejected with `SRT_REJ_UNSECURE`. A group member
+  that the callback gives the option is not connected either.
+
+Use the option only when DATA must also be received from a peer that keeps
+one key state, such as gosrt. Two Robotweax peers never need it. The default
+mode keeps direction separation and sends to such a peer without it.
+
+Qualified on macOS arm64 loopback with AES-128-CTR. Default mode: 150-message
+echo in both roles against Haivision 1.5.7, a 0.3.6-level Robotweax build and
+itself, with and without key rotation; a 13-message echo against a
+zsiec/srtgo 0.4.0 listener was correct. With the option: 200-message echo in
+both roles against Haivision 1.5.7 and against default and shared Robotweax
+peers, with and without key rotation, and against a gosrt 0.11.0 listener
+without rotation.
+Key rotation against gosrt fails with this option exactly as it does for a
+Haivision 1.5.7 caller: both stall when the caller rotates and both receive
+wrong bytes when gosrt rotates. Other key lengths, AES-GCM and a gosrt caller
+are not qualified.
 
 After initial encrypted key material has been confirmed, a local failure while
 preparing the independent direction rejects connection setup, even with

@@ -680,6 +680,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         tests/test_string_option_reset.cpp
         tests/test_peer_handshake_metadata.cpp
         tests/test_implementation_identity.cpp
+        tests/test_shared_handshake_key.cpp
         tests/test_compat_key_negotiation.cpp
         tests/test_profile_admission.cpp
         tests/test_session_authentication_admission.cpp
@@ -1294,9 +1295,9 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         endif()
         foreach(crypto_mode IN LISTS crypto_setup_modes)
             foreach(rendezvous IN ITEMS 0 1)
-                # Calls 1/2 generate initial material; 3/4 and 5/6 prepare
-                # independent responder and initiator DATA directions.
-                foreach(failure_index IN ITEMS 0 3 4 5 6)
+                # Calls 1/2 generate initial material; 3 and 4 draw the
+                # independent responder and initiator DATA keys.
+                foreach(failure_index IN ITEMS 0 3 4)
                     set(probe_name robotweax_srt_crypto_setup_${crypto_mode}_${rendezvous}_${failure_index})
                     add_test(NAME ${probe_name}
                         COMMAND robotweax_srt_crypto_setup_failure_tests

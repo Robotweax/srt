@@ -2347,10 +2347,12 @@ def validate_encrypted_stream(
     # A bidirectional endpoint can confirm one independent initial reverse
     # key even when this fixture sends DATA only forward. Validate that
     # exchange separately: it cannot satisfy forward rotation coverage.
+    # The request names the odd selector, the one the handshake key does
+    # not use, as an ordinary refresh would.
     reverse_material = {identity for _, identity in reverse_requests}
     if (
         len(reverse_material) > 1
-        or any(identity[0] != 1 for identity in reverse_material)
+        or any(identity[0] != 2 for identity in reverse_material)
         or reverse_material.intersection(identity for _, identity in requests)
         or any(
             not any(response_index > request_index and response == identity

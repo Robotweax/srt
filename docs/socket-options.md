@@ -38,6 +38,16 @@ value. When compiling against older headers, guard the example with
 `#ifdef ROBOTWEAX_SRT_CRYPTO_BACKEND_OPENSSL`. No exported symbol, structure
 layout, upstream option value or `SRTO_E_SIZE` changes.
 
+## Shared handshake key
+
+Socket-only `SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY` (`0x01000022`, pre-connect
+`int32_t`, default 0) selects the handshake key for both directions of an
+encrypted caller/listener connection. It is meant for peers that keep one key
+state per connection, repeats key and IV across the two directions and is
+refused with AES-GCM. See
+[Encryption](encryption.md#shared-handshake-key-for-peers-with-one-key-state)
+for behavior, limits and qualification.
+
 ## Remote implementation identity
 
 v0.3.7 supports opt-in identity for Robotweax-to-Robotweax HSv5 Caller/Listener

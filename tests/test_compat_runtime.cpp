@@ -299,7 +299,7 @@ void exercise_gcm_fec_geometry(std::string_view filter,
         }
     }
     if (rotate)
-        REQUIRE_EQ(sender_crypto->active_sender_key(), EncryptionKey::odd);
+        REQUIRE_EQ(sender_crypto->active_sender_key(), EncryptionKey::even);
     for (std::size_t attempt = 0; attempt < 80U; ++attempt) {
         (void)sender.poll();
         sender_now += 10U;
@@ -399,8 +399,8 @@ void exercise_gcm_fec_geometry(std::string_view filter,
     }
     REQUIRE_EQ(source_packets, source_count);
     if (rotate) {
-        REQUIRE_EQ(even_sources, 5U);
-        REQUIRE_EQ(odd_sources, 4U);
+        REQUIRE_EQ(even_sources, 4U);
+        REQUIRE_EQ(odd_sources, 5U);
     }
     REQUIRE_EQ(filter_packets, expected_filter_packets);
 
@@ -4498,8 +4498,7 @@ TEST(compat_runtime_row_fec_reconstructs_encrypted_wire_payload)
     for (const auto& datagram : outgoing) {
         const auto decoded = decode_packet(datagram);
         REQUIRE(decoded);
-        REQUIRE_EQ(decoded.packet.data.encryption_key,
-            EncryptionKey::even);
+        REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::odd);
         if (decoded.packet.data.message_number == 0U
             || decoded.packet.data.sequence
                 != SequenceNumber{700}) {
@@ -5214,15 +5213,14 @@ TEST(compat_runtime_encrypts_payloads_and_exchanges_rotation_keys)
         deliver(caller_output, listener, caller_endpoint);
     };
 
-    exchange_one("encrypted one", EncryptionKey::even);
-    exchange_one("encrypted two", EncryptionKey::even);
+    exchange_one("encrypted one", EncryptionKey::odd);
+    exchange_one("encrypted two", EncryptionKey::odd);
     REQUIRE(saw_request);
     REQUIRE(saw_response);
 
-    exchange_one("encrypted three", EncryptionKey::even);
-    REQUIRE_EQ(caller_crypto->active_sender_key(),
-        EncryptionKey::odd);
-    exchange_one("encrypted four", EncryptionKey::odd);
+    exchange_one("encrypted three", EncryptionKey::odd);
+    REQUIRE_EQ(caller_crypto->active_sender_key(), EncryptionKey::even);
+    exchange_one("encrypted four", EncryptionKey::even);
     REQUIRE(!caller.broken());
     REQUIRE(!listener.broken());
 
@@ -5287,7 +5285,7 @@ TEST(compat_runtime_encrypts_payloads_and_exchanges_rotation_keys)
             REQUIRE(!saw_overrun_data);
             saw_overrun_data = true;
             REQUIRE_EQ(decoded.packet.data.sequence, expected_sequence);
-            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::odd);
+            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::even);
             expected_sequence = expected_sequence.next();
             listener.process_packet(decoded.packet, caller_endpoint);
             continue;
@@ -5327,7 +5325,7 @@ TEST(compat_runtime_encrypts_payloads_and_exchanges_rotation_keys)
             REQUIRE(!saw_overrun_data);
             saw_overrun_data = true;
             REQUIRE_EQ(decoded.packet.data.sequence, expected_sequence);
-            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::odd);
+            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::even);
             expected_sequence = expected_sequence.next();
             listener.process_packet(decoded.packet, caller_endpoint);
             continue;
@@ -5388,16 +5386,14 @@ TEST(compat_runtime_encrypts_payloads_and_exchanges_rotation_keys)
             resumed_data = true;
             REQUIRE_EQ(decoded.packet.data.sequence,
                 expected_sequence);
-            REQUIRE_EQ(decoded.packet.data.encryption_key,
-                EncryptionKey::odd);
+            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::even);
         }
         listener.process_packet(decoded.packet, caller_endpoint);
     }
     REQUIRE(resumed_data);
     expected_sequence = expected_sequence.next();
     REQUIRE_EQ(expected_sequence, SequenceNumber {4});
-    REQUIRE_EQ(caller_crypto->active_sender_key(),
-        EncryptionKey::even);
+    REQUIRE_EQ(caller_crypto->active_sender_key(), EncryptionKey::odd);
     deliver(listener_output, caller, listener_endpoint);
 
     for (std::size_t index = 0; index < 3U; ++index) {
@@ -7015,9 +7011,12 @@ TEST(compat_runtime_drops_undecryptable_data_on_a_secured_enforced_session)
     // KMREQ retries), or a stray packet. Count and drop it without ending
     // the connection or acknowledging its sequence: a valid retransmission
     // of that sequence must still be deliverable.
+    // The fixture uses the shared handshake key so that only the even
+    // selector holds a key: a directional exchange occupies both selectors.
     const CryptoConfiguration crypto_configuration {
         .passphrase = "secured enforced drop fixture",
         .key_length = 16,
+        .shared_handshake_key = true,
     };
     auto sender_crypto = std::make_shared<CryptoSession>(crypto_configuration);
     auto receiver_crypto =
@@ -7029,7 +7028,6 @@ TEST(compat_runtime_drops_undecryptable_data_on_a_secured_enforced_session)
     REQUIRE_EQ(sender_crypto->acknowledge_key_material(
                    receiver_crypto->key_material_response(), true),
         Error::none);
-    confirm_directional_test_keys(*sender_crypto, *receiver_crypto);
     REQUIRE_EQ(receiver_crypto->receiver_state(), CryptoState::secured);
 
     const auto channel = std::make_shared<DatagramChannel>();
@@ -7542,12 +7540,11 @@ TEST(compat_runtime_retransmits_original_ciphertext_across_key_rotation)
         }
         REQUIRE(saw_data);
     }
-    REQUIRE_EQ(original_keys[0], EncryptionKey::even);
-    REQUIRE_EQ(original_keys[1], EncryptionKey::even);
-    REQUIRE_EQ(original_keys[2], EncryptionKey::even);
-    REQUIRE_EQ(original_keys[3], EncryptionKey::odd);
-    REQUIRE_EQ(sender_crypto->active_sender_key(),
-        EncryptionKey::odd);
+    REQUIRE_EQ(original_keys[0], EncryptionKey::odd);
+    REQUIRE_EQ(original_keys[1], EncryptionKey::odd);
+    REQUIRE_EQ(original_keys[2], EncryptionKey::odd);
+    REQUIRE_EQ(original_keys[3], EncryptionKey::even);
+    REQUIRE_EQ(sender_crypto->active_sender_key(), EncryptionKey::even);
     REQUIRE_EQ(sender_crypto->packets_on_active_key(), 1U);
 
     std::array<std::byte, 8> loss_payload{};
@@ -7611,8 +7608,7 @@ TEST(compat_runtime_retransmits_original_ciphertext_across_key_rotation)
             retransmission.packet.payload.end(),
             original.packet.payload.begin()));
     }
-    REQUIRE_EQ(sender_crypto->active_sender_key(),
-        EncryptionKey::odd);
+    REQUIRE_EQ(sender_crypto->active_sender_key(), EncryptionKey::even);
     REQUIRE_EQ(sender_crypto->packets_on_active_key(), 1U);
     const auto statistics = sender.statistics(false, true);
     REQUIRE_EQ(
@@ -7747,7 +7743,7 @@ static void exercise_gcm_immutable_rotation(bool control, bool npd = false,
     const auto original_packet = decode_packet(original);
     REQUIRE(original_packet);
     REQUIRE_EQ(original_packet.packet.data.sequence, SequenceNumber {100});
-    REQUIRE_EQ(original_packet.packet.data.encryption_key, EncryptionKey::even);
+    REQUIRE_EQ(original_packet.packet.data.encryption_key, EncryptionKey::odd);
     REQUIRE_EQ(original_packet.packet.payload.size(), wire_payload_size);
 
     const std::array<std::byte, 1> preannouncement_clear {std::byte {0x45}};
@@ -7764,7 +7760,7 @@ static void exercise_gcm_immutable_rotation(bool control, bool npd = false,
             delayed.push_back(datagram);
             saw_preannouncement_data = true;
             REQUIRE_EQ(decoded.packet.data.sequence, SequenceNumber {101});
-            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::even);
+            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::odd);
         }
     }
     REQUIRE(saw_preannouncement_data);
@@ -7789,10 +7785,10 @@ static void exercise_gcm_immutable_rotation(bool control, bool npd = false,
         if (decoded.packet.kind == PacketKind::data) {
             delayed.push_back(datagram);
             REQUIRE_EQ(decoded.packet.data.sequence, SequenceNumber {102});
-            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::even);
+            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::odd);
         }
     }
-    REQUIRE_EQ(sender_crypto->active_sender_key(), EncryptionKey::odd);
+    REQUIRE_EQ(sender_crypto->active_sender_key(), EncryptionKey::even);
 
     const std::array<std::byte, 1> rotated_clear {std::byte {0x66}};
     REQUIRE_EQ(sender.queue_message(rotated_clear, 0, true, false, -1).status,
@@ -7807,7 +7803,7 @@ static void exercise_gcm_immutable_rotation(bool control, bool npd = false,
             delayed.push_back(datagram);
             saw_rotated_data = true;
             REQUIRE_EQ(decoded.packet.data.sequence, SequenceNumber {103});
-            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::odd);
+            REQUIRE_EQ(decoded.packet.data.encryption_key, EncryptionKey::even);
         }
     }
     REQUIRE(saw_rotated_data);

@@ -363,6 +363,9 @@ struct CryptoConfiguration {
     std::uint32_t refresh_rate_packets = default_key_refresh_rate;
     std::uint32_t preannouncement_packets =
         default_key_preannouncement;
+    // Use the handshake key for both directions, as the reference
+    // implementation does, instead of announcing a separate transmit key.
+    bool shared_handshake_key = false;
 };
 
 struct KeyMaterialBuffer {
@@ -815,6 +818,7 @@ private:
     [[nodiscard]] Error clone_key(
         const KeySlot& source, KeySlot& destination) noexcept;
     [[nodiscard]] Error clone_transmit_keys_to_receive() noexcept;
+    [[nodiscard]] Error clone_receive_keys_to_transmit() noexcept;
     // Shared-schedule helpers; all require shared_schedule_ != nullptr.
     [[nodiscard]] Error install_shared_generation(
         std::uint64_t generation) noexcept;
@@ -950,6 +954,7 @@ private:
     std::uint64_t key_material_revision_ = 0;
     bool pending_acknowledged_ = false;
     bool directional_key_pending_ = false;
+    bool shared_handshake_key_ = false;
     bool unacknowledged_sending_ = false;
 };
 

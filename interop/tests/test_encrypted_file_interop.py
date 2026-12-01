@@ -1214,6 +1214,7 @@ class EncryptedFileInteropTests(unittest.TestCase):
                 else "sender_to_receiver"
             )
             event["key_material"]["content_sha256"] = "a" * 64
+            event["key_material"]["key_selection"] = 2
 
         def validate(events: list[dict[str, object]], forward: str | None = None):
             return run_file_interop.validate_encrypted_stream(
@@ -1232,16 +1233,22 @@ class EncryptedFileInteropTests(unittest.TestCase):
                 RuntimeError, "invalid initial reverse"
             ):
                 validate(mutation)
+        # The forward fixture's second request also names selector 2.
         shared = json.loads(json.dumps(reverse))
         for event in shared:
-            event["key_material"]["content_sha256"] = f"{1:064x}"
+            event["key_material"]["content_sha256"] = f"{2:064x}"
         with self.assertRaisesRegex(RuntimeError, "invalid initial reverse"):
             validate(shared)
-        rotated = json.loads(json.dumps(reverse))
-        for event in rotated:
-            event["key_material"]["key_selection"] = 3
-        with self.assertRaisesRegex(RuntimeError, "invalid initial reverse"):
-            validate(rotated)
+        # Neither a two-key refresh nor the handshake key's own selector is
+        # a valid initial reverse request.
+        for selection in (3, 1):
+            rotated = json.loads(json.dumps(reverse))
+            for event in rotated:
+                event["key_material"]["key_selection"] = selection
+            with self.subTest(selection=selection), self.assertRaisesRegex(
+                RuntimeError, "invalid initial reverse"
+            ):
+                validate(rotated)
         second = json.loads(json.dumps(reverse))
         for event in second:
             event["key_material"]["content_sha256"] = "b" * 64
