@@ -72,6 +72,7 @@ func main() {
 	bytes := flag.Int("bytes", 0, "payload size")
 	chunk := flag.Int("chunk", 1316, "message size")
 	timeout := flag.Duration("timeout", 20*time.Second, "overall limit")
+	passphraseEnv := flag.String("passphrase-env", "", "environment variable holding the passphrase")
 	flag.Parse()
 	if (*role != "listener" && *role != "caller") ||
 		(*data != "send" && *data != "receive") ||
@@ -85,6 +86,13 @@ func main() {
 	})
 
 	config := gosrt.DefaultConfig()
+	if *passphraseEnv != "" {
+		config.Passphrase = os.Getenv(*passphraseEnv)
+		if config.Passphrase == "" {
+			fail("passphrase", fmt.Errorf("%s is unset", *passphraseEnv))
+		}
+		config.PBKeylen = 16
+	}
 	var conn gosrt.Conn
 	if *role == "listener" {
 		listener, err := gosrt.Listen("srt", *address, config)
@@ -96,6 +104,17 @@ func main() {
 		request, err := listener.Accept2()
 		if err != nil {
 			fail("accept", err)
+		}
+		// A gosrt listener takes the passphrase per connection request.
+		if request.IsEncrypted() != (config.Passphrase != "") {
+			request.Reject(gosrt.REJ_UNSECURE)
+			fail("accept", fmt.Errorf("caller encryption does not match the listener"))
+		}
+		if config.Passphrase != "" {
+			if err := request.SetPassphrase(config.Passphrase); err != nil {
+				request.Reject(gosrt.REJ_BADSECRET)
+				fail("accept", err)
+			}
 		}
 		if conn, err = request.Accept(); err != nil {
 			fail("accept", err)

@@ -6,11 +6,18 @@ libsrt in two observable ways that Robotweax accepts: as caller it announces
 initial sequence 0 in INDUCTION and its real value in CONCLUSION, and as
 listener it answers CONCLUSION with SYN cookie 0. This matrix runs one
 unencrypted live transfer for each handshake orientation and data direction.
+
+gosrt keeps one key state per connection. The encrypted scenarios cover what
+works with it: all four combinations with the Robotweax shared handshake key,
+and the two in which Robotweax sends in its default mode. DATA from gosrt to a
+default-mode Robotweax peer is not delivered once gosrt adopts the announced
+key, by design, and is not part of the matrix.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -27,12 +34,20 @@ from interop_common import (
 )
 
 
+PASSPHRASE_VARIABLE = "ROBOTWEAX_SRT_GOSRT_INTEROP_PASSPHRASE"
+# A fixture value for loopback test traffic, not a secret.
+PASSPHRASE = "gosrt interoperability fixture"
+
+
 @dataclass(frozen=True)
 class Scenario:
     name: str
     robotweax_role: str
     robotweax_sends: bool
     seed: int
+    # "none", "default" (direction-separated keys) or "shared" (the
+    # Robotweax shared handshake key).
+    encryption: str = "none"
 
 
 @dataclass(frozen=True)
@@ -49,6 +64,40 @@ def scenario_matrix() -> list[Scenario]:
         Scenario("robotweax-caller-receives", "caller", False, 81_002),
         Scenario("robotweax-listener-receives", "listener", False, 81_003),
         Scenario("robotweax-listener-sends", "listener", True, 81_004),
+        Scenario(
+            "shared-key-robotweax-caller-sends", "caller", True, 81_011, "shared"
+        ),
+        Scenario(
+            "shared-key-robotweax-caller-receives",
+            "caller",
+            False,
+            81_012,
+            "shared",
+        ),
+        Scenario(
+            "shared-key-robotweax-listener-receives",
+            "listener",
+            False,
+            81_013,
+            "shared",
+        ),
+        Scenario(
+            "shared-key-robotweax-listener-sends",
+            "listener",
+            True,
+            81_014,
+            "shared",
+        ),
+        Scenario(
+            "default-key-robotweax-caller-sends", "caller", True, 81_021, "default"
+        ),
+        Scenario(
+            "default-key-robotweax-listener-sends",
+            "listener",
+            True,
+            81_022,
+            "default",
+        ),
     ]
 
 
@@ -87,6 +136,12 @@ def robotweax_command(
         command.extend(
             ["--source-pacing", "--input-bw", str(options.chunk_size * 1_000)]
         )
+    if scenario.encryption != "none":
+        command.extend(
+            ["--passphrase-env", PASSPHRASE_VARIABLE, "--pbkeylen", "16"]
+        )
+    if scenario.encryption == "shared":
+        command.append("--shared-handshake-key")
     return command
 
 
@@ -97,7 +152,7 @@ def gosrt_command(
     payload_path: Path,
     options: RunOptions,
 ) -> list[str]:
-    return [
+    command = [
         str(program),
         "-role",
         "listener" if scenario.robotweax_role == "caller" else "caller",
@@ -114,6 +169,9 @@ def gosrt_command(
         "-timeout",
         f"{options.timeout_seconds}s",
     ]
+    if scenario.encryption != "none":
+        command.extend(["-passphrase-env", PASSPHRASE_VARIABLE])
+    return command
 
 
 def wait_for_ready(
@@ -161,6 +219,7 @@ def run_scenario(
     stdout_path = directory / f"{scenario.name}.listener.stdout"
     stderr_path = directory / f"{scenario.name}.listener.stderr"
 
+    environment = {**os.environ, PASSPHRASE_VARIABLE: PASSPHRASE}
     caller: subprocess.CompletedProcess[str] | None = None
     reason = ""
     with (
@@ -172,6 +231,7 @@ def run_scenario(
             stdout=stdout_stream,
             stderr=stderr_stream,
             text=True,
+            env=environment,
         )
         try:
             wait_for_ready(listener, stdout_path)
@@ -181,6 +241,7 @@ def run_scenario(
                 text=True,
                 timeout=options.timeout_seconds + 5,
                 check=False,
+                env=environment,
             )
             listener_exit = listener.wait(timeout=options.timeout_seconds + 5)
             if caller.returncode != 0:

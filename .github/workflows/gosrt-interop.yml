@@ -59,7 +59,7 @@ jobs:
         run: |
           go version
           go build -o "$RUNNER_TEMP/gosrt_peer" .
-      - name: Live transfer in both handshake orientations
+      - name: Live transfers, plain and encrypted, in both handshake orientations
         run: >-
           python3 interop/run_gosrt_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
