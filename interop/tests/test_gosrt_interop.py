@@ -11,21 +11,65 @@ import run_gosrt_interop as harness  # noqa: E402
 
 class GosrtInteropTests(unittest.TestCase):
     def test_matrix_covers_both_orientations_and_directions(self) -> None:
-        combinations = {
-            (scenario.robotweax_role, scenario.robotweax_sends)
-            for scenario in harness.scenario_matrix()
+        every_combination = {
+            ("caller", True),
+            ("caller", False),
+            ("listener", True),
+            ("listener", False),
         }
+
+        def combinations(encryption: str) -> set[tuple[str, bool]]:
+            return {
+                (scenario.robotweax_role, scenario.robotweax_sends)
+                for scenario in harness.scenario_matrix()
+                if scenario.encryption == encryption
+            }
+
+        self.assertEqual(combinations("none"), every_combination)
+        self.assertEqual(combinations("shared"), every_combination)
+        # gosrt adopts the announced key for its own DATA, which a
+        # default-mode Robotweax peer does not deliver.
         self.assertEqual(
-            combinations,
-            {
-                ("caller", True),
-                ("caller", False),
-                ("listener", True),
-                ("listener", False),
-            },
+            combinations("default"), {("caller", True), ("listener", True)}
         )
-        seeds = [scenario.seed for scenario in harness.scenario_matrix()]
+        scenarios = harness.scenario_matrix()
+        self.assertEqual(
+            {scenario.encryption for scenario in scenarios},
+            {"none", "shared", "default"},
+        )
+        seeds = [scenario.seed for scenario in scenarios]
         self.assertEqual(len(seeds), len(set(seeds)))
+        names = [scenario.name for scenario in scenarios]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_encryption_reaches_both_peers_without_the_passphrase(self) -> None:
+        options = harness.RunOptions()
+        for scenario in harness.scenario_matrix():
+            with self.subTest(scenario=scenario.name):
+                robotweax = harness.robotweax_command(
+                    Path("robotweax"), scenario, 4_000, Path("r"), options
+                )
+                gosrt = harness.gosrt_command(
+                    Path("gosrt"), scenario, 4_000, Path("g"), options
+                )
+                encrypted = scenario.encryption != "none"
+                self.assertEqual("--passphrase-env" in robotweax, encrypted)
+                self.assertEqual("-passphrase-env" in gosrt, encrypted)
+                self.assertEqual(
+                    "--shared-handshake-key" in robotweax,
+                    scenario.encryption == "shared",
+                )
+                # The value travels in the environment, never in arguments.
+                self.assertNotIn(harness.PASSPHRASE, robotweax + gosrt)
+                if encrypted:
+                    self.assertEqual(
+                        robotweax[robotweax.index("--passphrase-env") + 1],
+                        harness.PASSPHRASE_VARIABLE,
+                    )
+                    self.assertEqual(
+                        gosrt[gosrt.index("-passphrase-env") + 1],
+                        harness.PASSPHRASE_VARIABLE,
+                    )
 
     def test_peers_take_opposite_roles_and_directions(self) -> None:
         options = harness.RunOptions()

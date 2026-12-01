@@ -351,4 +351,16 @@ of the required CI gate. To run it locally with Go 1.25 or later:
   --gosrt-peer /path/to/gosrt_peer
 ```
 
-The matrix is unencrypted. Encrypted sessions with gosrt are not covered.
+The matrix also runs encrypted transfers with AES-128-CTR, limited to what
+works with a peer that keeps one key state (see
+[Encryption](encryption.md#shared-handshake-key-for-peers-with-one-key-state)):
+
+| Robotweax mode | Scenarios |
+| --- | --- |
+| `SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY` | Each handshake orientation and data direction |
+| Default mode | Robotweax sends, in each handshake orientation |
+
+DATA from gosrt to a default-mode Robotweax peer is not in the matrix. The
+peer delivers what gosrt sends on the handshake key and nothing after gosrt
+adopts the announced key, so such a transfer stops short without wrong bytes.
+Key rotation, other key lengths and AES-GCM are not covered.

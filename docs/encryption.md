@@ -294,8 +294,14 @@ peers, with and without key rotation, and against a gosrt 0.11.0 listener
 without rotation.
 Key rotation against gosrt fails with this option exactly as it does for a
 Haivision 1.5.7 caller: both stall when the caller rotates and both receive
-wrong bytes when gosrt rotates. Other key lengths, AES-GCM and a gosrt caller
-are not qualified.
+wrong bytes when gosrt rotates. Other key lengths and AES-GCM are not
+qualified.
+
+The `gosrt interoperability` workflow repeats part of this on Linux against
+the pinned gosrt 0.11.0, without rotation: with the option a one-way live
+transfer in each handshake orientation and data direction, a gosrt caller
+included, and in the default mode the two transfers in which Robotweax sends.
+See [protocol edge cases](protocol-edge-cases.md).
 
 After initial encrypted key material has been confirmed, a local failure while
 preparing the independent direction rejects connection setup, even with

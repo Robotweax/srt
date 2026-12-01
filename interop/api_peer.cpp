@@ -90,6 +90,7 @@ struct Configuration {
     int shutdown_grace_milliseconds = 0;
     int sender_start_delay_milliseconds = 0;
     bool source_pacing = false;
+    bool shared_handshake_key = false;
     bool explicit_source_time = false;
     bool measure_timing = false;
     bool expect_eof = false;
@@ -572,6 +573,8 @@ bool parse_arguments(int argc, char** argv, Configuration& configuration)
             }
         } else if (option == "--source-pacing") {
             configuration.source_pacing = true;
+        } else if (option == "--shared-handshake-key") {
+            configuration.shared_handshake_key = true;
         } else if (option == "--explicit-source-time") {
             configuration.explicit_source_time = true;
         } else if (option == "--measure-timing") {
@@ -817,6 +820,11 @@ bool configure_socket(SRTSOCKET socket, const Configuration& configuration)
     }
     if (configuration.pbkeylen != 0
         && !set_option(socket, SRTO_PBKEYLEN, configuration.pbkeylen)) {
+        return false;
+    }
+    if (configuration.shared_handshake_key
+        && !set_option(
+            socket, SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY, std::int32_t {1})) {
         return false;
     }
 #ifdef ENABLE_AEAD_API_PREVIEW
@@ -2687,6 +2695,7 @@ void usage()
                  " [--expect-payload-size 1..1456]"
                  " [--loss-max-ttl N]"
                  " [--passphrase-env NAME] [--pbkeylen 16|24|32]"
+                 " [--shared-handshake-key]"
               << crypto_mode_usage
               << " [--packet-filter CONFIG] [--stream-id ID]"
                  " [--expect-stream-id ID]"
