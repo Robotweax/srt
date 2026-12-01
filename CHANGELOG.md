@@ -7,8 +7,8 @@ version returned by `srt_getversion()`.
 ## 0.3.7 (unreleased)
 
 - Experimental peer authentication: a listener waits for the caller's proof
-  for half the connection timeout, between 1 and 3 seconds, and a source that
-  let that wait run out is paused before it is admitted again. See
+  for half the connection timeout, between 1 and 3 seconds, and a source whose
+  exchange fails during that wait is paused before it is admitted again. See
   [Listener cost and denial of service](docs/peer-authentication.md#listener-cost-and-denial-of-service).
 - Support opt-in [remote implementation identity](docs/implementation-identity.md)
   for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous connections.

@@ -780,26 +780,40 @@ the wait was the whole connection deadline (`SRTO_CONNTIMEO`, 3 seconds by
 default) and could be repeated at once. Two measures now bound it:
 
 - **Proof wait.** After it has sent M2, the listener waits for M3 for half the
-  connection timeout, but at least 1 second and at most 3 seconds: 1.5 seconds
-  with the default `SRTO_CONNTIMEO`. After a verified M3 the connection
-  deadline applies again, so the key exchange that follows is not shortened. A
-  listener on a slow or lossy path gets a longer wait by raising
+  connection timeout, but at least 1 second and at most 3 seconds, and never
+  beyond the connection deadline: 1.5 seconds with the default
+  `SRTO_CONNTIMEO`. The wait is checked on the 250 millisecond retry tick, so a
+  silent claim ends up to a quarter of a second later. After a verified M3 the
+  connection deadline applies again, so the key exchange that follows is not
+  shortened. A listener on a slow or lossy path gets a longer wait by raising
   `SRTO_CONNTIMEO`. A caller that misses the wait must connect again.
-- **Source pause.** A source whose attempt held the listener in this way and
-  did not connect is not admitted to peer authentication again for 2 seconds.
-  Each further failure doubles the pause, up to 32 seconds; 120 quiet seconds
-  or a successful connection reset it. Attempts refused during a pause do not
-  lengthen it. IPv4 sources are counted by address, IPv6 sources by /64
-  prefix. Callers behind one address, for example behind a carrier NAT, share
-  a pause. An identifier that is not pinned is rejected at once and causes no
-  pause.
+- **Source pause.** A source is paused when its exchange ends while the
+  listener waits for M3: the wait or the retry allowance runs out, or M3 cannot
+  be verified. It is then not admitted to peer authentication for 2 seconds.
+  Each further such failure doubles the pause, up to 32 seconds. A successful
+  connection resets it, and so do 120 seconds without a failure after the
+  pause has ended. Attempts refused during a pause are dropped without a
+  reply, as attempts beyond the admission budget are, and do not lengthen the
+  pause. A listener that requires peer authentication refuses them before its
+  listen callback runs. An identifier that is not pinned, a closed listener or
+  socket, a local failure and anything after a verified M3 cause no pause.
+- **Who shares a pause.** IPv4 sources are counted by address and IPv6 sources
+  by /64 prefix. Callers behind one address, for example behind a carrier NAT,
+  and hosts in one /64 share a pause.
 
-This reduces the exposure and does not remove it. With the default timeout one
-address can hold the listener for about 1.5 seconds in every 3.5 at first and
-for under 5 percent of the time when it repeats. A sender behind the same
-address as legitimate callers can keep those callers out, and a sender with
-many addresses can still keep the slot occupied. *Open* for a later version:
-several concurrent pending children.
+This reduces the exposure and does not remove it:
+
+- With the default timeout one address can hold the listener for about 1.75
+  seconds in every 3.75 at first, and for about 5 percent of the time when it
+  repeats.
+- A sender that shares an address or a /64 with legitimate callers can keep
+  those callers out at low cost: one silent claim about every 34 seconds keeps
+  them paused almost all the time, and each of their refused attempts runs
+  into its connection timeout. Before this change the same sender kept every
+  caller out.
+- A sender with many addresses can still keep the slot occupied.
+
+*Open* for a later version: several concurrent pending children.
 
 *Open:* whether public-key admissions should draw from their own budget
 instance or cost more than one token. At 64 admissions per second the work is

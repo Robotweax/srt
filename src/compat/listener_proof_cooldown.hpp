@@ -8,9 +8,9 @@
 
 namespace robotweax::srt::compat {
 
-// Remembers sources whose peer-authenticated setup made the listener wait for
-// a proof and ended without a connection, and refuses their next attempts for
-// a while. A listener keeps one pending
+// Remembers sources whose peer-authenticated exchange failed while the
+// listener waited for their proof, and refuses their next attempts for a
+// while. A listener keeps one pending
 // setup, so a source that claims a pinned key and then never completes its
 // proof could otherwise hold that slot again as soon as it is released.
 //

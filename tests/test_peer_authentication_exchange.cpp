@@ -2457,12 +2457,13 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
                 };
             configuration.cookie_context = &route.validated_cookie;
             listener = std::make_unique<PeerHandshake>(configuration, lo, lp);
-            REQUIRE(!listener->waited_for_proof());
+            REQUIRE(!listener->awaiting_proof());
             auto response =
                 listener->start_admitted_listener(admitted, now, deadline);
             REQUIRE(!response.failed);
             REQUIRE_EQ(response.size, 1U);
-            REQUIRE(listener->waited_for_proof());
+            REQUIRE(listener->awaiting_proof());
+            REQUIRE(!listener->proof_wait_failed());
             confirmation = caller.receive(response.outgoing[0].view(), now);
             REQUIRE(!confirmation.failed);
             REQUIRE_EQ(confirmation.size, 2U);
@@ -2488,6 +2489,7 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
             ->retry(silent.now + wait - std::chrono::milliseconds {1})
             .failed);
     REQUIRE(silent.listener->retry(silent.now + wait).failed);
+    REQUIRE(silent.listener->proof_wait_failed());
     REQUIRE_EQ(silent.lp.handles, 0U);
 
     // A proof that arrives after the wait is refused as well.
@@ -2495,6 +2497,7 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
     REQUIRE(late.listener
             ->receive(late.confirmation.outgoing[0].view(), late.now + wait)
             .failed);
+    REQUIRE(late.listener->proof_wait_failed());
 
     // Once the proof is verified, the overall deadline applies again.
     Exchange proven;
@@ -2505,7 +2508,15 @@ TEST(peer_auth_transport_adapter_listener_bounds_the_wait_for_the_proof)
         1U);
     REQUIRE(!proven.listener->retry(proven.now + wait + milliseconds {1500})
             .failed);
+    REQUIRE(!proven.listener->awaiting_proof());
     REQUIRE(proven.listener->retry(proven.deadline).failed);
+    // A failure after a verified proof is not a failed proof wait.
+    REQUIRE(!proven.listener->proof_wait_failed());
+
+    // Neither is an exchange that the owner aborts while it waits.
+    Exchange aborted;
+    aborted.listener->abort();
+    REQUIRE(!aborted.listener->proof_wait_failed());
 }
 
 TEST(peer_auth_transport_adapter_retry_budget_cleans_pending_secrets)
@@ -2859,7 +2870,8 @@ TEST(peer_auth_public_listener_releases_a_silent_claim_and_pauses_its_source)
     // The listener runs with the default connection timeout.
     const auto wait = PeerHandshake::listener_proof_wait(milliseconds {3000});
     REQUIRE(held >= wait - milliseconds {300});
-    REQUIRE(held < wait + milliseconds {900});
+    // The wait is checked on the 250 ms retry tick.
+    REQUIRE(held < wait + milliseconds {1200});
     const auto released = Clock::now();
     // 2. The same address is not answered again right away.
     REQUIRE(attempt(udp, true, milliseconds {700}) != Outcome::completed);
