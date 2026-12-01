@@ -2092,12 +2092,17 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
             },
             configuration.negotiated_options.retransmit_flag);
     } else {
-        session_.configure_live(
-            configuration.negotiated_options,
-            configuration.handshake_arrival_microseconds,
-            configuration.peer_handshake_timestamp,
-            configuration.options
-                .live_rate_configuration());
+        auto delivery_clock_arrival =
+            configuration.handshake_arrival_microseconds;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (live_ag1_ && live_ag1_->member)
+            delivery_clock_arrival +=
+                ag1_r6::key_lifetime_test_release_hold_us.load(
+                    std::memory_order_acquire);
+#endif
+        session_.configure_live(configuration.negotiated_options,
+            delivery_clock_arrival, configuration.peer_handshake_timestamp,
+            configuration.options.live_rate_configuration());
         session_.set_message_api(configuration.options.message_api());
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         if (live_ag1_) {
@@ -5065,10 +5070,28 @@ bool ConnectionRuntime::process_reliability_packet_locked(
         || processed.receiver_drop_packets != 0U;
     const bool send_edge = session_.send_buffer().size() < send_size_before;
     bool terminal_edge = false;
-    if (packet.kind == PacketKind::control
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    // A receiving member is reported as ended only after its buffer has
+    // released everything. The peer's SHUTDOWN therefore does not end it
+    // while data is still buffered; the buffer rule below does.
+    const bool defer_ag1_shutdown = packet.kind == PacketKind::control
+        && packet.control.type == ControlType::shutdown && live_ag1_
+        && live_ag1_->member && !ag1_receive_timer_mutant()
+        && session_.receive_buffer().occupied() != 0U;
+    if (defer_ag1_shutdown) {
+        ag1_peer_shutdown_seen_ = true;
+        begin_ag1_receive_end_locked(now);
+    }
+#else
+    const bool defer_ag1_shutdown = false;
+#endif
+    if (defer_ag1_shutdown) {
+        // Handled by service_ag1_key_lifetime_locked.
+    } else if (packet.kind == PacketKind::control
         && packet.control.type == ControlType::shutdown) {
         terminate_standby_rtt();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        ag1_peer_shutdown_seen_ = true;
         note_ag1_terminal_locked(true);
 #endif
         peer_closed_ = true;
@@ -5736,8 +5759,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         packet.payload = parity;
     }
 
-    if (packet.kind == PacketKind::data
-        && fec_decoder_active()) {
+    if (packet.kind == PacketKind::data && fec_decoder_active()) {
         // Read only through the destination of a successful open.
         std::array<std::byte, maximum_data_payload_size> authenticated_payload;
         std::span<const std::byte> authenticated_plaintext;
@@ -5981,10 +6003,8 @@ bool ConnectionRuntime::process_handshake(
         return true;
     }
     std::array<std::byte, 1500> datagram{};
-    const auto encoded = encode_handshake_datagram(
-        handshake_replay_response_,
-        PacketTimestamp{static_cast<std::uint32_t>(now)},
-        peer_socket_id_,
+    const auto encoded = encode_handshake_datagram(handshake_replay_response_,
+        PacketTimestamp {static_cast<std::uint32_t>(now)}, peer_socket_id_,
         datagram);
     if (!encoded) {
         break_locked(0);
@@ -6675,23 +6695,10 @@ bool ConnectionRuntime::note_ag1_authenticated_position_locked(
         if (live_ag1_->end)
             live_ag1_->end->position.store(position, std::memory_order_release);
     }
-    if (position >= limits.positions
-        && !ag1_receive_end_deadline_microseconds_) {
-        // The last position arrived. Deliver what is buffered, then end
-        // without waiting for SHUTDOWN. The wait is this receiver's own
-        // delay: its buffer holds data that long before delivery.
-        auto delay_milliseconds =
-            session_.live_options().receive_delay_milliseconds;
-#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-        if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
-            == ag1_r6::KeyLifetimeMutant::receiver_waits_peer_latency)
-            delay_milliseconds =
-                session_.live_options().peer_receive_delay_milliseconds;
-#endif
-        ag1_receive_end_deadline_microseconds_ = now_microseconds()
-            + static_cast<std::uint64_t>(delay_milliseconds) * 1'000U
-            + static_cast<std::uint64_t>(limits.drain_margin.count());
-        notify_readiness();
+    if (position >= limits.positions) {
+        // The last position arrived. The member ends once its buffer has
+        // released everything up to it, without waiting for SHUTDOWN.
+        begin_ag1_receive_end_locked(now_microseconds());
     }
     return true;
 }
@@ -6713,7 +6720,7 @@ void ConnectionRuntime::note_ag1_terminal_locked(bool by_peer_shutdown) noexcept
             ag1_highest_position_ >= limits.positions - limits.window;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
         if (mutant == ag1_r6::KeyLifetimeMutant::receiver_reason_from_shutdown)
-            reached = by_peer_shutdown;
+            reached = by_peer_shutdown || ag1_peer_shutdown_seen_;
         else if (mutant == ag1_r6::KeyLifetimeMutant::receiver_ignores_window)
             reached = true;
 #endif
@@ -6756,6 +6763,28 @@ void ConnectionRuntime::begin_ag1_send_end_locked(std::uint64_t now) noexcept
     notify_readiness();
 }
 
+void ConnectionRuntime::begin_ag1_receive_end_locked(std::uint64_t now) noexcept
+{
+    if (ag1_receive_end_since_microseconds_)
+        return;
+    ag1_receive_end_since_microseconds_ = now;
+    ag1_receive_wait_base_microseconds_ = now;
+    ag1_receive_last_occupied_ = session_.receive_buffer().occupied();
+    notify_readiness();
+}
+
+bool ConnectionRuntime::ag1_receive_timer_mutant() const noexcept
+{
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    const auto mutant =
+        ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire);
+    return mutant == ag1_r6::KeyLifetimeMutant::receiver_waits_peer_latency
+        || mutant == ag1_r6::KeyLifetimeMutant::receiver_timer_only;
+#else
+    return false;
+#endif
+}
+
 void ConnectionRuntime::service_ag1_key_lifetime_locked(
     RuntimePollResult& result) noexcept
 {
@@ -6774,12 +6803,65 @@ void ConnectionRuntime::service_ag1_key_lifetime_locked(
         // Done early once everything up to the limit is acknowledged.
         due = session_.send_buffer().size() == 0U
             || (deadline && now >= *deadline);
-    } else if (ag1_receive_end_deadline_microseconds_) {
-        deadline = ag1_receive_end_deadline_microseconds_;
-        due = now >= *deadline;
+    } else if (ag1_receive_end_since_microseconds_) {
+        const auto limits = ag1::key_lifetime_limits();
+        const auto& options = session_.live_options();
+        const auto margin =
+            static_cast<std::uint64_t>(limits.drain_margin.count());
+        const auto own_delay =
+            static_cast<std::uint64_t>(options.receive_delay_milliseconds)
+            * 1'000U;
+        bool timer_only = false;
+        std::uint64_t timer_delay = own_delay;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        const auto mutant =
+            ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire);
+        if (mutant == ag1_r6::KeyLifetimeMutant::receiver_waits_peer_latency) {
+            timer_only = true;
+            timer_delay = static_cast<std::uint64_t>(
+                              options.peer_receive_delay_milliseconds)
+                * 1'000U;
+        } else if (mutant == ag1_r6::KeyLifetimeMutant::receiver_timer_only) {
+            timer_only = true;
+        }
+#endif
+        const auto occupied = session_.receive_buffer().occupied();
+        if (timer_only) {
+            deadline = *ag1_receive_end_since_microseconds_ + timer_delay
+                + margin;
+            due = now >= *deadline;
+        } else if (occupied == 0U) {
+            // Everything up to the last position has left the buffer: read
+            // through the group, or dropped as too late.
+            due = true;
+        } else {
+            // Upper bound only. It runs on the delivery clock: it starts
+            // when the buffered data is due, and again whenever the reader
+            // takes something, so a later delivery clock or a slow start
+            // cannot end the member before its data was released.
+            if (occupied != ag1_receive_last_occupied_) {
+                ag1_receive_last_occupied_ = occupied;
+                ag1_receive_wait_base_microseconds_ =
+                    std::max(ag1_receive_wait_base_microseconds_, now);
+            }
+            if (const auto next = session_.next_receive_delivery_time();
+                next && *next > ag1_receive_wait_base_microseconds_)
+                ag1_receive_wait_base_microseconds_ = *next;
+            deadline =
+                ag1_receive_wait_base_microseconds_ + own_delay + margin;
+            due = now >= *deadline;
+            // Follow the reader closely: the end is due as soon as it has
+            // taken the last buffered message.
+            if (!due)
+                deadline = std::min<std::uint64_t>(*deadline, now + 5'000U);
+        }
     }
     if (due) {
-        notify_idle_expiry_locked(now); // One SHUTDOWN, never retried.
+        // One SHUTDOWN, never retried, unless the peer already sent its own.
+        if (!ag1_peer_shutdown_seen_)
+            notify_idle_expiry_locked(now);
+        else
+            peer_closed_ = true;
         break_locked(0);
         result = {};
         return;

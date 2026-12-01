@@ -49,6 +49,9 @@ inline std::atomic<std::uint64_t> key_lifetime_test_drain_margin_us {0};
 // Stimulus, not a mutant: lets a sender run past the limit so a test can
 // show what an unchanged receiver does with a position beyond it.
 inline std::atomic<bool> key_lifetime_test_sender_overrun {false};
+// Stimulus, not a mutant: a receiving member's delivery clock is set this
+// much later, so its buffer releases data later than arrival plus its delay.
+inline std::atomic<std::uint64_t> key_lifetime_test_release_hold_us {0};
 
 enum class KeyLifetimeMutant : int {
     none = 0,
@@ -74,9 +77,12 @@ enum class KeyLifetimeMutant : int {
     receiver_accepts_beyond_limit = 10,
     // MG-KL-11: a watch holding only ended events reports itself empty.
     ended_take_reports_empty = 11,
-    // MG-KL-12: the receiver waits the reverse direction's latency, not its
-    // own, before it ends a member that reached E.
+    // MG-KL-12: the receiver ends a member that reached E by a timer on the
+    // reverse direction's latency, not when its buffer has released the data.
     receiver_waits_peer_latency = 12,
+    // MG-KL-13: the receiver ends it by a timer on its own latency plus M,
+    // not when its buffer has released the data.
+    receiver_timer_only = 13,
 };
 inline std::atomic<KeyLifetimeMutant> key_lifetime_mutant {
     KeyLifetimeMutant::none};
