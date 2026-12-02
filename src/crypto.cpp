@@ -2422,6 +2422,7 @@ Error CryptoSession::decrypt(
     // an AES-CTR packet, and whether that was a policy choice.
     const ReceiveSelection traced = select_receive_generation(key, sequence);
     KeySlot* slot = traced.slot;
+#ifndef _WIN32
     {
         static const bool trace =
             std::getenv("ROBOTWEAX_SRT_TRACE_CTR_ROUTE") != nullptr;
@@ -2435,10 +2436,11 @@ Error CryptoSession::decrypt(
                 static_cast<unsigned>(sequence.value()),
                 key == EncryptionKey::even ? "even" : "odd",
                 slot == nullptr ? "none"
-                    : (slot == current ? "current" : "retired"),
+                                : (slot == current ? "current" : "retired"),
                 traced.unique ? 1 : 0, traced.alternative_count);
         }
     }
+#endif
     if (slot == nullptr || !slot->ready()) {
         return Error::cryptographic_failure;
     }
