@@ -100,6 +100,7 @@ jobs:
           export ROBOTWEAX_SRT_TRACE_CTR_ROUTE=1
           runs=0
           failures=0
+          traced=0
           for round in $(seq 1 "$rounds"); do
             pids=()
             for copy in $(seq 1 "$copies"); do
@@ -108,7 +109,14 @@ jobs:
             done
             for index in "${!pids[@]}"; do
               runs=$((runs + 1))
-              if ! wait "${pids[$index]}"; then
+              status=0
+              wait "${pids[$index]}" || status=$?
+              # A run in which any packet was opened with a retired key or by
+              # a policy choice, whether or not the test then failed.
+              if grep -q CTRTRACE "run-$((index + 1)).log"; then
+                traced=$((traced + 1))
+              fi
+              if [[ "$status" -ne 0 ]]; then
                 failures=$((failures + 1))
                 echo "::group::failure $failures, round $round"
                 echo "CTRTRACE lines in this run: $(grep -c CTRTRACE "run-$((index + 1)).log" || true)"
@@ -117,7 +125,7 @@ jobs:
               fi
             done
           done
-          echo "runs=$runs failures=$failures"
+          echo "runs=$runs failures=$failures runs_with_trace_lines=$traced"
           [[ "$failures" -eq 0 ]]
 
   release:
