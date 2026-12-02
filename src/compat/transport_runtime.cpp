@@ -4698,13 +4698,23 @@ bool ConnectionRuntime::process_reliability_packet_locked(
     }
     if (packet.kind == PacketKind::data && crypto_ != nullptr
         && crypto_->enabled() && !crypto_->authenticated_data_enabled()
-        && !consume_filter_control && processed.receiver_packet_accepted_unique
+        && !consume_filter_control
+        && (processed.receiver_packet_accepted_unique
+            || processed.receiver_member_copy_behind_group)
         && packet.data.encryption_key != EncryptionKey::none) {
         // AES-CTR cannot authenticate a packet. Only a sequence the receive
         // window accepted may advance the key-generation frontier and the
         // accepted range of the generation that decrypted it; a spoofed
         // far-ahead sequence would otherwise misroute later packets to a
         // retired key after the next rotation.
+        //
+        // A group member also reports its copy of a sequence the group has
+        // already taken from another member. Such a copy lies behind the
+        // member's window, so it cannot move the frontier ahead of what the
+        // group accepted. Without it, a member whose copies of one whole key
+        // generation all arrived second has no position of that generation,
+        // and it opens the first copies of the next generation under the same
+        // selector with the retired key.
         crypto_->note_accepted_receive_sequence(
             packet.data.encryption_key, packet.data.sequence);
     }
