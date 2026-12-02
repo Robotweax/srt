@@ -6836,8 +6836,8 @@ void ConnectionRuntime::service_ag1_key_lifetime_locked(
             end_on_empty = false;
 #endif
         if (timer_only) {
-            deadline = *ag1_receive_end_since_microseconds_ + timer_delay
-                + margin;
+            deadline =
+                *ag1_receive_end_since_microseconds_ + timer_delay + margin;
             due = now >= *deadline;
         } else if (end_on_empty) {
             // Everything up to the last position has left the buffer: read
@@ -6856,8 +6856,7 @@ void ConnectionRuntime::service_ag1_key_lifetime_locked(
             if (const auto next = session_.next_receive_delivery_time();
                 next && *next > ag1_receive_wait_base_microseconds_)
                 ag1_receive_wait_base_microseconds_ = *next;
-            deadline =
-                ag1_receive_wait_base_microseconds_ + own_delay + margin;
+            deadline = ag1_receive_wait_base_microseconds_ + own_delay + margin;
             bool apply_cap = true;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
             if (mutant == ag1_r6::KeyLifetimeMutant::receiver_no_cap)

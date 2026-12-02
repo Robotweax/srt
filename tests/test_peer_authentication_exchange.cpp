@@ -10814,7 +10814,8 @@ TEST(ag1_key_lifetime_slow_reader_is_capped)
 
         const auto group = member.snapshot.listener_group_socket;
         const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
-        REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+        REQUIRE_EQ(
+            srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
 
         std::vector<robotweax_srt_private_ag1_ended_v1> events;
         std::chrono::steady_clock::time_point ended {};
@@ -10836,11 +10837,11 @@ TEST(ag1_key_lifetime_slow_reader_is_capped)
         while (!ended_seen.load(std::memory_order_acquire)
             && std::chrono::steady_clock::now() < stop_at) {
             SRT_EPOLL_EVENT ready {};
-            const int wait_ms = static_cast<int>(std::min<long long>(
-                50, std::max<long long>(
-                        1, std::chrono::duration_cast<std::chrono::milliseconds>(
-                               stop_at - std::chrono::steady_clock::now())
-                               .count())));
+            const int wait_ms = static_cast<int>(std::min<long long>(50,
+                std::max<long long>(1,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        stop_at - std::chrono::steady_clock::now())
+                        .count())));
             if (srt_epoll_uwait(listener.group_poll, &ready, 1, wait_ms) != 1)
                 continue;
             if ((ready.events & SRT_EPOLL_IN) == 0)
@@ -10932,7 +10933,8 @@ TEST(ag1_key_lifetime_two_members_end_after_release)
         }
         const auto group = first.snapshot.listener_group_socket;
         const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
-        REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+        REQUIRE_EQ(
+            srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
 
         // Join slot 1 at first_isn + overlap_start so both members carry
         // redundant positions [overlap_start, E) and slot 1 remains live past E.
@@ -10979,13 +10981,12 @@ TEST(ag1_key_lifetime_two_members_end_after_release)
 
         // Send 0..overlap_start-1 on slot 0, then redundant overlap_start..E-1
         // on both slots, then E..E+after_limit-1 on slot 1 while reading.
-        REQUIRE_EQ(lifetime_send(first.caller, overlap_start, 0), overlap_start);
+        REQUIRE_EQ(
+            lifetime_send(first.caller, overlap_start, 0), overlap_start);
         const unsigned overlap_count = test_lifetime_positions - overlap_start;
-        REQUIRE_EQ(
-            lifetime_send(first.caller, overlap_count, overlap_start),
+        REQUIRE_EQ(lifetime_send(first.caller, overlap_count, overlap_start),
             overlap_count);
-        REQUIRE_EQ(
-            lifetime_send(second.caller, overlap_count, overlap_start),
+        REQUIRE_EQ(lifetime_send(second.caller, overlap_count, overlap_start),
             overlap_count);
 
         std::vector<robotweax_srt_private_ag1_ended_v1> events;
@@ -11018,8 +11019,7 @@ TEST(ag1_key_lifetime_two_members_end_after_release)
             && (delivered.size() < total_expected
                 || !slot0_ended.load(std::memory_order_acquire))) {
             SRT_EPOLL_EVENT ready {};
-            const int got =
-                srt_epoll_uwait(listener.group_poll, &ready, 1, 20);
+            const int got = srt_epoll_uwait(listener.group_poll, &ready, 1, 20);
             if (got == 1) {
                 if ((ready.events & SRT_EPOLL_ERR) != 0)
                     result.no_group_err = false;
@@ -11089,8 +11089,7 @@ TEST(ag1_key_lifetime_two_members_end_after_release)
             "\"delivered\":%zu,\"end_after_release_ms\":%lld,"
             "\"no_group_err\":%s,\"group_data_ok\":%s}\n",
             static_cast<int>(mutant), result.delivered,
-            result.end_after_release_ms,
-            result.no_group_err ? "true" : "false",
+            result.end_after_release_ms, result.no_group_err ? "true" : "false",
             result.group_data_ok ? "true" : "false");
         (void)srt_close(group);
         return result;
@@ -11099,7 +11098,8 @@ TEST(ag1_key_lifetime_two_members_end_after_release)
     const auto kept = run(KeyLifetimeMutant::none);
     REQUIRE(kept.holds());
     // MG-KL-15: slot 0 ignores buffer release and waits past M for the timer.
-    REQUIRE(!run(KeyLifetimeMutant::receiver_two_member_ignores_release).holds());
+    REQUIRE(
+        !run(KeyLifetimeMutant::receiver_two_member_ignores_release).holds());
     // MG-KL-16: group epoll leaks SRT_EPOLL_ERR from ended slot 0.
     REQUIRE(!run(KeyLifetimeMutant::group_err_on_single_member_end).holds());
 }
@@ -11211,10 +11211,11 @@ TEST(ag1_key_lifetime_first_data_uses_directional_key)
 
         WireKeyObserver wire(member.caller);
         REQUIRE_EQ(lifetime_send(member.caller, 1), 1U);
-        const auto delivered = lifetime_receive(listener,
-            member.snapshot.listener_group_socket,
-            std::chrono::milliseconds(600));
-        const int wire_key = wire.first_data_key.load(std::memory_order_acquire);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(600));
+        const int wire_key =
+            wire.first_data_key.load(std::memory_order_acquire);
         (void)srt_close(member.snapshot.listener_group_socket);
         return c2l_ok && l2c_ok && delivered.size() == 1U
             && wire_key == static_cast<int>(EncryptionKey::even);
