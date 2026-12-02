@@ -47,14 +47,14 @@ jobs:
   # TEMPORARY, for issue 454. Remove this job before the branch is merged.
   # The ACP1 group transfer test delivered a wrong payload twice on hosted
   # macOS runners and never in several hundred local runs. This repeats it
-  # where it fails, with and without the test's wait for confirmed keys, and
-  # prints what the test reports on a mismatch.
+  # where it fails with a trace of the receiver's key choice, and prints the
+  # end of the trace and what the test reports on a mismatch.
   payload_mismatch_repeat:
     name: Repeat ACP1 group transfer (${{ matrix.mode }})
     strategy:
       fail-fast: false
       matrix:
-        mode: [with-key-wait, without-key-wait]
+        mode: [traced]
     runs-on: macos-latest
     timeout-minutes: 100
     steps:
@@ -95,11 +95,9 @@ jobs:
           test=acp1_groups_broadcast_backup_rotation_late_join_replacement_and_policy
           copies=1
           rounds=300
-          # The second mode switches the test's wait for confirmed keys off,
-          # to show the failure and the key states at that moment.
-          if [[ "$MODE" == without-key-wait ]]; then
-            export ACP1_GROUPS_SKIP_KEY_WAIT=1
-          fi
+          # Trace every AES-CTR packet that is opened with a retired key or
+          # by a policy choice between retained keys.
+          export ROBOTWEAX_SRT_TRACE_CTR_ROUTE=1
           runs=0
           failures=0
           for round in $(seq 1 "$rounds"); do
@@ -113,7 +111,8 @@ jobs:
               if ! wait "${pids[$index]}"; then
                 failures=$((failures + 1))
                 echo "::group::failure $failures, round $round"
-                grep -v 'UDP receive buffer' "run-$((index + 1)).log" || true
+                echo "CTRTRACE lines in this run: $(grep -c CTRTRACE "run-$((index + 1)).log" || true)"
+                grep -v 'UDP receive buffer' "run-$((index + 1)).log" | tail -60 || true
                 echo "::endgroup::"
               fi
             done

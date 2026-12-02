@@ -5,6 +5,8 @@
 #include "peer_authentication.hpp"
 #endif
 
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -2416,7 +2418,27 @@ Error CryptoSession::decrypt(
         return Error::unsupported;
     }
     last_ctr_route_known_ = false;
-    KeySlot* slot = receive_slot_for_packet(key, sequence);
+    // TEMPORARY trace for the repetition job: which retained generation opens
+    // an AES-CTR packet, and whether that was a policy choice.
+    const ReceiveSelection traced = select_receive_generation(key, sequence);
+    KeySlot* slot = traced.slot;
+    {
+        static const bool trace =
+            std::getenv("ROBOTWEAX_SRT_TRACE_CTR_ROUTE") != nullptr;
+        const KeySlot* current =
+            key == EncryptionKey::even ? &receive_even_ : &receive_odd_;
+        if (trace && (slot != current || !traced.unique)) {
+            std::fprintf(stderr,
+                "CTRTRACE session=%p seq=%u selector=%s slot=%s unique=%d "
+                "alternatives=%zu\n",
+                static_cast<const void*>(this),
+                static_cast<unsigned>(sequence.value()),
+                key == EncryptionKey::even ? "even" : "odd",
+                slot == nullptr ? "none"
+                    : (slot == current ? "current" : "retired"),
+                traced.unique ? 1 : 0, traced.alternative_count);
+        }
+    }
     if (slot == nullptr || !slot->ready()) {
         return Error::cryptographic_failure;
     }
