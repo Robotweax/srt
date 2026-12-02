@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -104,6 +105,9 @@ int key_state(SRTSOCKET socket, SRT_SOCKOPT option)
 // about, so a transfer waits until every connected member's key is confirmed.
 void wait_for_confirmed_keys(SRTSOCKET sender)
 {
+    // TEMPORARY, for the repetition job: reproduce the failure with the wait off.
+    if (std::getenv("ACP1_GROUPS_SKIP_KEY_WAIT") != nullptr)
+        return;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds {2};
     for (;;) {
