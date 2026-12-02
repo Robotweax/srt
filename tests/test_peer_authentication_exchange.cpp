@@ -10774,6 +10774,127 @@ TEST(ag1_key_lifetime_receiver_waits_for_its_own_latency)
     own_timer.print("receiver_latency_mg_kl_13");
     REQUIRE(!own_timer.holds());
 }
+
+TEST(ag1_key_lifetime_first_data_uses_directional_key)
+{
+    // After the #458 rebase, both directions of a live AG1 member derive
+    // distinct directional transmit/receive keys under the even initial
+    // selector. Neither side can open a packet sealed by the opposite
+    // direction's key, and the first wire DATA carries EncryptionKey::even.
+    struct WireKeyObserver {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::atomic<int> first_data_key {-1};
+
+        explicit WireKeyObserver(SRTSOCKET socket)
+        {
+            const auto record = compat::SocketRegistry::instance().find(socket);
+            REQUIRE(record);
+            {
+                std::lock_guard lock(record->mutex);
+                channel = record->channel;
+            }
+            REQUIRE(channel);
+            channel->set_send_hook_for_testing(send, this);
+        }
+        ~WireKeyObserver()
+        {
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+        }
+        static UdpIoResult send(std::span<const std::byte> bytes,
+            IpEndpoint peer, void* opaque) noexcept
+        {
+            auto& observer = *static_cast<WireKeyObserver*>(opaque);
+            const auto decoded = decode_packet(bytes);
+            if (decoded && decoded.packet.kind == PacketKind::data) {
+                int expected = -1;
+                (void)observer.first_data_key.compare_exchange_strong(expected,
+                    static_cast<int>(decoded.packet.data.encryption_key),
+                    std::memory_order_acq_rel);
+            }
+            return observer.channel->socket.send_to(bytes, peer);
+        }
+    };
+
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::shared_ptr<CryptoSession> caller_crypto;
+        std::shared_ptr<CryptoSession> listener_crypto;
+        {
+            const auto caller_record =
+                compat::SocketRegistry::instance().find(member.caller);
+            const auto listener_record =
+                compat::SocketRegistry::instance().find(
+                    member.snapshot.member_socket);
+            REQUIRE(caller_record);
+            REQUIRE(listener_record);
+            std::lock_guard c_lock(caller_record->mutex);
+            std::lock_guard l_lock(listener_record->mutex);
+            caller_crypto = caller_record->crypto;
+            listener_crypto = listener_record->crypto;
+        }
+        REQUIRE(caller_crypto);
+        REQUIRE(listener_crypto);
+
+        // Verify both directions seal with their own derived even key and that
+        // cross-direction opening fails (no shared transmit/receive key).
+        const auto check_direction = [](CryptoSession& sender,
+                                         CryptoSession& receiver,
+                                         std::uint32_t seq) {
+            DataHeader header {};
+            header.sequence = SequenceNumber {seq};
+            header.message_number = 1U;
+            header.boundary = MessageBoundary::solo;
+            header.timestamp = PacketTimestamp {1'000U};
+            header.destination_socket_id = 42U;
+            header.encryption_key = sender.active_sender_key();
+            const std::array<std::byte, 16> plain {std::byte {0x41},
+                std::byte {0x47}, std::byte {0x31}, std::byte {0x2d},
+                std::byte {0x4b}, std::byte {0x45}, std::byte {0x59},
+                std::byte {0x2d}, std::byte {0x31}, std::byte {0x32},
+                std::byte {0x33}, std::byte {0x34}, std::byte {0x35},
+                std::byte {0x36}, std::byte {0x37}, std::byte {0x38}};
+            std::array<std::byte, 16> cipher {};
+            std::array<std::byte, 16> tag {};
+            std::array<std::byte, 16> opened {};
+            EncryptionKey used = EncryptionKey::none;
+            if (sender.seal(header, plain, cipher, tag, used) != Error::none)
+                return false;
+            if (used != EncryptionKey::even
+                || header.encryption_key != EncryptionKey::even)
+                return false;
+            if (receiver.open(header, cipher, tag, opened) != Error::none
+                || !std::ranges::equal(plain, opened))
+                return false;
+            // Opposite direction's receive key must reject this ciphertext.
+            std::array<std::byte, 16> wrong {};
+            if (sender.open(header, cipher, tag, wrong) == Error::none)
+                return false;
+            return true;
+        };
+
+        const bool c2l_ok =
+            check_direction(*caller_crypto, *listener_crypto, 100U);
+        const bool l2c_ok =
+            check_direction(*listener_crypto, *caller_crypto, 200U);
+
+        WireKeyObserver wire(member.caller);
+        REQUIRE_EQ(lifetime_send(member.caller, 1), 1U);
+        const auto delivered = lifetime_receive(listener,
+            member.snapshot.listener_group_socket,
+            std::chrono::milliseconds(600));
+        const int wire_key = wire.first_data_key.load(std::memory_order_acquire);
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return c2l_ok && l2c_ok && delivered.size() == 1U
+            && wire_key == static_cast<int>(EncryptionKey::even);
+    };
+
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-17: falling back to the #458 odd default selector must fail.
+    REQUIRE(!run(KeyLifetimeMutant::ag1_uses_default_458_selector));
+}
 #endif
 #endif
 
