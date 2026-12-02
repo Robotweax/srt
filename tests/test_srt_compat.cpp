@@ -3450,9 +3450,18 @@ void check_rendezvous_timeout(robotweax::srt::IpAddressFamily family)
         REQUIRE_EQ(srt_close(socket), 0);
         std::size_t handshakes = 0;
         std::array<std::byte, 1'500> datagram {};
-        for (auto pending = peer.wait_readable(0); pending && pending.ready;
-            pending = peer.wait_readable(0)) {
-            REQUIRE(peer.receive_from(datagram));
+        for (;;) {
+            const auto pending = peer.wait_readable(0);
+            REQUIRE(pending);
+            if (!pending.ready)
+                break;
+            const auto received = peer.receive_from(datagram);
+            REQUIRE(received);
+            const auto handshake = decode_handshake_datagram(
+                std::span {datagram}.first(received.bytes_transferred));
+            REQUIRE(handshake);
+            REQUIRE_EQ(handshake.message.packet.request,
+                HandshakeRequest::wave_a_hand);
             ++handshakes;
         }
 
@@ -3461,18 +3470,14 @@ void check_rendezvous_timeout(robotweax::srt::IpAddressFamily family)
                   << " Rendezvous CONNTIMEO=" << timeout_ms << " ms, elapsed="
                   << duration_cast<milliseconds>(elapsed).count()
                   << " ms, handshakes=" << handshakes << "\n";
-        // The lower bound excludes a 1x multiplier, with room for timer
-        // rounding. An extra retry period (250 ms) is excluded by what the
-        // silent peer received, not by the clock: the 24 ms case must end
-        // before the first retransmission, however late the waiting thread
-        // is scheduled. The elapsed time is no measure of that. The first
-        // handshake after runtime start-up has left 155 ms late on a hosted
-        // macOS runner and under sanitizers, and a stalled runner delays the
-        // return by its stall. The upper bound only catches a hang.
+        // A 240 ms deadline precedes the first retry. At 260 ms one retry
+        // is possible, but a delayed wake-up may miss it. Count the packets
+        // at the silent peer because the waiting thread can also wake late.
         REQUIRE(elapsed >= expected - milliseconds {5});
-        REQUIRE(handshakes >= 1U);
         if (timeout_ms == 24) {
             REQUIRE_EQ(handshakes, 1U);
+        } else {
+            REQUIRE(handshakes == 1U || handshakes == 2U);
         }
         REQUIRE(elapsed <= expected + milliseconds {2'000});
     }
