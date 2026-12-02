@@ -7,6 +7,8 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import tempfile
+import time
 
 from interop_common import reserved_udp_ports
 
@@ -16,11 +18,82 @@ from interop_common import reserved_udp_ports
 # limit leaves room for a slow host without hiding a stuck peer for long.
 SCENARIO_TIMEOUT_SECONDS=120
 
-def text(value):
-    # TimeoutExpired carries bytes even when the process ran in text mode.
-    if value is None:
-        return ''
-    return value.decode(errors='replace') if isinstance(value,bytes) else value
+def run_scenario(caller, listener, environment, timeout=SCENARIO_TIMEOUT_SECONDS):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        commands = {'listener': listener, 'caller': caller}
+        processes = {}
+
+        def spawn(role):
+            # Regular files keep both streams draining even while the parent
+            # waits for readiness or for the other peer.
+            with (root / f'{role}.stdout').open('wb') as out, (root / f'{role}.stderr').open('wb') as err:
+                processes[role] = subprocess.Popen(commands[role], env=environment,
+                                                   stdout=out, stderr=err)
+            return processes[role]
+
+        def output(role, stream):
+            path = root / f'{role}.{stream}'
+            return path.read_bytes().decode(errors='replace') if path.exists() else ''
+
+        def remaining():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            return left
+
+        phase = 'listener readiness'
+        deadline = time.monotonic() + timeout
+        try:
+            server = spawn('listener')
+            # Read independently of the writer. A partial line is not ready.
+            with (root / 'listener.stdout').open('rb') as stdout:
+                line = bytearray()
+                while True:
+                    remaining()
+                    exited = server.poll() is not None
+                    line.extend(stdout.readline(4096))
+                    if line.endswith(b'\n'):
+                        if line.strip() != b'ready':
+                            raise ValueError('unexpected listener readiness line')
+                        break
+                    if exited:
+                        raise ValueError('listener exited before reporting ready')
+                    time.sleep(min(0.01, remaining()))
+
+            phase = 'caller completion'
+            remaining()
+            client = spawn('caller')
+            if client.wait(timeout=remaining()) != 0:
+                raise ValueError('caller exited unsuccessfully')
+            phase = 'listener completion'
+            if server.wait(timeout=remaining()) != 0:
+                raise ValueError('listener exited unsuccessfully')
+
+            phase = 'peer results'
+            return tuple(json.loads(output(role, 'stdout').strip().splitlines()[-1])
+                         for role in ('caller', 'listener'))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            failure = f'{phase} did not finish within {timeout} seconds'
+        except (OSError, ValueError, IndexError) as error:
+            failure = f'{phase}: {error}'
+        finally:
+            states = {}
+            for role, process in processes.items():
+                status = process.poll()
+                states[role] = status if status is not None else 'still running'
+                if status is None:
+                    process.kill()
+            for process in processes.values():
+                process.wait()
+
+        details = [failure]
+        for role, command in commands.items():
+            details.extend([f"{role}_exit={states.get(role, 'not started')} {role}_args={command}",
+                            f"{role} stdout:\n{output(role, 'stdout')}",
+                            f"{role} stderr:\n{output(role, 'stderr')}"])
+        raise RuntimeError('\n'.join(details))
+
 
 def main():
     parser=argparse.ArgumentParser()
@@ -68,49 +141,20 @@ def main():
                         if args.group:
                             server_args.extend([str(second_right),str(second_left)])
                             client_args.extend([str(second_left),str(second_right)])
-                    server=subprocess.Popen([str(listener.resolve()),*server_args],env=environment,
-                        stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-                    try:
-                        ready=server.stdout.readline()
-                        if ready.strip()!='ready':
-                            raise RuntimeError('listener startup failed: '+server.stderr.read())
-                        try:
-                            client=subprocess.run([str(caller.resolve()),*client_args],env=environment,
-                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
-                                timeout=SCENARIO_TIMEOUT_SECONDS)
-                        except subprocess.TimeoutExpired as expired:
-                            # Keep what both peers reported: without it a slow
-                            # transfer and a stuck peer look the same.
-                            listener_exit=server.poll()
-                            if listener_exit is None:
-                                server.kill()
-                            output,error=server.communicate()
-                            raise RuntimeError(
-                                f'caller did not finish within {SCENARIO_TIMEOUT_SECONDS} seconds: '
-                                f'listener_exit={"still running" if listener_exit is None else listener_exit} '
-                                f'caller_args={client_args} listener_args={server_args}\n'
-                                f'caller stdout:\n{text(expired.stdout)}\ncaller stderr:\n{text(expired.stderr)}\n'
-                                f'listener stdout:\n{output}\nlistener stderr:\n{error}') from None
-                        output,error=server.communicate(timeout=SCENARIO_TIMEOUT_SECONDS)
-                        if client.returncode or server.returncode:
-                            raise RuntimeError(f'backend transfer failed: caller_exit={client.returncode} listener_exit={server.returncode} caller_args={client_args} listener_args={server_args}\n{client.stdout}\n{client.stderr}\n{output}\n{error}')
-                        client_result=json.loads(client.stdout.strip().splitlines()[-1])
-                        server_result=json.loads(output.strip().splitlines()[-1])
-                        if args.acp1:
-                            assert client_result['acp1'] and server_result['acp1']
-                        if args.rendezvous:
-                            assert client_result['rendezvous'] and server_result['rendezvous']
-                        if args.group:
-                            assert client_result['group']==server_result['group']==args.group
-                        assert client_result['integrity'] and server_result['integrity']
-                        assert {client_result['backend'],server_result['backend']}=={1,3}
-                        results.append(dict(mode=mode,session_auth=auth,acp1=args.acp1,rendezvous=args.rendezvous,group=args.group,key_bytes=key,
-                            caller_backend=client_result['backend'],listener_backend=server_result['backend'],
-                            messages_each_direction=512,rotation_packets=32,integrity=True))
-                    finally:
-                        if server.poll() is None:
-                            server.kill()
-                            server.communicate()
+                    client_result, server_result = run_scenario(
+                        [str(caller.resolve()), *client_args],
+                        [str(listener.resolve()), *server_args], environment)
+                    if args.acp1:
+                        assert client_result['acp1'] and server_result['acp1']
+                    if args.rendezvous:
+                        assert client_result['rendezvous'] and server_result['rendezvous']
+                    if args.group:
+                        assert client_result['group']==server_result['group']==args.group
+                    assert client_result['integrity'] and server_result['integrity']
+                    assert {client_result['backend'],server_result['backend']}=={1,3}
+                    results.append(dict(mode=mode,session_auth=auth,acp1=args.acp1,rendezvous=args.rendezvous,group=args.group,key_bytes=key,
+                        caller_backend=client_result['backend'],listener_backend=server_result['backend'],
+                        messages_each_direction=512,rotation_packets=32,integrity=True))
     args.output.parent.mkdir(parents=True,exist_ok=True)
     args.output.write_text(json.dumps(results,indent=2)+'\n')
     print(f'{len(results)} bidirectional CTR/GCM, rotation and session-auth scenarios passed')
