@@ -1225,6 +1225,7 @@ private:
     // ends once its receive buffer is empty.
     std::optional<std::uint64_t> ag1_receive_end_since_microseconds_;
     std::uint64_t ag1_receive_wait_base_microseconds_ = 0;
+    std::uint64_t ag1_receive_cap_base_microseconds_ = 0;
     std::size_t ag1_receive_last_occupied_ = 0;
     bool ag1_peer_shutdown_seen_ = false;
     std::atomic<bool> ag1_end_pending_ {false};

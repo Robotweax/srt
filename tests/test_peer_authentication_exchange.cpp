@@ -10775,6 +10775,114 @@ TEST(ag1_key_lifetime_receiver_waits_for_its_own_latency)
     REQUIRE(!own_timer.holds());
 }
 
+TEST(ag1_key_lifetime_slow_reader_is_capped)
+{
+    // FU-CAP: a reader taking one message every (own delay + M) / 2 keeps
+    // restarting the per-read bound, so without a cap the member stays alive
+    // until all E positions are drained. With the cap at S + 2 * (delay + M),
+    // the member ends within [cap - 50 ms, cap + 250 ms] with KEY_LIFETIME.
+    static constexpr int delay_ms = 250;
+    static constexpr int margin_ms = 150;
+    static constexpr int cap_ms = 2 * (delay_ms + margin_ms);
+    static constexpr int step_ms = (delay_ms + margin_ms) / 2;
+
+    struct Result {
+        bool key_lifetime = false;
+        std::size_t delivered = 0;
+        long long end_after_first_delivery_ms = -1;
+
+        [[nodiscard]] bool holds() const
+        {
+            return key_lifetime && delivered > 0
+                && delivered < test_lifetime_positions
+                && end_after_first_delivery_ms >= cap_ms - 50
+                && end_after_first_delivery_ms <= cap_ms + 250;
+        }
+    };
+
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERLATENCY,
+                       &delay_ms, sizeof(delay_ms)),
+            0);
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        LifetimeDrop caller_drop(member.caller);
+        caller_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+
+        const auto group = member.snapshot.listener_group_socket;
+        const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+        REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+
+        std::vector<robotweax_srt_private_ag1_ended_v1> events;
+        std::chrono::steady_clock::time_point ended {};
+        std::atomic<bool> ended_seen {false};
+        std::thread relay([&] {
+            events = lifetime_take_ended(
+                listener, std::chrono::milliseconds(cap_ms + 900));
+            ended = std::chrono::steady_clock::now();
+            ended_seen.store(true, std::memory_order_release);
+            if (!events.empty())
+                (void)srt_close(member.snapshot.member_socket);
+        });
+
+        std::optional<std::chrono::steady_clock::time_point> first_delivery;
+        std::size_t delivered = 0;
+        const auto stop_at = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(delay_ms + cap_ms + 700);
+        char buffer[128] {};
+        while (!ended_seen.load(std::memory_order_acquire)
+            && std::chrono::steady_clock::now() < stop_at) {
+            SRT_EPOLL_EVENT ready {};
+            const int wait_ms = static_cast<int>(std::min<long long>(
+                50, std::max<long long>(
+                        1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                               stop_at - std::chrono::steady_clock::now())
+                               .count())));
+            if (srt_epoll_uwait(listener.group_poll, &ready, 1, wait_ms) != 1)
+                continue;
+            if ((ready.events & SRT_EPOLL_IN) == 0)
+                break;
+            const int n = srt_recvmsg2(group, buffer, sizeof(buffer), nullptr);
+            if (n > 0) {
+                if (!first_delivery)
+                    first_delivery = std::chrono::steady_clock::now();
+                ++delivered;
+                std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
+            } else {
+                break;
+            }
+        }
+        relay.join();
+        Result result;
+        result.delivered = delivered;
+        result.key_lifetime = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        if (!events.empty() && first_delivery) {
+            result.end_after_first_delivery_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ended - *first_delivery)
+                    .count();
+        }
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"slow_reader_cap\",\"mutant\":%d,"
+            "\"delay_ms\":%d,\"margin_ms\":%d,\"cap_ms\":%d,"
+            "\"delivered\":%zu,\"end_after_first_delivery_ms\":%lld}\n",
+            static_cast<int>(mutant), delay_ms, margin_ms, cap_ms,
+            result.delivered, result.end_after_first_delivery_ms);
+        (void)srt_close(group);
+        return result;
+    };
+
+    const auto kept = run(KeyLifetimeMutant::none);
+    REQUIRE(kept.holds());
+    // MG-KL-14: without the cap, slow reads keep extending the bound past cap.
+    const auto uncapped = run(KeyLifetimeMutant::receiver_no_cap);
+    REQUIRE(!uncapped.holds());
+}
+
 TEST(ag1_key_lifetime_first_data_uses_directional_key)
 {
     // After the #458 rebase, both directions of a live AG1 member derive

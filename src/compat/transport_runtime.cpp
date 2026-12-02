@@ -6769,6 +6769,9 @@ void ConnectionRuntime::begin_ag1_receive_end_locked(std::uint64_t now) noexcept
         return;
     ag1_receive_end_since_microseconds_ = now;
     ag1_receive_wait_base_microseconds_ = now;
+    const auto first_delivery = session_.next_receive_delivery_time();
+    ag1_receive_cap_base_microseconds_ =
+        first_delivery ? std::max(now, *first_delivery) : now;
     ag1_receive_last_occupied_ = session_.receive_buffer().occupied();
     notify_readiness();
 }
@@ -6849,6 +6852,16 @@ void ConnectionRuntime::service_ag1_key_lifetime_locked(
                 ag1_receive_wait_base_microseconds_ = *next;
             deadline =
                 ag1_receive_wait_base_microseconds_ + own_delay + margin;
+            bool apply_cap = true;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            if (mutant == ag1_r6::KeyLifetimeMutant::receiver_no_cap)
+                apply_cap = false;
+#endif
+            if (apply_cap) {
+                const auto cap = ag1_receive_cap_base_microseconds_
+                    + 2U * (own_delay + margin);
+                deadline = std::min(*deadline, cap);
+            }
             due = now >= *deadline;
             // Follow the reader closely: the end is due as soon as it has
             // taken the last buffered message.

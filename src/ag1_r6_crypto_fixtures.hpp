@@ -83,6 +83,8 @@ enum class KeyLifetimeMutant : int {
     // MG-KL-13: the receiver ends it by a timer on its own latency plus M,
     // not when its buffer has released the data.
     receiver_timer_only = 13,
+    // MG-KL-14: the receiver has no absolute cap on slow-reader bound restarts.
+    receiver_no_cap = 14,
     // MG-KL-17: peer-authenticated / AG1 sessions use the #458 default odd
     // initial transmit key selector instead of even.
     ag1_uses_default_458_selector = 17,
