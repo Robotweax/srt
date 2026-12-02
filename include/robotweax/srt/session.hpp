@@ -176,6 +176,10 @@ struct ReliabilityProcessResult {
     std::uint64_t receiver_belated_delay_microseconds = 0;
     bool receiver_packet_accepted_unique = false;
     bool receiver_packet_belated = false;
+    // A group member's first copy of a sequence that the group has already
+    // taken from another member: behind this member's window, not a duplicate
+    // of anything it held itself.
+    bool receiver_member_copy_behind_group = false;
     bool receiver_filter_control_packet = false;
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept

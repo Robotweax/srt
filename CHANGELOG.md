@@ -6,6 +6,12 @@ version returned by `srt_getversion()`.
 
 ## 0.3.7 (unreleased)
 
+- A receiving member of a connection group with AES-CTR and key rotation no
+  longer opens DATA with a retired key after its copies of one whole key
+  generation arrived later than another member's. The receiver delivered
+  bytes that were not the sender's payload in that case. AES-GCM was not
+  affected. See
+  [Encryption](docs/encryption.md).
 - Experimental peer authentication: a listener waits for the caller's proof
   for half the connection timeout, between 1 and 3 seconds, and no longer for
   the whole connection timeout. A silent caller that names a pinned key now

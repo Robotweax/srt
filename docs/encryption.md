@@ -586,6 +586,16 @@ generation is retired, so the window is bounded by one key generation. With
 the default refresh rate this requires a receiver to accept nothing for
 almost a whole generation of 16,777,216 packets.
 
+A member of a connection group reports one more kind of position. When the
+group has already taken a sequence from another member, this member's own copy
+arrives behind its receive window and is not accepted there; the member still
+reports that position to its key routing. Otherwise a member whose copies of
+one whole generation all arrived second would have no position of that
+generation, although it received every packet, and would open the first copies
+of the next generation under the same selector with the retired key. Such a
+copy lies behind the member's window, so it cannot move the routing ahead of
+what the group accepted.
+
 A retired generation remains eligible only while its retirement is within
 half the sequence space (2^30 positions) of the receive frontier. Beyond that
 its finite sequences are being reused by a later generation, and an old

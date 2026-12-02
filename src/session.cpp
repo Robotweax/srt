@@ -1095,6 +1095,9 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 return {.error = dropped};
             }
         }
+        result.receiver_member_copy_behind_group =
+            member_receive_horizon_.has_value()
+            && inserted.status == ReceiveStatus::older_than_window;
         result.receiver_packet_belated =
             inserted.status == ReceiveStatus::older_than_window
             || (inserted.status == ReceiveStatus::duplicate
