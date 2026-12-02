@@ -44,6 +44,82 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # TEMPORARY, for issue 454. Remove this job before the branch is merged.
+  # The ACP1 group transfer test delivered a wrong payload twice on hosted
+  # macOS runners and never in several hundred local runs. This repeats it
+  # where it fails, alone and with three copies at once, and prints what the
+  # test reports on a mismatch.
+  payload_mismatch_repeat:
+    name: Repeat ACP1 group transfer (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [alone, three-at-once]
+    runs-on: macos-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OpenSSL
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install openssl@3 pkg-config
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Configure
+        run: >-
+          cmake -S . -B build-hybrid
+          -DCMAKE_BUILD_TYPE=Release
+          -DROBOTWEAX_SRT_CRYPTO_BACKEND=openssl
+          -DENABLE_AEAD_API_PREVIEW=ON
+          -DENABLE_MAXREXMITBW=OFF
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON
+          -DROBOTWEAX_SRT_BUILD_TESTS=ON
+          -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
+          -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF
+          -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: >-
+          cmake --build build-hybrid
+          --config Release
+          --target robotweax_srt_tests
+          --parallel 3
+      - name: Repeat the test
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -uo pipefail
+          test=acp1_groups_broadcast_backup_rotation_late_join_replacement_and_policy
+          copies=1
+          rounds=300
+          if [[ "$MODE" == three-at-once ]]; then
+            copies=3
+            rounds=120
+          fi
+          runs=0
+          failures=0
+          for round in $(seq 1 "$rounds"); do
+            pids=()
+            for copy in $(seq 1 "$copies"); do
+              build-hybrid/robotweax_srt_tests "$test" > "run-$copy.log" 2>&1 &
+              pids+=("$!")
+            done
+            for index in "${!pids[@]}"; do
+              runs=$((runs + 1))
+              if ! wait "${pids[$index]}"; then
+                failures=$((failures + 1))
+                echo "::group::failure $failures, round $round"
+                grep -v 'UDP receive buffer' "run-$((index + 1)).log" || true
+                echo "::endgroup::"
+              fi
+            done
+          done
+          echo "runs=$runs failures=$failures"
+          [[ "$failures" -eq 0 ]]
+
   release:
     name: Hybrid control Release (${{ matrix.os }})
     strategy:
