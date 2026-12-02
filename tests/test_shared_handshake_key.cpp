@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -444,46 +445,84 @@ TEST(compat_shared_handshake_key_is_rechecked_after_the_listen_callback)
 TEST(compat_shared_handshake_key_from_the_callback_refuses_a_group_member)
 {
     REQUIRE_EQ(srt_startup() >= 0, true);
-    const SRTSOCKET listener = srt_create_socket();
-    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BROADCAST);
-    REQUIRE(listener != SRT_INVALID_SOCK);
-    REQUIRE(group != SRT_INVALID_SOCK);
-    const char passphrase[] = "shared handshake key fixture";
-    const std::int32_t on = 1;
-    const std::int32_t timeout = 3000;
-    for (const SRTSOCKET socket : {listener, group}) {
-        REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, passphrase,
-                       sizeof(passphrase) - 1),
+    for (const std::int32_t shared_key : {0, 1}) {
+        const SRTSOCKET listener = srt_create_socket();
+        const SRTSOCKET group = srt_create_group(SRT_GTYPE_BROADCAST);
+        REQUIRE(listener != SRT_INVALID_SOCK);
+        REQUIRE(group != SRT_INVALID_SOCK);
+        const char passphrase[] = "shared handshake key fixture";
+        const std::int32_t on = 1;
+        const std::int32_t timeout = 3000;
+        for (const SRTSOCKET socket : {listener, group}) {
+            REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, passphrase,
+                           sizeof(passphrase) - 1),
+                0);
+        }
+        REQUIRE_EQ(
+            srt_setsockflag(group, SRTO_CONNTIMEO, &timeout, sizeof(timeout)),
             0);
+        REQUIRE_EQ(
+            srt_setsockflag(listener, SRTO_RCVTIMEO, &timeout, sizeof(timeout)),
+            0);
+        // listen() refuses the option on a listener that accepts groups, so only
+        // the callback can bring it to a joining member.
+        REQUIRE_EQ(
+            srt_setsockflag(listener, SRTO_GROUPCONNECT, &on, sizeof(on)), 0);
+        struct Admission {
+            std::int32_t shared_key;
+            std::atomic<bool> configured {false};
+        } admission {shared_key};
+        REQUIRE_EQ(
+            srt_listen_callback(
+                listener,
+                [](void* opaque, SRTSOCKET member, int, const sockaddr*,
+                    const char*) {
+                    auto& settings = *static_cast<Admission*>(opaque);
+                    const std::uint64_t domain = 11;
+                    if (srt_setsockflag(member, SRTO_ROBOTWEAX_GROUPDOMAIN,
+                            &domain, sizeof(domain))
+                            != 0
+                        || srt_setsockflag(member,
+                               SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY,
+                               &settings.shared_key,
+                               sizeof(settings.shared_key))
+                            != 0)
+                        return SRT_ERROR;
+                    settings.configured.store(true);
+                    return 0;
+                },
+                &admission),
+            0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(
+            srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                sizeof(address)),
+            0);
+        int length = sizeof(address);
+        REQUIRE_EQ(srt_getsockname(listener,
+                       reinterpret_cast<sockaddr*>(&address), &length),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 1), 0);
+        auto endpoint = srt_prepare_endpoint(nullptr,
+            reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+        const auto connected = srt_connect_group(group, &endpoint, 1);
+        REQUIRE(admission.configured.load());
+        if (shared_key == 0) {
+            REQUIRE(connected != SRT_ERROR);
+            const auto mirror = srt_accept(listener, nullptr, nullptr);
+            REQUIRE(mirror != SRT_INVALID_SOCK);
+            REQUIRE_EQ(srt_getsockstate(group), SRTS_CONNECTED);
+            REQUIRE_EQ(srt_close(mirror), 0);
+        } else {
+            REQUIRE_EQ(connected, SRT_ERROR);
+            REQUIRE(endpoint.id != SRT_INVALID_SOCK);
+            REQUIRE_EQ(srt_getrejectreason(endpoint.id), SRT_REJ_GROUP);
+        }
+        REQUIRE_EQ(srt_close(group), 0);
+        REQUIRE_EQ(srt_close(listener), 0);
     }
-    REQUIRE_EQ(
-        srt_setsockflag(group, SRTO_CONNTIMEO, &timeout, sizeof(timeout)), 0);
-    // listen() refuses the option on a listener that accepts groups, so only
-    // the callback can bring it to a joining member.
-    REQUIRE_EQ(
-        srt_setsockflag(listener, SRTO_GROUPCONNECT, &on, sizeof(on)), 0);
-    CallbackOption change {SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY};
-    REQUIRE_EQ(
-        srt_listen_callback(listener, set_option_in_listen_callback, &change),
-        0);
-    sockaddr_in address {};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
-                   sizeof(address)),
-        0);
-    int length = sizeof(address);
-    REQUIRE_EQ(srt_getsockname(
-                   listener, reinterpret_cast<sockaddr*>(&address), &length),
-        0);
-    REQUIRE_EQ(srt_listen(listener, 1), 0);
-    // A group member shares its transmit schedule with the other members.
-    REQUIRE_EQ(srt_connect(group, reinterpret_cast<const sockaddr*>(&address),
-                   sizeof(address)),
-        SRT_ERROR);
-    REQUIRE_EQ(change.result, 0);
-    REQUIRE_EQ(srt_close(group), 0);
-    REQUIRE_EQ(srt_close(listener), 0);
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 

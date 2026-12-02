@@ -300,8 +300,9 @@ with it either payload once the other is known or guessable.
   `SRT_EINVPARAM` at connect or listen.
 - A listener checks the accepted socket again after the listen callback. A
   callback that completes the combination with session authentication, ACP1
-  or AES-GCM gets the caller rejected with `SRT_REJ_UNSECURE`. A group member
-  that the callback gives the option is not connected either.
+  or AES-GCM gets the caller rejected with `SRT_REJ_UNSECURE`. A group join that the
+  callback otherwise admits is rejected with `SRT_REJ_GROUP` if the callback
+  enables the shared handshake key.
 
 Use the option only when DATA must also be received from a peer that keeps
 one key state, such as gosrt. Two Robotweax peers never need it. The default
