@@ -51,6 +51,7 @@ robotweax_srt_ag1_caller_fixture \
 | `--context-hex HEX` | The 32-byte Group context |
 | `--caller-group ID`, `--listener-group ID` | Group identifiers in the binding. Both must have the Group bit `0x40000000` set |
 | `--mode create-join\|create\|join` | Which members to run. Default `create-join` |
+| `--slot 0\|1` | Slot number for JOIN. Default `1` |
 | `--incarnation-hex HEX` | The 16-byte incarnation to join. Required for `--mode join`; otherwise the tool uses the one its CREATE member received |
 | `--messages N`, `--interval-ms N`, `--start-delay-ms N` | Marked messages per member, their spacing, and a delay before the first |
 | `--marker TEXT` | Label carried in every payload. Default `marker` |

@@ -46,6 +46,7 @@ struct Options {
     std::uint32_t caller_group = 0, listener_group = 0;
     std::string mode = "create-join"; // create, join, create-join
     std::string marker = "marker";
+    int join_slot = 1;
     int messages = 0, interval_ms = 20, start_delay_ms = 0;
     int join_delay_ms = 0, join_attempts = 1, join_retry_ms = 200;
     int latency_ms = -1, connect_timeout_ms = 3000, linger_ms = 0;
@@ -70,6 +71,7 @@ int usage()
            "example 0x40000011\n"
            "  --listener-group ID          listener Group identifier\n"
            "  [--mode create-join|create|join]   default create-join\n"
+           "  [--slot 0|1]                 JOIN slot, default 1\n"
            "  [--incarnation-hex HEX]      16-byte incarnation, required for "
            "--mode join\n"
            "  [--messages N] [--interval-ms N] [--start-delay-ms N] [--marker "
@@ -128,6 +130,8 @@ bool parse(int argc, char** argv, Options& options)
             ok = number(value, options.listener_group);
         else if (name == "--mode")
             options.mode = value;
+        else if (name == "--slot")
+            ok = number(value, options.join_slot);
         else if (name == "--marker")
             options.marker = value;
         else if (name == "--messages")
@@ -160,6 +164,7 @@ bool parse(int argc, char** argv, Options& options)
         && !options.pin_file.empty() && !options.passphrase_file.empty()
         && options.caller_group != 0 && options.listener_group != 0
         && options.messages >= 0 && options.interval_ms >= 0
+        && (options.join_slot == 0 || options.join_slot == 1)
         && options.join_attempts >= 1
         && (options.mode != "join" || !options.incarnation_hex.empty())
         && options.marker.find_first_of("\"\\ \n") == std::string::npos;
@@ -493,7 +498,7 @@ int main(int argc, char** argv)
 
     Member first, second;
     second.role = "join";
-    second.slot = 1;
+    second.slot = static_cast<std::uint8_t>(options.join_slot);
     bool ok = true;
     const bool create = options.mode != "join", join = options.mode != "create";
     if (create) {
