@@ -939,21 +939,32 @@ std::optional<SequenceNumber> ReceiveBuffer::next_expired_gap(
         return std::nullopt;
     if (cursor.distance_from(first_stored_sequence_) < 0)
         cursor = first_stored_sequence_;
-    while (remaining_inspections != 0U) {
-        const auto offset = cursor.distance_from(first_stored_sequence_);
-        if (offset < 0 || static_cast<std::size_t>(offset) >= capacity()
-            || cursor.distance_from(armed_gap_end_) >= 0)
-            break;
-        --remaining_inspections;
-        const auto sequence = cursor;
-        cursor = cursor.next();
-        const auto& slot =
-            slots_[(head_ + static_cast<std::size_t>(offset)) % capacity()];
+    const auto offset =
+        static_cast<std::size_t>(cursor.distance_from(first_stored_sequence_));
+    const auto size = capacity();
+    // No armed gap lies at or behind armed_gap_end_.
+    const auto end = armed_gap_end_.distance_from(first_stored_sequence_);
+    const auto stop = end <= 0 ? std::size_t {0}
+                               : std::min(size, static_cast<std::size_t>(end));
+    if (offset >= stop)
+        return std::nullopt;
+
+    // Traverse the ring by offset and advance the sequence cursor once per scan.
+    const auto limit = std::min(remaining_inspections, stop - offset);
+    for (std::size_t i = 0; i < limit; ++i) {
+        const auto& slot = slots_[(head_ + offset + i) % size];
         if (!slot.occupied && !slot.dropped
             && slot.gap_deadline_microseconds != 0U
-            && slot.gap_deadline_microseconds <= now_microseconds)
+            && slot.gap_deadline_microseconds <= now_microseconds) {
+            const auto sequence =
+                cursor.advanced(static_cast<std::uint32_t>(i));
+            cursor = sequence.next();
+            remaining_inspections -= i + 1U;
             return sequence;
+        }
     }
+    cursor = cursor.advanced(static_cast<std::uint32_t>(limit));
+    remaining_inspections -= limit;
     return std::nullopt;
 }
 

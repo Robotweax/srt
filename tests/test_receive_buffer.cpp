@@ -1343,6 +1343,54 @@ TEST(receive_buffer_sensor_expiration_inspects_each_slot_once_across_wrap)
     }
 }
 
+TEST(receive_buffer_expired_gap_scan_resumes_at_budget_and_ring_boundaries)
+{
+    const SequenceNumber initial {SequenceNumber::mask - 5U};
+    ReceiveBuffer buffer {initial, 7};
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        REQUIRE(buffer.insert(
+            data_packet(initial.advanced(i), 1, MessageBoundary::solo, {})));
+        REQUIRE(buffer.pop_message({}));
+    }
+    // Offset 3 crosses sequence zero. Offset 4 wraps the physical ring.
+    const auto first = buffer.first_stored_sequence();
+    REQUIRE_EQ(first, SequenceNumber {SequenceNumber::mask - 2U});
+    buffer.mark_gap({first.next(), first.next()}, 101U);
+    buffer.mark_gap({first.advanced(3), first.advanced(4)}, 100U);
+
+    auto cursor = initial;
+    std::size_t remaining = 0;
+    REQUIRE(!buffer.next_expired_gap(100U, cursor, remaining));
+    REQUIRE_EQ(cursor, first);
+    REQUIRE_EQ(remaining, 0U);
+
+    remaining = 3;
+    REQUIRE(!buffer.next_expired_gap(100U, cursor, remaining));
+    REQUIRE_EQ(cursor, SequenceNumber {0});
+    REQUIRE_EQ(remaining, 0U);
+
+    remaining = 1;
+    REQUIRE_EQ(buffer.next_expired_gap(100U, cursor, remaining),
+        std::optional<SequenceNumber> {SequenceNumber {0}});
+    REQUIRE_EQ(cursor, SequenceNumber {1});
+    REQUIRE_EQ(remaining, 0U);
+
+    remaining = 5;
+    REQUIRE_EQ(buffer.next_expired_gap(100U, cursor, remaining),
+        std::optional<SequenceNumber> {SequenceNumber {1}});
+    REQUIRE_EQ(cursor, SequenceNumber {2});
+    REQUIRE_EQ(remaining, 4U);
+    // The walk ends behind the last armed gap, here offset 4. The two slots
+    // behind it cannot hold a deadline; they are not inspected and the
+    // budget for them is kept.
+    REQUIRE(!buffer.next_expired_gap(100U, cursor, remaining));
+    REQUIRE_EQ(cursor, SequenceNumber {2});
+    REQUIRE_EQ(remaining, 4U);
+    REQUIRE(!buffer.next_expired_gap(100U, cursor, remaining));
+    REQUIRE_EQ(cursor, SequenceNumber {2});
+    REQUIRE_EQ(remaining, 4U);
+}
+
 TEST(receive_buffer_rejected_solo_cycle_has_no_stale_message_state)
 {
     ReceiveBuffer buffer {SequenceNumber {SequenceNumber::mask - 100U}, 8192};
