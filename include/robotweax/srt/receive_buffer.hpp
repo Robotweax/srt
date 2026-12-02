@@ -281,6 +281,10 @@ private:
     // Slots whose gap_deadline_microseconds is set. Lets the sensor gap
     // queries return without walking the buffer when none is.
     std::size_t armed_gap_deadlines_ = 0;
+    // One past the last sequence that had a deadline armed while any was
+    // armed. The gap queries hold the connection lock on every service
+    // pass, so they stop here and do not walk the rest of the capacity.
+    SequenceNumber armed_gap_end_ {};
     std::size_t buffered_payload_bytes_ = 0;
     SequenceNumber first_buffered_sequence_ {};
     SequenceNumber last_buffered_sequence_ {};

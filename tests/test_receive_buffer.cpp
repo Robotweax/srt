@@ -1270,6 +1270,51 @@ TEST(receive_buffer_gap_expiry_inspects_nothing_without_an_armed_deadline)
     REQUIRE_EQ(after.second, 0U);
 }
 
+TEST(receive_buffer_gap_expiry_walk_ends_behind_the_last_armed_gap)
+{
+    // One gap near the head of a large buffer, not yet expired. The expiry
+    // runs on every service pass under the connection lock; it may look at
+    // the packets up to the last armed gap, not at the whole capacity.
+    const std::size_t capacity = 8'192;
+    const SequenceNumber first {SequenceNumber::mask - 1U};
+    ReceiveBuffer buffer {first, capacity};
+    const std::array<std::byte, 1> payload {};
+    REQUIRE(
+        buffer.insert(data_packet(first, 1, MessageBoundary::solo, payload)));
+    for (std::uint32_t offset = 2; offset < 6; ++offset) {
+        REQUIRE(buffer.insert(data_packet(
+            first.advanced(offset), offset, MessageBoundary::solo, payload)));
+    }
+    buffer.mark_gap({.first = first.next(), .last = first.next()}, 500U);
+    const auto walk = [&](std::uint64_t now) {
+        auto cursor = buffer.first_stored_sequence();
+        auto remaining = capacity;
+        const auto found = buffer.next_expired_gap(now, cursor, remaining);
+        return std::pair {found, capacity - remaining};
+    };
+    const auto pending = walk(499U);
+    REQUIRE(!pending.first.has_value());
+    REQUIRE(pending.second <= 2U);
+    REQUIRE_EQ(buffer.next_gap_deadline(), std::optional<std::uint64_t> {500U});
+
+    // A second gap further back moves the end of the walk with it.
+    REQUIRE(buffer.insert(
+        data_packet(first.advanced(40), 40, MessageBoundary::solo, payload)));
+    buffer.mark_gap(
+        {.first = first.advanced(30), .last = first.advanced(31)}, 900U);
+    const auto two = walk(499U);
+    REQUIRE(!two.first.has_value());
+    REQUIRE(two.second <= 32U);
+    REQUIRE_EQ(buffer.next_gap_deadline(), std::optional<std::uint64_t> {500U});
+    REQUIRE_EQ(walk(500U).first, std::optional<SequenceNumber> {first.next()});
+    REQUIRE_EQ(walk(900U).first, std::optional<SequenceNumber> {first.next()});
+    REQUIRE_EQ(buffer.drop_range({.first = first.next(), .last = first.next()}),
+        Error::none);
+    REQUIRE_EQ(buffer.next_gap_deadline(), std::optional<std::uint64_t> {900U});
+    REQUIRE_EQ(
+        walk(900U).first, std::optional<SequenceNumber> {first.advanced(30)});
+}
+
 TEST(receive_buffer_sensor_expiration_inspects_each_slot_once_across_wrap)
 {
     for (const std::size_t capacity : {8U, 8192U}) {

@@ -877,6 +877,10 @@ void ReceiveBuffer::mark_gap(
             if (!slot.occupied && !slot.dropped
                 && slot.gap_deadline_microseconds == 0U) {
                 slot.gap_deadline_microseconds = deadline_microseconds;
+                if (armed_gap_deadlines_ == 0U
+                    || sequence.distance_from(armed_gap_end_) >= 0) {
+                    armed_gap_end_ = sequence.next();
+                }
                 ++armed_gap_deadlines_;
             }
         }
@@ -902,7 +906,14 @@ std::optional<std::uint64_t> ReceiveBuffer::next_gap_deadline() const noexcept
     // nothing to find, whatever the capacity.
     if (armed_gap_deadlines_ == 0U)
         return earliest;
-    for (const auto& slot : slots_) {
+    // No armed gap lies at or behind armed_gap_end_; one in front of the
+    // window was cleared when the window passed it.
+    const auto end = armed_gap_end_.distance_from(first_stored_sequence_);
+    const auto count = end <= 0
+        ? std::size_t {0}
+        : std::min(capacity(), static_cast<std::size_t>(end));
+    for (std::size_t offset = 0; offset < count; ++offset) {
+        const auto& slot = slots_[(head_ + offset) % capacity()];
         if (slot.gap_deadline_microseconds != 0U
             && (!earliest.has_value()
                 || slot.gap_deadline_microseconds < *earliest)) {
@@ -930,7 +941,8 @@ std::optional<SequenceNumber> ReceiveBuffer::next_expired_gap(
         cursor = first_stored_sequence_;
     while (remaining_inspections != 0U) {
         const auto offset = cursor.distance_from(first_stored_sequence_);
-        if (offset < 0 || static_cast<std::size_t>(offset) >= capacity())
+        if (offset < 0 || static_cast<std::size_t>(offset) >= capacity()
+            || cursor.distance_from(armed_gap_end_) >= 0)
             break;
         --remaining_inspections;
         const auto sequence = cursor;
