@@ -87,6 +87,44 @@ std::shared_ptr<ConnectionRuntime> connected_runtime(SRTSOCKET s)
 }
 // Set by the test that owns the transfer, so a failure names its case.
 const char* transfer_case = "";
+int key_state(SRTSOCKET socket, SRT_SOCKOPT option)
+{
+    std::int32_t state = -1;
+    int size = sizeof(state);
+    return srt_getsockflag(socket, option, &state, &size) == 0 ? state : -1;
+}
+// The members of a group share one key schedule: the key changes at fixed
+// positions of the group sequence, and each member announces the next key to
+// its own receiver. DATA does not wait for that receiver's answer. These
+// tests refresh every 8 packets and announce one packet ahead, so the next
+// message can leave on a member whose receiver has not confirmed the key yet;
+// AES-CTR then opens it with the stale key of the same selector and delivers
+// bytes that are no message. That is the documented cost of a
+// pre-announcement shorter than the key exchange, not what these tests are
+// about, so a transfer waits until every connected member's key is confirmed.
+void wait_for_confirmed_keys(SRTSOCKET sender)
+{
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds {2};
+    for (;;) {
+        std::array<SRT_SOCKGROUPDATA, 16> members {};
+        std::size_t count = members.size();
+        bool confirmed = true;
+        if (srt_group_data(sender, members.data(), &count) < 0) {
+            confirmed = key_state(sender, SRTO_SNDKMSTATE) != SRT_KM_S_SECURING;
+        } else {
+            for (std::size_t i = 0; i < count; ++i)
+                confirmed = confirmed
+                    && (members[i].sockstate != SRTS_CONNECTED
+                        || key_state(members[i].id, SRTO_SNDKMSTATE)
+                            != SRT_KM_S_SECURING);
+        }
+        // A key that is never confirmed shows up in the transfer itself.
+        if (confirmed || std::chrono::steady_clock::now() >= deadline)
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    }
+}
 void report_members(const char* side, SRTSOCKET handle)
 {
     std::array<SRT_SOCKGROUPDATA, 16> members {};
@@ -99,10 +137,13 @@ void report_members(const char* side, SRTSOCKET handle)
         SRT_TRACEBSTATS stats {};
         (void)srt_bstats(members[i].id, &stats, 0);
         std::fprintf(stderr,
-            "  %s member=%d sockstate=%d memberstate=%d sent=%lld recv=%lld "
-            "retrans=%d rcvdrop=%d undecrypt=%d belated=%lld\n",
+            "  %s member=%d sockstate=%d memberstate=%d sndkm=%d rcvkm=%d "
+            "sent=%lld recv=%lld retrans=%d rcvdrop=%d undecrypt=%d "
+            "belated=%lld\n",
             side, members[i].id, static_cast<int>(members[i].sockstate),
             static_cast<int>(members[i].memberstate),
+            key_state(members[i].id, SRTO_SNDKMSTATE),
+            key_state(members[i].id, SRTO_RCVKMSTATE),
             static_cast<long long>(stats.pktSentTotal),
             static_cast<long long>(stats.pktRecvTotal), stats.pktRetransTotal,
             stats.pktRcvDropTotal, stats.pktRcvUndecryptTotal,
@@ -141,6 +182,7 @@ void transfer(SRTSOCKET from, SRTSOCKET to, unsigned first, unsigned count)
     for (unsigned i = first; i < first + count; ++i) {
         std::array<char, 256> payload {};
         payload.fill(static_cast<char>(i));
+        wait_for_confirmed_keys(from);
         REQUIRE_EQ(srt_sendmsg(from, payload.data(), payload.size(), -1, 1),
             static_cast<int>(payload.size()));
         std::array<char, 1500> received {};
