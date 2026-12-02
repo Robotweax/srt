@@ -9,6 +9,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -84,6 +85,57 @@ std::shared_ptr<ConnectionRuntime> connected_runtime(SRTSOCKET s)
     REQUIRE(false);
     return {};
 }
+// Set by the test that owns the transfer, so a failure names its case.
+const char* transfer_case = "";
+void report_members(const char* side, SRTSOCKET handle)
+{
+    std::array<SRT_SOCKGROUPDATA, 16> members {};
+    std::size_t count = members.size();
+    if (srt_group_data(handle, members.data(), &count) < 0) {
+        std::fprintf(stderr, "  %s %d: no group data\n", side, handle);
+        return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        SRT_TRACEBSTATS stats {};
+        (void)srt_bstats(members[i].id, &stats, 0);
+        std::fprintf(stderr,
+            "  %s member=%d sockstate=%d memberstate=%d sent=%lld recv=%lld "
+            "retrans=%d rcvdrop=%d undecrypt=%d belated=%lld\n",
+            side, members[i].id, static_cast<int>(members[i].sockstate),
+            static_cast<int>(members[i].memberstate),
+            static_cast<long long>(stats.pktSentTotal),
+            static_cast<long long>(stats.pktRecvTotal), stats.pktRetransTotal,
+            stats.pktRcvDropTotal, stats.pktRcvUndecryptTotal,
+            static_cast<long long>(stats.pktRcvBelated));
+    }
+}
+// A payload is 256 copies of the low byte of its message number. On a
+// mismatch, say whether another message of the sequence arrived (a duplicate,
+// a reordering or a loss) or bytes that are no message at all (for example a
+// packet opened with the wrong key).
+void report_mismatch(SRTSOCKET from, SRTSOCKET to, unsigned first,
+    unsigned expected, const std::array<char, 1500>& received, std::size_t size)
+{
+    bool uniform = true;
+    for (std::size_t k = 1; k < size; ++k)
+        uniform = uniform && received[k] == received[0];
+    std::fprintf(stderr,
+        "payload mismatch in case '%s', transfer starting at %u: expected "
+        "message %u, got %s",
+        transfer_case, first, expected,
+        uniform ? "a whole message numbered " : "bytes that are no message: ");
+    if (uniform) {
+        std::fprintf(stderr, "%u",
+            static_cast<unsigned>(static_cast<unsigned char>(received[0])));
+    } else {
+        for (std::size_t k = 0; k < 16 && k < size; ++k)
+            std::fprintf(stderr, "%02x",
+                static_cast<unsigned>(static_cast<unsigned char>(received[k])));
+    }
+    std::fprintf(stderr, "\n");
+    report_members("sender", from);
+    report_members("receiver", to);
+}
 void transfer(SRTSOCKET from, SRTSOCKET to, unsigned first, unsigned count)
 {
     for (unsigned i = first; i < first + count; ++i) {
@@ -94,6 +146,8 @@ void transfer(SRTSOCKET from, SRTSOCKET to, unsigned first, unsigned count)
         std::array<char, 1500> received {};
         REQUIRE_EQ(srt_recvmsg(to, received.data(), received.size()),
             static_cast<int>(payload.size()));
+        if (!std::equal(payload.begin(), payload.end(), received.begin()))
+            report_mismatch(from, to, first, i, received, payload.size());
         REQUIRE(std::equal(payload.begin(), payload.end(), received.begin()));
     }
 }
@@ -106,6 +160,9 @@ TEST(acp1_groups_broadcast_backup_rotation_late_join_replacement_and_policy)
             if (gcm)
                 continue;
 #endif
+            transfer_case = type == SRT_GTYPE_BROADCAST
+                ? (gcm ? "Broadcast, AES-GCM" : "Broadcast, AES-CTR")
+                : (gcm ? "Backup, AES-GCM" : "Backup, AES-CTR");
             Sockets sockets;
             const auto listener = sockets.own(srt_create_socket());
             const auto group = sockets.own(srt_create_group(type));
