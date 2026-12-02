@@ -414,7 +414,7 @@ ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
         return {.status = ReceiveStatus::duplicate};
     }
 
-    invalidate_delivery_queries();
+    packet_query_valid_ = false;
     slot.header = packet.data;
     slot.payload_index = payloads_.acquire(packet.payload);
     slot.payload_size = static_cast<std::uint16_t>(packet.payload.size());
@@ -441,6 +441,7 @@ ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
     }
     ++occupied_;
     buffered_payload_bytes_ += packet.payload.size();
+    note_inserted(offset);
 
     ReceiveInsertResult result;
     const std::int32_t ack_offset = sequence.distance_from(next_ack_sequence_);
@@ -465,6 +466,94 @@ ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
         refresh_buffered_timestamp_bounds();
     }
     return result;
+}
+
+namespace {
+
+// Whether `next`, directly behind `previous`, continues its message.
+template <typename Slot>
+[[nodiscard]] bool continues_message(
+    const Slot& previous, const Slot& next) noexcept
+{
+    return previous.occupied && !previous.rejected_payload && next.occupied
+        && !next.rejected_payload
+        && previous.header.message_number == next.header.message_number
+        && (previous.header.boundary == MessageBoundary::first
+            || previous.header.boundary == MessageBoundary::subsequent)
+        && (next.header.boundary == MessageBoundary::subsequent
+            || next.header.boundary == MessageBoundary::last);
+}
+
+} // namespace
+
+// Keeps the message query current across an insert. A new packet can only
+// complete the message it belongs to, so the search does not start over: the
+// hints say in constant time whether the run in front of the packet is whole,
+// and each packet behind it is linked at most once per epoch.
+void ReceiveBuffer::note_inserted(std::size_t offset) noexcept
+{
+    const auto slot_at = [this](std::size_t at) -> Slot& {
+        return slots_[(head_ + at) % capacity()];
+    };
+    auto& slot = slot_at(offset);
+    const auto sequence = slot.header.sequence;
+    slot.run_epoch = run_epoch_;
+    slot.run_known = false;
+    std::optional<BufferedMessageInfo> completed;
+    if (slot.header.boundary == MessageBoundary::solo) {
+        completed = BufferedMessageInfo {.first_sequence = sequence,
+            .last_sequence = sequence,
+            .timestamp = slot.header.timestamp};
+    } else if (slot.header.boundary == MessageBoundary::first) {
+        slot.run_known = true;
+        slot.run_first = sequence;
+    } else if (offset != 0U) {
+        const auto& previous = slot_at(offset - 1U);
+        if (continues_message(previous, slot)) {
+            if (previous.run_epoch != run_epoch_) {
+                // Not looked at since the last invalidation. A full search
+                // refreshes every packet in front of its result, so such a
+                // packet lies behind the cached message, or the query is
+                // invalid. Either way this insert cannot change the answer.
+                slot.run_epoch = 0;
+                return;
+            }
+            if (previous.run_known) {
+                slot.run_known = true;
+                slot.run_first = previous.run_first;
+            }
+        }
+    }
+    if (slot.run_known) {
+        auto* last = &slot;
+        for (auto at = offset; last->header.boundary != MessageBoundary::last
+            && at + 1U < capacity();
+            ++at) {
+            auto& next = slot_at(at + 1U);
+            if (!continues_message(*last, next))
+                break;
+            next.run_known = true;
+            next.run_first = slot.run_first;
+            next.run_epoch = run_epoch_;
+            last = &next;
+        }
+        if (last->header.boundary == MessageBoundary::last) {
+            const auto* first = find(slot.run_first);
+            if (first != nullptr) {
+                completed =
+                    BufferedMessageInfo {.first_sequence = slot.run_first,
+                        .last_sequence = last->header.sequence,
+                        .timestamp = first->header.timestamp};
+            }
+        }
+    }
+    if (message_query_valid_ && completed.has_value()
+        && (!message_query_.has_value()
+            || completed->first_sequence.distance_from(
+                   message_query_->first_sequence)
+                < 0)) {
+        message_query_ = completed;
+    }
 }
 
 std::optional<PacketTimestamp> ReceiveBuffer::next_message_timestamp() const noexcept
@@ -935,11 +1024,20 @@ std::optional<BufferedMessageInfo> ReceiveBuffer::query_first_complete_message(
         if (inspected != nullptr)
             ++*inspected;
         const auto* first = find(candidate);
-        if (first == nullptr
-            || (first->header.boundary != MessageBoundary::solo
-                && first->header.boundary != MessageBoundary::first)) {
+        if (first == nullptr)
+            continue;
+        if (first->header.boundary != MessageBoundary::solo
+            && first->header.boundary != MessageBoundary::first) {
+            // A fragment that no walk from a first fragment reached below.
+            if (first->run_epoch != run_epoch_) {
+                first->run_epoch = run_epoch_;
+                first->run_known = false;
+            }
             continue;
         }
+        first->run_epoch = run_epoch_;
+        first->run_known = first->header.boundary == MessageBoundary::first;
+        first->run_first = candidate;
 
         if (first->header.boundary == MessageBoundary::solo) {
             return remember(BufferedMessageInfo {
@@ -967,6 +1065,9 @@ std::optional<BufferedMessageInfo> ReceiveBuffer::query_first_complete_message(
                         != MessageBoundary::last)) {
                 break;
             }
+            slot->run_epoch = run_epoch_;
+            slot->run_known = true;
+            slot->run_first = candidate;
             if (slot->header.boundary == MessageBoundary::last) {
                 return remember(BufferedMessageInfo {
                     .first_sequence = candidate,

@@ -6141,7 +6141,9 @@ TEST(session_sparse_readiness_survives_duplicate_controls_and_clock_progress)
                 REQUIRE(new_packet);
                 REQUIRE_EQ(new_message->first_sequence, initial);
                 REQUIRE_EQ(new_packet->first_sequence, initial);
-                REQUIRE_EQ(inspected, 2U);
+                // The insert kept the message query current; only the
+                // packet query searches.
+                REQUIRE_EQ(inspected, 1U);
                 REQUIRE_EQ(receiver.data_ready_at(1'100), !timed);
                 const auto deadline = receiver.next_receive_delivery_time();
                 REQUIRE_EQ(deadline.has_value(), timed);

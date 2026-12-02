@@ -181,10 +181,13 @@ private:
     [[nodiscard]] std::optional<std::size_t> next_occupied_offset(
         std::size_t begin, std::size_t* word_reads = nullptr) const noexcept;
 
+    // For every change that removes, drops or rejects buffered DATA. An
+    // insert keeps the message query current through note_inserted().
     void invalidate_delivery_queries() noexcept
     {
         message_query_valid_ = false;
         packet_query_valid_ = false;
+        ++run_epoch_;
     }
 
     enum class DropPreservation {
@@ -202,6 +205,14 @@ private:
         bool occupied = false;
         bool dropped = false;
         std::uint64_t gap_deadline_microseconds = 0;
+        // Hint for the complete-message search, current only while
+        // run_epoch equals the buffer's run_epoch_. run_known says that
+        // every packet from run_first, a first fragment, up to this one is
+        // held and continues the same message. Not known means that the run
+        // is broken somewhere before this packet.
+        mutable SequenceNumber run_first {};
+        mutable std::uint64_t run_epoch = 0;
+        mutable bool run_known = false;
     };
 
     [[nodiscard]] Slot* find(SequenceNumber sequence) noexcept;
@@ -220,6 +231,8 @@ private:
 
     // Results depend only on retained DATA and the receive frontier, not on
     // ACKs, duplicate input, gap deadlines, or the current playout clock.
+    // Advanced by every invalidation; zero never names a current hint.
+    std::uint64_t run_epoch_ = 1;
     mutable bool message_query_valid_ = false;
     mutable bool packet_query_valid_ = false;
     mutable std::optional<BufferedMessageInfo> message_query_;
@@ -240,6 +253,7 @@ private:
         std::uint32_t message, std::size_t* inspected = nullptr) const noexcept;
     void add_rejected_message(std::uint32_t message) noexcept;
     void remove_rejected_message(Slot& slot) noexcept;
+    void note_inserted(std::size_t offset) noexcept;
     void clear_gap_deadline(Slot& slot) noexcept;
     std::optional<std::uint32_t> discarding_message_;
     detail::PayloadPool payloads_;
