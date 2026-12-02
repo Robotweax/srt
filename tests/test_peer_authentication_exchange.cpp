@@ -10883,6 +10883,227 @@ TEST(ag1_key_lifetime_slow_reader_is_capped)
     REQUIRE(!uncapped.holds());
 }
 
+TEST(ag1_key_lifetime_two_members_end_after_release)
+{
+    // A-3 and KD-AG1-S0: in a two-member redundant Backup group, slot 0
+    // reaches E while slot 1 stays connected. Every position up to E is
+    // delivered once in order, slot 0's ended event arrives promptly after
+    // its buffer releases the last position (within M), and while slot 1
+    // remains connected there is no SRT_EPOLL_ERR on the group handle,
+    // srt_group_data lists slot 1 as connected, and the group keeps delivering.
+    static constexpr int delay_ms = 250;
+    static constexpr int margin_ms = 150;
+    static constexpr unsigned overlap_start = 16;
+    static constexpr unsigned after_limit = 8;
+    static constexpr std::size_t total_expected =
+        test_lifetime_positions + after_limit;
+
+    struct Result {
+        bool ordered = false;
+        bool key_lifetime = false;
+        bool within_bound = false;
+        bool no_group_err = true;
+        bool group_data_ok = false;
+        std::size_t delivered = 0;
+        long long end_after_release_ms = -1;
+
+        [[nodiscard]] bool holds() const
+        {
+            return ordered && key_lifetime && within_bound && no_group_err
+                && group_data_ok;
+        }
+    };
+
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERLATENCY,
+                       &delay_ms, sizeof(delay_ms)),
+            0);
+        auto first = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::uint32_t first_isn = 0;
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(first.caller);
+            REQUIRE(record);
+            std::lock_guard lock(record->mutex);
+            first_isn = record->connection_initial_sequence;
+        }
+        const auto group = first.snapshot.listener_group_socket;
+        const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+        REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+
+        // Join slot 1 at first_isn + overlap_start so both members carry
+        // redundant positions [overlap_start, E) and slot 1 remains live past E.
+        listener.sockets.child = srt_create_socket();
+        REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+        PublicPeerSockets::configure(listener.sockets.child, true);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PEERLATENCY,
+                       &delay_ms, sizeof(delay_ms)),
+            0);
+        const auto binding = live_join_binding(first.snapshot);
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = false;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context, binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                       &key_length, sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            listener.sockets.child, selected, false));
+        REQUIRE_EQ(
+            srt_connect_debug(listener.sockets.child,
+                reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                sizeof(listener.sockets.address),
+                static_cast<int>((first_isn + overlap_start) & 0x7fff'ffffU)),
+            0);
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        LifetimeMember second;
+        second.caller = listener.sockets.child;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                       &handle, &second.snapshot, sizeof(second.snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        second.prepared.reset(handle);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(second.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+
+        // Send 0..overlap_start-1 on slot 0, then redundant overlap_start..E-1
+        // on both slots, then E..E+after_limit-1 on slot 1 while reading.
+        REQUIRE_EQ(lifetime_send(first.caller, overlap_start, 0), overlap_start);
+        const unsigned overlap_count = test_lifetime_positions - overlap_start;
+        REQUIRE_EQ(
+            lifetime_send(first.caller, overlap_count, overlap_start),
+            overlap_count);
+        REQUIRE_EQ(
+            lifetime_send(second.caller, overlap_count, overlap_start),
+            overlap_count);
+
+        std::vector<robotweax_srt_private_ag1_ended_v1> events;
+        std::chrono::steady_clock::time_point ended {};
+        std::atomic<bool> slot0_ended {false};
+        std::thread relay([&] {
+            events =
+                lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+            ended = std::chrono::steady_clock::now();
+            slot0_ended.store(true, std::memory_order_release);
+        });
+
+        // Continue sending on slot 1 across and after slot 0's end.
+        std::thread slot1_sender([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            for (unsigned i = 0; i < after_limit; ++i) {
+                (void)lifetime_send(
+                    second.caller, 1, test_lifetime_positions + i);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+
+        Result result;
+        std::vector<unsigned> delivered;
+        std::optional<std::chrono::steady_clock::time_point> slot0_last_release;
+        bool slot0_closed = false;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadline
+            && (delivered.size() < total_expected
+                || !slot0_ended.load(std::memory_order_acquire))) {
+            SRT_EPOLL_EVENT ready {};
+            const int got =
+                srt_epoll_uwait(listener.group_poll, &ready, 1, 20);
+            if (got == 1) {
+                if ((ready.events & SRT_EPOLL_ERR) != 0)
+                    result.no_group_err = false;
+                if ((ready.events & SRT_EPOLL_IN) != 0) {
+                    std::array<char, 1500> output {};
+                    const int size = srt_recvmsg2(
+                        group, output.data(), output.size(), nullptr);
+                    if (size == 8) {
+                        unsigned index = 0;
+                        if (std::sscanf(output.data(), "m%05u", &index) == 1) {
+                            delivered.push_back(index);
+                            if (index == test_lifetime_positions - 1)
+                                slot0_last_release =
+                                    std::chrono::steady_clock::now();
+                        }
+                    }
+                }
+            }
+            if (!slot0_closed && slot0_ended.load(std::memory_order_acquire)) {
+                // Poll once before closing slot 0 to catch any member->group
+                // SRT_EPOLL_ERR leak while slot 0 is broken and slot 1 is live.
+                SRT_EPOLL_EVENT check {};
+                if (srt_epoll_uwait(listener.group_poll, &check, 1, 10) == 1
+                    && (check.events & SRT_EPOLL_ERR) != 0)
+                    result.no_group_err = false;
+                (void)srt_close(first.snapshot.member_socket);
+                slot0_closed = true;
+            }
+        }
+        slot1_sender.join();
+        relay.join();
+        if (!slot0_closed)
+            (void)srt_close(first.snapshot.member_socket);
+
+        // Verify srt_group_data lists slot 1 as connected after slot 0 ended.
+        std::array<SRT_SOCKGROUPDATA, 4> rows {};
+        std::size_t row_count = rows.size();
+        if (srt_group_data(group, rows.data(), &row_count) >= 0) {
+            for (std::size_t i = 0; i < row_count; ++i) {
+                if (rows[i].id == second.snapshot.member_socket
+                    && rows[i].sockstate == SRTS_CONNECTED)
+                    result.group_data_ok = true;
+            }
+        }
+        // One more epoll check while slot 1 is still connected.
+        SRT_EPOLL_EVENT after_check {};
+        if (srt_epoll_uwait(listener.group_poll, &after_check, 1, 10) == 1
+            && (after_check.events & SRT_EPOLL_ERR) != 0)
+            result.no_group_err = false;
+
+        result.delivered = delivered.size();
+        result.ordered = delivered.size() == total_expected;
+        for (std::size_t i = 0; result.ordered && i < delivered.size(); ++i)
+            result.ordered = delivered[i] == i;
+        result.key_lifetime = events.size() == 1
+            && events[0].member_socket == first.snapshot.member_socket
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        if (!events.empty() && slot0_last_release) {
+            result.end_after_release_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ended - *slot0_last_release)
+                    .count();
+            result.within_bound = result.end_after_release_ms <= margin_ms;
+        }
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"two_members\",\"mutant\":%d,"
+            "\"delivered\":%zu,\"end_after_release_ms\":%lld,"
+            "\"no_group_err\":%s,\"group_data_ok\":%s}\n",
+            static_cast<int>(mutant), result.delivered,
+            result.end_after_release_ms,
+            result.no_group_err ? "true" : "false",
+            result.group_data_ok ? "true" : "false");
+        (void)srt_close(group);
+        return result;
+    };
+
+    const auto kept = run(KeyLifetimeMutant::none);
+    REQUIRE(kept.holds());
+    // MG-KL-15: slot 0 ignores buffer release and waits past M for the timer.
+    REQUIRE(!run(KeyLifetimeMutant::receiver_two_member_ignores_release).holds());
+    // MG-KL-16: group epoll leaks SRT_EPOLL_ERR from ended slot 0.
+    REQUIRE(!run(KeyLifetimeMutant::group_err_on_single_member_end).holds());
+}
+
 TEST(ag1_key_lifetime_first_data_uses_directional_key)
 {
     // After the #458 rebase, both directions of a live AG1 member derive

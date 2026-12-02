@@ -6829,11 +6829,17 @@ void ConnectionRuntime::service_ag1_key_lifetime_locked(
         }
 #endif
         const auto occupied = session_.receive_buffer().occupied();
+        bool end_on_empty = occupied == 0U;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (mutant
+            == ag1_r6::KeyLifetimeMutant::receiver_two_member_ignores_release)
+            end_on_empty = false;
+#endif
         if (timer_only) {
             deadline = *ag1_receive_end_since_microseconds_ + timer_delay
                 + margin;
             due = now >= *deadline;
-        } else if (occupied == 0U) {
+        } else if (end_on_empty) {
             // Everything up to the last position has left the buffer: read
             // through the group, or dropped as too late.
             due = true;

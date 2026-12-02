@@ -85,6 +85,12 @@ enum class KeyLifetimeMutant : int {
     receiver_timer_only = 13,
     // MG-KL-14: the receiver has no absolute cap on slow-reader bound restarts.
     receiver_no_cap = 14,
+    // MG-KL-15: a two-member receiver does not end when its buffer releases
+    // redundant copies, waiting instead until the upper-bound cap.
+    receiver_two_member_ignores_release = 15,
+    // MG-KL-16: group epoll readiness ORs a single ended member's SRT_EPOLL_ERR
+    // onto the group handle while another member is still connected.
+    group_err_on_single_member_end = 16,
     // MG-KL-17: peer-authenticated / AG1 sessions use the #458 default odd
     // initial transmit key selector instead of even.
     ag1_uses_default_458_selector = 17,

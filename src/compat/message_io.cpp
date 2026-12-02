@@ -2155,18 +2155,43 @@ SocketReadinessSnapshot group_poll_readiness(
         }
     }
     bool output_owner_seen = false;
+    bool any_member_error = false;
+    bool any_live_without_error = false;
     for (const auto& member : members) {
         if (!member.terminal) {
             // Include terminal transitions after the registry snapshot and
             // preserve the runtime's delayed SHUTDOWN drain semantics.
             const auto member_readiness =
                 connection_readiness(*member.runtime, false);
-            readiness.events |= member_readiness.events & SRT_EPOLL_ERR;
+            if ((member_readiness.events & SRT_EPOLL_ERR) != 0) {
+                any_member_error = true;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                if (group->live_ag1_receive
+                    && ag1_r6::key_lifetime_mutant.load(
+                           std::memory_order_acquire)
+                        == ag1_r6::KeyLifetimeMutant::
+                            group_err_on_single_member_end) {
+                    readiness.events |= SRT_EPOLL_ERR;
+                }
+#endif
+            } else {
+                any_live_without_error = true;
+            }
             if (!dispatch_sender || !output_owner_seen) {
                 readiness.events |= member_readiness.events & SRT_EPOLL_OUT;
             }
             output_owner_seen = true;
         }
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        else if (group->live_ag1_receive
+            && ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+                == ag1_r6::KeyLifetimeMutant::group_err_on_single_member_end) {
+            readiness.events |= SRT_EPOLL_ERR;
+        }
+#endif
+    }
+    if (any_member_error && !any_live_without_error && !pending) {
+        readiness.events |= SRT_EPOLL_ERR;
     }
     if (dispatch_sender) {
         // This role has no receive stream. A listener-side sender stays
