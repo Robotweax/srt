@@ -6705,6 +6705,53 @@ TEST(peer_drop_queue_reservation_survives_copy_move_and_node_reuse)
     }
 }
 
+TEST(session_group_member_marks_its_copy_behind_the_group)
+{
+    const SequenceNumber initial {100};
+    const std::array payload {std::byte {'x'}};
+    const auto data = [&](std::uint32_t offset) {
+        return PacketView {.kind = PacketKind::data,
+            .data = {.sequence = initial.advanced(offset),
+                .message_number = offset + 1U,
+                .boundary = MessageBoundary::solo},
+            .payload = payload};
+    };
+    for (const bool member : {true, false}) {
+        ReliabilitySession::Configuration configuration {
+            .local_initial_sequence = SequenceNumber {1},
+            .peer_initial_sequence = initial,
+            .send_capacity_packets = 8,
+            .receive_capacity_packets = 8};
+        if (member)
+            configuration.member_receive_initial_sequence = initial;
+        ReliabilitySession receiver {configuration};
+        receiver.configure_live({}, 0, PacketTimestamp {0});
+        std::uint64_t clock = 100;
+        // The group has taken everything before position 70 from another
+        // member.
+        REQUIRE_EQ(
+            receiver.discard_received_before(initial.advanced(70U), ++clock),
+            Error::none);
+        // This member's first copy of an earlier position arrives now. Its
+        // window does not accept it, but on a group member it is marked, so
+        // the AES-CTR key routing can learn the position.
+        const auto behind = receiver.receive(data(65U), ++clock);
+        REQUIRE(behind);
+        REQUIRE(!behind.receiver_packet_accepted_unique);
+        REQUIRE_EQ(behind.receiver_member_copy_behind_group, member);
+        // A packet the window accepts is reported the usual way.
+        const auto fresh = receiver.receive(data(70U), ++clock);
+        REQUIRE(fresh);
+        REQUIRE(fresh.receiver_packet_accepted_unique);
+        REQUIRE(!fresh.receiver_member_copy_behind_group);
+        // A repeat of a packet this member already holds is not marked.
+        const auto repeat = receiver.receive(data(70U), ++clock);
+        REQUIRE(repeat);
+        REQUIRE(!repeat.receiver_packet_accepted_unique);
+        REQUIRE(!repeat.receiver_member_copy_behind_group);
+    }
+}
+
 TEST(session_backup_member_ack_does_not_follow_group_retirement)
 {
     for (const auto initial :

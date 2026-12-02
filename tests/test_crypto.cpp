@@ -3052,6 +3052,44 @@ TEST(crypto_session_ctr_ambiguous_generation_recovers_once_companion_is_seen)
     stuck.send_and_receive(89, 100);
 }
 
+TEST(crypto_session_ctr_routes_by_reported_positions_of_late_copies)
+{
+    // A group member whose copies of one whole key generation arrive after
+    // the group took those sequences from another member. Its receive window
+    // accepts none of them. `reported` says whether their positions reach
+    // the key routing anyway, as the transport now reports them.
+    for (const bool reported : {false, true}) {
+        GenerationOrderFixture fixture {false};
+        fixture.send_and_receive(0, 31); // generation 0, even selector
+        for (unsigned position = 32; position <= 63; ++position) {
+            // Generation 1, odd selector: opened correctly every time.
+            const auto packet = fixture.send(position);
+            std::array<std::byte, 32> output {};
+            REQUIRE_EQ(fixture.receiver.decrypt(packet.header.encryption_key,
+                           packet.header.sequence, packet.ciphertext, output),
+                Error::none);
+            REQUIRE_EQ(output, packet.plaintext);
+            if (reported) {
+                fixture.receiver.note_accepted_receive_sequence(
+                    packet.header.encryption_key, packet.header.sequence);
+            }
+        }
+        // Generation 2 reuses the even selector; its key replaced the one of
+        // generation 0, which is retained for late packets.
+        const auto packet = fixture.send(64);
+        REQUIRE_EQ(packet.header.encryption_key, EncryptionKey::even);
+        std::array<std::byte, 32> output {};
+        REQUIRE_EQ(fixture.receiver.decrypt(packet.header.encryption_key,
+                       packet.header.sequence, packet.ciphertext, output),
+            Error::none);
+        // Without any position of generation 1 the routing cannot tell the
+        // two even generations apart and picks the retired key by policy;
+        // AES-CTR then yields bytes that are not the plaintext. With the
+        // positions it picks the current key.
+        REQUIRE_EQ(output == packet.plaintext, reported);
+    }
+}
+
 TEST(crypto_session_gcm_failure_preserves_overlapping_inputs_for_retry)
 {
     const CryptoConfiguration configuration {
