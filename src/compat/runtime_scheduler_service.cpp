@@ -95,8 +95,7 @@ private:
 
 [[nodiscard]] RuntimeSchedulerService& scheduler_service() noexcept
 {
-    static ProcessOwned<RuntimeSchedulerService> service;
-    return service.get();
+    return ProcessOwned<RuntimeSchedulerService>::get();
 }
 
 } // namespace

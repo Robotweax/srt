@@ -46,8 +46,7 @@ thread_local bool creation_blocked_by_cleanup = false;
 
 [[nodiscard]] RuntimeLifecycle& runtime_lifecycle()
 {
-    static ProcessOwned<RuntimeLifecycle> lifecycle;
-    return lifecycle.get();
+    return ProcessOwned<RuntimeLifecycle>::get();
 }
 
 struct DeferredClose {
@@ -400,8 +399,7 @@ private:
 
 DeferredCloseManager& deferred_close_manager()
 {
-    static ProcessOwned<DeferredCloseManager> manager;
-    return manager.get();
+    return ProcessOwned<DeferredCloseManager>::get();
 }
 
 void retire_idle_channel(const std::shared_ptr<DatagramChannel>& channel,
@@ -613,7 +611,7 @@ SocketRecord::SocketRecord(Purpose purpose)
         SocketOption::maximum_payload_size, SRT_LIVE_DEF_PLSIZE);
 }
 
-SocketRegistry& SocketRegistry::instance() noexcept
+SocketRegistry::SocketRegistry()
 {
     // Construct teardown dependencies before the registry. Function-local
     // statics are destroyed in reverse construction order, so the registry
@@ -621,7 +619,6 @@ SocketRegistry& SocketRegistry::instance() noexcept
     // normal process exit even when the application omits srt_cleanup().
     // The crypto provider comes first so that it outlives everything that
     // holds provider objects, including the socket identity generator.
-    (void)default_crypto_provider();
     (void)prepare_random_identity();
     (void)deferred_close_manager();
     prepare_standby_rtt_service();
@@ -630,8 +627,11 @@ SocketRegistry& SocketRegistry::instance() noexcept
     prepare_connect_callback_executor();
     epoll_initialize();
     (void)GroupRegistry::instance();
-    static ProcessOwned<SocketRegistry> registry;
-    return registry.get();
+}
+
+SocketRegistry& SocketRegistry::instance() noexcept
+{
+    return ProcessOwned<SocketRegistry>::get();
 }
 
 void SocketRegistry::retire_at_exit() noexcept

@@ -505,8 +505,7 @@ private:
 
 [[nodiscard]] BindingRegistry& binding_registry()
 {
-    static ProcessOwned<BindingRegistry> registry;
-    return registry.get();
+    return ProcessOwned<BindingRegistry>::get();
 }
 
 [[nodiscard]] int bind_endpoint(

@@ -90,8 +90,7 @@ class PollRegistry {
 public:
     [[nodiscard]] static PollRegistry& instance() noexcept
     {
-        static ProcessOwned<PollRegistry> registry;
-        return registry.get();
+        return ProcessOwned<PollRegistry>::get();
     }
 
     [[nodiscard]] int create() noexcept

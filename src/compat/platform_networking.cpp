@@ -39,8 +39,14 @@ int initialize_platform_networking() noexcept
         int startup_error_ = 0;
     };
 
-    static const WinsockRuntime runtime;
-    return runtime.startup_error();
+    // A late socket call still passes through here before the registry
+    // refuses creation. Read the startup result without re-entering the
+    // Winsock owner after its cleanup has run.
+    static const int startup_error = [] {
+        static const WinsockRuntime runtime;
+        return runtime.startup_error();
+    }();
+    return startup_error;
 #else
     return 0;
 #endif

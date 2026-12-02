@@ -67,8 +67,7 @@ private:
 
 [[nodiscard]] RuntimeWorkExecutorService& work_executor_service() noexcept
 {
-    static ProcessOwned<RuntimeWorkExecutorService> service;
-    return service.get();
+    return ProcessOwned<RuntimeWorkExecutorService>::get();
 }
 
 } // namespace

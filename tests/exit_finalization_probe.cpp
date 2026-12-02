@@ -12,6 +12,29 @@
 namespace {
 
 int poll_id = SRT_ERROR;
+SRTSOCKET retained_socket = SRT_INVALID_SOCK;
+
+// Registered before startup in the statically linked probe. All library
+// retirement hooks have returned when the application thread makes its calls.
+void check_after_retirement()
+{
+    if (retained_socket == SRT_INVALID_SOCK)
+        return;
+    std::thread caller {[] {
+        SRT_EPOLL_EVENT event {};
+        if (srt_getsockstate(retained_socket) != SRTS_NONEXIST
+            || srt_epoll_uwait(poll_id, &event, 1, 0) != SRT_ERROR
+            || srt_getlasterror(nullptr) != SRT_EINVPOLLID
+            || srt_epoll_release(poll_id) != SRT_ERROR
+            || srt_create_socket() != SRT_INVALID_SOCK
+            || srt_epoll_create() != SRT_ERROR) {
+            std::fputs(
+                "unexpected socket or epoll result after retirement\n", stderr);
+            std::abort();
+        }
+    }};
+    caller.join();
+}
 
 // Registered before the library creates any state, so it runs after the
 // library's static teardown and keeps finalization open for many calls of
@@ -57,7 +80,9 @@ void use_sockets_forever()
 int main(int argc, char** argv)
 {
     const char* mode = argc > 1 ? argv[1] : "";
-    if (std::atexit(slow_finalizer) != 0) {
+    const bool after_retirement = std::strcmp(mode, "after-retirement") == 0;
+    if (std::atexit(after_retirement ? check_after_retirement : slow_finalizer)
+        != 0) {
         return 10;
     }
     if (srt_startup() < 0) {
@@ -69,6 +94,12 @@ int main(int argc, char** argv)
         return 12;
     }
 
+    if (after_retirement) {
+        retained_socket = srt_create_socket();
+        if (retained_socket == SRT_INVALID_SOCK)
+            return 14;
+        return 0;
+    }
     if (std::strcmp(mode, "epoll-wait") == 0) {
         std::thread {wait_forever}.detach();
     } else if (std::strcmp(mode, "epoll-wait-socket") == 0) {

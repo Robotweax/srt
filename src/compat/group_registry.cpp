@@ -150,8 +150,7 @@ bool is_group_handle(SRTSOCKET handle) noexcept
 
 GroupRegistry& GroupRegistry::instance() noexcept
 {
-    static ProcessOwned<GroupRegistry> registry;
-    return registry.get();
+    return ProcessOwned<GroupRegistry>::get();
 }
 
 namespace {

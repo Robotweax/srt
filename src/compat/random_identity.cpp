@@ -32,10 +32,7 @@ class IdentityGenerator {
 public:
     [[nodiscard]] static IdentityGenerator& instance() noexcept
     {
-        // The provider is constructed first so that it outlives the ciphers.
-        (void)default_crypto_provider();
-        static ProcessOwned<IdentityGenerator> generator;
-        return generator.get();
+        return ProcessOwned<IdentityGenerator>::get();
     }
 
     [[nodiscard]] bool prepare() noexcept
@@ -91,7 +88,11 @@ private:
 
     static constexpr std::size_t keystream_blocks = 4;
 
-    IdentityGenerator() = default;
+    IdentityGenerator()
+    {
+        // Construct the provider before registering cipher retirement.
+        (void)default_crypto_provider();
+    }
 
     // The provider outlives this call but not the rest of static teardown:
     // drop the ciphers here and never seed again.

@@ -20,8 +20,7 @@ struct ReadinessHub {
     std::atomic_bool has_wildcards = false;
     static ReadinessHub& instance()
     {
-        static ProcessOwned<ReadinessHub> hub;
-        return hub.get();
+        return ProcessOwned<ReadinessHub>::get();
     }
     // Observers unlink themselves; poll records can outlive static teardown.
     void retire_at_exit() noexcept { }
@@ -229,8 +228,7 @@ struct SignalState {
 
 [[nodiscard]] SignalState& signal_state()
 {
-    static ProcessOwned<SignalState> state;
-    return state.get();
+    return ProcessOwned<SignalState>::get();
 }
 
 } // namespace
