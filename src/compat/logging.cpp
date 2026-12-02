@@ -77,8 +77,7 @@ struct LoggingState {
 
 [[nodiscard]] LoggingState& logging_state() noexcept
 {
-    static ProcessOwned<LoggingState> state;
-    return state.get();
+    return ProcessOwned<LoggingState>::get();
 }
 
 thread_local bool inside_log_handler = false;

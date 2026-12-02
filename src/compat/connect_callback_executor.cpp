@@ -201,8 +201,7 @@ private:
 };
 Service& service() noexcept
 {
-    static ProcessOwned<Service> instance;
-    return instance.get();
+    return ProcessOwned<Service>::get();
 }
 } // namespace
 

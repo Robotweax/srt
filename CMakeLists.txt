@@ -1182,7 +1182,11 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         PRIVATE RobotweaxSRT::srt Threads::Threads)
     target_compile_features(
         robotweax_srt_exit_finalization_tests PRIVATE cxx_std_20)
-    foreach(mode IN ITEMS epoll-wait epoll-wait-socket socket-calls)
+    set(exit_finalization_modes epoll-wait epoll-wait-socket socket-calls)
+    if(NOT BUILD_SHARED_LIBS)
+        list(APPEND exit_finalization_modes after-retirement)
+    endif()
+    foreach(mode IN LISTS exit_finalization_modes)
         add_test(NAME robotweax_srt_exit_finalization_${mode}
             COMMAND robotweax_srt_exit_finalization_tests ${mode})
         set_tests_properties(robotweax_srt_exit_finalization_${mode}

@@ -16,8 +16,7 @@ struct Owner {
 };
 Owner& owner()
 {
-    static ProcessOwned<Owner> value;
-    return value.get();
+    return ProcessOwned<Owner>::get();
 }
 }
 std::shared_ptr<StandbyRttService> acquire_standby_rtt_service()
