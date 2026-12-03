@@ -17,6 +17,10 @@ enum class Call {
     decrypt,
     random,
     derive,
+    create_hash,
+    hash_data,
+    finish_hash,
+    destroy_hash,
     destroy,
     close
 };
@@ -37,10 +41,12 @@ NTSTATUS invoke(Call call, Function function, Args... args)
     }
     const auto status = function(args...);
     if (status >= 0) {
-        if (call == Call::algorithm || call == Call::key) {
+        if (call == Call::algorithm || call == Call::key
+            || call == Call::create_hash) {
             ++handles;
         }
-        if (call == Call::destroy || call == Call::close) {
+        if (call == Call::destroy || call == Call::close
+            || call == Call::destroy_hash) {
             --handles;
         }
     }
@@ -86,6 +92,14 @@ NTSTATUS WINAPI injected_decrypt(BCRYPT_KEY_HANDLE key, PUCHAR input,
     fault::invoke(fault::Call::random, ::BCryptGenRandom, __VA_ARGS__)
 #define BCryptDeriveKeyPBKDF2(...)                                             \
     fault::invoke(fault::Call::derive, ::BCryptDeriveKeyPBKDF2, __VA_ARGS__)
+#define BCryptCreateHash(...)                                                  \
+    fault::invoke(fault::Call::create_hash, ::BCryptCreateHash, __VA_ARGS__)
+#define BCryptHashData(...)                                                    \
+    fault::invoke(fault::Call::hash_data, ::BCryptHashData, __VA_ARGS__)
+#define BCryptFinishHash(...)                                                  \
+    fault::invoke(fault::Call::finish_hash, ::BCryptFinishHash, __VA_ARGS__)
+#define BCryptDestroyHash(...)                                                 \
+    fault::invoke(fault::Call::destroy_hash, ::BCryptDestroyHash, __VA_ARGS__)
 #define BCryptDestroyKey(...)                                                  \
     fault::invoke(fault::Call::destroy, ::BCryptDestroyKey, __VA_ARGS__)
 #define BCryptCloseAlgorithmProvider(...)                                      \
@@ -165,6 +179,11 @@ int main()
             require(cipher->open(nonce, key, output, tag, input)
                 == Error::cryptographic_failure);
             require(zero(input));
+            auto in_place = output;
+            fault::arm(fault::Call::decrypt);
+            require(cipher->open(nonce, key, in_place, tag, in_place)
+                == Error::cryptographic_failure);
+            require(zero(in_place));
         }
         std::array<std::byte, 24> wrapped {};
         std::size_t written = 99;
@@ -179,11 +198,26 @@ int main()
         require(provider.unwrap_key(key, wrapped, plain, written)
             == Error::cryptographic_failure);
         require(written == 0 && zero(plain));
+        plain.fill(std::byte {0x5a});
         fault::arm(fault::Call::random);
         require(provider.random_bytes(plain) == Error::cryptographic_failure);
+        require(zero(plain));
+        plain.fill(std::byte {0x5a});
         fault::arm(fault::Call::derive);
         require(provider.pbkdf2_hmac_sha1(key, key, 2048, plain)
             == Error::cryptographic_failure);
+        require(zero(plain));
+        std::array<std::byte, 32> mac {};
+        for (auto call : {fault::Call::algorithm, fault::Call::create_hash,
+                 fault::Call::hash_data, fault::Call::finish_hash}) {
+            mac.fill(std::byte {0x5a});
+            fault::arm(call);
+            require(provider.hmac_sha256(key, key, mac)
+                == Error::cryptographic_failure);
+            require(fault::remaining == 0 && fault::handles == 0 && zero(mac));
+        }
+        require(provider.hmac_sha256(key, key, mac) == Error::none);
+        require(provider.hmac_sha256(key, {}, mac) == Error::none);
         require(fault::remaining == 0 && fault::handles == 0);
         std::cout << "CNG injected failure checks passed\n";
     } catch (const std::exception& error) {
