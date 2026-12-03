@@ -170,6 +170,51 @@ TEST(caller_takes_the_peer_initial_sequence_from_the_conclusion_response)
     REQUIRE_EQ(caller.peer_initial_sequence(), SequenceNumber {777'777});
 }
 
+// #190 CRYPTO-02: gosrt and srtgo answer a CONCLUSION with cookie 0, so an
+// ordinary caller accepts that in place of its learned cookie. A caller that
+// requires session authentication talks only to Robotweax listeners, which
+// echo the cookie; it must not let a zero-cookie response or rejection from
+// an off-path sender end its setup.
+TEST(session_authentication_caller_requires_the_learned_cookie)
+{
+    for (const bool authenticated : {false, true}) {
+        HandshakeMachine caller {{
+            .role = ConnectionRole::caller,
+            .local_socket_id = 100,
+            .initial_sequence = SequenceNumber {10},
+            .require_session_authentication = authenticated,
+        }};
+        const auto induction = caller.start();
+        auto induction_response = message_from(induction.values[0]);
+        induction_response.packet.version = handshake_version_5;
+        induction_response.packet.extension_field = 0x4a17;
+        induction_response.packet.socket_id = 0;
+        induction_response.packet.syn_cookie = 0x5151'2727U;
+        (void)caller.receive(induction_response);
+        REQUIRE_EQ(
+            caller.state(), HandshakeState::awaiting_conclusion_response);
+
+        HandshakeMessage response {};
+        response.packet.version = handshake_version_5;
+        response.packet.request = HandshakeRequest::conclusion;
+        response.packet.socket_id = 200;
+        response.packet.initial_sequence = SequenceNumber {10};
+        response.packet.maximum_transmission_unit = 1'500;
+        response.packet.flow_window = 8'192;
+        HandshakeMessage rejection = response;
+        rejection.packet.request = static_cast<HandshakeRequest>(1'000 + 3);
+
+        for (auto* message : {&response, &rejection}) {
+            message->packet.syn_cookie = 0U;
+            REQUIRE_EQ(caller.ignores_setup_message(*message), authenticated);
+            message->packet.syn_cookie = 0x5151'2727U;
+            REQUIRE(!caller.ignores_setup_message(*message));
+            message->packet.syn_cookie = 0x5151'2728U;
+            REQUIRE(caller.ignores_setup_message(*message));
+        }
+    }
+}
+
 TEST(caller_ignores_stale_induction_without_extending_deadline)
 {
     HandshakeMachine caller {{

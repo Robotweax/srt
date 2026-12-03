@@ -401,9 +401,13 @@ bool HandshakeMachine::ignores_setup_message(
         // Deployed listeners answer CONCLUSION with cookie 0 instead of
         // echoing it: gosrt 0.11.0 on the response, zsiec/srtgo 0.4.0 on a
         // rejection. Accept exactly that; any nonzero value must still be the
-        // learned cookie.
+        // learned cookie. Session authentication is a Robotweax-only
+        // profile whose listeners echo the cookie, so there a zero cookie
+        // gives an off-path sender no way around the learned one.
         return (!rejection && packet.request != HandshakeRequest::conclusion)
-            || !(packet.syn_cookie == cookie_ || packet.syn_cookie == 0U);
+            || !(packet.syn_cookie == cookie_
+                || (packet.syn_cookie == 0U
+                    && !configuration_.require_session_authentication));
     }
     return true;
 }

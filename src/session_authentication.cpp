@@ -235,6 +235,28 @@ Error SessionAuthentication::establish(std::span<const std::byte> passphrase,
     ready_ = true;
     return Error::none;
 }
+Error SessionAuthentication::retract_unverified() noexcept
+{
+    if (!caller_ || !ready_ || hybrid_version(parameters_.version)
+        || sent_counter_ || received_counter_ || fec_sent_counter_
+        || fec_received_counter_)
+        return Error::invalid_state;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (peer_authentication_)
+        return Error::invalid_state;
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    if (control_sent_counter_ || control_received_counter_)
+        return Error::invalid_state;
+    provider_.secure_erase(caller_control_key_);
+    provider_.secure_erase(listener_control_key_);
+#endif
+    provider_.secure_erase(key_);
+    provider_.secure_erase(parameters_.listener_nonce);
+    provider_.secure_erase(parameters_.proof);
+    ready_ = false;
+    return Error::none;
+}
 Error SessionAuthentication::mac(std::uint8_t domain, bool caller,
     std::uint64_t counter, std::span<const std::byte> input,
     std::span<std::byte, 32> output) noexcept
