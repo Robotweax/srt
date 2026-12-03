@@ -847,6 +847,19 @@ int GroupRegistry::set_io_option(SRTSOCKET group, SRT_SOCKOPT option,
             set_last_error(SRT_EINVOP);
             return SRT_ERROR;
         }
+        if (option == SRTO_ROBOTWEAX_ACP1_REQUIRED
+            && record->type == ROBOTWEAX_SRT_GTYPE_MULTICAST && value != nullptr
+            && value_size > 0
+            && std::any_of(static_cast<const unsigned char*>(value),
+                static_cast<const unsigned char*>(value) + value_size,
+                [](unsigned char byte) {
+                    return byte != 0U;
+                })) {
+            // ACP1 v5 binds bonding membership, not the dispatch group,
+            // source or sequence that a multicast member learns at setup.
+            set_last_error(SRT_EINVOP);
+            return SRT_ERROR;
+        }
         if ((option == SRTO_ROBOTWEAX_ACP1_REQUIRED
                 || option == SRTO_ROBOTWEAX_PATHID_REQUIRED
                 || option == SRTO_ROBOTWEAX_PATHID_POLICY
@@ -920,7 +933,8 @@ int GroupRegistry::set_io_option(SRTSOCKET group, SRT_SOCKOPT option,
         if (option == SRTO_BINDTODEVICE || option == SRTO_CONGESTION
             || option == SRTO_GROUPCONNECT
             || (option == SRTO_RENDEZVOUS
-                && !record->member_native_options.experimental_acp1())
+                && (!record->member_native_options.experimental_acp1()
+                    || record->type == ROBOTWEAX_SRT_GTYPE_MULTICAST))
             || option == SRTO_GROUPTYPE) {
             set_last_error(SRT_EINVOP);
             return SRT_ERROR;

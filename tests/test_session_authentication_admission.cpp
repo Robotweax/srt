@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "test.hpp"
 #include "compat/socket_registry.hpp"
+#include "compat/transport_runtime.hpp"
+#include "robotweax/srt/handshake_datagram.hpp"
+#include "robotweax/srt/handshake_extensions.hpp"
 #include "srt/srt.h"
 
 #include <algorithm>
@@ -9,6 +12,7 @@
 #include <cstdint>
 #include <string_view>
 
+using namespace robotweax::srt;
 using namespace robotweax::srt::compat;
 
 namespace {
@@ -354,4 +358,100 @@ TEST(srt_compat_session_auth_admission_can_enable_encryption_after_callback)
     REQUIRE(clear_child != SRT_INVALID_SOCK);
     exchange(clear.id, clear_child);
     REQUIRE_EQ(srt_close(clear_child), 0);
+}
+
+namespace {
+// Replaces the listener's first authenticated CONCLUSION responses with
+// copies whose proof is damaged, as a sender that learned the cookie could.
+// The listener's later retries leave unchanged.
+struct ForgedResponses {
+    std::shared_ptr<DatagramChannel> channel;
+    std::atomic_int remaining {0};
+    std::atomic_int forged {0};
+    ~ForgedResponses()
+    {
+        if (channel)
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+};
+UdpIoResult forge_response(
+    std::span<const std::byte> bytes, IpEndpoint peer, void* opaque) noexcept
+{
+    auto& state = *static_cast<ForgedResponses*>(opaque);
+    const auto handshake = decode_handshake_datagram(bytes);
+    if (handshake
+        && handshake.message.packet.request == HandshakeRequest::conclusion
+        && handshake.message.has_session_authentication
+        && handshake.message.session_authentication.is_proof()
+        && state.remaining > 0) {
+        std::array<std::byte, 1500> copy {};
+        std::copy(bytes.begin(), bytes.end(), copy.begin());
+        auto extensions = bytes.subspan(packet_header_size + handshake_size);
+        while (!extensions.empty()) {
+            const auto extension = decode_extension(extensions);
+            if (!extension)
+                break;
+            if (extension.extension.type
+                == HandshakeExtensionType::session_authentication) {
+                const auto offset = static_cast<std::size_t>(
+                    extension.extension.content.data() - bytes.data());
+                copy[offset + extension.extension.content.size() - 1] ^=
+                    std::byte {0x5a};
+                --state.remaining;
+                ++state.forged;
+                (void)state.channel->socket.send_to(
+                    std::span {copy}.first(bytes.size()), peer);
+                return {.bytes_transferred = bytes.size()};
+            }
+            extensions = extensions.subspan(extension.bytes_consumed);
+        }
+    }
+    return state.channel->socket.send_to(bytes, peer);
+}
+} // namespace
+
+// #190 CRYPTO-02: a response whose proof fails used to end the caller's
+// setup at once. It must change nothing, so the listener's own retry still
+// completes the connection; only a fifth forgery fails setup.
+TEST(srt_compat_session_auth_caller_ignores_forged_responses)
+{
+    Runtime runtime;
+    for (const int forgeries : {1, 4, 5}) {
+        Admission admission;
+        Listener listener(admission, true, 1);
+        ForgedResponses forged;
+        forged.remaining = forgeries;
+        const auto record = SocketRegistry::instance().find(listener.socket.id);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            forged.channel = record->channel;
+        }
+        REQUIRE(forged.channel);
+        forged.channel->set_send_hook_for_testing(forge_response, &forged);
+        Socket caller;
+        configure(caller.id, true, 1);
+        REQUIRE_EQ(set(caller.id, SRTO_CONNTIMEO, std::int32_t {10'000}), 0);
+        REQUIRE_EQ(set(caller.id, SRTO_TRANSTYPE, SRTT_CONTROL), 0);
+        constexpr std::string_view stream = "secure-control";
+        REQUIRE_EQ(srt_setsockflag(caller.id, SRTO_STREAMID, stream.data(),
+                       static_cast<int>(stream.size())),
+            0);
+        const auto result = srt_connect(caller.id,
+            reinterpret_cast<const sockaddr*>(&listener.address),
+            sizeof(listener.address));
+        REQUIRE_EQ(forged.forged.load(), forgeries);
+        if (forgeries > 4) {
+            REQUIRE_EQ(result, SRT_ERROR);
+            REQUIRE_EQ(srt_getrejectreason(caller.id), SRT_REJ_BADSECRET);
+            continue;
+        }
+        REQUIRE_EQ(result, 0);
+        const auto child = srt_accept(listener.socket.id, nullptr, nullptr);
+        REQUIRE(child != SRT_INVALID_SOCK);
+        expect_runtime_auth(caller.id, true);
+        expect_runtime_auth(child, true);
+        exchange(caller.id, child);
+        REQUIRE_EQ(srt_close(child), 0);
+    }
 }

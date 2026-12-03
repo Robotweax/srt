@@ -1431,6 +1431,10 @@ void set_key_material_state_response(
 [[nodiscard]] int validate_multicast_transmit_profile(
     const PublicSocketOptions& options, const SocketOptions& native) noexcept
 {
+    // ACP1 v5 does not bind the dispatch group, source or sequence that the
+    // conclusion response announces (#190 CRYPTO-06).
+    if (options.multicast_group_set && native.experimental_acp1())
+        return fail(SRT_EINVPARAM);
     if (options.multicast_coordinated
         && (!options.multicast_independent
             || options.maximum_bandwidth_bytes_per_second <= 0
@@ -2076,22 +2080,34 @@ public:
                 if (group_auth && !message.has_group_membership)
                     return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_GROUP);
                 if (!message.has_session_authentication
-                    || !message.has_key_material_extension
-                    || setup_.crypto->establish_session_authentication(
-                           message.session_authentication,
-                           setup_.configuration.local_socket_id,
-                           message.packet.socket_id, 0, 0,
-                           group_auth ? std::span<const std::byte> {context}
-                                      : std::span<const std::byte> {})
-                        != Error::none)
+                    || !message.has_key_material_extension)
+                    return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+                const auto established =
+                    setup_.crypto->establish_session_authentication(
+                        message.session_authentication,
+                        setup_.configuration.local_socket_id,
+                        message.packet.socket_id, 0, 0,
+                        group_auth ? std::span<const std::byte> {context}
+                                   : std::span<const std::byte> {});
+                // A response that does not prove the passphrase is not the
+                // listener's: it changes nothing and setup keeps waiting for
+                // the listener's own retry. A bounded number are tolerated,
+                // so that each one costs at most one session KDF.
+                if (established == Error::invalid_key_material)
+                    return ignore_unverified_response(SRT_REJ_UNSECURE);
+                if (established != Error::none)
                     return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
                 auto* authentication = setup_.crypto->session_authentication();
                 if (!authentication->verify_handshake(false,
                         message.key_material.view(),
-                        message.session_authentication)
-                    || authentication->handshake_proof(
-                           true, message.key_material.view(), local_parameters)
-                        != Error::none)
+                        message.session_authentication)) {
+                    if (authentication->retract_unverified() != Error::none)
+                        return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                    return ignore_unverified_response(SRT_REJ_BADSECRET);
+                }
+                if (authentication->handshake_proof(
+                        true, message.key_material.view(), local_parameters)
+                    != Error::none)
                     return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
             } else {
                 return 0;
@@ -2390,6 +2406,14 @@ public:
     }
 
 private:
+    // Return value 1 from apply_crypto_policy: drop this datagram unseen.
+    [[nodiscard]] int ignore_unverified_response(int reason) noexcept
+    {
+        if (++unverified_responses_ > maximum_unverified_responses)
+            return reject_peer(SRT_ESECFAIL, 0, reason);
+        return 1;
+    }
+
     [[nodiscard]] int reject_peer(
         SRT_ERRNO error, int system_error, int reason) noexcept
     {
@@ -2451,6 +2475,8 @@ private:
     bool admitted_peer_released_ = false;
     CallerHandshakeEventDriver driver_;
     bool defer_peer_rejection_ = false;
+    static constexpr unsigned maximum_unverified_responses = 4;
+    unsigned unverified_responses_ = 0;
     std::optional<CallerPeerRejection> peer_rejection_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<hybrid::StartupSession> startup_;
@@ -2957,11 +2983,14 @@ private:
             finish_peer_policy_failure();
             return false;
         }
-        if (establishment_->apply_crypto_policy(
-                decoded.message, overall_deadline_)
-            == SRT_ERROR) {
+        const int crypto_policy = establishment_->apply_crypto_policy(
+            decoded.message, overall_deadline_);
+        if (crypto_policy == SRT_ERROR) {
             finish_peer_policy_failure();
             return false;
+        }
+        if (crypto_policy == 1) {
+            return true;
         }
 
         const CallerHandshakeEventResult result = dispatch({
@@ -3396,11 +3425,17 @@ private:
             continue;
         }
 
-        if (establishment.validate_peer_protocol(decoded.message) == SRT_ERROR
-            || establishment.apply_crypto_policy(
-                   decoded.message, overall_deadline)
-                == SRT_ERROR) {
+        if (establishment.validate_peer_protocol(decoded.message)
+            == SRT_ERROR) {
             return SRT_ERROR;
+        }
+        const int crypto_policy = establishment.apply_crypto_policy(
+            decoded.message, overall_deadline);
+        if (crypto_policy == SRT_ERROR) {
+            return SRT_ERROR;
+        }
+        if (crypto_policy == 1) {
+            continue;
         }
         action_result = establishment.dispatch({
             .kind = CallerHandshakeEventKind::inbox_ready,

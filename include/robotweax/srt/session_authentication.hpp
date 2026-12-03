@@ -109,6 +109,10 @@ public:
         std::uint32_t local_socket_id, std::uint32_t peer_socket_id,
         std::uint32_t local_cookie = 0, std::uint32_t peer_cookie = 0,
         std::span<const std::byte> group_context = {}) noexcept;
+    // Caller only, before any proof or control use: undo an establish()
+    // whose peer proof failed, so that a forged setup response cannot
+    // consume the session. The caller nonce and started state are kept.
+    [[nodiscard]] Error retract_unverified() noexcept;
     [[nodiscard]] Error handshake_proof(bool caller,
         std::span<const std::byte> initial_material,
         SessionAuthenticationParameters& output) noexcept;

@@ -266,6 +266,53 @@ TEST(acp1_groups_broadcast_backup_rotation_late_join_replacement_and_policy)
         }
     }
 }
+// #190 CRYPTO-06: ACP1 v5 binds bonding membership, but not the dispatch
+// group, source or initial sequence a multicast member learns at setup. The
+// profile is refused on dispatch groups and dispatch listeners.
+TEST(acp1_refuses_multicast_groups_and_dispatch_listeners)
+{
+    Sockets sockets;
+    const auto group =
+        sockets.own(srt_create_group(ROBOTWEAX_SRT_GTYPE_MULTICAST));
+    const int enabled = 1;
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_ACP1_REQUIRED, &enabled,
+                   sizeof(enabled)),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+    set(group, SRTO_ROBOTWEAX_ACP1_REQUIRED, 0);
+    REQUIRE(!flag(group, SRTO_ROBOTWEAX_ACP1_REQUIRED));
+    REQUIRE_EQ(
+        srt_setsockflag(group, SRTO_RENDEZVOUS, &enabled, sizeof(enabled)),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+
+    for (const bool acp : {true, false}) {
+        const auto listener = sockets.own(srt_create_socket());
+        configure(listener, acp);
+        sockaddr_in multicast {};
+        multicast.sin_family = AF_INET;
+        multicast.sin_addr.s_addr = htonl(0xefff850cU); // 239.255.133.12
+        multicast.sin_port = htons(26'011);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_MCAST_GROUP,
+                       &multicast, sizeof(multicast)),
+            0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_MCAST_IFACE,
+                       &address, sizeof(address)),
+            0);
+        REQUIRE_EQ(srt_bind(listener, reinterpret_cast<sockaddr*>(&address),
+                       sizeof(address)),
+            0);
+        if (acp) {
+            REQUIRE_EQ(srt_listen(listener, 4), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        } else {
+            REQUIRE_EQ(srt_listen(listener, 4), 0);
+        }
+    }
+}
 TEST(acp1_groups_reject_legacy_member_without_fallback)
 {
     for (const bool protected_sender : {true, false}) {
@@ -645,5 +692,129 @@ TEST(acp1_group_rendezvous_paired_groups_preserve_directional_sequences)
         transfer(left, right, 1, 16);
         transfer(right, left, 21, 16);
     }
+}
+namespace {
+struct BlockedOutput {
+    bool blocked = true;
+    std::vector<std::vector<std::byte>> accepted;
+};
+UdpIoResult blocked_output(
+    std::span<const std::byte> bytes, IpEndpoint, void* p) noexcept
+{
+    auto& output = *static_cast<BlockedOutput*>(p);
+    if (output.blocked)
+        return {.error = Error::would_block};
+    try {
+        output.accepted.emplace_back(bytes.begin(), bytes.end());
+    } catch (...) {
+        return {.error = Error::io_error};
+    }
+    return {.bytes_transferred = bytes.size()};
+}
+} // namespace
+
+// #190 CRYPTO-04: ACP1 seals a control when it is submitted. A coalesced
+// periodic report queued during EAGAIN must not overtake an older one-shot
+// control, or the peer's 64-counter replay window refuses the older control.
+TEST(acp1_queued_controls_keep_counter_order_across_coalesced_reports)
+{
+    std::uint64_t now = 1000;
+    const auto clock = [](void* p) noexcept {
+        return *static_cast<std::uint64_t*>(p);
+    };
+    auto channel = std::make_shared<DatagramChannel>();
+    BlockedOutput output;
+    channel->set_send_hook_for_testing(blocked_output, &output);
+    auto local = std::make_shared<CryptoSession>(
+        CryptoConfiguration {.passphrase = "acp1-backpressure-password"});
+    CryptoSession remote({.passphrase = "acp1-backpressure-password"});
+    REQUIRE_EQ(local->start_session_authentication(true, 3), Error::none);
+    REQUIRE_EQ(remote.start_session_authentication(false, 3), Error::none);
+    REQUIRE_EQ(
+        remote.establish_session_authentication(
+            local->session_authentication()->parameters(), 77, 66, 0, 0, {}),
+        Error::none);
+    REQUIRE_EQ(
+        local->establish_session_authentication(
+            remote.session_authentication()->parameters(), 66, 77, 0, 0, {}),
+        Error::none);
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::experimental_acp1, 1), Error::none);
+    const auto peer = IpEndpoint::loopback(9023);
+    auto runtime = std::make_shared<ConnectionRuntime>(
+        ConnectionRuntime::Configuration {.channel = channel,
+            .peer = peer,
+            .local_socket_id = 66,
+            .peer_socket_id = 77,
+            .initial_sequence = SequenceNumber {900},
+            .options = options,
+            .origin = ConnectionRuntime::Clock::now(),
+            .peer_idle_timeout_milliseconds = 60'000,
+            .crypto = local,
+            .now_function = clock,
+            .now_context = &now});
+    std::array<std::byte, 64> ack_payload {};
+    const auto encoded = encode_acknowledgement_payload(
+        {
+            .next_sequence = SequenceNumber {900},
+            .round_trip_time_microseconds = 10'000,
+            .round_trip_time_variance_microseconds = 1'000,
+            .available_receive_buffer_packets = 64,
+        },
+        ack_payload);
+    REQUIRE(encoded);
+    const auto deliver_ack = [&](std::uint32_t number) {
+        std::array<std::byte, 128> bare {};
+        const auto packet =
+            encode_packet({.kind = PacketKind::control,
+                              .control = {.type = ControlType::acknowledgement,
+                                  .type_specific = number,
+                                  .timestamp = PacketTimestamp {number},
+                                  .destination_socket_id = 66},
+                              .payload = std::span {ack_payload}.first(
+                                  encoded.bytes_written)},
+                bare);
+        REQUIRE(packet);
+        std::array<std::byte, 1500> sealed {};
+        std::size_t written = 0;
+        REQUIRE_EQ(
+            remote.session_authentication()->seal_control(
+                std::span {bare}.first(packet.bytes_written), sealed, written),
+            Error::none);
+        runtime->process_packet(
+            decode_packet(std::span {sealed}.first(written)).packet, peer);
+    };
+    // ACKACK (counter n) waits, then a one-shot PEERERROR (counter n+1).
+    deliver_ack(1);
+    REQUIRE(runtime->report_peer_error(4242));
+    // Seventy newer ACKACKs replace the waiting one while UDP stays blocked.
+    for (std::uint32_t number = 2; number <= 71U; ++number) {
+        now += 1000;
+        deliver_ack(number);
+        REQUIRE(!runtime->broken());
+    }
+    output.blocked = false;
+    now += 1000;
+    (void)runtime->poll();
+    REQUIRE(!runtime->broken());
+    bool peer_error_accepted = false;
+    std::uint32_t last_ackack = 0;
+    for (const auto& datagram : output.accepted) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        if (decoded.packet.kind != PacketKind::control)
+            continue;
+        PacketView opened;
+        if (!remote.session_authentication()->open_control(
+                decoded.packet, opened))
+            continue;
+        if (opened.control.type == ControlType::peer_error
+            && opened.control.type_specific == 4242U)
+            peer_error_accepted = true;
+        if (opened.control.type == ControlType::acknowledgement_of_ack)
+            last_ackack = opened.control.type_specific;
+    }
+    REQUIRE(peer_error_accepted);
+    REQUIRE_EQ(last_ackack, 71U);
 }
 #endif
