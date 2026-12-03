@@ -247,6 +247,14 @@ sockets, groups and poll sets are refused; they do not abort the process. A
 later `srt_cleanup` from an application destructor still returns success.
 Calling `srt_cleanup` before exit remains the supported way to shut down.
 
+The default crypto provider follows the same rule and stays valid while
+`exit` runs (on Mbed TLS its entropy and DRBG contexts are retired at teardown,
+so late `random_bytes` calls fail cleanly without reseeding). The crypto
+backend's own state does not: OpenSSL, for example, frees its random generator
+in its own `atexit` cleanup. A call that reaches the backend after that cleanup
+is unsupported and can crash. Before `exit`, stop and join application threads
+that can enter SRT, then release all startup references with `srt_cleanup`.
+
 ## Addressing and UDP ownership
 
 The released boundary supports:

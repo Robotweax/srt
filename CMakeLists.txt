@@ -1193,6 +1193,28 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             PROPERTIES TIMEOUT 10)
     endforeach()
 
+    if(NOT BUILD_SHARED_LIBS)
+        add_executable(robotweax_srt_crypto_provider_exit_tests
+            tests/crypto_provider_exit_probe.cpp)
+        target_link_libraries(robotweax_srt_crypto_provider_exit_tests
+            PRIVATE RobotweaxSRT::srt Threads::Threads)
+        if(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "openssl")
+            target_link_libraries(robotweax_srt_crypto_provider_exit_tests
+                PRIVATE OpenSSL::Crypto)
+            target_compile_definitions(robotweax_srt_crypto_provider_exit_tests
+                PRIVATE ROBOTWEAX_SRT_PROBE_OPENSSL)
+        elseif(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "mbedtls")
+            target_compile_definitions(robotweax_srt_crypto_provider_exit_tests
+                PRIVATE ROBOTWEAX_SRT_PROBE_MBEDTLS)
+        endif()
+        target_compile_features(
+            robotweax_srt_crypto_provider_exit_tests PRIVATE cxx_std_20)
+        add_test(NAME robotweax_srt_crypto_provider_exit
+            COMMAND robotweax_srt_crypto_provider_exit_tests)
+        set_tests_properties(robotweax_srt_crypto_provider_exit
+            PROPERTIES TIMEOUT 10)
+    endif()
+
     add_executable(
         robotweax_srt_global_lifecycle_tests
         tests/global_lifecycle_probe.cpp)

@@ -2,6 +2,7 @@
 #include "robotweax/srt/crypto_provider.hpp"
 #include "crypto_mbedtls_config.hpp"
 
+#include <cstddef>
 #include <mbedtls/aes.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
@@ -15,9 +16,16 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <new>
+
+#ifdef ROBOTWEAX_SRT_BUILDING
+#include "compat/process_state.hpp"
+#elif !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace robotweax::srt {
 namespace {
@@ -197,6 +205,16 @@ public:
     }
     ~MbedTlsCryptoProvider() override
     {
+        retire();
+    }
+
+    void retire() noexcept
+    {
+        std::lock_guard lock(random_mutex_);
+        if (retired_)
+            return;
+        retired_ = true;
+        seeded_ = false;
         mbedtls_ctr_drbg_free(&random_);
         mbedtls_entropy_free(&entropy_);
     }
@@ -207,6 +225,10 @@ public:
             return Error::none;
         const auto original_destination = destination;
         std::lock_guard lock(random_mutex_);
+        if (retired_) {
+            erase(original_destination);
+            return Error::cryptographic_failure;
+        }
         if (!seeded_) {
             constexpr unsigned char personalization[] = "Robotweax SRT crypto";
             if (mbedtls_ctr_drbg_seed(&random_, mbedtls_entropy_func, &entropy_,
@@ -372,14 +394,52 @@ private:
     mbedtls_entropy_context entropy_ {};
     mbedtls_ctr_drbg_context random_ {};
     bool seeded_ = false;
+    bool retired_ = false;
 };
 
 } // namespace
 
 CryptoProvider& default_crypto_provider() noexcept
 {
-    static MbedTlsCryptoProvider provider;
-    return provider;
+    // Application threads may still call the library while exit() runs the
+    // static destructors. Keep the provider object and its mutex alive in
+    // static storage, and only retire the Mbed TLS contexts on teardown so
+    // shared-library unloads do not leak them.
+    struct Retirement {
+#ifdef ROBOTWEAX_SRT_BUILDING
+        std::uint32_t owner_process_id;
+#elif !defined(_WIN32)
+        pid_t owner_pid;
+#endif
+        MbedTlsCryptoProvider& provider;
+
+        ~Retirement()
+        {
+#ifdef ROBOTWEAX_SRT_BUILDING
+            if (!compat::can_destroy_process_state(owner_process_id))
+                return;
+#elif !defined(_WIN32)
+            if (owner_pid != getpid())
+                return;
+#endif
+            provider.retire();
+        }
+    };
+
+    alignas(MbedTlsCryptoProvider) static std::byte
+        storage[sizeof(MbedTlsCryptoProvider)];
+    static MbedTlsCryptoProvider* const provider = [] {
+        auto* instance = ::new (storage) MbedTlsCryptoProvider {};
+#ifdef ROBOTWEAX_SRT_BUILDING
+        static Retirement retirement {compat::current_process_id(), *instance};
+#elif !defined(_WIN32)
+        static Retirement retirement {getpid(), *instance};
+#else
+        static Retirement retirement {*instance};
+#endif
+        return instance;
+    }();
+    return *provider;
 }
 
 } // namespace robotweax::srt

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "robotweax/srt/crypto_provider.hpp"
 
+#include <cstddef>
 #include <windows.h>
 #include <bcrypt.h>
 
@@ -510,7 +511,11 @@ private:
 } // namespace
 CryptoProvider& default_crypto_provider() noexcept
 {
-    static Provider provider;
-    return provider;
+    // Application threads may still call the library while exit() runs the
+    // static destructors. Like the other process-wide state, keep the
+    // provider in static storage and never destroy it.
+    alignas(Provider) static std::byte storage[sizeof(Provider)];
+    static Provider* const provider = ::new (storage) Provider {};
+    return *provider;
 }
 } // namespace robotweax::srt
