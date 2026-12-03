@@ -2,6 +2,7 @@
 #include "robotweax/srt/crypto_provider.hpp"
 #include "crypto_mbedtls_config.hpp"
 
+#include <cstddef>
 #include <mbedtls/aes.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
@@ -378,8 +379,14 @@ private:
 
 CryptoProvider& default_crypto_provider() noexcept
 {
-    static MbedTlsCryptoProvider provider;
-    return provider;
+    // Application threads may still call the library while exit() runs the
+    // static destructors. Like the other process-wide state, keep the
+    // provider in static storage and never destroy it.
+    alignas(MbedTlsCryptoProvider) static std::byte
+        storage[sizeof(MbedTlsCryptoProvider)];
+    static MbedTlsCryptoProvider* const provider =
+        ::new (storage) MbedTlsCryptoProvider {};
+    return *provider;
 }
 
 } // namespace robotweax::srt

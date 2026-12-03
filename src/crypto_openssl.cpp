@@ -624,8 +624,14 @@ public:
 
 CryptoProvider& default_crypto_provider() noexcept
 {
-    static OpenSslCryptoProvider provider;
-    return provider;
+    // Application threads may still call the library while exit() runs the
+    // static destructors. Like the other process-wide state, keep the
+    // provider in static storage and never destroy it.
+    alignas(OpenSslCryptoProvider) static std::byte
+        storage[sizeof(OpenSslCryptoProvider)];
+    static OpenSslCryptoProvider* const provider =
+        ::new (storage) OpenSslCryptoProvider {};
+    return *provider;
 }
 
 } // namespace robotweax::srt
