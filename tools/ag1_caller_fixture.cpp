@@ -50,6 +50,7 @@ struct Options {
     int messages = 0, interval_ms = 20, start_delay_ms = 0;
     int join_delay_ms = 0, join_attempts = 1, join_retry_ms = 200;
     int latency_ms = -1, connect_timeout_ms = 3000, linger_ms = 0;
+    std::optional<std::uint32_t> initial_sequence;
     bool no_resend = false;
 };
 
@@ -72,6 +73,8 @@ int usage()
            "  --listener-group ID          listener Group identifier\n"
            "  [--mode create-join|create|join]   default create-join\n"
            "  [--slot 0|1]                 JOIN slot, default 1\n"
+           "  [--initial-sequence N]       31-bit initial sequence number for "
+           "JOIN alignment\n"
            "  [--incarnation-hex HEX]      16-byte incarnation, required for "
            "--mode join\n"
            "  [--messages N] [--interval-ms N] [--start-delay-ms N] [--marker "
@@ -132,7 +135,12 @@ bool parse(int argc, char** argv, Options& options)
             options.mode = value;
         else if (name == "--slot")
             ok = number(value, options.join_slot);
-        else if (name == "--marker")
+        else if (name == "--initial-sequence") {
+            std::uint32_t sequence = 0;
+            ok = number(value, sequence) && sequence <= 0x7fff'ffffU;
+            if (ok)
+                options.initial_sequence = sequence;
+        } else if (name == "--marker")
             options.marker = value;
         else if (name == "--messages")
             ok = number(value, options.messages);
@@ -254,6 +262,7 @@ struct Member {
     // proof, so either one marks the proof as complete on this side.
     std::atomic<bool> key_request_sent {false}, key_response_sent {false};
     bool connected = false;
+    std::optional<std::uint32_t> initial_sequence;
     std::array<std::byte, 16> incarnation {};
     std::thread sender;
     int sent = 0, send_errors = 0;
@@ -288,7 +297,8 @@ bool set(
 // member reached "keys acknowledged, admission unconfirmed".
 bool connect(const Options& options, const Secrets& secrets,
     const pa::Digest& context, Member& member, bool create,
-    const std::array<std::byte, 16>& incarnation, int attempt)
+    const std::array<std::byte, 16>& incarnation, int attempt,
+    std::optional<std::uint32_t> initial_sequence = std::nullopt)
 {
     const auto started = now_ns();
     member.socket = srt_create_socket();
@@ -318,7 +328,8 @@ bool connect(const Options& options, const Secrets& secrets,
         create ? std::array<std::byte, 16> {} : incarnation,
         options.caller_group, options.listener_group, member.slot};
     configured = configured
-        && compat::ag1::configure_live_caller(socket, binding, create);
+        && compat::ag1::configure_live_caller(
+            socket, binding, create, initial_sequence);
 
     // Bind first so the channel exists and this member's own sends can be seen.
     sockaddr_in local {};
@@ -333,6 +344,7 @@ bool connect(const Options& options, const Secrets& secrets,
                 compat::SocketRegistry::instance().find(socket)) {
             std::lock_guard lock(record->mutex);
             member.channel = record->channel;
+            member.initial_sequence = record->connection_initial_sequence;
         }
         if (member.channel) {
             member.channel->set_send_hook_for_testing(Member::observe, &member);
@@ -513,11 +525,14 @@ int main(int argc, char** argv)
     if (ok && join) {
         std::this_thread::sleep_for(
             std::chrono::milliseconds(options.join_delay_ms));
+        const auto join_sequence = options.initial_sequence
+            ? options.initial_sequence
+            : first.initial_sequence;
         bool joined = false;
         for (int attempt = 1; attempt <= options.join_attempts && !joined;
             ++attempt) {
-            joined = connect(
-                options, secrets, context, second, false, incarnation, attempt);
+            joined = connect(options, secrets, context, second, false,
+                incarnation, attempt, join_sequence);
             if (!joined && attempt < options.join_attempts)
                 std::this_thread::sleep_for(
                     std::chrono::milliseconds(options.join_retry_ms));

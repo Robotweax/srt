@@ -24,7 +24,7 @@ struct Ag1FuzzKeys {
         std::array<std::byte, 32> caller_scalar {};
         caller_scalar[31] = std::byte {2};
         std::unique_ptr<robotweax::srt::P256Key> caller_key;
-        if (provider.import_p256_private_key(caller_scalar, caller_key)
+        if (provider.import_p256_key(caller_scalar, caller_key)
                 != robotweax::srt::Error::none
             || !caller_key
             || caller_key->public_key(caller_public)
@@ -34,7 +34,6 @@ struct Ag1FuzzKeys {
             return;
 
         pa::Record offer {};
-        offer.version = pa::protocol_version;
         offer.message = pa::Message::offer;
         offer.key_length = 32;
         offer.key_identifier = caller_id;
@@ -45,10 +44,8 @@ struct Ag1FuzzKeys {
                 != robotweax::srt::Error::none
             || record_written + 4 > offer_tail.size())
             return;
-        // Extension header: type = extension_type_peer_authentication (0x7f10),
-        // length in 32-bit words.
-        const std::uint16_t ext_type =
-            robotweax::srt::extension_type_peer_authentication;
+        // Extension header: type = 0x7f10 (PEERAUTH), length in 32-bit words.
+        constexpr std::uint16_t ext_type = 0x7f10U;
         const std::uint16_t ext_words =
             static_cast<std::uint16_t>(record_written / 4U);
         offer_tail[0] = std::byte(ext_type >> 8U);

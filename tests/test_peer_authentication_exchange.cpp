@@ -7137,12 +7137,18 @@ struct LiveAg1Listener {
 
     int group_poll = -1;
 
-    LiveAg1Listener()
+    explicit LiveAg1Listener(int listener_connect_timeout_ms = 0)
     {
         const int async = 0;
         REQUIRE_EQ(srt_setsockflag(
                        sockets.listener, SRTO_RCVSYN, &async, sizeof(async)),
             0);
+        if (listener_connect_timeout_ms > 0) {
+            REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_CONNTIMEO,
+                           &listener_connect_timeout_ms,
+                           sizeof(listener_connect_timeout_ms)),
+                0);
+        }
         REQUIRE_EQ(robotweax_srt_private_ag1_watch_open_v1(
                        sockets.listener, &watch, &poll_fd),
             ROBOTWEAX_SRT_PRIVATE_AG1_OK);
@@ -9384,7 +9390,9 @@ TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
 {
     LiveAg1Listener listener;
     auto connect = [&](SRTSOCKET socket, bool create,
-                       const Fa2Binding& binding) {
+                       const Fa2Binding& binding,
+                       std::optional<std::uint32_t> initial_sequence =
+                           std::nullopt) {
         {
             std::lock_guard lock(listener.selection_mutex);
             listener.create = create;
@@ -9400,8 +9408,10 @@ TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
         REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID,
                        child_ag1_channel.data(), child_ag1_channel.size()),
             0);
-        REQUIRE(compat::ag1::configure_live_caller(socket, selected, create));
-        REQUIRE(!compat::ag1::configure_live_caller(socket, selected, create));
+        REQUIRE(compat::ag1::configure_live_caller(
+            socket, selected, create, initial_sequence));
+        REQUIRE(!compat::ag1::configure_live_caller(
+            socket, selected, create, initial_sequence));
         REQUIRE_EQ(
             srt_connect(socket,
                 reinterpret_cast<const sockaddr*>(&listener.sockets.address),
@@ -9458,11 +9468,19 @@ TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
         return snapshot;
     };
     const auto first = connect(listener.sockets.caller, true, {});
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(listener.sockets.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
     listener.sockets.child = srt_create_socket();
     REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
     PublicPeerSockets::configure(listener.sockets.child, true);
-    const auto join =
-        connect(listener.sockets.child, false, live_join_binding(first));
+    const auto join = connect(
+        listener.sockets.child, false, live_join_binding(first), first_isn);
     REQUIRE_EQ(join.listener_group_socket, first.listener_group_socket);
     require_ag1_rows(first.listener_group_socket, {first.member_socket});
     REQUIRE_EQ(srt_close(first.listener_group_socket), 0);
@@ -11361,7 +11379,7 @@ TEST(ag1_key_lifetime_refuses_writes_beyond_limit_in_burst)
     unsigned refused_in_burst = 0;
     for (unsigned i = 0; i < 7U; ++i) {
         std::array<char, 16> payload {};
-        std::snprintf(payload.data(), payload.size(), "b%05u", prefix + i);
+        std::snprintf(payload.data(), payload.size(), "m%05u", prefix + i);
         if (srt_sendmsg2(member.caller, payload.data(), 8, nullptr) == 8)
             ++accepted_in_burst;
         else
@@ -11480,7 +11498,7 @@ TEST(ag1_join_refuses_misaligned_initial_sequence)
 TEST(ag1_precommit_shutdown_retires_child_immediately)
 {
     const KeyLifetimeSeam seam;
-    LiveAg1Listener listener;
+    LiveAg1Listener listener(15'000);
     {
         std::lock_guard lock(listener.selection_mutex);
         // Long ticket lifetime so only immediate retirement can remove the
@@ -11513,7 +11531,7 @@ TEST(ag1_precommit_shutdown_retires_child_immediately)
     REQUIRE(caller_channel);
 
     // Inject a spoofed pre-commit SHUTDOWN targeting the unpublished child.
-    PacketView shutdown_packet {};
+    MutablePacketView shutdown_packet {};
     shutdown_packet.kind = PacketKind::control;
     shutdown_packet.control.type = ControlType::shutdown;
     shutdown_packet.control.destination_socket_id = child_protocol_id;
@@ -11537,7 +11555,7 @@ TEST(ag1_precommit_shutdown_retires_child_immediately)
 TEST(ag1_precommit_keepalive_prevents_caller_idle_drop)
 {
     const KeyLifetimeSeam seam;
-    LiveAg1Listener listener;
+    LiveAg1Listener listener(30'000);
     {
         std::lock_guard lock(listener.selection_mutex);
         // Maximum 30 s relay ticket deadline.
@@ -11572,11 +11590,8 @@ TEST(ag1_precommit_keepalive_prevents_caller_idle_drop)
 TEST(ag1_post_m3_km_wait_is_capped_separately)
 {
     const KeyLifetimeSeam seam;
-    LiveAg1Listener listener;
     const int long_timeout_ms = 30'000;
-    REQUIRE_EQ(srt_setsockflag(listener.sockets.listener, SRTO_CONNTIMEO,
-                   &long_timeout_ms, sizeof(long_timeout_ms)),
-        0);
+    LiveAg1Listener listener(long_timeout_ms);
     {
         std::lock_guard lock(listener.selection_mutex);
         listener.ticket_lifetime_ns = 30'000'000'000ULL;
@@ -11635,7 +11650,10 @@ TEST(ag1_post_m3_km_wait_is_capped_separately)
     // Start caller 1 nonblocking; it completes M1-M3 and then stalls in KM.
     const int nonblocking = 0;
     const int key_length = 32;
-    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_CONNSYN,
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_SNDSYN,
+                   &nonblocking, sizeof(nonblocking)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_RCVSYN,
                    &nonblocking, sizeof(nonblocking)),
         0);
     REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_CONNTIMEO,
