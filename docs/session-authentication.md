@@ -68,7 +68,12 @@ admission, with an independent replay window in each direction.
 
 This does not authenticate every SRT control or handshake field. In particular,
 stream IDs, transport settings and ordinary ACK/NAK/shutdown traffic are not
-covered. AES-CTR still lacks DATA integrity; select the separate GCM mode when
+covered. Transport settings include the initial sequence number, MSS, flow
+window and TSBPD latency of both handshake directions: an on-path attacker can
+change them. A shifted initial sequence number can make the receiver skip the
+first packets of a File-mode stream without an error, even with AES-GCM, so
+applications that need a complete stream should check its length or content at
+the application layer. AES-CTR still lacks DATA integrity; select the separate GCM mode when
 payload authentication is required. Shared-passphrase holders can impersonate
 one another. There is no forward secrecy. Use high-entropy passphrases; the
 2048-iteration password KDF is not a password-storage recommendation. Admission
