@@ -16,11 +16,14 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <new>
 
-#if !defined(_WIN32)
+#ifdef ROBOTWEAX_SRT_BUILDING
+#include "compat/process_state.hpp"
+#elif !defined(_WIN32)
 #include <unistd.h>
 #endif
 
@@ -200,7 +203,10 @@ public:
         mbedtls_entropy_init(&entropy_);
         mbedtls_ctr_drbg_init(&random_);
     }
-    ~MbedTlsCryptoProvider() override = default;
+    ~MbedTlsCryptoProvider() override
+    {
+        retire();
+    }
 
     void retire() noexcept
     {
@@ -400,14 +406,19 @@ CryptoProvider& default_crypto_provider() noexcept
     // static storage, and only retire the Mbed TLS contexts on teardown so
     // shared-library unloads do not leak them.
     struct Retirement {
-#if !defined(_WIN32)
+#ifdef ROBOTWEAX_SRT_BUILDING
+        std::uint32_t owner_process_id;
+#elif !defined(_WIN32)
         pid_t owner_pid;
 #endif
         MbedTlsCryptoProvider& provider;
 
         ~Retirement()
         {
-#if !defined(_WIN32)
+#ifdef ROBOTWEAX_SRT_BUILDING
+            if (!compat::can_destroy_process_state(owner_process_id))
+                return;
+#elif !defined(_WIN32)
             if (owner_pid != getpid())
                 return;
 #endif
@@ -419,7 +430,9 @@ CryptoProvider& default_crypto_provider() noexcept
         storage[sizeof(MbedTlsCryptoProvider)];
     static MbedTlsCryptoProvider* const provider = [] {
         auto* instance = ::new (storage) MbedTlsCryptoProvider {};
-#if !defined(_WIN32)
+#ifdef ROBOTWEAX_SRT_BUILDING
+        static Retirement retirement {compat::current_process_id(), *instance};
+#elif !defined(_WIN32)
         static Retirement retirement {getpid(), *instance};
 #else
         static Retirement retirement {*instance};
