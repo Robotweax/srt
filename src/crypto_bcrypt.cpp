@@ -311,9 +311,8 @@ public:
         Algorithm algorithm(BCRYPT_SHA1_ALGORITHM, BCRYPT_ALG_HANDLE_HMAC_FLAG);
         const bool success = algorithm.handle
             && ok(BCryptDeriveKeyPBKDF2(algorithm.handle,
-                bcrypt_bytes(passphrase),
-                static_cast<ULONG>(passphrase.size()), bcrypt_bytes(salt),
-                static_cast<ULONG>(salt.size()), iterations,
+                bcrypt_bytes(passphrase), static_cast<ULONG>(passphrase.size()),
+                bcrypt_bytes(salt), static_cast<ULONG>(salt.size()), iterations,
                 bcrypt_bytes(output), static_cast<ULONG>(output.size()), 0));
         if (!success) {
             erase(output);
