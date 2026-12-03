@@ -269,7 +269,7 @@ TEST(acp1_groups_broadcast_backup_rotation_late_join_replacement_and_policy)
 // #190 CRYPTO-06: ACP1 v5 binds bonding membership, but not the dispatch
 // group, source or initial sequence a multicast member learns at setup. The
 // profile is refused on dispatch groups and dispatch listeners.
-TEST(acp1_refuses_multicast_dispatch_groups_and_listeners)
+TEST(acp1_refuses_multicast_groups_and_dispatch_listeners)
 {
     Sockets sockets;
     const auto group =
