@@ -9389,8 +9389,7 @@ TEST(ag1_r6_native_receipt_races_commit_under_load)
 TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
 {
     LiveAg1Listener listener;
-    auto connect = [&](SRTSOCKET socket, bool create,
-                       const Fa2Binding& binding,
+    auto connect = [&](SRTSOCKET socket, bool create, const Fa2Binding& binding,
                        std::optional<std::uint32_t> initial_sequence =
                            std::nullopt) {
         {
@@ -11424,8 +11423,8 @@ TEST(ag1_join_refuses_misaligned_initial_sequence)
     }
 
     REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
-    REQUIRE_EQ(
-        lifetime_receive(listener, group, std::chrono::milliseconds(600)).size(),
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
         3U);
 
     const auto binding = live_join_binding(first.snapshot);
@@ -11462,8 +11461,8 @@ TEST(ag1_join_refuses_misaligned_initial_sequence)
 
     // CREATE member keeps delivering normally.
     REQUIRE_EQ(lifetime_send(first.caller, 3, 100U), 3U);
-    REQUIRE_EQ(
-        lifetime_receive(listener, group, std::chrono::milliseconds(600)).size(),
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
         3U);
 
     // Aligned JOIN using the caller interface succeeds and commits.
@@ -11486,10 +11485,11 @@ TEST(ag1_join_refuses_misaligned_initial_sequence)
     REQUIRE_EQ(::poll(&event, 1, 1000), 1);
     robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
     robotweax_srt_private_ag1_snapshot_v1 join_snapshot {};
-    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
-                   listener.watch, &handle, &join_snapshot, sizeof(join_snapshot)),
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                   &handle, &join_snapshot, sizeof(join_snapshot)),
         ROBOTWEAX_SRT_PRIVATE_AG1_OK);
-    PreparedHandle join_prepared {handle, &robotweax_srt_private_ag1_release_v1};
+    PreparedHandle join_prepared {
+        handle, &robotweax_srt_private_ag1_release_v1};
     REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(join_prepared.get()),
         ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     (void)srt_close(group);
@@ -11581,8 +11581,8 @@ TEST(ag1_precommit_keepalive_prevents_caller_idle_drop)
     REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member.prepared.get()),
         ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     REQUIRE_EQ(lifetime_send(member.caller, 3), 3U);
-    REQUIRE_EQ(
-        lifetime_receive(listener, group, std::chrono::milliseconds(600)).size(),
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
         3U);
     (void)srt_close(group);
 }
@@ -11703,8 +11703,8 @@ TEST(ag1_post_m3_km_wait_is_capped_separately)
 
     const auto group = second.snapshot.listener_group_socket;
     REQUIRE_EQ(lifetime_send(second.caller, 3), 3U);
-    REQUIRE_EQ(
-        lifetime_receive(listener, group, std::chrono::milliseconds(600)).size(),
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
         3U);
     (void)srt_close(group);
 }

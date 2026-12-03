@@ -52,8 +52,8 @@ struct Ag1FuzzKeys {
         offer_tail[1] = std::byte(ext_type & 0xffU);
         offer_tail[2] = std::byte(ext_words >> 8U);
         offer_tail[3] = std::byte(ext_words & 0xffU);
-        std::copy_n(record_bytes.begin(), record_written,
-            offer_tail.begin() + 4);
+        std::copy_n(
+            record_bytes.begin(), record_written, offer_tail.begin() + 4);
         offer_tail_size = 4U + record_written;
         ready = true;
     }
@@ -91,9 +91,8 @@ void fuzz_ag1_exchange(robotweax::srt::CryptoProvider& provider,
     // Framed HSv5 payload with fuzzed extensions + trailing valid PEERAUTH M1
     // so Exchange::prepare_response reliably reaches inspect_ag1 (0x7f17).
     const auto ext_bytes = input.subspan(1);
-    const std::size_t max_ext =
-        pa::maximum_payload_size - robotweax::srt::handshake_size
-        - keys.offer_tail_size;
+    const std::size_t max_ext = pa::maximum_payload_size
+        - robotweax::srt::handshake_size - keys.offer_tail_size;
     const std::size_t ext_len = std::min(ext_bytes.size(), max_ext);
     std::array<std::byte, pa::maximum_payload_size> payload {};
     robotweax::srt::Handshake header {};

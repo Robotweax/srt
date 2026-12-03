@@ -640,10 +640,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
                 state_ = State::keys;
                 km_deadline_ = std::min(deadline_,
                     now
-                        + listener_km_wait(
-                            std::chrono::duration_cast<
-                                std::chrono::milliseconds>(
-                                deadline_ - started_)));
+                        + listener_km_wait(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(deadline_ - started_)));
             }
             emit_key_request(result, now);
         }
