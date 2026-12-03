@@ -1431,6 +1431,10 @@ void set_key_material_state_response(
 [[nodiscard]] int validate_multicast_transmit_profile(
     const PublicSocketOptions& options, const SocketOptions& native) noexcept
 {
+    // ACP1 v5 does not bind the dispatch group, source or sequence that the
+    // conclusion response announces (#190 CRYPTO-06).
+    if (options.multicast_group_set && native.experimental_acp1())
+        return fail(SRT_EINVPARAM);
     if (options.multicast_coordinated
         && (!options.multicast_independent
             || options.maximum_bandwidth_bytes_per_second <= 0

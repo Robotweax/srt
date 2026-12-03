@@ -266,6 +266,53 @@ TEST(acp1_groups_broadcast_backup_rotation_late_join_replacement_and_policy)
         }
     }
 }
+// #190 CRYPTO-06: ACP1 v5 binds bonding membership, but not the dispatch
+// group, source or initial sequence a multicast member learns at setup. The
+// profile is refused on dispatch groups and dispatch listeners.
+TEST(acp1_refuses_multicast_dispatch_groups_and_listeners)
+{
+    Sockets sockets;
+    const auto group =
+        sockets.own(srt_create_group(ROBOTWEAX_SRT_GTYPE_MULTICAST));
+    const int enabled = 1;
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_ACP1_REQUIRED, &enabled,
+                   sizeof(enabled)),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+    set(group, SRTO_ROBOTWEAX_ACP1_REQUIRED, 0);
+    REQUIRE(!flag(group, SRTO_ROBOTWEAX_ACP1_REQUIRED));
+    REQUIRE_EQ(
+        srt_setsockflag(group, SRTO_RENDEZVOUS, &enabled, sizeof(enabled)),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+
+    for (const bool acp : {true, false}) {
+        const auto listener = sockets.own(srt_create_socket());
+        configure(listener, acp);
+        sockaddr_in multicast {};
+        multicast.sin_family = AF_INET;
+        multicast.sin_addr.s_addr = htonl(0xefff850cU); // 239.255.133.12
+        multicast.sin_port = htons(26'011);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_MCAST_GROUP,
+                       &multicast, sizeof(multicast)),
+            0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_MCAST_IFACE,
+                       &address, sizeof(address)),
+            0);
+        REQUIRE_EQ(srt_bind(listener, reinterpret_cast<sockaddr*>(&address),
+                       sizeof(address)),
+            0);
+        if (acp) {
+            REQUIRE_EQ(srt_listen(listener, 4), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        } else {
+            REQUIRE_EQ(srt_listen(listener, 4), 0);
+        }
+    }
+}
 TEST(acp1_groups_reject_legacy_member_without_fallback)
 {
     for (const bool protected_sender : {true, false}) {

@@ -51,6 +51,10 @@ cannot change REQUIRED individually, and a listener callback cannot disable
 its listener's required group policy. Mirrored groups reject joins across
 ACP1 policies, including across bonded listeners. Experimental Group Rendezvous
 is supported only with ACP1 required on both groups, as described below.
+Multicast dispatch groups and dispatch listeners refuse ACP1 (`SRT_EINVOP` on
+the group, `SRT_EINVPARAM` at listen), and a multicast group refuses
+Rendezvous: version 5 does not bind the dispatch group, source or initial
+sequence that a member learns during setup.
 
 Group ACTIVE is false for an empty group or a group without REQUIRED. It is
 true when at least one member is connected and every connected member reports
