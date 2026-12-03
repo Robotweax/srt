@@ -11533,6 +11533,41 @@ TEST(ag1_precommit_shutdown_retires_child_immediately)
     REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member.prepared.get()),
         ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
 }
+
+TEST(ag1_precommit_keepalive_prevents_caller_idle_drop)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        // Maximum 30 s relay ticket deadline.
+        listener.ticket_lifetime_ns = 30'000'000'000ULL;
+    }
+
+    // Caller with a 1500 ms peer idle timeout; listener keeps default 5 s
+    // (1 s keepalive cadence) and withholds commit for 2.2 s.
+    const int caller_idle_ms = 1500;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERIDLETIMEO,
+                   &caller_idle_ms, sizeof(caller_idle_ms)),
+        0);
+
+    auto member = connect_lifetime_member(
+        listener, listener.sockets.caller, true, {}, /*commit=*/false);
+    const auto group = member.snapshot.listener_group_socket;
+
+    // Wait well past caller's peer idle timeout while prepared member waits.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+    REQUIRE_EQ(srt_getsockstate(member.caller), SRTS_CONNECTED);
+
+    // Now commit and verify media flows cleanly.
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member.prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(lifetime_send(member.caller, 3), 3U);
+    REQUIRE_EQ(
+        lifetime_receive(listener, group, std::chrono::milliseconds(600)).size(),
+        3U);
+    (void)srt_close(group);
+}
 #endif
 #endif
 

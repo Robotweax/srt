@@ -6089,8 +6089,39 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_ && live_ag1_->member
-        && live_ag1_->member->published_generation() == 0)
-        return {.receive_wait_safe = true};
+        && live_ag1_->member->published_generation() == 0) {
+        if (*poll_send_budget_ == 0U) {
+            return {.immediate_work = true};
+        }
+        const std::uint64_t now = now_microseconds();
+        if (!flush_pending_datagrams(now)) {
+            return {};
+        }
+        if (pending_datagram_size_ != 0U) {
+            return pending_send_poll_result(now);
+        }
+        const std::uint64_t interval = std::clamp<std::uint64_t>(
+            peer_idle_timeout_microseconds_ / 4U, 10'000U, 1'000'000U);
+        if (ag1_precommit_next_keepalive_us_ == 0U) {
+            ag1_precommit_next_keepalive_us_ = now + interval;
+        }
+        if (now >= ag1_precommit_next_keepalive_us_) {
+            ReliabilityActions actions;
+            actions.push({.kind = ReliabilityActionKind::keepalive});
+            if (!send_actions(actions, now)) {
+                return {};
+            }
+            ag1_precommit_next_keepalive_us_ = now + interval;
+        }
+        const std::uint64_t delay_us = ag1_precommit_next_keepalive_us_ > now
+            ? ag1_precommit_next_keepalive_us_ - now
+            : 0U;
+        return {
+            .next_work_delay = std::chrono::microseconds {delay_us},
+            .receive_wait_safe = true,
+            .quiet_receive_wait = std::chrono::microseconds {delay_us},
+        };
+    }
 #endif
     if (*poll_send_budget_ == 0U) {
         return {.immediate_work = true};

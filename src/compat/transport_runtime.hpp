@@ -1228,6 +1228,7 @@ private:
     std::uint64_t ag1_receive_cap_base_microseconds_ = 0;
     std::size_t ag1_receive_last_occupied_ = 0;
     bool ag1_peer_shutdown_seen_ = false;
+    std::uint64_t ag1_precommit_next_keepalive_us_ = 0;
     std::atomic<bool> ag1_end_pending_ {false};
     // Declare one before any lock of an entry function: the member's
     // "ended" event is then queued after mutex_ is released.
