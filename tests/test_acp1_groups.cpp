@@ -646,4 +646,128 @@ TEST(acp1_group_rendezvous_paired_groups_preserve_directional_sequences)
         transfer(right, left, 21, 16);
     }
 }
+namespace {
+struct BlockedOutput {
+    bool blocked = true;
+    std::vector<std::vector<std::byte>> accepted;
+};
+UdpIoResult blocked_output(
+    std::span<const std::byte> bytes, IpEndpoint, void* p) noexcept
+{
+    auto& output = *static_cast<BlockedOutput*>(p);
+    if (output.blocked)
+        return {.error = Error::would_block};
+    try {
+        output.accepted.emplace_back(bytes.begin(), bytes.end());
+    } catch (...) {
+        return {.error = Error::io_error};
+    }
+    return {.bytes_transferred = bytes.size()};
+}
+} // namespace
+
+// #190 CRYPTO-04: ACP1 seals a control when it is submitted. A coalesced
+// periodic report queued during EAGAIN must not overtake an older one-shot
+// control, or the peer's 64-counter replay window refuses the older control.
+TEST(acp1_queued_controls_keep_counter_order_across_coalesced_reports)
+{
+    std::uint64_t now = 1000;
+    const auto clock = [](void* p) noexcept {
+        return *static_cast<std::uint64_t*>(p);
+    };
+    auto channel = std::make_shared<DatagramChannel>();
+    BlockedOutput output;
+    channel->set_send_hook_for_testing(blocked_output, &output);
+    auto local = std::make_shared<CryptoSession>(
+        CryptoConfiguration {.passphrase = "acp1-backpressure-password"});
+    CryptoSession remote({.passphrase = "acp1-backpressure-password"});
+    REQUIRE_EQ(local->start_session_authentication(true, 3), Error::none);
+    REQUIRE_EQ(remote.start_session_authentication(false, 3), Error::none);
+    REQUIRE_EQ(
+        remote.establish_session_authentication(
+            local->session_authentication()->parameters(), 77, 66, 0, 0, {}),
+        Error::none);
+    REQUIRE_EQ(
+        local->establish_session_authentication(
+            remote.session_authentication()->parameters(), 66, 77, 0, 0, {}),
+        Error::none);
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::experimental_acp1, 1), Error::none);
+    const auto peer = IpEndpoint::loopback(9023);
+    auto runtime = std::make_shared<ConnectionRuntime>(
+        ConnectionRuntime::Configuration {.channel = channel,
+            .peer = peer,
+            .local_socket_id = 66,
+            .peer_socket_id = 77,
+            .initial_sequence = SequenceNumber {900},
+            .options = options,
+            .origin = ConnectionRuntime::Clock::now(),
+            .peer_idle_timeout_milliseconds = 60'000,
+            .crypto = local,
+            .now_function = clock,
+            .now_context = &now});
+    std::array<std::byte, 64> ack_payload {};
+    const auto encoded = encode_acknowledgement_payload(
+        {
+            .next_sequence = SequenceNumber {900},
+            .round_trip_time_microseconds = 10'000,
+            .round_trip_time_variance_microseconds = 1'000,
+            .available_receive_buffer_packets = 64,
+        },
+        ack_payload);
+    REQUIRE(encoded);
+    const auto deliver_ack = [&](std::uint32_t number) {
+        std::array<std::byte, 128> bare {};
+        const auto packet =
+            encode_packet({.kind = PacketKind::control,
+                              .control = {.type = ControlType::acknowledgement,
+                                  .type_specific = number,
+                                  .timestamp = PacketTimestamp {number},
+                                  .destination_socket_id = 66},
+                              .payload = std::span {ack_payload}.first(
+                                  encoded.bytes_written)},
+                bare);
+        REQUIRE(packet);
+        std::array<std::byte, 1500> sealed {};
+        std::size_t written = 0;
+        REQUIRE_EQ(
+            remote.session_authentication()->seal_control(
+                std::span {bare}.first(packet.bytes_written), sealed, written),
+            Error::none);
+        runtime->process_packet(
+            decode_packet(std::span {sealed}.first(written)).packet, peer);
+    };
+    // ACKACK (counter n) waits, then a one-shot PEERERROR (counter n+1).
+    deliver_ack(1);
+    REQUIRE(runtime->report_peer_error(4242));
+    // Seventy newer ACKACKs replace the waiting one while UDP stays blocked.
+    for (std::uint32_t number = 2; number <= 71U; ++number) {
+        now += 1000;
+        deliver_ack(number);
+        REQUIRE(!runtime->broken());
+    }
+    output.blocked = false;
+    now += 1000;
+    (void)runtime->poll();
+    REQUIRE(!runtime->broken());
+    bool peer_error_accepted = false;
+    std::uint32_t last_ackack = 0;
+    for (const auto& datagram : output.accepted) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        if (decoded.packet.kind != PacketKind::control)
+            continue;
+        PacketView opened;
+        if (!remote.session_authentication()->open_control(
+                decoded.packet, opened))
+            continue;
+        if (opened.control.type == ControlType::peer_error
+            && opened.control.type_specific == 4242U)
+            peer_error_accepted = true;
+        if (opened.control.type == ControlType::acknowledgement_of_ack)
+            last_ackack = opened.control.type_specific;
+    }
+    REQUIRE(peer_error_accepted);
+    REQUIRE_EQ(last_ackack, 71U);
+}
 #endif

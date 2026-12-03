@@ -3216,14 +3216,33 @@ bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
         if (completion.control == ControlType::acknowledgement
             || completion.control == ControlType::negative_acknowledgement
             || completion.control == ControlType::acknowledgement_of_ack) {
+            PendingDatagram* previous = nullptr;
             for (auto* pending = pending_datagram_head_.get();
-                pending != nullptr; pending = pending->next.get()) {
+                pending != nullptr;
+                previous = pending, pending = pending->next.get()) {
                 if (pending->completion.kind == DatagramKind::control
                     && pending->completion.control == completion.control) {
                     if (completion.control
                         == ControlType::negative_acknowledgement) {
                         session_.rearm_loss_report(queued_control_payload(
                             std::span {pending->bytes}.first(pending->size)));
+                    }
+                    if (options_.experimental_acp1()
+                        && pending != pending_datagram_tail_) {
+                        // ACP1 sealed these bytes with the newest control
+                        // counter. Replacing an earlier node in place would
+                        // emit that counter before older queued controls,
+                        // and the peer's replay window could then refuse
+                        // a queued DROPREQ, PEERERROR or KMREQ. Move the
+                        // superseded report to the tail instead.
+                        auto& link = previous != nullptr
+                            ? previous->next
+                            : pending_datagram_head_;
+                        auto moved = std::move(link);
+                        link = std::move(moved->next);
+                        pending = moved.get();
+                        pending_datagram_tail_->next = std::move(moved);
+                        pending_datagram_tail_ = pending;
                     }
                     std::copy(
                         bytes.begin(), bytes.end(), pending->bytes.begin());
