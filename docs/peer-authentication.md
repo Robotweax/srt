@@ -114,10 +114,11 @@ storage and are not compiled into builds with the option off.
 
 **Scope of version 1: it authenticates the handshake and key establishment,
 not the runtime.** AES-GCM, which version 1 requires, authenticates source
-DATA. Runtime controls such as ACK, NAK, DROPREQ, KEEPALIVE and SHUTDOWN stay
-forgeable by anyone who can inject packets, so a connection between two
-authenticated peers can still be disturbed or closed by a third party. Closing
-that gap by composing with ACP1 is the
+DATA. Runtime controls such as `SHUTDOWN`, `ACK`, `NAK`, `DROPREQ`, and
+`KEEPALIVE` are not authenticated in version 1 or in the experimental AG1
+group profile: an off-path or on-path spoofer who can inject packets can end
+members, drop unacknowledged data, and use a forged `DROPREQ` to skip the
+shared group receive position. Closing that gap by composing with ACP1 is the
 [first follow-up](#first-follow-up-authenticated-runtime-controls).
 
 Peer authentication adds two properties that

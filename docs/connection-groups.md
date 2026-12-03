@@ -70,6 +70,11 @@ slot. A caller's successful key exchange does not confirm listener admission.
 
 This profile has not been independently reviewed; see Robotweax/srt#190.
 
+**Unauthenticated runtime controls:** `SHUTDOWN`, `ACK`, `NAK`, `DROPREQ`,
+and `KEEPALIVE` are not authenticated in AG1. A spoofer who can inject packets
+can end members, cause unacknowledged data to be dropped, and send a forged
+`DROPREQ` that skips the shared group receive position.
+
 Key lifetime: a member of this profile keeps the traffic keys of its initial
 key exchange and never refreshes them. Its life therefore ends at a fixed point:
 16,777,216 (2^24) sequence numbers counted from its initial sequence number,
