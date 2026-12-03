@@ -1,0 +1,13 @@
+{
+  "version": "0.3.7",
+  "tag": "v0.3.7",
+  "abi": "0.3",
+  "compatible_api": "1.5.7",
+  "commit": "9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69",
+  "url": "https://github.com/Robotweax/srt/archive/9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69.tar.gz",
+  "bytes": 3461565,
+  "sha256": "2acadb8aa1c2d57d6f0cdbb20923080ca2cbd2f5499d95847b5c2adbc2a6fb61",
+  "sha512": "5fcc67f18159fbf8239e4daf81275aff888431a7db19d1eff62a58a0ae7b8f368b2a07bd40440b19cc74f7a301980328ade15060df1e715d15063deb2891666a",
+  "tracked_regular_files_verified": 1035,
+  "executable_bits_verified": true
+}
