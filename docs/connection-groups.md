@@ -59,6 +59,59 @@ trust domain. Do not share such a listener between mutually untrusted clients.
 Session key authentication does not itself authorize group membership or
 bind the group fields; shared-passphrase holders are not distinct principals.
 
+### Experimental authenticated Backup members
+
+For synthetic testing on macOS and Linux, the private AG1 profile binds a
+CREATE or JOIN request to a group and member. The listener verifies the peer
+proof and initial key exchange before reporting a prepared member to the
+application. The application must commit that member before its media can be
+delivered. JOIN requires the committed group's incarnation and an available
+slot. A caller's successful key exchange does not confirm listener admission.
+
+This profile has not been independently reviewed; see Robotweax/srt#190.
+
+Key lifetime: a member of this profile keeps the traffic keys of its initial
+key exchange and never refreshes them. Its life therefore ends at a fixed point:
+16,777,216 (2^24) sequence numbers counted from its initial sequence number,
+about 2 h 27 min at 20 Mb/s with 1316-byte payloads. The end is clean and
+reported. The sender stops accepting data, drains for at most the peer latency
+plus one second, and closes. On the listener side, the group has no store of its
+own and reads from its members' buffers; an ending member reports its "ended"
+event once its buffer is empty, bounded by its receive delay plus one second
+(restarted on each read up to an absolute cap of twice the sum of the receive
+delay and one second, at which point any still-unread data is lost). Each side
+reports the reason "key lifetime reached" through the private interface, and the
+listener's application receives an "ended" event. A member whose
+`SRTO_KMREFRESHRATE` is below that point is refused at setup.
+
+Members of one group share its sequence numbers, and each member's lifetime is
+counted from its own initial sequence number. Members that joined at the same
+sequence number end at the same moment, which is an outage for the group, not a
+switch. To deliver without that outage, the application has to replace members
+before they end:
+
+1. If the members joined together, replace one of them early, at half the
+   lifetime.
+2. When a member has less than one eighth of its lifetime left, connect a fresh
+   member first, with its initial sequence number where it is to take over, and
+   let the old member end only after the fresh one is committed.
+3. Never let the last committed member reach its end without a committed
+   replacement.
+
+The private interface reports how many packets a member has left. The library
+does not apply these rules itself. Until an application does, a group whose
+members joined together stops delivering at the end of the lifetime. A switch
+between members is not hitless: data that a member accepted beyond its lifetime
+is not sent.
+
+This profile requires a test build with `ENABLE_AEAD_API_PREVIEW`,
+`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH`,
+`ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1`, and
+`ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE` enabled. The live option adds the
+private C interface in `robotweax/srt/private/ag1_live_member_v1.h`.
+Use synthetic keys for this experimental profile. In a default build, the
+private interface is absent and listener group admission remains off.
+
 ## Public API surface
 
 The selected API includes:

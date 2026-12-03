@@ -6695,7 +6695,7 @@ TEST(g2_ag1_p1_ordinary_byte_identity)
 {
     P1Exchange exchange(P1Profile::ordinary);
     exchange.complete();
-    // The ordinary PV-1 vector accepted by P5, including the proofs.
+    // The ordinary PV-1 vector, including the proofs.
     REQUIRE_EQ(exchange.m1,
         p1_unhex(
             "000000050004000500000064000005dc00006400ffffffff000003e912345678"
