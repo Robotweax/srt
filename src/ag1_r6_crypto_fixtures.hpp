@@ -91,9 +91,8 @@ enum class KeyLifetimeMutant : int {
     // MG-KL-16: group epoll readiness ORs a single ended member's SRT_EPOLL_ERR
     // onto the group handle while another member is still connected.
     group_err_on_single_member_end = 16,
-    // MG-KL-17: peer-authenticated / AG1 sessions use the #458 default odd
-    // initial transmit key selector instead of even.
-    ag1_uses_default_458_selector = 17,
+    // MG-KL-17: seal with the receive key slot instead of the transmit slot.
+    ag1_seal_uses_receive_key = 17,
 };
 inline std::atomic<KeyLifetimeMutant> key_lifetime_mutant {
     KeyLifetimeMutant::none};

@@ -1002,21 +1002,8 @@ Error CryptoSession::prepare_bidirectional_sender(
     const KeySlot* handshake = receive_even_.ready() ? &receive_even_
         : receive_odd_.ready()                       ? &receive_odd_
                                                      : nullptr;
-    bool use_peer_even_selector =
-#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-        peer_authentication_;
-#else
-        false;
-#endif
-#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-    if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
-        == ag1_r6::KeyLifetimeMutant::ag1_uses_default_458_selector)
-        use_peer_even_selector = false;
-#endif
-    const EncryptionKey selector = use_peer_even_selector
-        ? EncryptionKey::even
-        : (handshake == &receive_odd_ ? EncryptionKey::even
-                                      : EncryptionKey::odd);
+    const EncryptionKey selector =
+        handshake == &receive_odd_ ? EncryptionKey::even : EncryptionKey::odd;
     active_sender_key_ = selector;
     std::array<std::byte, srt_salt_size> salt {};
     std::array<std::byte, maximum_aes_key_size> key {};
@@ -2527,6 +2514,14 @@ Error CryptoSession::seal(const DataHeader& header,
     }
     EncryptionKey selector = active_sender_key_;
     KeySlot* slot = transmit_slot(active_sender_key_);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+        == ag1_r6::KeyLifetimeMutant::ag1_seal_uses_receive_key) {
+        if (KeySlot* wrong = receive_slot(active_sender_key_);
+            wrong != nullptr && wrong->ready())
+            slot = wrong;
+    }
+#endif
     if (shared_schedule_ != nullptr) {
         const Error shared = ensure_shared_key(header.sequence, slot, selector);
         if (shared != Error::none) {

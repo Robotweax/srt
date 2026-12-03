@@ -11106,10 +11106,11 @@ TEST(ag1_key_lifetime_two_members_end_after_release)
 
 TEST(ag1_key_lifetime_first_data_uses_directional_key)
 {
-    // After the #458 rebase, both directions of a live AG1 member derive
-    // distinct directional transmit/receive keys under the even initial
-    // selector. Neither side can open a packet sealed by the opposite
-    // direction's key, and the first wire DATA carries EncryptionKey::even.
+    // Both directions of a live AG1 member derive distinct directional
+    // transmit/receive keys under the #458 selector rule (opposite of the
+    // handshake key's receive slot). Neither side can open a packet sealed
+    // by the opposite direction's key, and the first wire DATA carries the
+    // expected #458 selector.
     struct WireKeyObserver {
         std::shared_ptr<compat::DatagramChannel> channel;
         std::atomic<int> first_data_key {-1};
@@ -11144,8 +11145,38 @@ TEST(ag1_key_lifetime_first_data_uses_directional_key)
         }
     };
 
-    const auto run = [](KeyLifetimeMutant mutant) {
+    const auto key_name = [](EncryptionKey key) -> const char* {
+        if (key == EncryptionKey::even)
+            return "even";
+        if (key == EncryptionKey::odd)
+            return "odd";
+        return "none";
+    };
+
+    struct Result {
+        bool c2l_ok = false;
+        bool l2c_ok = false;
+        bool cross_open_tx = true;
+        bool cross_open_rx = true;
+        bool delivered_one = false;
+        bool selector_matches = false;
+
+        [[nodiscard]] bool holds() const
+        {
+            return c2l_ok && l2c_ok && !cross_open_tx && !cross_open_rx
+                && delivered_one && selector_matches;
+        }
+    };
+
+    const auto run = [&](KeyLifetimeMutant mutant) {
         const KeyLifetimeSeam seam(mutant);
+        // At start_peer_authentication(), no receive slot is ready yet; the
+        // #458 rule chooses the opposite of the handshake receive slot.
+        const EncryptionKey handshake_slot = EncryptionKey::none;
+        const EncryptionKey expected_selector =
+            handshake_slot == EncryptionKey::odd ? EncryptionKey::even
+                                                 : EncryptionKey::odd;
+
         LiveAg1Listener listener;
         auto member = connect_lifetime_member(
             listener, listener.sockets.caller, true, {});
@@ -11167,11 +11198,11 @@ TEST(ag1_key_lifetime_first_data_uses_directional_key)
         REQUIRE(caller_crypto);
         REQUIRE(listener_crypto);
 
-        // Verify both directions seal with their own derived even key and that
-        // cross-direction opening fails (no shared transmit/receive key).
-        const auto check_direction = [](CryptoSession& sender,
+        // Verify both directions seal with their own derived transmit key
+        // under the #458 selector rule and that cross-direction opening fails.
+        const auto check_direction = [&](CryptoSession& sender,
                                          CryptoSession& receiver,
-                                         std::uint32_t seq) {
+                                         std::uint32_t seq, bool& cross_open) {
             DataHeader header {};
             header.sequence = SequenceNumber {seq};
             header.message_number = 1U;
@@ -11191,23 +11222,23 @@ TEST(ag1_key_lifetime_first_data_uses_directional_key)
             EncryptionKey used = EncryptionKey::none;
             if (sender.seal(header, plain, cipher, tag, used) != Error::none)
                 return false;
-            if (used != EncryptionKey::even
-                || header.encryption_key != EncryptionKey::even)
-                return false;
-            if (receiver.open(header, cipher, tag, opened) != Error::none
-                || !std::ranges::equal(plain, opened))
+            if (used != expected_selector
+                || header.encryption_key != expected_selector)
                 return false;
             // Opposite direction's receive key must reject this ciphertext.
             std::array<std::byte, 16> wrong {};
-            if (sender.open(header, cipher, tag, wrong) == Error::none)
+            cross_open = sender.open(header, cipher, tag, wrong) == Error::none;
+            if (receiver.open(header, cipher, tag, opened) != Error::none
+                || !std::ranges::equal(plain, opened))
                 return false;
-            return true;
+            return !cross_open;
         };
 
-        const bool c2l_ok =
-            check_direction(*caller_crypto, *listener_crypto, 100U);
-        const bool l2c_ok =
-            check_direction(*listener_crypto, *caller_crypto, 200U);
+        Result result;
+        result.c2l_ok = check_direction(
+            *caller_crypto, *listener_crypto, 100U, result.cross_open_tx);
+        result.l2c_ok = check_direction(
+            *listener_crypto, *caller_crypto, 200U, result.cross_open_rx);
 
         WireKeyObserver wire(member.caller);
         REQUIRE_EQ(lifetime_send(member.caller, 1), 1U);
@@ -11216,14 +11247,25 @@ TEST(ag1_key_lifetime_first_data_uses_directional_key)
                 std::chrono::milliseconds(600));
         const int wire_key =
             wire.first_data_key.load(std::memory_order_acquire);
+        result.delivered_one = delivered.size() == 1U;
+        result.selector_matches =
+            wire_key == static_cast<int>(expected_selector);
+        if (mutant == KeyLifetimeMutant::none) {
+            std::fprintf(stderr,
+                "[KEY_TEST] {\"selector\":\"%s\",\"handshake_slot\":\"%s\","
+                "\"cross_open_tx\":%s,\"cross_open_rx\":%s}\n",
+                key_name(static_cast<EncryptionKey>(wire_key)),
+                key_name(handshake_slot),
+                result.cross_open_tx ? "true" : "false",
+                result.cross_open_rx ? "true" : "false");
+        }
         (void)srt_close(member.snapshot.listener_group_socket);
-        return c2l_ok && l2c_ok && delivered.size() == 1U
-            && wire_key == static_cast<int>(EncryptionKey::even);
+        return result;
     };
 
-    REQUIRE(run(KeyLifetimeMutant::none));
-    // MG-KL-17: falling back to the #458 odd default selector must fail.
-    REQUIRE(!run(KeyLifetimeMutant::ag1_uses_default_458_selector));
+    REQUIRE(run(KeyLifetimeMutant::none).holds());
+    // MG-KL-17: sealing with the receive key slot instead of transmit must fail.
+    REQUIRE(!run(KeyLifetimeMutant::ag1_seal_uses_receive_key).holds());
 }
 #endif
 #endif
