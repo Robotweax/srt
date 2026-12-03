@@ -5534,8 +5534,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                     if (!std::ranges::equal(
                             material, live_ag1_->initial_request.view())) {
                         lock.unlock();
-                        if (live_ag1_->member)
+                        if (live_ag1_->member) {
                             (void)live_ag1_->member->cancel();
+                            live_ag1_->member->retire_socket();
+                        }
                         return;
                     }
                     (void)send_key_material(key_material_response_subtype,
@@ -5549,6 +5551,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             if (control.type == ControlType::shutdown) {
                 lock.unlock();
                 (void)live_ag1_->member->cancel();
+                live_ag1_->member->retire_socket();
             }
             return;
         }

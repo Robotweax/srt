@@ -11476,6 +11476,63 @@ TEST(ag1_join_refuses_misaligned_initial_sequence)
         ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     (void)srt_close(group);
 }
+
+TEST(ag1_precommit_shutdown_retires_child_immediately)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        // Long ticket lifetime so only immediate retirement can remove the
+        // child socket within the short wait below.
+        listener.ticket_lifetime_ns = 15'000'000'000ULL;
+    }
+
+    auto member = connect_lifetime_member(
+        listener, listener.sockets.caller, true, {}, /*commit=*/false);
+    const SRTSOCKET child_sock = member.snapshot.member_socket;
+
+    std::uint32_t child_protocol_id = 0;
+    std::shared_ptr<compat::DatagramChannel> caller_channel;
+    IpEndpoint listener_endpoint {};
+    {
+        const auto child_record =
+            compat::SocketRegistry::instance().find(child_sock);
+        REQUIRE(child_record);
+        std::lock_guard lock(child_record->mutex);
+        child_protocol_id = child_record->protocol_socket_id;
+    }
+    {
+        const auto caller_record =
+            compat::SocketRegistry::instance().find(member.caller);
+        REQUIRE(caller_record);
+        std::lock_guard lock(caller_record->mutex);
+        caller_channel = caller_record->channel;
+        listener_endpoint = caller_record->peer_endpoint;
+    }
+    REQUIRE(caller_channel);
+
+    // Inject a spoofed pre-commit SHUTDOWN targeting the unpublished child.
+    PacketView shutdown_packet {};
+    shutdown_packet.kind = PacketKind::control;
+    shutdown_packet.control.type = ControlType::shutdown;
+    shutdown_packet.control.destination_socket_id = child_protocol_id;
+    std::array<std::byte, 64> encoded {};
+    const auto encoded_result = encode_packet(shutdown_packet, encoded);
+    REQUIRE(encoded_result);
+    REQUIRE(caller_channel->socket.send_to(
+        std::span {encoded}.first(encoded_result.bytes_written),
+        listener_endpoint));
+
+    // The child socket must be retired promptly without waiting for ticket expiry.
+    REQUIRE(lifetime_wait(
+        [&] {
+            return !compat::SocketRegistry::instance().find(child_sock);
+        },
+        std::chrono::milliseconds(1000)));
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member.prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+}
 #endif
 #endif
 
