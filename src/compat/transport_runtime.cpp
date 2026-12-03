@@ -2440,6 +2440,30 @@ MessageIoResult ConnectionRuntime::try_queue_message_locked(
         // The key lifetime is used up; only the drain is left.
         return {.status = MessageIoStatus::broken};
     }
+    if (live_ag1_ && !live_ag1_->member && !peer_closed_ && !broken_
+        && !message.empty()) {
+        bool enforce = true;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+                == ag1_r6::KeyLifetimeMutant::sender_ignores_limit
+            || ag1_r6::key_lifetime_test_sender_overrun.load(
+                std::memory_order_acquire))
+            enforce = false;
+#endif
+        const std::size_t max_payload =
+            session_.send_buffer().maximum_payload_size();
+        if (enforce && max_payload != 0U) {
+            const auto limits = ag1::key_lifetime_limits();
+            const std::size_t packet_count =
+                (message.size() + max_payload - 1U) / max_payload;
+            const std::uint64_t first_pos = ag1::key_lifetime_position(
+                session_.send_buffer().next_sequence().value(), ag1_send_base_);
+            if (packet_count > limits.positions
+                || first_pos + (packet_count - 1U) > limits.positions) {
+                return {.status = MessageIoStatus::broken};
+            }
+        }
+    }
 #endif
     if (peer_closed_) {
         return {.status = MessageIoStatus::peer_closed};

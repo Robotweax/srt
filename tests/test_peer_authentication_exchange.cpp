@@ -11341,6 +11341,53 @@ TEST(ag1_join_refuses_different_verified_key)
     REQUIRE_EQ(delivered.size(), 3U);
     (void)srt_close(group);
 }
+
+TEST(ag1_key_lifetime_refuses_writes_beyond_limit_in_burst)
+{
+    // Use a long drain margin (2 s) so ending on ACK of E is clearly
+    // distinguishable from waiting for the drain deadline.
+    const KeyLifetimeSeam seam(KeyLifetimeMutant::none, test_lifetime_positions,
+        test_lifetime_window, 2'000'000);
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = member.snapshot.listener_group_socket;
+
+    // Queue E - 3 packets, then burst across E - 2 .. E + 4 in one tight loop.
+    constexpr unsigned prefix = test_lifetime_positions - 3U;
+    REQUIRE_EQ(lifetime_send(member.caller, prefix, 0U), prefix);
+
+    unsigned accepted_in_burst = 0;
+    unsigned refused_in_burst = 0;
+    for (unsigned i = 0; i < 7U; ++i) {
+        std::array<char, 16> payload {};
+        std::snprintf(payload.data(), payload.size(), "b%05u", prefix + i);
+        if (srt_sendmsg2(member.caller, payload.data(), 8, nullptr) == 8)
+            ++accepted_in_burst;
+        else
+            ++refused_in_burst;
+    }
+    REQUIRE_EQ(accepted_in_burst, 3U);
+    REQUIRE_EQ(refused_in_burst, 4U);
+
+    const auto burst_done = std::chrono::steady_clock::now();
+    REQUIRE(lifetime_wait(
+        [&] {
+            return lifetime_socket_reason(member.caller)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        },
+        std::chrono::milliseconds(1500)));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - burst_done)
+            .count();
+    REQUIRE(elapsed_ms < 1500);
+
+    const auto delivered =
+        lifetime_receive(listener, group, std::chrono::milliseconds(800));
+    REQUIRE_EQ(delivered.size(), test_lifetime_positions);
+    (void)srt_close(group);
+}
 #endif
 #endif
 
