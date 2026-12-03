@@ -1,9 +1,13 @@
-# Experimental Windows BCrypt backend
+# Windows BCrypt backend
 
-The optional `ROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt` CMake setting selects the
-Windows CNG provider. The default remains `openssl`, on every platform.
-No public SRT API or wire-format change is intended. This backend is under
-qualification, not recommended as a production replacement yet.
+Version 0.3.7 supports Windows x64 BCrypt as an explicit opt-in. Select
+`ROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt` to use Windows CNG. OpenSSL is the
+default on every platform. Win32 and ARM64 BCrypt remain experimental.
+
+The x64 review covered HMAC and CNG failure paths, encrypted interoperability,
+installed consumers and provider teardown. A historical setup timeout remained
+unexplained after 40 successful direct transfers on the tested commit.
+[Qualification and sign-off](https://github.com/Robotweax/srt/issues/450#issuecomment-7382249285).
 
 Starting with 0.2.4, applications can identify the loaded library's backend
 with the read-only `SRTO_ROBOTWEAX_CRYPTO_BACKEND` extension through
@@ -20,16 +24,11 @@ platforms and unknown backend values are errors. BCrypt builds link the native
 `bcrypt` system library and do not discover or require OpenSSL. Installed CMake
 and pkg-config metadata reflect the selected provider.
 
-The **experimental Windows SDK installer for application developers** is the
-separate packaging work requested in [issue #12](https://github.com/Robotweax/srt/issues/12),
-not a standalone streaming application. It bundles public headers, static
-Robotweax SRT libraries for Debug/Release on Win32, x64 and
-ARM64, and an MSBuild property sheet. See the
-[Windows SDK packaging documentation](https://github.com/Robotweax/srt/blob/main/packaging/windows/README.md).
-Separate OpenSSL and BCrypt installer candidates are built. The BCrypt SDK
-does not bundle OpenSSL; the OpenSSL SDK includes its dependency and license.
-Both are currently unsigned. Installer qualification is distinct from provider
-qualification; neither switches the library's OpenSSL source-build default.
+The Windows SDK has separate BCrypt and OpenSSL installers. Each contains
+public headers, static Debug and Release libraries for Win32, x64 and ARM64,
+and an MSBuild property sheet. The BCrypt SDK links the Windows system
+library. The OpenSSL SDK bundles its dependency and license.
+[Windows SDK packaging](https://github.com/Robotweax/srt/blob/main/packaging/windows/README.md).
 
 ## Implementation boundary
 

@@ -1,11 +1,11 @@
-# Windows SDK installers — Robotweax SRT 0.3.5
+# Windows SDK installers — Robotweax SRT
 
 This SDK is for application developers. Separate OpenSSL and
-[experimental BCrypt](../../docs/windows-bcrypt.md) installers contain static
+[BCrypt](../../docs/windows-bcrypt.md) installers contain static
 Robotweax SRT for Debug/Release × Win32/x64/Arm64. Consumers use `/MDd` for Debug
 and `/MD` for Release. Debug binaries are development-only; applications must
 deploy the appropriate Microsoft runtime for Release. AES-GCM preview is disabled.
-The library's complete public documentation, including the 0.3.5 release notes,
+The library's complete public documentation, including the current release notes,
 is installed under `share/doc/robotweax_srt/` and included in payload checksums.
 
 Published downloads and their qualification evidence are available from

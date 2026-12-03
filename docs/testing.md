@@ -42,7 +42,7 @@ through this variable, because Linux loopback need not deliver IPv6 multicast.
 
 The required CI multicast job checks IPv4 loopback dispatch and the public
 MPEG-TS sample in plain, CTR and GCM modes on OpenSSL Linux/macOS/Windows,
-Mbed TLS Linux, and experimental BCrypt Windows. It requires every named
+Mbed TLS Linux, and BCrypt Windows. It requires every named
 dispatch regression to execute and rejects skips of required cases, missing
 cases, unsuccessful processes and incomplete summaries. A non-required case may
 be skipped only for a host limitation listed in `tools/qualify_multicast.py`

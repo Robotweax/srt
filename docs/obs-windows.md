@@ -31,9 +31,9 @@ module enumeration and PE dependency checks confirm that `obs-ffmpeg.dll` and
 `avformat-62.dll` resolve through the one bundled provider.
 
 This isolated profile uses Robotweax's BCrypt backend, so the compatibility DLL
-has no separate OpenSSL runtime dependency. BCrypt remains an experimental
-Robotweax backend; this qualification does not change the project's default
-OpenSSL source build or qualify the OpenSSL Windows SDK inside OBS. The legacy
+has no separate OpenSSL runtime dependency. Windows x64 BCrypt is a supported opt-in as of 0.3.7.
+This OBS profile was qualified with BCrypt. OpenSSL remains the default for
+Robotweax source builds. The legacy
 library name is confined to the dedicated OBS prefix and must not be installed
 over another SRT distribution.
 

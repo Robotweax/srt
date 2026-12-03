@@ -12,13 +12,15 @@ depending on implementation-specific C++ internals.
 
 ## Release status
 
-Version **0.3.6** fixes sparse Live pacing, Broadcast acknowledgments, Backup
-probing and listener setup. Connection groups remain off by default.
-See the [release notes](docs/release-notes-0.3.6.md) for details.
+Version **0.3.7** supports three opt-ins: Windows x64 BCrypt, standby RTT
+monitoring for Robotweax Backup Live Message Caller/Listener groups with TSBPD
+in both directions, and implementation identity for Robotweax HSv5 Caller/Listener
+and Rendezvous peers. Connection groups and advertising default to off.
+See the [release notes](docs/release-notes-0.3.7.md) for details.
 
-| Axis | Robotweax SRT 0.3.6 |
+| Axis | Robotweax SRT 0.3.7 |
 | --- | --- |
-| Project release | `0.3.6` |
+| Project release | `0.3.7` |
 | Shared-library ABI | `0.3` |
 | Default public API target | SRT `1.5.7` |
 | `srt_getversion()` | `1.5.7` |

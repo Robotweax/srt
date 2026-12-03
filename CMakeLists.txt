@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(robotweax_srt VERSION 0.3.6 LANGUAGES C CXX)
+project(robotweax_srt VERSION 0.3.7 LANGUAGES C CXX)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -107,7 +107,7 @@ if(BUILD_SHARED_LIBS AND
         "shared artifact deliberately exports only the public C ABI.")
 endif()
 
-set(ROBOTWEAX_SRT_CRYPTO_BACKEND "openssl" CACHE STRING "Crypto backend: openssl, mbedtls (3.6.x), or bcrypt (experimental Windows only)")
+set(ROBOTWEAX_SRT_CRYPTO_BACKEND "openssl" CACHE STRING "Crypto backend: openssl, mbedtls (3.6.x), or bcrypt (Windows, supported opt-in on x64)")
 set_property(CACHE ROBOTWEAX_SRT_CRYPTO_BACKEND PROPERTY STRINGS openssl bcrypt mbedtls)
 if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH
         AND NOT ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "openssl")
