@@ -6,6 +6,13 @@ version returned by `srt_getversion()`.
 
 ## 0.3.7 (unreleased)
 
+- The default crypto provider is no longer destroyed when the process exits.
+  An application thread still inside SRT while `exit` ran could abort with
+  "pure virtual method called", a case
+  [#462](https://github.com/Robotweax/srt/pull/462) did not cover. Calls
+  that reach the crypto backend after the backend's own exit cleanup remain
+  unsupported: stop the threads that use SRT, or call `srt_cleanup`, before
+  `exit`. See [API compatibility](docs/api-compatibility.md).
 - A receiving member of a connection group with AES-CTR and key rotation no
   longer opens DATA with a retired key after its copies of one whole key
   generation arrived later than another member's. The receiver delivered

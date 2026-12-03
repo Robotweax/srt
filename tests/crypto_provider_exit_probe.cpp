@@ -38,8 +38,9 @@ void use_provider_forever()
 int main()
 {
 #ifdef ROBOTWEAX_SRT_PROBE_OPENSSL
-    // Keep OpenSSL's own exit-time cleanup out of this probe; it measures the
-    // provider object only.
+    // OpenSSL frees its random generator in its own atexit cleanup, and calls
+    // after that are unsupported (docs/api-compatibility.md). Turn that cleanup
+    // off here so the probe measures the provider object alone.
     if (OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr) != 1)
         return 10;
 #endif
