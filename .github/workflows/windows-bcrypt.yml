@@ -52,6 +52,7 @@ jobs:
             Run cmake @('--build','arm-build','--config',$config,'--parallel','2','--target','robotweax_srt_tests')
             Run "./arm-build/$config/robotweax_srt_tests.exe" @('provider')
             Run "./arm-build/$config/robotweax_srt_tests.exe" @('crypto')
+            Run "./arm-build/$config/robotweax_srt_tests.exe" @('session_authentication')
             Run cmake @('--build','failures','--config',$config,'--parallel','2')
             Run ctest @('--test-dir','failures','-C',$config,'--output-on-failure')
             Copy-Item failures/Testing/Temporary/LastTest.log "evidence/failures-$config.log"
@@ -208,6 +209,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Provider vectors failed' }
           & ./build/Release/robotweax_srt_tests.exe crypto
           if ($LASTEXITCODE -ne 0) { throw 'Crypto sessions failed' }
+          & ./build/Release/robotweax_srt_tests.exe session_authentication
+          if ($LASTEXITCODE -ne 0) { throw 'Session authentication tests failed' }
       - name: Differential comparison against OpenSSL
         if: matrix.arch == 'x64'
         shell: pwsh

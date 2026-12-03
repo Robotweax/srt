@@ -29,6 +29,13 @@ int main()
             require(oracle.pbkdf2_hmac_sha1(key, key, 2048, expected)
                 == Error::none);
             require(derived == expected);
+            for (const std::size_t input_size : {0U, 1U, 64U, 128U}) {
+                std::vector<std::byte> message(input_size, std::byte {0x42});
+                std::array<std::byte, 32> mac_a {}, mac_b {};
+                require(native.hmac_sha256(key, message, mac_a) == Error::none);
+                require(oracle.hmac_sha256(key, message, mac_b) == Error::none);
+                require(mac_a == mac_b);
+            }
             for (const std::size_t size : {16U, 24U, 32U, 48U, 64U}) {
                 std::vector<std::byte> plain(size, std::byte {0x17});
                 std::vector<std::byte> a(size + 8), b(size + 8),

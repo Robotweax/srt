@@ -261,7 +261,7 @@ private:
         BCRYPT_INIT_AUTH_MODE_INFO(info);
         info.pbNonce = bcrypt_bytes(nonce);
         info.cbNonce = static_cast<ULONG>(nonce.size());
-        info.pbAuthData = bcrypt_bytes(aad);
+        info.pbAuthData = aad.empty() ? nullptr : bcrypt_bytes(aad);
         info.cbAuthData = static_cast<ULONG>(aad.size());
         info.pbTag = bcrypt_bytes(tag);
         info.cbTag = static_cast<ULONG>(tag.size());
@@ -292,11 +292,13 @@ public:
         if (output.empty()) {
             return Error::none;
         }
-        return ok(BCryptGenRandom(nullptr, bcrypt_bytes(output),
-                   static_cast<ULONG>(output.size()),
-                   BCRYPT_USE_SYSTEM_PREFERRED_RNG))
-            ? Error::none
-            : Error::cryptographic_failure;
+        if (!ok(BCryptGenRandom(nullptr, bcrypt_bytes(output),
+                static_cast<ULONG>(output.size()),
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+            erase(output);
+            return Error::cryptographic_failure;
+        }
+        return Error::none;
     }
     Error pbkdf2_hmac_sha1(std::span<const std::byte> passphrase,
         std::span<const std::byte> salt, std::uint32_t iterations,
@@ -307,14 +309,16 @@ public:
             return Error::cryptographic_failure;
         }
         Algorithm algorithm(BCRYPT_SHA1_ALGORITHM, BCRYPT_ALG_HANDLE_HMAC_FLAG);
-        return algorithm.handle
-                && ok(BCryptDeriveKeyPBKDF2(algorithm.handle,
-                    bcrypt_bytes(passphrase),
-                    static_cast<ULONG>(passphrase.size()), bcrypt_bytes(salt),
-                    static_cast<ULONG>(salt.size()), iterations,
-                    bcrypt_bytes(output), static_cast<ULONG>(output.size()), 0))
-            ? Error::none
-            : Error::cryptographic_failure;
+        const bool success = algorithm.handle
+            && ok(BCryptDeriveKeyPBKDF2(algorithm.handle,
+                bcrypt_bytes(passphrase),
+                static_cast<ULONG>(passphrase.size()), bcrypt_bytes(salt),
+                static_cast<ULONG>(salt.size()), iterations,
+                bcrypt_bytes(output), static_cast<ULONG>(output.size()), 0));
+        if (!success) {
+            erase(output);
+        }
+        return success ? Error::none : Error::cryptographic_failure;
     }
     Error hmac_sha256(std::span<const std::byte> key,
         std::span<const std::byte> input,
@@ -330,10 +334,14 @@ public:
         bool success = algorithm.handle
             && ok(BCryptCreateHash(algorithm.handle, &hash, nullptr, 0,
                 bcrypt_bytes(key), static_cast<ULONG>(key.size()), 0));
-        if (success)
-            success = ok(BCryptHashData(hash, bcrypt_bytes(input),
-                          static_cast<ULONG>(input.size()), 0))
+        if (!success) {
+            hash = nullptr;
+        } else {
+            success = (input.empty()
+                          || ok(BCryptHashData(hash, bcrypt_bytes(input),
+                              static_cast<ULONG>(input.size()), 0)))
                 && ok(BCryptFinishHash(hash, bcrypt_bytes(output), 32, 0));
+        }
         if (hash)
             BCryptDestroyHash(hash);
         if (!success)
@@ -354,11 +362,14 @@ public:
         bool success = algorithm.handle
             && ok(BCryptCreateHash(
                 algorithm.handle, &hash, nullptr, 0, nullptr, 0, 0));
-        if (success)
+        if (!success) {
+            hash = nullptr;
+        } else {
             success = (input.empty()
                           || ok(BCryptHashData(hash, bcrypt_bytes(input),
                               static_cast<ULONG>(input.size()), 0)))
                 && ok(BCryptFinishHash(hash, bcrypt_bytes(output), 32, 0));
+        }
         if (hash)
             BCryptDestroyHash(hash);
         if (!success)
