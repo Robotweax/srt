@@ -393,9 +393,8 @@ Error KeySchedule::derive_authenticated_keys(
     std::copy(listener_nonce.begin(), listener_nonce.end(),
         salt.begin() + domain.size() + 32);
     Secret psk(provider_), master(provider_);
-    auto error = provider_.pbkdf2_hmac_sha1(
-        passphrase, std::span {salt}.first(domain.size() + 64), 2048,
-        psk.bytes);
+    auto error = provider_.pbkdf2_hmac_sha1(passphrase,
+        std::span {salt}.first(domain.size() + 64), 2048, psk.bytes);
     if (error == Error::none)
         error = provider_.hmac_sha256(chaining_salt_, psk.bytes, master.bytes);
     // Erase the chaining secret immediately, including provider-error paths.

@@ -245,8 +245,8 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
     try {
         auto receive = std::make_shared<GroupRecord>();
         receive->live_ag1_receive = true;
-        receive->live_ag1_receive_capacity_packets =
-            std::clamp<std::uint32_t>(receive_capacity_packets, 1U, 0x3fff'ffffU);
+        receive->live_ag1_receive_capacity_packets = std::clamp<std::uint32_t>(
+            receive_capacity_packets, 1U, 0x3fff'ffffU);
         receive->type = SRT_GTYPE_BACKUP;
         receive->handle = snapshot.listener_group_socket;
         receive->generation = snapshot.group_generation;

@@ -11919,8 +11919,8 @@ TEST(ag1_join_sequence_window_follows_receive_capacity)
     const SRTSOCKET outside_join = srt_create_socket();
     REQUIRE(outside_join != SRT_INVALID_SOCK);
     PublicPeerSockets::configure(outside_join, true);
-    REQUIRE_EQ(srt_setsockflag(
-                   outside_join, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+    REQUIRE_EQ(srt_setsockflag(outside_join, SRTO_PBKEYLEN, &key_length,
+                   sizeof(key_length)),
         0);
     REQUIRE_EQ(srt_setsockflag(outside_join, SRTO_STREAMID,
                    child_ag1_channel.data(), child_ag1_channel.size()),
@@ -11938,9 +11938,8 @@ TEST(ag1_join_sequence_window_follows_receive_capacity)
 
     // CREATE member keeps delivering normally.
     REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
-    REQUIRE_EQ(
-        lifetime_receive(listener, group, std::chrono::milliseconds(600))
-            .size(),
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
         3U);
 
     // A JOIN at +5000 (above the old fixed 4096, but inside the 8192-packet

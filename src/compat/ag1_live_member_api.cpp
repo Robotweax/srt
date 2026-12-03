@@ -158,15 +158,15 @@ int32_t ag1::stage_live_ag1_prepared(const std::shared_ptr<SocketRecord>& child,
                     reinterpret_cast<sockaddr*>(&row.peeraddr), &address_size)
                 == SRT_ERROR)
                 return ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
-            const auto receive_capacity = static_cast<std::uint32_t>(
-                std::min<std::size_t>(
+            const auto receive_capacity =
+                static_cast<std::uint32_t>(std::min<std::size_t>(
                     child->native_options.receive_buffer_packets(),
                     static_cast<std::size_t>(
                         child->public_options.flow_window_packets)));
             const auto status = GroupRegistry::instance().reserve_live_member(
-                listener, snapshot, row, child->peer_connection_initial_sequence,
-                receive_capacity, child->public_options, expiry, close_pending,
-                member);
+                listener, snapshot, row,
+                child->peer_connection_initial_sequence, receive_capacity,
+                child->public_options, expiry, close_pending, member);
             if (status != ROBOTWEAX_SRT_PRIVATE_AG1_OK)
                 return status;
         } else {
