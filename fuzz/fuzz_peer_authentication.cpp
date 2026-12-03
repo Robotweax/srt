@@ -13,7 +13,7 @@ struct Ag1FuzzKeys {
     std::array<std::byte, 32> listener_scalar {};
     std::array<std::byte, 64> caller_public {};
     robotweax::srt::peer_authentication::Digest caller_id {};
-    std::array<std::byte, 108> offer_tail {};
+    std::array<std::byte, 144> offer_tail {};
     std::size_t offer_tail_size = 0;
     bool ready = false;
 
@@ -36,6 +36,7 @@ struct Ag1FuzzKeys {
         pa::Record offer {};
         offer.message = pa::Message::offer;
         offer.key_length = 32;
+        offer.nonce[0] = std::byte {1};
         offer.key_identifier = caller_id;
         offer.public_key = caller_public;
         std::array<std::byte, 232> record_bytes {};
@@ -44,8 +45,9 @@ struct Ag1FuzzKeys {
                 != robotweax::srt::Error::none
             || record_written + 4 > offer_tail.size())
             return;
-        // Extension header: type = 0x7f10 (PEERAUTH), length in 32-bit words.
-        constexpr std::uint16_t ext_type = 0x7f10U;
+        // Extension header: type = pa::record_type (0x7f16), length in
+        // 32-bit words.
+        constexpr std::uint16_t ext_type = pa::record_type;
         const std::uint16_t ext_words =
             static_cast<std::uint16_t>(record_written / 4U);
         offer_tail[0] = std::byte(ext_type >> 8U);
@@ -64,7 +66,9 @@ void fuzz_ag1_exchange(robotweax::srt::CryptoProvider& provider,
 {
     namespace pa = robotweax::srt::peer_authentication;
     static const Ag1FuzzKeys keys(provider);
-    if (!keys.ready || input.empty())
+    if (!keys.ready)
+        std::abort();
+    if (input.empty())
         return;
 
     const auto selector = std::to_integer<std::uint8_t>(input[0]);
@@ -97,9 +101,13 @@ void fuzz_ag1_exchange(robotweax::srt::CryptoProvider& provider,
     std::array<std::byte, pa::maximum_payload_size> payload {};
     robotweax::srt::Handshake header {};
     header.version = 5;
-    header.extension_field = robotweax::srt::handshake_extension_flag_config;
-    header.request = robotweax::srt::HandshakeRequest::conclusion;
     header.encryption_field = 4;
+    header.extension_field = robotweax::srt::handshake_extension_flag_config
+        | robotweax::srt::handshake_extension_flag_handshake;
+    header.maximum_transmission_unit = 1500;
+    header.flow_window = 8192;
+    header.request = robotweax::srt::HandshakeRequest::conclusion;
+    header.socket_id = 1;
     if (robotweax::srt::encode_handshake(
             header, std::span {payload}.first(robotweax::srt::handshake_size))
         != robotweax::srt::Error::none)
@@ -164,6 +172,9 @@ extern "C" int LLVMFuzzerTestOneInput(
             || !std::equal(input.begin(), input.end(), encoded.begin()))
             std::abort();
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
+    fuzz_ag1_exchange(provider, input);
+#endif
     if (size < 4)
         return 0;
     const auto first = (std::size_t(data[0]) << 8U) | data[1];
@@ -176,8 +187,5 @@ extern "C" int LLVMFuzzerTestOneInput(
     pa::Digest output {};
     (void)pa::listener_transcript(provider, m1, m2, output);
     (void)pa::caller_transcript(provider, m1, m2, m3, output);
-#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
-    fuzz_ag1_exchange(provider, input);
-#endif
     return 0;
 }
