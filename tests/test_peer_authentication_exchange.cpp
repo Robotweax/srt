@@ -5784,12 +5784,16 @@ pa::Digest p1_hash(P1Profile profile, const Flights& p, bool caller)
     return digest;
 }
 
-Fa2Bytes p1_signed_message(bool caller, const pa::Digest& digest)
+Fa2Bytes p1_signed_message(
+    P1Profile profile, bool caller, const pa::Digest& digest)
 {
     Fa2Bytes bytes(64, std::byte {0x20});
     p1_ascii(bytes,
-        caller ? "Robotweax SRT peer authentication 1, caller"
-               : "Robotweax SRT peer authentication 1, listener");
+        profile == P1Profile::ag1
+            ? (caller ? "Robotweax SRT AG1 peer authentication 1, caller"
+                      : "Robotweax SRT AG1 peer authentication 1, listener")
+            : (caller ? "Robotweax SRT peer authentication 1, caller"
+                      : "Robotweax SRT peer authentication 1, listener"));
     bytes.push_back(std::byte {});
     bytes.insert(bytes.end(), digest.begin(), digest.end());
     return bytes;
@@ -5810,7 +5814,7 @@ pa::Digest p1_tag(P1Profile profile, const Flights& p, bool caller,
     std::span<const std::byte, 64> signature)
 {
     auto& provider = default_crypto_provider();
-    pa::KeySchedule schedule(provider);
+    pa::KeySchedule schedule(provider, profile == P1Profile::ag1);
     auto secret = p1_shared_secret();
     REQUIRE_EQ(schedule.start(secret, p1_hash(profile, p, false)), Error::none);
     provider.secure_erase(secret);
@@ -5864,7 +5868,7 @@ void p1_trial(P1Profile receiving, bool caller, bool wrong_signature)
 
     const auto role_key = public_key(caller ? 11 : 12);
     const auto message =
-        p1_signed_message(caller, p1_hash(receiving, trial, caller));
+        p1_signed_message(receiving, caller, p1_hash(receiving, trial, caller));
     REQUIRE_EQ(default_crypto_provider().verify_p256_sha256(
                    role_key, message, signature),
         wrong_signature ? Error::authentication_failure : Error::none);
@@ -11706,6 +11710,267 @@ TEST(ag1_post_m3_km_wait_is_capped_separately)
     REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
                    .size(),
         3U);
+    (void)srt_close(group);
+}
+
+TEST(ag1_domain_separation_rejects_cross_profile_proofs_keys_and_macs)
+{
+    auto& provider = default_crypto_provider();
+
+    // 1. Signing contexts: AG1 and ordinary PEERAUTH must not cross-verify
+    //    even on the exact same key and transcript hash.
+    pa::Digest hash {};
+    for (std::size_t i = 0; i < hash.size(); ++i)
+        hash[i] = std::byte(0x40U + i);
+
+    const auto make_signed = [&](std::string_view context,
+                                 std::array<std::byte, 160>& buffer) {
+        std::fill_n(buffer.begin(), 64, std::byte {0x20});
+        for (std::size_t i = 0; i < context.size(); ++i)
+            buffer[64 + i] = std::byte(static_cast<unsigned char>(context[i]));
+        buffer[64 + context.size()] = std::byte {};
+        std::copy(
+            hash.begin(), hash.end(), buffer.data() + 65 + context.size());
+        return std::span {buffer}.first(65 + context.size() + hash.size());
+    };
+
+    std::unique_ptr<P256Key> identity;
+    REQUIRE_EQ(provider.import_p256_key(scalar(1), identity), Error::none);
+    std::array<std::byte, 64> pub {};
+    REQUIRE_EQ(identity->public_key(pub), Error::none);
+
+    for (const bool caller : {false, true}) {
+        const std::string_view ord_ctx = caller
+            ? "Robotweax SRT peer authentication 1, caller"
+            : "Robotweax SRT peer authentication 1, listener";
+        const std::string_view ag1_ctx = caller
+            ? "Robotweax SRT AG1 peer authentication 1, caller"
+            : "Robotweax SRT AG1 peer authentication 1, listener";
+        std::array<std::byte, 160> ord_msg {}, ag1_msg {};
+        const auto ord_span = make_signed(ord_ctx, ord_msg);
+        const auto ag1_span = make_signed(ag1_ctx, ag1_msg);
+
+        std::array<std::byte, 64> ord_sig {}, ag1_sig {};
+        REQUIRE_EQ(identity->sign_sha256(ord_span, ord_sig), Error::none);
+        REQUIRE_EQ(identity->sign_sha256(ag1_span, ag1_sig), Error::none);
+        REQUIRE_EQ(
+            provider.verify_p256_sha256(pub, ord_span, ord_sig), Error::none);
+        REQUIRE_EQ(
+            provider.verify_p256_sha256(pub, ag1_span, ag1_sig), Error::none);
+        REQUIRE(
+            provider.verify_p256_sha256(pub, ord_span, ag1_sig) != Error::none);
+        REQUIRE(
+            provider.verify_p256_sha256(pub, ag1_span, ord_sig) != Error::none);
+    }
+
+    // 2. KeySchedule (HKDF-Expand + PBKDF2 salt): same inputs must derive
+    //    distinct confirmation tags, session keys, and wrapping keys.
+    pa::Digest shared {}, caller_nonce {}, listener_nonce {}, caller_hash {};
+    for (std::size_t i = 0; i < 32U; ++i) {
+        shared[i] = std::byte(0x10U + i);
+        caller_nonce[i] = std::byte(0x20U + i);
+        listener_nonce[i] = std::byte(0x30U + i);
+        caller_hash[i] = std::byte(0x50U + i);
+    }
+    const auto passphrase = std::as_bytes(std::span {"shared-test-pass", 16});
+    std::array<std::byte, 64> fake_sig {};
+    fake_sig[0] = std::byte {1};
+
+    pa::KeySchedule ord_sched(provider, false);
+    pa::KeySchedule ag1_sched(provider, true);
+    REQUIRE_EQ(ord_sched.start(shared, hash), Error::none);
+    REQUIRE_EQ(ag1_sched.start(shared, hash), Error::none);
+
+    pa::Digest ord_ltag {}, ag1_ltag {};
+    REQUIRE_EQ(
+        ord_sched.listener_confirmation(fake_sig, ord_ltag), Error::none);
+    REQUIRE_EQ(
+        ag1_sched.listener_confirmation(fake_sig, ag1_ltag), Error::none);
+    REQUIRE(!std::ranges::equal(ord_ltag, ag1_ltag));
+
+    REQUIRE_EQ(ord_sched.derive_authenticated_keys(
+                   passphrase, caller_nonce, listener_nonce, caller_hash, 32),
+        Error::none);
+    REQUIRE_EQ(ag1_sched.derive_authenticated_keys(
+                   passphrase, caller_nonce, listener_nonce, caller_hash, 32),
+        Error::none);
+
+    pa::Digest ord_ctag {}, ag1_ctag {};
+    REQUIRE_EQ(ord_sched.caller_confirmation(fake_sig, ord_ctag), Error::none);
+    REQUIRE_EQ(ag1_sched.caller_confirmation(fake_sig, ag1_ctag), Error::none);
+    REQUIRE(!std::ranges::equal(ord_ctag, ag1_ctag));
+    REQUIRE(
+        !std::ranges::equal(ord_sched.session_key(), ag1_sched.session_key()));
+    REQUIRE(!std::ranges::equal(
+        ord_sched.wrapping_key(true), ag1_sched.wrapping_key(true)));
+    REQUIRE(!std::ranges::equal(
+        ord_sched.wrapping_key(false), ag1_sched.wrapping_key(false)));
+
+    // 3. Runtime KM & FEC MAC headers: an AG1 envelope or FEC packet must not
+    //    verify under ordinary PEERAUTH and the reverse.
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    std::shared_ptr<CryptoSession> ag1_crypto;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(member.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        ag1_crypto = record->crypto;
+    }
+    REQUIRE(ag1_crypto && ag1_crypto->session_authentication());
+
+    std::array<std::byte, 16> km_payload {};
+    km_payload[0] = std::byte {0x5a};
+    std::array<std::byte, 128> ag1_km_env {};
+    std::size_t ag1_km_written = 0;
+    REQUIRE_EQ(ag1_crypto->session_authentication()->seal(
+                   true, km_payload, ag1_km_env, ag1_km_written),
+        Error::none);
+
+    PublicPeerSockets ord_sockets;
+    ord_sockets.listen();
+    REQUIRE_EQ(ord_sockets.connect(), 0);
+    ord_sockets.child = srt_accept(ord_sockets.listener, nullptr, nullptr);
+    REQUIRE(ord_sockets.child != SRT_INVALID_SOCK);
+    std::shared_ptr<CryptoSession> ord_listener_crypto;
+    std::shared_ptr<CryptoSession> ord_caller_crypto;
+    {
+        const auto lrec =
+            compat::SocketRegistry::instance().find(ord_sockets.child);
+        REQUIRE(lrec);
+        std::lock_guard lock(lrec->mutex);
+        ord_listener_crypto = lrec->crypto;
+    }
+    {
+        const auto crec =
+            compat::SocketRegistry::instance().find(ord_sockets.caller);
+        REQUIRE(crec);
+        std::lock_guard lock(crec->mutex);
+        ord_caller_crypto = crec->crypto;
+    }
+    REQUIRE(
+        ord_listener_crypto && ord_listener_crypto->session_authentication());
+    REQUIRE(ord_caller_crypto && ord_caller_crypto->session_authentication());
+
+    std::array<std::byte, 128> ord_km_env {};
+    std::size_t ord_km_written = 0;
+    REQUIRE_EQ(ord_caller_crypto->session_authentication()->seal(
+                   true, km_payload, ord_km_env, ord_km_written),
+        Error::none);
+
+    std::span<const std::byte> opened;
+    REQUIRE(!ord_listener_crypto->session_authentication()->open(
+        true, std::span {ag1_km_env}.first(ag1_km_written), opened));
+    REQUIRE(!ag1_crypto->session_authentication()->open(
+        true, std::span {ord_km_env}.first(ord_km_written), opened));
+
+    DataHeader fec_header {};
+    fec_header.sequence = SequenceNumber {100U};
+    fec_header.message_number = 0U;
+    std::array<std::byte, 16> parity {};
+    parity[0] = std::byte {0xa5};
+    std::array<std::byte, 128> ag1_fec {}, ord_fec {};
+    std::size_t ag1_fec_len = 0, ord_fec_len = 0;
+    REQUIRE_EQ(ag1_crypto->session_authentication()->seal_fec(
+                   fec_header, parity, ag1_fec, ag1_fec_len),
+        Error::none);
+    REQUIRE_EQ(ord_caller_crypto->session_authentication()->seal_fec(
+                   fec_header, parity, ord_fec, ord_fec_len),
+        Error::none);
+    REQUIRE(!ord_listener_crypto->session_authentication()->open_fec(
+        fec_header, std::span {ag1_fec}.first(ag1_fec_len), opened));
+    REQUIRE(!ag1_crypto->session_authentication()->open_fec(
+        fec_header, std::span {ord_fec}.first(ord_fec_len), opened));
+
+    (void)srt_close(member.snapshot.listener_group_socket);
+}
+
+TEST(ag1_join_sequence_window_follows_receive_capacity)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto first =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = first.snapshot.listener_group_socket;
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(first.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
+
+    const auto binding = live_join_binding(first.snapshot);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context, binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+
+    // Default receive buffer capacity is 8192 packets: a JOIN at +9000 lies
+    // outside the capacity bound and must be refused.
+    const std::uint32_t outside_isn = (first_isn + 9000U) & 0x7fff'ffffU;
+    const SRTSOCKET outside_join = srt_create_socket();
+    REQUIRE(outside_join != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(outside_join, true);
+    REQUIRE_EQ(srt_setsockflag(
+                   outside_join, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(outside_join, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        outside_join, selected, false, outside_isn));
+    (void)srt_connect(outside_join,
+        reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+        sizeof(listener.sockets.address));
+
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 250), 0);
+    listener.require_empty();
+    (void)srt_close(outside_join);
+
+    // CREATE member keeps delivering normally.
+    REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
+    REQUIRE_EQ(
+        lifetime_receive(listener, group, std::chrono::milliseconds(600))
+            .size(),
+        3U);
+
+    // A JOIN at +5000 (above the old fixed 4096, but inside the 8192-packet
+    // receive capacity) must be accepted and commit cleanly.
+    const std::uint32_t inside_isn = (first_isn + 5000U) & 0x7fff'ffffU;
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.child, selected, false, inside_isn));
+    REQUIRE_EQ(srt_connect(listener.sockets.child,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 join_snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                   &handle, &join_snapshot, sizeof(join_snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    PreparedHandle join_prepared {
+        handle, &robotweax_srt_private_ag1_release_v1};
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(join_prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
     (void)srt_close(group);
 }
 #endif
