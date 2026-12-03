@@ -37,6 +37,17 @@ public:
         return std::clamp(connection_timeout / 2, listener_proof_wait_minimum,
             listener_proof_wait_maximum);
     }
+    // Separate cap for listener runtime KM completion after M3 is verified, so
+    // a long setup deadline (such as a 30 s AG1 relay ticket) cannot hold the
+    // listener setup slot open after proofs finish.
+    static constexpr std::chrono::milliseconds listener_km_wait_minimum {1000};
+    static constexpr std::chrono::milliseconds listener_km_wait_maximum {3000};
+    [[nodiscard]] static constexpr std::chrono::milliseconds listener_km_wait(
+        std::chrono::milliseconds connection_timeout) noexcept
+    {
+        return std::clamp(connection_timeout / 2, listener_km_wait_minimum,
+            listener_km_wait_maximum);
+    }
     struct Datagram {
         std::array<std::byte,
             packet_header_size + peer_authentication::maximum_payload_size>
@@ -172,7 +183,8 @@ private:
     // Socket owners share this origin with DATA; standalone adapters may
     // default to their start time. Deadline checks remain independent.
     std::optional<Time> timestamp_origin_;
-    Time origin_ {}, started_ {}, deadline_ {}, proof_deadline_ {};
+    Time origin_ {}, started_ {}, deadline_ {}, proof_deadline_ {},
+        km_deadline_ {};
     std::uint32_t peer_socket_id_ = 0;
     unsigned retries_ = 0;
     std::uint8_t key_length_ = 0;

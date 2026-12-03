@@ -55,7 +55,8 @@ bool PeerAuthenticationHandshake::active(Time now) noexcept
         || state_ == State::failed)
         return false;
     if (now >= deadline_
-        || (!caller_ && state_ == State::proofs && now >= proof_deadline_)) {
+        || (!caller_ && state_ == State::proofs && now >= proof_deadline_)
+        || (!caller_ && state_ == State::keys && now >= km_deadline_)) {
         abort();
         return false;
     }
@@ -635,8 +636,15 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             return finish(result);
         }
         if (result.error == Error::none) {
-            if (state_ != State::ready)
+            if (state_ != State::keys && state_ != State::ready) {
                 state_ = State::keys;
+                km_deadline_ = std::min(deadline_,
+                    now
+                        + listener_km_wait(
+                            std::chrono::duration_cast<
+                                std::chrono::milliseconds>(
+                                deadline_ - started_)));
+            }
             emit_key_request(result, now);
         }
     } else {
