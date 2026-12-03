@@ -7131,6 +7131,9 @@ struct LiveAg1Listener {
     // When not zero, the admission callback sets this key refresh rate on
     // the child before it selects the profile.
     std::atomic<int> child_refresh_rate {0};
+    // Optional override for trusted peer pins and ticket lifetime in tests.
+    std::optional<std::vector<std::byte>> trusted_pins;
+    std::uint64_t ticket_lifetime_ns = 2'000'000'000ULL;
 
     int group_poll = -1;
 
@@ -7168,7 +7171,7 @@ struct LiveAg1Listener {
         robotweax_srt_private_ag1_selection_v1 selection {};
         selection.relay_ticket_id = listener.create ? 17 : 18;
         selection.relay_ticket_deadline_ns =
-            robotweax_srt_private_ag1_now_ns_v1() + 2'000'000'000ULL;
+            robotweax_srt_private_ag1_now_ns_v1() + listener.ticket_lifetime_ns;
         selection.caller_group_id = binding.caller_group;
         selection.listener_group_id = binding.listener_group;
         selection.profile = 1;
@@ -7184,7 +7187,10 @@ struct LiveAg1Listener {
                     return std::to_integer<std::uint8_t>(byte);
                 });
         const auto key = scalar(2);
-        const auto pins = public_key(1);
+        const auto default_pins = public_key(1);
+        const auto pins_span = listener.trusted_pins
+            ? std::span<const std::byte>(*listener.trusted_pins)
+            : std::span<const std::byte>(default_pins);
         const int required = 1;
         if (const int rate = listener.child_refresh_rate.load(); rate != 0
             && srt_setsockflag(child, SRTO_KMREFRESHRATE, &rate, sizeof(rate))
@@ -7197,7 +7203,7 @@ struct LiveAg1Listener {
                        key.data(), key.size())
                     == 0
                 && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
-                       pins.data(), pins.size())
+                       pins_span.data(), pins_span.size())
                     == 0
                 && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
                        &required, sizeof(required))
@@ -11266,6 +11272,74 @@ TEST(ag1_key_lifetime_first_data_uses_directional_key)
     REQUIRE(run(KeyLifetimeMutant::none).holds());
     // MG-KL-17: sealing with the receive key slot instead of transmit must fail.
     REQUIRE(!run(KeyLifetimeMutant::ag1_seal_uses_receive_key).holds());
+}
+
+TEST(ag1_join_refuses_different_verified_key)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        const auto pin_a = public_key(1);
+        const auto pin_b = public_key(3);
+        std::vector<std::byte> both;
+        both.insert(both.end(), pin_a.begin(), pin_a.end());
+        both.insert(both.end(), pin_b.begin(), pin_b.end());
+        listener.trusted_pins = std::move(both);
+    }
+
+    auto first =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = first.snapshot.listener_group_socket;
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(first.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
+
+    // Attempt JOIN with a second trusted key (key 3 instead of key 1).
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    const auto key_b = scalar(3);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child,
+                   SRTO_ROBOTWEAX_PEERAUTH_KEY, key_b.data(), key_b.size()),
+        0);
+    const auto binding = live_join_binding(first.snapshot);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context, binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.child, selected, false));
+    (void)srt_connect_debug(listener.sockets.child,
+        reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+        sizeof(listener.sockets.address), static_cast<int>(first_isn));
+
+    // Listener must refuse the JOIN before offering a prepared member.
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 250), 0);
+    listener.require_empty();
+
+    // The CREATE member keeps delivering.
+    REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
+    const auto delivered =
+        lifetime_receive(listener, group, std::chrono::milliseconds(600));
+    REQUIRE_EQ(delivered.size(), 3U);
+    (void)srt_close(group);
 }
 #endif
 #endif

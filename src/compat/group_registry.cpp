@@ -202,7 +202,9 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
         if (group == live_groups_.end() || group->second.closing
             || group->second.retiring_incumbent
             || !std::ranges::equal(
-                group->second.binding.incarnation, snapshot.incarnation))
+                group->second.binding.incarnation, snapshot.incarnation)
+            || !std::ranges::equal(
+                group->second.binding.verified_key_id, snapshot.verified_key_id))
             return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
         auto& receive = *group->second.receive;
         std::lock_guard group_lock(receive.mutex);
