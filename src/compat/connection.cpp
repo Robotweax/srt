@@ -5257,6 +5257,15 @@ int connect_socket(
             socket->peer_connection_initial_sequence =
                 socket->connection_initial_sequence;
         }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        else if (socket->live_ag1_caller
+            && socket->live_ag1_caller->initial_sequence) {
+            socket->connection_initial_sequence =
+                *socket->live_ag1_caller->initial_sequence;
+            socket->peer_connection_initial_sequence =
+                socket->connection_initial_sequence;
+        }
+#endif
         setup.channel = socket->channel;
         setup.timeout_milliseconds =
             socket->public_options.connection_timeout_milliseconds;

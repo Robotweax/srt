@@ -212,6 +212,13 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
         if (slot.member
             || receive.live_generations_locked()[1 - snapshot.slot] == 0)
             return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
+        constexpr std::int32_t maximum_join_sequence_distance = 4096;
+        const std::int32_t sequence_distance =
+            SequenceNumber {initial_sequence}.distance_from(
+                SequenceNumber {receive.next_receive_sequence});
+        if (sequence_distance < -maximum_join_sequence_distance
+            || sequence_distance > maximum_join_sequence_distance)
+            return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
         snapshot.listener_group_socket = receive.handle;
         snapshot.group_generation = receive.generation;
         member = ag1::PreparedMember::prepare(snapshot, expiry, retire);

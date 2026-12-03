@@ -132,6 +132,7 @@ struct SocketRecord {
     struct LiveAg1CallerSelection {
         peer_authentication::Ag1Binding binding;
         bool create = false;
+        std::optional<std::uint32_t> initial_sequence;
     };
     std::optional<LiveAg1CallerSelection> live_ag1_caller;
     std::optional<peer_authentication::Ag1CreateIds> live_ag1_caller_ids;

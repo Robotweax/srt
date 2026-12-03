@@ -11388,6 +11388,94 @@ TEST(ag1_key_lifetime_refuses_writes_beyond_limit_in_burst)
     REQUIRE_EQ(delivered.size(), test_lifetime_positions);
     (void)srt_close(group);
 }
+
+TEST(ag1_join_refuses_misaligned_initial_sequence)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto first =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = first.snapshot.listener_group_socket;
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(first.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
+
+    REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
+    REQUIRE_EQ(
+        lifetime_receive(listener, group, std::chrono::milliseconds(600)).size(),
+        3U);
+
+    const auto binding = live_join_binding(first.snapshot);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context, binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+
+    // Misaligned JOIN (+10000 packets ahead of group window) must be refused.
+    const std::uint32_t misaligned_isn = (first_isn + 10'000U) & 0x7fff'ffffU;
+    const SRTSOCKET bad_join = srt_create_socket();
+    REQUIRE(bad_join != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(bad_join, true);
+    REQUIRE_EQ(srt_setsockflag(
+                   bad_join, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(bad_join, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        bad_join, selected, false, misaligned_isn));
+    (void)srt_connect(bad_join,
+        reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+        sizeof(listener.sockets.address));
+
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 250), 0);
+    listener.require_empty();
+    (void)srt_close(bad_join);
+
+    // CREATE member keeps delivering normally.
+    REQUIRE_EQ(lifetime_send(first.caller, 3, 100U), 3U);
+    REQUIRE_EQ(
+        lifetime_receive(listener, group, std::chrono::milliseconds(600)).size(),
+        3U);
+
+    // Aligned JOIN using the caller interface succeeds and commits.
+    const std::uint32_t aligned_isn = (first_isn + 6U) & 0x7fff'ffffU;
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.child, selected, false, aligned_isn));
+    REQUIRE_EQ(srt_connect(listener.sockets.child,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 join_snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+                   listener.watch, &handle, &join_snapshot, sizeof(join_snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    PreparedHandle join_prepared {handle, &robotweax_srt_private_ag1_release_v1};
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(join_prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    (void)srt_close(group);
+}
 #endif
 #endif
 

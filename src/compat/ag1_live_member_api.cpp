@@ -68,9 +68,11 @@ bool ag1::key_refresh_rate_allows_lifetime(
 }
 
 bool ag1::configure_live_caller(SRTSOCKET child,
-    const peer_authentication::Ag1Binding& binding, bool create) noexcept
+    const peer_authentication::Ag1Binding& binding, bool create,
+    std::optional<std::uint32_t> initial_sequence) noexcept
 {
     if (binding.slot > 1
+        || (initial_sequence && *initial_sequence > 0x7fff'ffffU)
         || !is_group_handle(static_cast<SRTSOCKET>(binding.caller_group))
         || !is_group_handle(static_cast<SRTSOCKET>(binding.listener_group))
         || std::ranges::all_of(binding.incarnation,
@@ -88,8 +90,8 @@ bool ag1::configure_live_caller(SRTSOCKET child,
         || socket->group_id != SRT_INVALID_SOCK
         || !key_refresh_rate_allows_lifetime(socket->native_options))
         return false;
-    socket->live_ag1_caller =
-        SocketRecord::LiveAg1CallerSelection {binding, create};
+    socket->live_ag1_caller = SocketRecord::LiveAg1CallerSelection {
+        binding, create, initial_sequence};
     return true;
 }
 

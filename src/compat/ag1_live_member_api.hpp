@@ -3,6 +3,8 @@
 
 #include "compat/ag1_live_prepared.hpp"
 #include "robotweax/srt/socket_options.hpp"
+#include <cstdint>
+#include <optional>
 
 namespace robotweax::srt {
 class CryptoSession;
@@ -21,8 +23,11 @@ namespace ag1 {
 [[nodiscard]] bool key_refresh_rate_allows_lifetime(
     const SocketOptions& options) noexcept;
 // Non-installed entry used by the pinned synthetic caller fixture.
+// When initial_sequence is supplied, connect uses it as the member's 31-bit ISN
+// so a JOIN caller can align with the committed group's receive window.
 [[nodiscard]] bool configure_live_caller(SRTSOCKET child,
-    const peer_authentication::Ag1Binding& binding, bool create) noexcept;
+    const peer_authentication::Ag1Binding& binding, bool create,
+    std::optional<std::uint32_t> initial_sequence = std::nullopt) noexcept;
 
 class LiveSelectionScope {
 public:
