@@ -40,9 +40,10 @@ to consumers. The Linux pkg-config metadata includes it in `Cflags`. Library
 and consumer must use the same profile; mixing default-profile headers with an
 extension-enabled binary interface is unsupported.
 
-OpenSSL 3 is the default cryptographic provider. An experimental Windows
-CNG/BCrypt backend is selectable with `ROBOTWEAX_SRT_CRYPTO_BACKEND` and
-reported by `SRTO_ROBOTWEAX_CRYPTO_BACKEND`; see [Windows BCrypt](windows-bcrypt.md). Key schedules and provider
+OpenSSL 3 is the default cryptographic provider. Windows x64 supports
+`ROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt` as an opt-in. The loaded library
+reports its backend through `SRTO_ROBOTWEAX_CRYPTO_BACKEND`.
+See [Windows BCrypt](windows-bcrypt.md). Key schedules and provider
 contexts are prepared when a key is installed and reused by packet processing.
 
 ## Socket configuration

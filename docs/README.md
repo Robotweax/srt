@@ -1,7 +1,7 @@
 # Robotweax SRT documentation
 
 This directory contains the public documentation for building, integrating,
-operating, and evaluating Robotweax SRT 0.3.6.
+operating, and evaluating Robotweax SRT 0.3.7.
 It is written for application
 developers and transport integrators using the installed public API.
 
@@ -42,8 +42,7 @@ developers and transport integrators using the installed public API.
   instructions, local verification evidence, and qualification boundaries.
 - [Cryptographic backends](crypto-backends.md) — OpenSSL, Mbed TLS 3.6,
   configuration, package integration and qualification evidence.
-- [Experimental BCrypt backend](windows-bcrypt.md) — optional native Windows
-  cryptography, validation plan, and remaining qualification work.
+- [Windows BCrypt backend](windows-bcrypt.md) — supported x64 opt-in, qualification and architecture limits.
 - [Integration guide](integration.md) — public headers, endpoint roles, I/O,
   readiness, encryption, errors, and shutdown.
 - [FFmpeg integration](ffmpeg-integration.md) — opt-in package discovery,
@@ -147,6 +146,7 @@ named as public contracts may change between pre-1.0 releases.
 
 ## Releases and migration
 
+- [Robotweax SRT 0.3.7 release notes](release-notes-0.3.7.md) — supported opt-ins, group reliability and encryption interoperability.
 - [Robotweax SRT 0.3.6 release notes](release-notes-0.3.6.md) — sparse Live pacing, group behavior and listener setup.
 - [0.3.5 security-sensitive delta review](security-delta-0.3.5.md) — reviewed changes and open dispositions.
 - [Robotweax SRT 0.3.5 release notes](release-notes-0.3.5.md) — mobile timer pacing, timing and reliability changes.

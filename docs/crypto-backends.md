@@ -1,8 +1,8 @@
 # Cryptographic backends
 
-OpenSSL remains the default. Release 0.3.0 also supports
-`ROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls` and the experimental Windows `bcrypt`
-backend. Backend selection is a build-time choice; the SRT wire format, key
+OpenSSL remains the default. Select `ROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls`
+for Mbed TLS. Windows x64 also supports the [BCrypt opt-in](windows-bcrypt.md)
+in 0.3.7. Backend selection is a build-time choice; the SRT wire format, key
 derivation, key exchange, rotation and session-authentication protocol stay the
 same. Released 0.2.9 artifacts predate the Mbed TLS provider.
 

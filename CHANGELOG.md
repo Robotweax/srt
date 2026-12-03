@@ -4,7 +4,20 @@ All notable project changes are recorded in this file. Robotweax SRT uses
 semantic project versions independently from the compatible Haivision SRT API
 version returned by `srt_getversion()`.
 
-## 0.3.7 (unreleased)
+## 0.3.7 — Supported opt-ins and transport fixes
+
+- Support [Windows x64 BCrypt](docs/windows-bcrypt.md) as an explicit build
+  option. OpenSSL remains the default. [Qualification sign-off](https://github.com/Robotweax/srt/issues/450#issuecomment-7382249285).
+- Recheck Backup responsiveness at the outstanding DATA deadline and acknowledge
+  held Broadcast DATA when group retirement discards a gap.
+- Complete the HSv5 handshake with gosrt in both roles. Encrypted connections
+  confirm directional keys before sending DATA. A new pre-connect option
+  supports Caller/Listener peers that use a shared handshake key in both
+  directions. See the [security and interoperability limits](docs/encryption.md).
+- Reduce receive-gap scanning work during sensor FEC repair while preserving
+  the 20 ms window. ACP1 and NPD remain experimental. The
+  [release notes](docs/release-notes-0.3.7.md) record the ACP1 replacement and
+  terminal FEC loss observations. Group Authentication is deferred to v0.4.0.
 
 - The default crypto provider is no longer destroyed when the process exits
   (on Mbed TLS its entropy and DRBG contexts are still retired at teardown so
