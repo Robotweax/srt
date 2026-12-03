@@ -20,6 +20,10 @@
 #include <mutex>
 #include <new>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace robotweax::srt {
 namespace {
 
@@ -196,8 +200,15 @@ public:
         mbedtls_entropy_init(&entropy_);
         mbedtls_ctr_drbg_init(&random_);
     }
-    ~MbedTlsCryptoProvider() override
+    ~MbedTlsCryptoProvider() override = default;
+
+    void retire() noexcept
     {
+        std::lock_guard lock(random_mutex_);
+        if (retired_)
+            return;
+        retired_ = true;
+        seeded_ = false;
         mbedtls_ctr_drbg_free(&random_);
         mbedtls_entropy_free(&entropy_);
     }
@@ -208,6 +219,10 @@ public:
             return Error::none;
         const auto original_destination = destination;
         std::lock_guard lock(random_mutex_);
+        if (retired_) {
+            erase(original_destination);
+            return Error::cryptographic_failure;
+        }
         if (!seeded_) {
             constexpr unsigned char personalization[] = "Robotweax SRT crypto";
             if (mbedtls_ctr_drbg_seed(&random_, mbedtls_entropy_func, &entropy_,
@@ -373,6 +388,7 @@ private:
     mbedtls_entropy_context entropy_ {};
     mbedtls_ctr_drbg_context random_ {};
     bool seeded_ = false;
+    bool retired_ = false;
 };
 
 } // namespace
@@ -380,12 +396,36 @@ private:
 CryptoProvider& default_crypto_provider() noexcept
 {
     // Application threads may still call the library while exit() runs the
-    // static destructors. Like the other process-wide state, keep the
-    // provider in static storage and never destroy it.
+    // static destructors. Keep the provider object and its mutex alive in
+    // static storage, and only retire the Mbed TLS contexts on teardown so
+    // shared-library unloads do not leak them.
+    struct Retirement {
+#if !defined(_WIN32)
+        pid_t owner_pid;
+#endif
+        MbedTlsCryptoProvider& provider;
+
+        ~Retirement()
+        {
+#if !defined(_WIN32)
+            if (owner_pid != getpid())
+                return;
+#endif
+            provider.retire();
+        }
+    };
+
     alignas(MbedTlsCryptoProvider) static std::byte
         storage[sizeof(MbedTlsCryptoProvider)];
-    static MbedTlsCryptoProvider* const provider =
-        ::new (storage) MbedTlsCryptoProvider {};
+    static MbedTlsCryptoProvider* const provider = [] {
+        auto* instance = ::new (storage) MbedTlsCryptoProvider {};
+#if !defined(_WIN32)
+        static Retirement retirement {getpid(), *instance};
+#else
+        static Retirement retirement {*instance};
+#endif
+        return instance;
+    }();
     return *provider;
 }
 

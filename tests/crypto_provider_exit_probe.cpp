@@ -5,7 +5,7 @@
 #include "robotweax/srt/crypto_provider.hpp"
 
 #include <array>
-#include <chrono>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <thread>
@@ -16,20 +16,40 @@
 
 namespace {
 
+std::atomic<bool> worker_ready {false};
+std::atomic<bool> finalizer_active {false};
+std::atomic<bool> finalizer_observed {false};
+
 // Registered before the provider exists, so it runs after the provider's
-// static teardown and keeps finalization open for many calls.
-void slow_finalizer()
+// static teardown and waits until the worker completes a call during
+// finalization.
+void observe_finalizer()
 {
-    std::this_thread::sleep_for(std::chrono::milliseconds {200});
+    finalizer_active.store(true, std::memory_order_release);
+    while (!finalizer_observed.load(std::memory_order_acquire))
+        std::this_thread::yield();
 }
 
 void use_provider_forever()
 {
     std::array<std::byte, 16> bytes {};
+    worker_ready.store(true, std::memory_order_release);
     for (;;) {
+        const bool in_finalizer =
+            finalizer_active.load(std::memory_order_acquire);
         auto& provider = robotweax::srt::default_crypto_provider();
-        (void)provider.random_bytes(bytes);
+        const auto error = provider.random_bytes(bytes);
         provider.secure_erase(bytes);
+#ifdef ROBOTWEAX_SRT_PROBE_MBEDTLS
+        const bool expected = in_finalizer
+            ? error == robotweax::srt::Error::cryptographic_failure
+            : error == robotweax::srt::Error::none;
+#else
+        const bool expected = error == robotweax::srt::Error::none;
+#endif
+        if (in_finalizer && expected)
+            finalizer_observed.store(true, std::memory_order_release);
+        std::this_thread::yield();
     }
 }
 
@@ -44,13 +64,14 @@ int main()
     if (OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr) != 1)
         return 10;
 #endif
-    if (std::atexit(slow_finalizer) != 0)
+    if (std::atexit(observe_finalizer) != 0)
         return 11;
     std::array<std::byte, 16> bytes {};
     if (robotweax::srt::default_crypto_provider().random_bytes(bytes)
         != robotweax::srt::Error::none)
         return 12;
     std::thread {use_provider_forever}.detach();
-    std::this_thread::sleep_for(std::chrono::milliseconds {20});
+    while (!worker_ready.load(std::memory_order_acquire))
+        std::this_thread::yield();
     return 0;
 }

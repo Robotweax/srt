@@ -1203,6 +1203,9 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
                 PRIVATE OpenSSL::Crypto)
             target_compile_definitions(robotweax_srt_crypto_provider_exit_tests
                 PRIVATE ROBOTWEAX_SRT_PROBE_OPENSSL)
+        elseif(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "mbedtls")
+            target_compile_definitions(robotweax_srt_crypto_provider_exit_tests
+                PRIVATE ROBOTWEAX_SRT_PROBE_MBEDTLS)
         endif()
         target_compile_features(
             robotweax_srt_crypto_provider_exit_tests PRIVATE cxx_std_20)
