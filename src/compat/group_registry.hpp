@@ -170,6 +170,7 @@ struct GroupRecord {
     // The registry and readers protect slot ownership with mutex. A slot is
     // visible only through its exact member's atomic publication.
     bool live_ag1_receive = false;
+    std::uint32_t live_ag1_receive_capacity_packets = 0;
     std::array<LiveSlot, 2> live_ag1_slots {};
     [[nodiscard]] std::array<std::uint64_t, 2>
     live_generations_locked() const noexcept
@@ -328,7 +329,8 @@ public:
     };
     [[nodiscard]] int32_t reserve_live_member(SRTSOCKET listener,
         ag1::PreparedMember::Snapshot snapshot, const SRT_SOCKGROUPDATA& row,
-        std::uint32_t initial_sequence, const PublicSocketOptions& options,
+        std::uint32_t initial_sequence, std::uint32_t receive_capacity_packets,
+        const PublicSocketOptions& options,
         ag1::PreparedMember::Clock::time_point expiry,
         ag1::PreparedMember::RetireSocket retire,
         std::shared_ptr<ag1::PreparedMember>& member) noexcept;

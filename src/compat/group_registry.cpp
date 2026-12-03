@@ -178,7 +178,8 @@ namespace {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
     ag1::PreparedMember::Snapshot snapshot, const SRT_SOCKGROUPDATA& row,
-    std::uint32_t initial_sequence, const PublicSocketOptions& options,
+    std::uint32_t initial_sequence, std::uint32_t receive_capacity_packets,
+    const PublicSocketOptions& options,
     ag1::PreparedMember::Clock::time_point expiry,
     ag1::PreparedMember::RetireSocket retire,
     std::shared_ptr<ag1::PreparedMember>& member) noexcept
@@ -212,7 +213,9 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
         if (slot.member
             || receive.live_generations_locked()[1 - snapshot.slot] == 0)
             return ROBOTWEAX_SRT_PRIVATE_AG1_STALE;
-        constexpr std::int32_t maximum_join_sequence_distance = 4096;
+        const std::int32_t maximum_join_sequence_distance =
+            static_cast<std::int32_t>(std::clamp<std::uint32_t>(
+                receive.live_ag1_receive_capacity_packets, 1U, 0x3fff'ffffU));
         const std::int32_t sequence_distance =
             SequenceNumber {initial_sequence}.distance_from(
                 SequenceNumber {receive.next_receive_sequence});
@@ -242,6 +245,8 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
     try {
         auto receive = std::make_shared<GroupRecord>();
         receive->live_ag1_receive = true;
+        receive->live_ag1_receive_capacity_packets =
+            std::clamp<std::uint32_t>(receive_capacity_packets, 1U, 0x3fff'ffffU);
         receive->type = SRT_GTYPE_BACKUP;
         receive->handle = snapshot.listener_group_socket;
         receive->generation = snapshot.group_generation;
