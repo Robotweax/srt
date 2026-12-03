@@ -87,9 +87,15 @@ void canonicalize_signature(std::span<std::byte, 64> signature) noexcept;
 // also erases everything. Methods never expose partially derived keys.
 class KeySchedule {
 public:
-    explicit KeySchedule(CryptoProvider& provider) noexcept
+    explicit KeySchedule(CryptoProvider& provider, bool ag1 = false) noexcept
         : provider_(provider)
+        , ag1_(ag1)
     {
+    }
+    void set_ag1(bool ag1) noexcept
+    {
+        if (state_ == State::empty)
+            ag1_ = ag1;
     }
     ~KeySchedule();
     KeySchedule(const KeySchedule&) = delete;
@@ -123,6 +129,7 @@ public:
 private:
     enum class State { empty, handshake, ready };
     CryptoProvider& provider_;
+    bool ag1_ = false;
     State state_ = State::empty;
     std::uint8_t key_length_ = 0;
     Digest listener_hash_ {}, caller_hash_ {};
@@ -210,6 +217,10 @@ public:
     [[nodiscard]] bool is_caller() const noexcept
     {
         return caller_;
+    }
+    [[nodiscard]] bool is_ag1() const noexcept
+    {
+        return ag1_.has_value();
     }
     [[nodiscard]] bool failed() const noexcept;
     [[nodiscard]] std::span<const std::byte> cached(

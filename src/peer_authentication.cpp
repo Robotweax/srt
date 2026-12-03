@@ -15,10 +15,8 @@ namespace robotweax::srt::peer_authentication {
 namespace {
 constexpr std::string_view label = "RWSRT-PEERAUTH-1";
 static_assert(label.size() == 16);
-#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
 constexpr std::string_view ag1_label = "RWSRT-AG1-PEERAUTH-1";
 static_assert(ag1_label.size() == 20);
-#endif
 
 bool zero(std::span<const std::byte> bytes) noexcept
 {
@@ -31,10 +29,14 @@ bool key_size(std::uint8_t size) noexcept
 {
     return size == 16 || size == 24 || size == 32;
 }
-void copy_label(std::span<std::byte> output) noexcept
+std::string_view schedule_label(bool ag1) noexcept
 {
-    for (std::size_t i = 0; i < label.size(); ++i)
-        output[i] = std::byte {static_cast<unsigned char>(label[i])};
+    return ag1 ? ag1_label : label;
+}
+void copy_domain(std::string_view domain, std::span<std::byte> output) noexcept
+{
+    for (std::size_t i = 0; i < domain.size(); ++i)
+        output[i] = std::byte {static_cast<unsigned char>(domain[i])};
 }
 std::uint16_t get16(std::span<const std::byte> input) noexcept
 {
@@ -71,16 +73,18 @@ struct Secret {
     Secret& operator=(const Secret&) = delete;
 };
 Error expand(CryptoProvider& provider, std::span<const std::byte, 32> root,
-    unsigned number, std::span<const std::byte, 32> hash,
+    unsigned number, std::span<const std::byte, 32> hash, bool ag1,
     std::span<std::byte, 32> output) noexcept
 {
     // RFC 5869 Expand: all outputs fit in the first SHA-256 block.
-    std::array<std::byte, 50> info {};
-    copy_label(info);
-    info[16] = std::byte(number);
-    std::copy(hash.begin(), hash.end(), info.begin() + 17);
-    info.back() = std::byte {1};
-    return provider.hmac_sha256(root, info, output);
+    const auto domain = schedule_label(ag1);
+    std::array<std::byte, 54> info {};
+    copy_domain(domain, info);
+    info[domain.size()] = std::byte(number);
+    std::copy(hash.begin(), hash.end(), info.begin() + domain.size() + 1);
+    info[domain.size() + 33] = std::byte {1};
+    return provider.hmac_sha256(
+        root, std::span {info}.first(domain.size() + 34), output);
 }
 Error confirm(CryptoProvider& provider, std::span<const std::byte, 32> key,
     std::span<const std::byte, 32> hash,
@@ -340,9 +344,11 @@ Error KeySchedule::start(std::span<const std::byte, 32> shared_secret,
     const Digest salt {};
     auto error = provider_.hmac_sha256(salt, shared_secret, hs.bytes);
     if (error == Error::none)
-        error = expand(provider_, hs.bytes, 1, listener_hash, listener_key_);
+        error =
+            expand(provider_, hs.bytes, 1, listener_hash, ag1_, listener_key_);
     if (error == Error::none)
-        error = expand(provider_, hs.bytes, 2, listener_hash, chaining_salt_);
+        error =
+            expand(provider_, hs.bytes, 2, listener_hash, ag1_, chaining_salt_);
     if (error != Error::none) {
         reset();
         return error;
@@ -379,12 +385,17 @@ Error KeySchedule::derive_authenticated_keys(
         reset();
         return Error::invalid_state;
     }
-    std::array<std::byte, 80> salt {};
-    copy_label(salt);
-    std::copy(caller_nonce.begin(), caller_nonce.end(), salt.begin() + 16);
-    std::copy(listener_nonce.begin(), listener_nonce.end(), salt.begin() + 48);
+    const auto domain = schedule_label(ag1_);
+    std::array<std::byte, 84> salt {};
+    copy_domain(domain, salt);
+    std::copy(
+        caller_nonce.begin(), caller_nonce.end(), salt.begin() + domain.size());
+    std::copy(listener_nonce.begin(), listener_nonce.end(),
+        salt.begin() + domain.size() + 32);
     Secret psk(provider_), master(provider_);
-    auto error = provider_.pbkdf2_hmac_sha1(passphrase, salt, 2048, psk.bytes);
+    auto error = provider_.pbkdf2_hmac_sha1(
+        passphrase, std::span {salt}.first(domain.size() + 64), 2048,
+        psk.bytes);
     if (error == Error::none)
         error = provider_.hmac_sha256(chaining_salt_, psk.bytes, master.bytes);
     // Erase the chaining secret immediately, including provider-error paths.
@@ -392,7 +403,8 @@ Error KeySchedule::derive_authenticated_keys(
     provider_.secure_erase(psk.bytes);
     provider_.secure_erase(listener_key_);
     for (unsigned i = 0; error == Error::none && i < keys_.size(); ++i)
-        error = expand(provider_, master.bytes, i + 3, caller_hash, keys_[i]);
+        error =
+            expand(provider_, master.bytes, i + 3, caller_hash, ag1_, keys_[i]);
     if (error != Error::none) {
         reset();
         return error;
@@ -575,12 +587,14 @@ bool inspect_ag1(std::span<const std::byte> input, Message message,
             && decode_implementation_identity(extension.content).available());
 }
 #endif
-std::span<const std::byte> signed_message(bool caller, const Digest& hash,
-    std::array<std::byte, 160>& output) noexcept
+std::span<const std::byte> signed_message(bool caller, bool ag1,
+    const Digest& hash, std::array<std::byte, 160>& output) noexcept
 {
-    const std::string_view context = caller
-        ? "Robotweax SRT peer authentication 1, caller"
-        : "Robotweax SRT peer authentication 1, listener";
+    const std::string_view context = ag1
+        ? (caller ? "Robotweax SRT AG1 peer authentication 1, caller"
+                  : "Robotweax SRT AG1 peer authentication 1, listener")
+        : (caller ? "Robotweax SRT peer authentication 1, caller"
+                  : "Robotweax SRT peer authentication 1, listener");
     std::fill_n(output.begin(), 64, std::byte {0x20});
     for (std::size_t i = 0; i < context.size(); ++i)
         output[64 + i] = std::byte(static_cast<unsigned char>(context[i]));
@@ -711,6 +725,7 @@ Error Exchange::select_ag1(const Ag1Binding& binding, bool create) noexcept
         return fail(Error::invalid_key_material);
     ag1_ = binding;
     ag1_create_ = create;
+    schedule_.set_ag1(true);
     return Error::none;
 #else
     (void)binding;
@@ -994,7 +1009,8 @@ Error Exchange::seal_response(std::span<std::byte> input) noexcept
     std::array<std::byte, 160> message {};
     if (error == Error::none)
         error = identity_->sign_sha256(
-            signed_message(false, hash, message), response_.signature);
+            signed_message(false, ag1_.has_value(), hash, message),
+            response_.signature);
     identity_.reset();
     if (error == Error::none)
         canonicalize_signature(response_.signature);
@@ -1048,8 +1064,9 @@ Error Exchange::prepare_confirmation(
     if (!canonical_signature(response_.signature))
         return fail(Error::authentication_failure);
     std::array<std::byte, 160> message {};
-    error = provider_.verify_p256_sha256(
-        peer_, signed_message(false, hash, message), response_.signature);
+    error = provider_.verify_p256_sha256(peer_,
+        signed_message(false, ag1_.has_value(), hash, message),
+        response_.signature);
     if (error != Error::none)
         return fail(error);
     flights_[1].assign(input);
@@ -1084,7 +1101,8 @@ Error Exchange::seal_confirmation(
     std::array<std::byte, 160> message {};
     if (error == Error::none)
         error = identity_->sign_sha256(
-            signed_message(true, hash, message), confirmation_.signature);
+            signed_message(true, ag1_.has_value(), hash, message),
+            confirmation_.signature);
     identity_.reset();
     if (error == Error::none)
         canonicalize_signature(confirmation_.signature);
@@ -1123,8 +1141,9 @@ Error Exchange::accept_confirmation(std::span<const std::byte> input,
         error = Error::authentication_failure;
     std::array<std::byte, 160> message {};
     if (error == Error::none)
-        error = provider_.verify_p256_sha256(
-            peer_, signed_message(true, hash, message), record.signature);
+        error = provider_.verify_p256_sha256(peer_,
+            signed_message(true, ag1_.has_value(), hash, message),
+            record.signature);
     if (error != Error::none)
         return reject_unverified_confirmation(error);
     // Never evaluate a passphrase-dependent proof before the pinned signature.

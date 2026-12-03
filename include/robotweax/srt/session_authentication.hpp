@@ -159,9 +159,10 @@ public:
 private:
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     friend class CryptoSession;
-    [[nodiscard]] Error import_peer_key(
-        bool caller, std::span<const std::byte, 32> key) noexcept;
+    [[nodiscard]] Error import_peer_key(bool caller,
+        std::span<const std::byte, 32> key, bool ag1 = false) noexcept;
     bool peer_authentication_ = false;
+    bool peer_authentication_ag1_ = false;
 #endif
     [[nodiscard]] Error fec_mac(bool caller, std::uint64_t counter,
         const DataHeader& header, std::span<const std::byte> parity,

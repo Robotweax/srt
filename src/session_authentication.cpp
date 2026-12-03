@@ -95,7 +95,7 @@ SessionAuthentication::~SessionAuthentication()
 }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 Error SessionAuthentication::import_peer_key(
-    bool caller, std::span<const std::byte, 32> key) noexcept
+    bool caller, std::span<const std::byte, 32> key, bool ag1) noexcept
 {
     if (started_)
         return Error::invalid_state;
@@ -103,6 +103,7 @@ Error SessionAuthentication::import_peer_key(
     caller_ = caller;
     parameters_.version = session_authentication_version;
     started_ = ready_ = peer_authentication_ = true;
+    peer_authentication_ag1_ = ag1;
     return Error::none;
 }
 #endif
@@ -444,25 +445,34 @@ Error SessionAuthentication::mac_with_key(std::span<const std::byte, 32> key,
 #else
     constexpr std::size_t scratch_payload = acp1_maximum_transcript_size;
 #endif
-    std::array<std::byte, 28 + scratch_payload> bytes {};
+    std::array<std::byte, 32 + scratch_payload> bytes {};
+    std::size_t prefix = 16U;
     std::copy(domain_label.begin(), domain_label.end(), bytes.begin());
     bytes[14] =
         std::byte {static_cast<unsigned char>('0' + parameters_.version)};
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (peer_authentication_) {
-        constexpr char label[] = "RWSRT-PEERAUTH-1";
-        for (std::size_t i = 0; i < sizeof(label) - 1; ++i)
-            bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+        if (peer_authentication_ag1_) {
+            constexpr char label[] = "RWSRT-AG1-PEERAUTH-1";
+            prefix = sizeof(label) - 1;
+            for (std::size_t i = 0; i < prefix; ++i)
+                bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+        } else {
+            constexpr char label[] = "RWSRT-PEERAUTH-1";
+            prefix = sizeof(label) - 1;
+            for (std::size_t i = 0; i < prefix; ++i)
+                bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+        }
     }
 #endif
-    bytes[16] = std::byte {domain};
-    bytes[17] = static_cast<std::byte>(caller ? 1U : 2U);
-    put64(std::span {bytes}.subspan<18, 8>(), counter);
-    bytes[26] = std::byte(input.size() >> 8U);
-    bytes[27] = std::byte(input.size());
-    std::copy(input.begin(), input.end(), bytes.begin() + 28);
+    bytes[prefix] = std::byte {domain};
+    bytes[prefix + 1U] = static_cast<std::byte>(caller ? 1U : 2U);
+    put64(std::span {bytes}.subspan(prefix + 2U, 8U).first<8>(), counter);
+    bytes[prefix + 10U] = std::byte(input.size() >> 8U);
+    bytes[prefix + 11U] = std::byte(input.size());
+    std::copy(input.begin(), input.end(), bytes.begin() + prefix + 12U);
     return provider_.hmac_sha256(
-        key, std::span {bytes}.first(28 + input.size()), output);
+        key, std::span {bytes}.first(prefix + 12U + input.size()), output);
 }
 
 Error SessionAuthentication::handshake_mac(std::span<const std::byte, 32> key,
@@ -617,34 +627,44 @@ Error SessionAuthentication::fec_mac(bool caller, std::uint64_t counter,
             > maximum_data_payload_size - authenticated_fec_overhead
         || header.message_number != 0U)
         return Error::invalid_state;
-    std::array<std::byte, 28 + packet_header_size + maximum_data_payload_size>
+    std::array<std::byte, 32 + packet_header_size + maximum_data_payload_size>
         bytes {};
+    std::size_t prefix = 16U;
     std::copy(domain_label.begin(), domain_label.end(), bytes.begin());
     bytes[14] =
         std::byte {static_cast<unsigned char>('0' + parameters_.version)};
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (peer_authentication_) {
-        constexpr char label[] = "RWSRT-PEERAUTH-1";
-        for (std::size_t i = 0; i < sizeof(label) - 1; ++i)
-            bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+        if (peer_authentication_ag1_) {
+            constexpr char label[] = "RWSRT-AG1-PEERAUTH-1";
+            prefix = sizeof(label) - 1;
+            for (std::size_t i = 0; i < prefix; ++i)
+                bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+        } else {
+            constexpr char label[] = "RWSRT-PEERAUTH-1";
+            prefix = sizeof(label) - 1;
+            for (std::size_t i = 0; i < prefix; ++i)
+                bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+        }
     }
 #endif
-    bytes[16] = std::byte {4};
-    bytes[17] = static_cast<std::byte>(caller ? 1U : 2U);
-    put64(std::span {bytes}.subspan<18, 8>(), counter);
-    bytes[26] = std::byte(parity.size() >> 8U);
-    bytes[27] = std::byte(parity.size());
+    bytes[prefix] = std::byte {4};
+    bytes[prefix + 1U] = static_cast<std::byte>(caller ? 1U : 2U);
+    put64(std::span {bytes}.subspan(prefix + 2U, 8U).first<8>(), counter);
+    bytes[prefix + 10U] = std::byte(parity.size() >> 8U);
+    bytes[prefix + 11U] = std::byte(parity.size());
     MutablePacketView packet;
     packet.kind = PacketKind::data;
     packet.data = header;
     const auto encoded = encode_packet(
-        packet, std::span {bytes}.subspan(28, packet_header_size));
+        packet, std::span {bytes}.subspan(prefix + 12U, packet_header_size));
     if (!encoded)
         return encoded.error;
-    std::copy(
-        parity.begin(), parity.end(), bytes.begin() + 28 + packet_header_size);
+    std::copy(parity.begin(), parity.end(),
+        bytes.begin() + prefix + 12U + packet_header_size);
     return provider_.hmac_sha256(key_,
-        std::span {bytes}.first(28 + packet_header_size + parity.size()),
+        std::span {bytes}.first(
+            prefix + 12U + packet_header_size + parity.size()),
         output);
 }
 

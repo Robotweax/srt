@@ -518,6 +518,20 @@ confirm_L = HMAC-SHA256(hkey(1), th_L || sig_L)
 confirm_C = HMAC-SHA256(key(3),  th_C || sig_C)
 ```
 
+**Profile domain separation (experimental AG1):** the experimental AG1 group
+profile shares no domain-separation string with ordinary peer authentication.
+Every transcript, key derivation, signature context, and runtime MAC header
+replaces the ordinary label with its AG1 counterpart:
+
+| Surface | Ordinary peer authentication | Experimental AG1 profile |
+| --- | --- | --- |
+| Transcript hash `label` | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+| `HKDF-Expand` info prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+| PBKDF2 salt prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+| Listener signing context | `Robotweax SRT peer authentication 1, listener` | `Robotweax SRT AG1 peer authentication 1, listener` |
+| Caller signing context | `Robotweax SRT peer authentication 1, caller` | `Robotweax SRT AG1 peer authentication 1, caller` |
+| KM and FEC MAC header prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+
 **Canonical signatures.** For every ECDSA signature `(r, s)`, `(r, n - s)`
 verifies as well, where `n` is the P-256 group order. The wire carries only the
 form with `s <= floor(n / 2)`: `low-S` replaces a larger `s` with `n - s` after

@@ -261,8 +261,8 @@ Error CryptoSession::start_peer_authentication(
         new (std::nothrow) SessionAuthentication(provider_));
     if (!authentication)
         return Error::cryptographic_failure;
-    const auto imported = authentication->import_peer_key(
-        exchange.is_caller(), std::span<const std::byte, 32>(root.data(), 32));
+    const auto imported = authentication->import_peer_key(exchange.is_caller(),
+        std::span<const std::byte, 32>(root.data(), 32), exchange.is_ag1());
     if (imported != Error::none)
         return imported;
     // Salt is IV material only in this profile, never input to a runtime PBKDF.
