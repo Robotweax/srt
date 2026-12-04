@@ -6554,12 +6554,18 @@ void ListenerRuntime::drain_results() noexcept
         while (keep_running && actor->try_pop(result)) {
             keep_running = process_result(result);
         }
-        std::vector<ActiveSetup> setups;
+        std::array<ActiveSetup, 16> setups {};
+        std::size_t setup_count = 0U;
         {
             std::lock_guard lock(mutex_);
-            setups = active_setups_;
+            for (const auto& active : active_setups_) {
+                if (setup_count < setups.size()) {
+                    setups[setup_count++] = active;
+                }
+            }
         }
-        for (const auto& entry : setups) {
+        for (std::size_t index = 0U; index < setup_count; ++index) {
+            const auto& entry = setups[index];
             if (!keep_running) {
                 break;
             }
@@ -7117,21 +7123,26 @@ void ListenerRuntime::finish_result_consumer() noexcept
 void ListenerRuntime::close() noexcept
 {
     std::shared_ptr<ListenerHandshakeActor> actor;
-    std::vector<ActiveSetup> closing_setups;
+    std::array<ActiveSetup, 16> closing_setups {};
+    std::size_t closing_count = 0U;
     {
         std::lock_guard lock(mutex_);
         closed_ = true;
         admission_paused_ = false;
         actor = handshake_actor_;
-        closing_setups = active_setups_;
+        for (const auto& active : active_setups_) {
+            if (closing_count < closing_setups.size()) {
+                closing_setups[closing_count++] = active;
+            }
+        }
     }
     if (actor != nullptr) {
         actor->clear_result_ready_handler();
         actor->close();
     }
-    for (const auto& setup : closing_setups) {
-        if (setup.actor != nullptr) {
-            setup.actor->close();
+    for (std::size_t index = 0U; index < closing_count; ++index) {
+        if (closing_setups[index].actor != nullptr) {
+            closing_setups[index].actor->close();
         }
     }
     const auto listener = listener_.lock();
@@ -7158,9 +7169,9 @@ void ListenerRuntime::close() noexcept
         work_executor_.reset();
         result_context_.reset();
     }
-    for (const auto& setup : closing_setups) {
-        if (setup.actor != nullptr) {
-            setup.actor->stop();
+    for (std::size_t index = 0U; index < closing_count; ++index) {
+        if (closing_setups[index].actor != nullptr) {
+            closing_setups[index].actor->stop();
         }
     }
     for (const auto& abandoned : abandoned_setups) {
