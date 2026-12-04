@@ -1898,6 +1898,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
               ? configuration.handshake_replay_response
               : HandshakeAction {})
     , handshake_replay_peer_cookie_(configuration.handshake_replay_peer_cookie)
+    , acp1_caller_transcript_(configuration.acp1_caller_transcript)
     , crypto_(std::move(configuration.crypto))
     , receiver_key_state_(configuration.receiver_key_state)
     , now_function_(configuration.now_function)
@@ -3135,6 +3136,10 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
 bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
     DatagramCompletion completion, std::uint64_t now) noexcept
 {
+    if (pending_datagram_size_ != 0U && completion.kind == DatagramKind::control
+        && completion.control == ControlType::keepalive) {
+        return true;
+    }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     std::array<std::byte, DatagramEnvelope::maximum_size> protected_control {};
     if (options_.experimental_acp1()) {
@@ -5406,7 +5411,9 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         if (filtered.consume_control_packet) {
             // Preserve the parity liveness policy. Source DATA, including NPD,
             // must pass payload validation before it can refresh activity.
-            if (crypto_ == nullptr || !crypto_->authenticated_data_enabled())
+            if (crypto_ == nullptr
+                || (!crypto_->authenticated_data_enabled()
+                    && !options_.session_authentication()))
                 last_peer_activity_microseconds_ = now;
             statistics_.note_data_received(
                 packet.payload.size(), false,
@@ -5545,9 +5552,21 @@ bool ConnectionRuntime::process_handshake(
                 != HandshakeRequest::agreement
             || !message.has_session_authentication
             || !message.has_key_material_extension || crypto_ == nullptr
-            || crypto_->session_authentication() == nullptr
-            || !crypto_->session_authentication()->verify_handshake(false,
-                message.key_material.view(), message.session_authentication))
+            || crypto_->session_authentication() == nullptr)
+            return false;
+        Acp1Transcript replay_transcript {};
+        if (options_.experimental_acp1()) {
+            if (acp1_caller_transcript_.size == 0U
+                || !message.has_handshake_extension
+                || message.extension_type
+                    != HandshakeExtensionType::handshake_response)
+                return false;
+            replay_transcript = acp1_transcript_with_wire_responder(
+                acp1_caller_transcript_, message);
+        }
+        if (!crypto_->session_authentication()->verify_handshake(false,
+                message.key_material.view(), message.session_authentication,
+                replay_transcript.view()))
             return false;
     }
 

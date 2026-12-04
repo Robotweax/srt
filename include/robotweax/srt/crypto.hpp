@@ -512,6 +512,13 @@ public:
         std::uint32_t local_socket_id, std::uint32_t peer_socket_id,
         std::uint32_t local_cookie = 0, std::uint32_t peer_cookie = 0,
         std::span<const std::byte> group_context = {}) noexcept;
+    [[nodiscard]] Error establish_and_verify_session_authentication(
+        const SessionAuthenticationParameters& peer,
+        std::span<const std::byte> initial_material,
+        std::uint32_t local_socket_id, std::uint32_t peer_socket_id,
+        std::uint32_t local_cookie = 0, std::uint32_t peer_cookie = 0,
+        std::span<const std::byte> group_context = {},
+        std::span<const std::byte> transcript = {}) noexcept;
     [[nodiscard]] SessionAuthentication* session_authentication() noexcept
     {
         return session_authentication_.get();

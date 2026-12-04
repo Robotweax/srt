@@ -501,6 +501,9 @@ Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
         return Error::invalid_state;
 #ifdef ENABLE_AEAD_API_PREVIEW
     case SocketOption::crypto_mode:
+        if (experimental_acp1_
+            && value != static_cast<std::int64_t>(CryptoMode::aes_gcm))
+            return Error::invalid_state;
         if (value == static_cast<std::int64_t>(CryptoMode::aes_gcm)
             && packet_filter_configuration_.experimental())
             return Error::invalid_state;

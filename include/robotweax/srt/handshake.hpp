@@ -389,6 +389,14 @@ public:
     {
         return session_confirmation_;
     }
+    [[nodiscard]] const Configuration& configuration() const noexcept
+    {
+        return configuration_;
+    }
+    [[nodiscard]] std::uint32_t cookie() const noexcept
+    {
+        return cookie_;
+    }
     [[nodiscard]] const StandbyRttIdentity&
     standby_rtt_identity() const noexcept
     {

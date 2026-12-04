@@ -28,6 +28,8 @@ public:
             std::copy_n(
                 source.address.begin() + 12, 4, normalized.address.begin());
             source = normalized;
+        } else if (source.is_ipv6()) {
+            std::fill(source.address.begin() + 8, source.address.end(), 0U);
         }
         refill(global_, now, global_burst, global_per_second);
         if (global_.tokens < 1)

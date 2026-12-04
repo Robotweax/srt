@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
 #include "compat/acp1_group_context.hpp"
+#include "compat/socket_registry.hpp"
 #include "robotweax/srt/codec.hpp"
+#include "robotweax/srt/handshake_datagram.hpp"
 #include "robotweax/srt/session_authentication.hpp"
 #include "srt/srt.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace robotweax::srt;
@@ -377,6 +382,7 @@ TEST(acp1_strict_negotiation_rejects_legacy_and_missing_dependencies)
                     (socket == listener) == protected_listener;
                 set(socket, SRTO_ROBOTWEAX_SESSIONAUTH,
                     protected_socket || legacy_session ? 1 : 0);
+                set(socket, SRTO_CRYPTOMODE, 2);
                 set(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED,
                     protected_socket ? 1 : 0);
                 set(socket, SRTO_CONNTIMEO, 500);
@@ -422,6 +428,7 @@ TEST(acp1_file_stream_transfer_and_authenticated_remote_close)
     for (auto socket : {listener, caller}) {
         set(socket, SRTO_TRANSTYPE, SRTT_FILE);
         set(socket, SRTO_MESSAGEAPI, 0);
+        set(socket, SRTO_CRYPTOMODE, 2);
         set(socket, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
         set(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
         set(socket, SRTO_RCVTIMEO, 3000);
@@ -669,6 +676,622 @@ TEST(acp1_group_rendezvous_cookie_context_and_sequence_binding)
             Error::none);
         REQUIRE(!open(right, wire));
         REQUIRE(!left.verify_handshake(false, initial, proof));
+    }
+}
+
+TEST(acp1_and_rendezvous_rejected_across_all_multicast_dispatch_modes)
+{
+    Sockets sockets;
+    const int enabled = 1;
+    const auto mcast_group = srt_create_group(ROBOTWEAX_SRT_GTYPE_MULTICAST);
+    REQUIRE(mcast_group != SRT_INVALID_SOCK);
+    sockets.handles.push_back(mcast_group);
+    REQUIRE_EQ(srt_setsockflag(mcast_group, SRTO_ROBOTWEAX_ACP1_REQUIRED,
+                   &enabled, sizeof(enabled)),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_setsockflag(
+                   mcast_group, SRTO_RENDEZVOUS, &enabled, sizeof(enabled)),
+        SRT_ERROR);
+
+    sockaddr_in multicast_addr {};
+    multicast_addr.sin_family = AF_INET;
+    multicast_addr.sin_addr.s_addr = htonl(0xefff0101U); // 239.255.1.1
+    multicast_addr.sin_port = htons(9400);
+
+    sockaddr_in source_addr {};
+    source_addr.sin_family = AF_INET;
+    source_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    source_addr.sin_port = htons(9401);
+
+    for (auto target_opt : {SRTO_ROBOTWEAX_ACP1_REQUIRED, SRTO_RENDEZVOUS}) {
+        // Order A: multicast option first, then ACP1 or Rendezvous
+        {
+            const auto s = sockets.create();
+            REQUIRE_EQ(srt_setsockflag(s, SRTO_ROBOTWEAX_MCAST_GROUP,
+                           &multicast_addr, sizeof(multicast_addr)),
+                0);
+            REQUIRE_EQ(
+                srt_setsockflag(s, target_opt, &enabled, sizeof(enabled)),
+                SRT_ERROR);
+        }
+        {
+            const auto s = sockets.create();
+            REQUIRE_EQ(srt_setsockflag(s, SRTO_ROBOTWEAX_MCAST_INDEPENDENT,
+                           &enabled, sizeof(enabled)),
+                0);
+            REQUIRE_EQ(
+                srt_setsockflag(s, target_opt, &enabled, sizeof(enabled)),
+                SRT_ERROR);
+        }
+        {
+            const auto s = sockets.create();
+            REQUIRE_EQ(srt_setsockflag(s, SRTO_ROBOTWEAX_MCAST_SOURCE,
+                           &source_addr, sizeof(source_addr)),
+                0);
+            REQUIRE_EQ(
+                srt_setsockflag(s, target_opt, &enabled, sizeof(enabled)),
+                SRT_ERROR);
+        }
+        {
+            const auto s = sockets.create();
+            REQUIRE_EQ(srt_setsockflag(s, SRTO_ROBOTWEAX_MCAST_COORDINATED,
+                           &enabled, sizeof(enabled)),
+                0);
+            REQUIRE_EQ(
+                srt_setsockflag(s, target_opt, &enabled, sizeof(enabled)),
+                SRT_ERROR);
+        }
+
+        // Order B: ACP1 or Rendezvous first, then multicast option
+        {
+            const auto s = sockets.create();
+            set(s, target_opt, 1);
+            if (target_opt == SRTO_RENDEZVOUS) {
+                REQUIRE_EQ(srt_setsockflag(s, SRTO_ROBOTWEAX_MCAST_GROUP,
+                               &multicast_addr, sizeof(multicast_addr)),
+                    SRT_ERROR);
+            } else {
+                // ACP1 allows pre-listen MCAST_GROUP option staging and
+                // rejects the dispatch transmitter profile at srt_listen with
+                // SRT_EINVPARAM.
+                set(s, SRTO_CRYPTOMODE, 2);
+                set(s, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+                constexpr std::string_view pass = "acp1-mcast-dispatch-reject";
+                REQUIRE_EQ(srt_setsockflag(s, SRTO_PASSPHRASE, pass.data(),
+                               static_cast<int>(pass.size())),
+                    0);
+                REQUIRE_EQ(srt_setsockflag(s, SRTO_ROBOTWEAX_MCAST_GROUP,
+                               &multicast_addr, sizeof(multicast_addr)),
+                    0);
+                sockaddr_in local {};
+                local.sin_family = AF_INET;
+                local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                REQUIRE_EQ(srt_bind(s, reinterpret_cast<sockaddr*>(&local),
+                               sizeof(local)),
+                    0);
+                REQUIRE_EQ(srt_listen(s, 2), SRT_ERROR);
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+            }
+            const auto s2 = sockets.create();
+            set(s2, target_opt, 1);
+            REQUIRE_EQ(srt_setsockflag(s2, SRTO_ROBOTWEAX_MCAST_INDEPENDENT,
+                           &enabled, sizeof(enabled)),
+                SRT_ERROR);
+            REQUIRE_EQ(srt_setsockflag(s2, SRTO_ROBOTWEAX_MCAST_SOURCE,
+                           &source_addr, sizeof(source_addr)),
+                SRT_ERROR);
+            REQUIRE_EQ(srt_setsockflag(s2, SRTO_ROBOTWEAX_MCAST_COORDINATED,
+                           &enabled, sizeof(enabled)),
+                SRT_ERROR);
+        }
+    }
+}
+
+TEST(acp1_requires_aes_gcm_and_rejects_auto_and_ctr)
+{
+    Sockets sockets;
+    constexpr std::string_view secret = "acp1-aes-gcm-prerequisite-secret";
+    for (int non_gcm : {0, 1}) {
+        // Listen fails closed with SRT_ESECFAIL under AUTO (0) and AES-CTR (1)
+        const auto listener = sockets.create();
+        set(listener, SRTO_CRYPTOMODE, non_gcm);
+        set(listener, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+        set(listener, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_PASSPHRASE, secret.data(),
+                       static_cast<int>(secret.size())),
+            0);
+        sockaddr_in local {};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(srt_bind(listener, reinterpret_cast<sockaddr*>(&local),
+                       sizeof(local)),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 1), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+
+        // Connect fails closed with SRT_ESECFAIL under AUTO (0) and AES-CTR (1)
+        const auto caller = sockets.create();
+        set(caller, SRTO_CRYPTOMODE, non_gcm);
+        set(caller, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+        set(caller, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+        REQUIRE_EQ(srt_setsockflag(caller, SRTO_PASSPHRASE, secret.data(),
+                       static_cast<int>(secret.size())),
+            0);
+        local.sin_port = htons(9);
+        REQUIRE_EQ(srt_connect(caller, reinterpret_cast<sockaddr*>(&local),
+                       sizeof(local)),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+
+        // Group connect fails closed with SRT_ESECFAIL under AUTO and AES-CTR
+        const auto group = srt_create_group(SRT_GTYPE_BROADCAST);
+        REQUIRE(group != SRT_INVALID_SOCK);
+        sockets.handles.push_back(group);
+        set(group, SRTO_CRYPTOMODE, non_gcm);
+        set(group, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+        set(group, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+        REQUIRE_EQ(srt_setsockflag(group, SRTO_PASSPHRASE, secret.data(),
+                       static_cast<int>(secret.size())),
+            0);
+        auto endpoint = srt_prepare_endpoint(
+            nullptr, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
+        REQUIRE_EQ(srt_connect_group(group, &endpoint, 1), SRT_ERROR);
+        REQUIRE_EQ(endpoint.errorcode, SRT_ESECFAIL);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+
+    // Setting SRTO_CRYPTOMODE away from AES-GCM after ACP1 is enabled is
+    // rejected, while both setting orders for AES-GCM (2) succeed.
+    const auto a = sockets.create(), b = sockets.create();
+    set(a, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+    set(a, SRTO_CRYPTOMODE, 2);
+    set(b, SRTO_CRYPTOMODE, 2);
+    set(b, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+    for (int bad_mode : {0, 1}) {
+        REQUIRE_EQ(
+            srt_setsockflag(a, SRTO_CRYPTOMODE, &bad_mode, sizeof(bad_mode)),
+            SRT_ERROR);
+        REQUIRE_EQ(
+            srt_setsockflag(b, SRTO_CRYPTOMODE, &bad_mode, sizeof(bad_mode)),
+            SRT_ERROR);
+    }
+}
+
+TEST(acp1_session_authentication_establish_and_verify_is_transactional)
+{
+    using namespace robotweax::srt::compat;
+    constexpr std::string_view secret = "acp1-transactional-establish-secret";
+    const auto pass = std::as_bytes(std::span {secret.data(), secret.size()});
+    constexpr std::array<std::byte, 4> initial {
+        std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+    StreamId stream_id;
+    REQUIRE(stream_id.assign("alpha-stream"));
+    const auto parsed_filter =
+        parse_packet_filter_configuration("fec,cols:4,rows:1");
+    REQUIRE(parsed_filter);
+    const auto caller_half = acp1_caller_transcript_from_local(
+        SequenceNumber {1000}, 1500, 25600, 2, 0x11223344U,
+        {.srt_version = 0x010507,
+            .flags = 0xbf,
+            .receiver_tsbpd_delay_milliseconds = 120,
+            .sender_tsbpd_delay_milliseconds = 120},
+        CongestionController::live, false, stream_id,
+        parsed_filter.configuration);
+    const auto negotiated_filter = negotiate_packet_filter_configuration(
+        parsed_filter.configuration, parsed_filter.configuration);
+    REQUIRE(negotiated_filter);
+    const auto transcript = acp1_transcript_with_local_responder(caller_half,
+        SequenceNumber {1000}, 1500, 25600, 2, 0x11223344U,
+        {.srt_version = 0x010507,
+            .flags = 0xbf,
+            .receiver_tsbpd_delay_milliseconds = 120,
+            .sender_tsbpd_delay_milliseconds = 120},
+        {.srt_version = 0x010507,
+            .flags = 0xbf,
+            .receiver_tsbpd_delay_milliseconds = 120,
+            .sender_tsbpd_delay_milliseconds = 120},
+        CongestionController::live, false, negotiated_filter.configuration);
+
+    Provider provider;
+    SessionAuthentication caller(provider), listener(provider);
+    REQUIRE_EQ(caller.start(true, acp1_session_version), Error::none);
+    REQUIRE_EQ(listener.start(false, acp1_session_version), Error::none);
+    REQUIRE_EQ(
+        listener.establish(pass, caller.parameters(), 202, 101), Error::none);
+    SessionAuthenticationParameters genuine_proof {};
+    REQUIRE_EQ(listener.handshake_proof(
+                   false, initial, genuine_proof, transcript.view()),
+        Error::none);
+
+    // 1. Forged listener_nonce + forged proof must not commit state on caller.
+    auto forged = genuine_proof;
+    forged.listener_nonce[0] ^= std::byte {0x5a};
+    forged.proof[0] ^= std::byte {0x01};
+    REQUIRE_EQ(caller.establish_and_verify(pass, forged, initial, 101, 202, 0,
+                   0, {}, transcript.view()),
+        Error::invalid_key_material);
+    REQUIRE(!caller.ready());
+    for (const auto byte : caller.parameters().listener_nonce)
+        REQUIRE_EQ(byte, std::byte {0});
+
+    // 2. Single-bit transcript tampering must also fail closed without commit.
+    auto tampered_transcript = transcript;
+    tampered_transcript.bytes[0] ^= std::byte {0x01};
+    REQUIRE_EQ(caller.establish_and_verify(pass, genuine_proof, initial, 101,
+                   202, 0, 0, {}, tampered_transcript.view()),
+        Error::invalid_key_material);
+    REQUIRE(!caller.ready());
+
+    // 3. Genuine proof over matching transcript succeeds and derives matching
+    // directional control keys.
+    REQUIRE_EQ(caller.establish_and_verify(pass, genuine_proof, initial, 101,
+                   202, 0, 0, {}, transcript.view()),
+        Error::none);
+    REQUIRE(caller.ready());
+    const auto sealed = seal(caller, control());
+    REQUIRE(open(listener, sealed));
+}
+
+namespace {
+struct TranscriptWireTamper {
+    std::shared_ptr<compat::DatagramChannel> channel;
+    unsigned mode = 0;
+    bool caller_side = false;
+    std::atomic_uint altered {0};
+    ~TranscriptWireTamper()
+    {
+        if (channel)
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+};
+
+UdpIoResult tamper_acp1_handshake(
+    std::span<const std::byte> bytes, IpEndpoint peer, void* opaque) noexcept
+{
+    auto& state = *static_cast<TranscriptWireTamper*>(opaque);
+    const auto decoded = decode_handshake_datagram(bytes);
+    if (!decoded
+        || decoded.message.packet.request != HandshakeRequest::conclusion
+        || !decoded.message.has_session_authentication) {
+        return state.channel->socket.send_to(bytes, peer);
+    }
+    const bool is_request = decoded.message.has_handshake_extension
+        && decoded.message.extension_type
+            == HandshakeExtensionType::handshake_request;
+    const bool is_response = decoded.message.has_handshake_extension
+        && decoded.message.extension_type
+            == HandshakeExtensionType::handshake_response;
+    std::array<std::byte, 1500> copy {};
+    std::copy(bytes.begin(), bytes.end(), copy.begin());
+
+    if (state.caller_side && is_request) {
+        if (state.mode == 0) {
+            // Shift initial_sequence by +1 (SRTT_FILE prefix truncation attack).
+            const std::uint32_t shifted =
+                decoded.message.packet.initial_sequence.advanced(1).value();
+            for (unsigned i = 0; i < 4; ++i)
+                copy[24 + i] = std::byte(shifted >> (24U - 8U * i));
+            ++state.altered;
+            return state.channel->socket.send_to(
+                std::span {copy}.first(bytes.size()), peer);
+        }
+        if (state.mode == 4 || state.mode == 5) {
+            const auto target = state.mode == 4
+                ? HandshakeExtensionType::stream_id
+                : HandshakeExtensionType::packet_filter;
+            auto extensions =
+                bytes.subspan(packet_header_size + handshake_size);
+            while (!extensions.empty()) {
+                const auto ext = decode_extension(extensions);
+                if (!ext)
+                    break;
+                if (ext.extension.type == target) {
+                    const auto offset = static_cast<std::size_t>(
+                        ext.extension.content.data() - bytes.data());
+                    if (state.mode == 4) {
+                        // Flip 'a' -> 'b' in stream_id ("alpha" -> "blpha").
+                        copy[offset + 3] = std::byte {'b'};
+                        ++state.altered;
+                    } else {
+                        for (std::size_t i = 0;
+                            i < ext.extension.content.size(); ++i) {
+                            if (copy[offset + i] == std::byte {'4'}) {
+                                copy[offset + i] = std::byte {'5'};
+                                ++state.altered;
+                                break;
+                            }
+                        }
+                    }
+                    return state.channel->socket.send_to(
+                        std::span {copy}.first(bytes.size()), peer);
+                }
+                extensions = extensions.subspan(ext.bytes_consumed);
+            }
+        }
+    } else if (!state.caller_side && is_response) {
+        if (state.mode == 1) {
+            // Lower advertised MSS from 1500 to 1400 on HSRSP.
+            const std::uint32_t lowered_mss = 1400U;
+            for (unsigned i = 0; i < 4; ++i)
+                copy[28 + i] = std::byte(lowered_mss >> (24U - 8U * i));
+            ++state.altered;
+            return state.channel->socket.send_to(
+                std::span {copy}.first(bytes.size()), peer);
+        }
+        if (state.mode == 2) {
+            // Throttle advertised flow_window to 32 packets on HSRSP.
+            const std::uint32_t throttled_fc = 32U;
+            for (unsigned i = 0; i < 4; ++i)
+                copy[32 + i] = std::byte(throttled_fc >> (24U - 8U * i));
+            ++state.altered;
+            return state.channel->socket.send_to(
+                std::span {copy}.first(bytes.size()), peer);
+        }
+        if (state.mode == 3) {
+            // Inflate receiver_tsbpd_delay_milliseconds in HSRSP extension.
+            auto extensions =
+                bytes.subspan(packet_header_size + handshake_size);
+            while (!extensions.empty()) {
+                const auto ext = decode_extension(extensions);
+                if (!ext)
+                    break;
+                if (ext.extension.type
+                    == HandshakeExtensionType::handshake_response) {
+                    const auto offset = static_cast<std::size_t>(
+                        ext.extension.content.data() - bytes.data());
+                    copy[offset + 9] ^= std::byte {0x10};
+                    ++state.altered;
+                    return state.channel->socket.send_to(
+                        std::span {copy}.first(bytes.size()), peer);
+                }
+                extensions = extensions.subspan(ext.bytes_consumed);
+            }
+        }
+    }
+    return state.channel->socket.send_to(bytes, peer);
+}
+
+struct ForgedConclusionInjector {
+    std::shared_ptr<compat::DatagramChannel> channel;
+    unsigned forged_copies = 0;
+    bool drop_genuine = false;
+    std::atomic_uint injected {0};
+    ~ForgedConclusionInjector()
+    {
+        if (channel)
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+};
+
+UdpIoResult inject_forged_conclusion_responses(
+    std::span<const std::byte> bytes, IpEndpoint peer, void* opaque) noexcept
+{
+    auto& state = *static_cast<ForgedConclusionInjector*>(opaque);
+    const auto decoded = decode_handshake_datagram(bytes);
+    if (decoded
+        && decoded.message.packet.request == HandshakeRequest::conclusion
+        && decoded.message.has_handshake_extension
+        && decoded.message.extension_type
+            == HandshakeExtensionType::handshake_response
+        && decoded.message.has_session_authentication
+        && state.injected.load() == 0U) {
+        auto extensions = bytes.subspan(packet_header_size + handshake_size);
+        std::size_t auth_offset = 0;
+        bool found = false;
+        while (!extensions.empty()) {
+            const auto ext = decode_extension(extensions);
+            if (!ext)
+                break;
+            if (ext.extension.type
+                == HandshakeExtensionType::session_authentication) {
+                auth_offset = static_cast<std::size_t>(
+                    ext.extension.content.data() - bytes.data());
+                found = true;
+                break;
+            }
+            extensions = extensions.subspan(ext.bytes_consumed);
+        }
+        if (found) {
+            for (unsigned i = 0; i < state.forged_copies; ++i) {
+                std::array<std::byte, 1500> forged {};
+                std::copy(bytes.begin(), bytes.end(), forged.begin());
+                forged[auth_offset + 36] ^=
+                    static_cast<std::byte>(0x11U + i * 7U);
+                forged[auth_offset + 68] ^=
+                    static_cast<std::byte>(0x81U + i * 3U);
+                (void)state.channel->socket.send_to(
+                    std::span {forged}.first(bytes.size()), peer);
+                ++state.injected;
+            }
+            if (state.drop_genuine)
+                return {.bytes_transferred = bytes.size()};
+            std::this_thread::sleep_for(std::chrono::milliseconds {10});
+        }
+    }
+    return state.channel->socket.send_to(bytes, peer);
+}
+} // namespace
+
+TEST(acp1_handshake_rejects_wire_tampering_across_transcript_fields)
+{
+    constexpr std::string_view secret = "acp1-transcript-wire-tamper-secret";
+    constexpr std::string_view stream_id = "alpha";
+    constexpr std::string_view filter = "fec,cols:4,rows:1";
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        Sockets sockets;
+        const auto listener = sockets.create(), caller = sockets.create();
+        for (const auto socket : {listener, caller}) {
+            if (mode == 0) {
+                set(socket, SRTO_TRANSTYPE, SRTT_FILE);
+                set(socket, SRTO_MESSAGEAPI, 0);
+            }
+            set(socket, SRTO_CRYPTOMODE, 2);
+            set(socket, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+            set(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+            set(socket, SRTO_CONNTIMEO, 250);
+            REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, secret.data(),
+                           static_cast<int>(secret.size())),
+                0);
+            if (mode == 5) {
+                REQUIRE_EQ(srt_setsockflag(socket, SRTO_PACKETFILTER,
+                               filter.data(), static_cast<int>(filter.size())),
+                    0);
+            }
+        }
+        REQUIRE_EQ(srt_setsockflag(caller, SRTO_STREAMID, stream_id.data(),
+                       static_cast<int>(stream_id.size())),
+            0);
+        sockaddr_in listener_addr {}, caller_addr {};
+        listener_addr.sin_family = AF_INET;
+        listener_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        caller_addr = listener_addr;
+        REQUIRE_EQ(
+            srt_bind(listener, reinterpret_cast<sockaddr*>(&listener_addr),
+                sizeof(listener_addr)),
+            0);
+        REQUIRE_EQ(srt_bind(caller, reinterpret_cast<sockaddr*>(&caller_addr),
+                       sizeof(caller_addr)),
+            0);
+        int size = sizeof(listener_addr);
+        REQUIRE_EQ(srt_getsockname(listener,
+                       reinterpret_cast<sockaddr*>(&listener_addr), &size),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 2), 0);
+
+        TranscriptWireTamper caller_hook {
+            .channel = compat::SocketRegistry::instance().find(caller)->channel,
+            .mode = mode,
+            .caller_side = true,
+        };
+        TranscriptWireTamper listener_hook {
+            .channel =
+                compat::SocketRegistry::instance().find(listener)->channel,
+            .mode = mode,
+            .caller_side = false,
+        };
+        REQUIRE(caller_hook.channel != nullptr);
+        REQUIRE(listener_hook.channel != nullptr);
+        caller_hook.channel->set_send_hook_for_testing(
+            tamper_acp1_handshake, &caller_hook);
+        listener_hook.channel->set_send_hook_for_testing(
+            tamper_acp1_handshake, &listener_hook);
+
+        REQUIRE_EQ(srt_connect(caller,
+                       reinterpret_cast<sockaddr*>(&listener_addr), size),
+            SRT_ERROR);
+        REQUIRE(
+            (caller_hook.altered.load() + listener_hook.altered.load()) > 0U);
+        REQUIRE(!flag(caller, SRTO_ROBOTWEAX_ACP1_ACTIVE));
+        set(listener, SRTO_RCVSYN, 0);
+        REQUIRE_EQ(srt_accept(listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
+}
+
+TEST(acp1_caller_tolerates_forged_conclusion_responses_and_bounds_allowance)
+{
+    constexpr std::string_view secret = "acp1-forged-conclusion-resilience";
+    // 1. Four forged HSRSPs before the genuine HSRSP do not poison
+    // SessionAuthentication; the genuine HSRSP completes the connection.
+    {
+        Sockets sockets;
+        const auto listener = sockets.create(), caller = sockets.create();
+        for (const auto socket : {listener, caller}) {
+            set(socket, SRTO_CRYPTOMODE, 2);
+            set(socket, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+            set(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+            set(socket, SRTO_LATENCY, 0);
+            set(socket, SRTO_CONNTIMEO, 1500);
+            set(socket, SRTO_RCVTIMEO, 1500);
+            set(socket, SRTO_SNDTIMEO, 1500);
+            REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, secret.data(),
+                           static_cast<int>(secret.size())),
+                0);
+        }
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(srt_bind(listener, reinterpret_cast<sockaddr*>(&address),
+                       sizeof(address)),
+            0);
+        int size = sizeof(address);
+        REQUIRE_EQ(srt_getsockname(
+                       listener, reinterpret_cast<sockaddr*>(&address), &size),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 2), 0);
+
+        ForgedConclusionInjector injector {
+            .channel =
+                compat::SocketRegistry::instance().find(listener)->channel,
+            .forged_copies = 4,
+            .drop_genuine = false,
+        };
+        REQUIRE(injector.channel != nullptr);
+        injector.channel->set_send_hook_for_testing(
+            inject_forged_conclusion_responses, &injector);
+
+        REQUIRE_EQ(
+            srt_connect(caller, reinterpret_cast<sockaddr*>(&address), size),
+            0);
+        REQUIRE_EQ(injector.injected.load(), 4U);
+        const auto accepted = srt_accept(listener, nullptr, nullptr);
+        REQUIRE(accepted != SRT_INVALID_SOCK);
+        sockets.handles.push_back(accepted);
+        REQUIRE(flag(caller, SRTO_ROBOTWEAX_ACP1_ACTIVE));
+        REQUIRE(flag(accepted, SRTO_ROBOTWEAX_ACP1_ACTIVE));
+        constexpr std::string_view message = "authenticated-after-forged-hsrsp";
+        REQUIRE_EQ(srt_sendmsg(caller, message.data(),
+                       static_cast<int>(message.size()), -1, 1),
+            static_cast<int>(message.size()));
+        std::array<char, 1500> received {};
+        REQUIRE_EQ(srt_recvmsg(accepted, received.data(),
+                       static_cast<int>(received.size())),
+            static_cast<int>(message.size()));
+        REQUIRE_EQ(std::string_view(received.data(), message.size()), message);
+    }
+
+    // 2. Five forged HSRSPs exhaust the bounded allowance and fail closed
+    // immediately with SRT_ESECFAIL / SRT_REJ_BADSECRET.
+    {
+        Sockets sockets;
+        const auto listener = sockets.create(), caller = sockets.create();
+        for (const auto socket : {listener, caller}) {
+            set(socket, SRTO_CRYPTOMODE, 2);
+            set(socket, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+            set(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+            set(socket, SRTO_CONNTIMEO, 1500);
+            REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, secret.data(),
+                           static_cast<int>(secret.size())),
+                0);
+        }
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(srt_bind(listener, reinterpret_cast<sockaddr*>(&address),
+                       sizeof(address)),
+            0);
+        int size = sizeof(address);
+        REQUIRE_EQ(srt_getsockname(
+                       listener, reinterpret_cast<sockaddr*>(&address), &size),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 2), 0);
+
+        ForgedConclusionInjector injector {
+            .channel =
+                compat::SocketRegistry::instance().find(listener)->channel,
+            .forged_copies = 5,
+            .drop_genuine = true,
+        };
+        REQUIRE(injector.channel != nullptr);
+        injector.channel->set_send_hook_for_testing(
+            inject_forged_conclusion_responses, &injector);
+
+        REQUIRE_EQ(
+            srt_connect(caller, reinterpret_cast<sockaddr*>(&address), size),
+            SRT_ERROR);
+        REQUIRE_EQ(injector.injected.load(), 5U);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+        REQUIRE_EQ(srt_getrejectreason(caller), SRT_REJ_BADSECRET);
+        REQUIRE(!flag(caller, SRTO_ROBOTWEAX_ACP1_ACTIVE));
     }
 }
 #endif

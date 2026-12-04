@@ -1478,3 +1478,53 @@ TEST(session_authentication_listener_requires_finish_and_retries_challenge)
     (void)listener.receive(message_from(done.values[0]));
     REQUIRE_EQ(listener.state(), HandshakeState::connected);
 }
+
+TEST(handshake_session_auth_caller_ignores_zero_cookie_in_conclusion)
+{
+    std::uint32_t salt = 321;
+    SessionAuthenticationParameters offer;
+    offer.caller_nonce[0] = std::byte {9};
+    auto challenge = offer;
+    challenge.listener_nonce[0] = std::byte {8};
+    challenge.proof[0] = std::byte {7};
+    auto finish = challenge;
+    finish.proof[0] = std::byte {6};
+    HandshakeMachine caller {{.role = ConnectionRole::caller,
+        .local_socket_id = 111,
+        .require_session_authentication = true}};
+    HandshakeMachine listener {{.role = ConnectionRole::listener,
+        .local_socket_id = 222,
+        .cookie_generator = test_cookie,
+        .cookie_context = &salt,
+        .require_session_authentication = true,
+        .session_authentication = challenge,
+        .session_authentication_confirmation = finish}};
+    const auto start = caller.start();
+    const auto induction = listener.receive(message_from(start.values[0]));
+    REQUIRE_EQ(caller.set_session_authentication(offer), Error::none);
+    const auto conclusion = caller.receive(message_from(induction.values[0]));
+    REQUIRE_EQ(caller.state(), HandshakeState::awaiting_conclusion_response);
+
+    // Off-path spoofed rejection and spoofed conclusion with syn_cookie == 0
+    // must be ignored when session authentication is required.
+    HandshakeMessage spoofed_rejection {};
+    spoofed_rejection.packet.version = handshake_version_5;
+    spoofed_rejection.packet.request = static_cast<HandshakeRequest>(1'011);
+    spoofed_rejection.packet.socket_id = 222;
+    spoofed_rejection.packet.syn_cookie = 0U;
+    REQUIRE_EQ(caller.receive(spoofed_rejection).size, 0U);
+    REQUIRE_EQ(caller.state(), HandshakeState::awaiting_conclusion_response);
+
+    const auto response = listener.receive(message_from(conclusion.values[0]));
+    auto zero_cookie_response = message_from(response.values[0]);
+    zero_cookie_response.packet.syn_cookie = 0U;
+    REQUIRE_EQ(caller.receive(zero_cookie_response).size, 0U);
+    REQUIRE_EQ(caller.state(), HandshakeState::awaiting_conclusion_response);
+
+    // Cookie-bound listener rejection or genuine cookie-bound response works.
+    REQUIRE_EQ(caller.set_session_authentication(finish), Error::none);
+    const auto done = caller.receive(message_from(response.values[0]));
+    REQUIRE_EQ(caller.state(), HandshakeState::connected);
+    (void)listener.receive(message_from(done.values[0]));
+    REQUIRE_EQ(listener.state(), HandshakeState::connected);
+}

@@ -1,0 +1,95 @@
+(* SPDX-License-Identifier: MIT *)
+(* Negative mutant for CRYPTO-01: unpatched ACP1 handshake_proof MACs only *)
+(* KM_0 under domain 1 without binding the canonical handshake transcript. *)
+(* ProVerif MUST find a concrete active MITM attack (RESULT ... is false.) *)
+(* where an on-path attacker alters initial_sequence or responder transport *)
+(* parameters in transit while both proofs still verify. *)
+
+free io: channel.
+
+type key.
+type nonce.
+type sockid.
+type cookie.
+type version.
+type domain.
+type role.
+
+const v_acp1_unicast: version [data].
+const dom_handshake_legacy: domain [data].
+const role_caller: role [data].
+const role_listener: role [data].
+const zero_cookie: cookie [data].
+
+fun pbkdf2_root(bitstring, version, nonce, nonce, sockid, sockid, cookie, cookie, bitstring): key.
+fun pbkdf2_kek(bitstring, nonce): key.
+fun aes_wrap(key, key): bitstring.
+reduc forall kek: key, sek: key; aes_unwrap(kek, aes_wrap(kek, sek)) = sek.
+fun hmac(key, bitstring): bitstring.
+fun syn_cookie(key, sockid, bitstring): cookie.
+
+event ListenerChallenged(version, sockid, sockid, nonce, nonce, bitstring, bitstring, bitstring).
+event CallerConfirmed(version, sockid, sockid, nonce, nonce, bitstring, bitstring, bitstring).
+
+(* Must evaluate to FALSE on the unpatched CRYPTO-01 mutant *)
+query v: version, ic: sockid, il: sockid, nc: nonce, nl: nonce, km: bitstring, tr: bitstring, gc: bitstring;
+    inj-event(CallerConfirmed(v, ic, il, nc, nl, km, tr, gc))
+        ==> inj-event(ListenerChallenged(v, ic, il, nc, nl, km, tr, gc)).
+
+let Caller(passphrase: bitstring, v: version, caller_isn: bitstring,
+           caller_transport: bitstring, group_ctx: bitstring) =
+    new id_c: sockid;
+    out(io, (id_c, caller_isn, caller_transport));
+    in(io, (id_l_ind: sockid, c: cookie));
+    if c <> zero_cookie then
+    new nc: nonce;
+    new km_salt0: nonce;
+    new sek0: key;
+    let kek0 = pbkdf2_kek(passphrase, km_salt0) in
+    let km0 = (km_salt0, aes_wrap(kek0, sek0)) in
+    let caller_half = (caller_isn, caller_transport, c) in
+    out(io, (id_c, c, caller_isn, caller_transport, group_ctx, v, nc, km0));
+
+    in(io, (id_l: sockid, c_resp: cookie, resp_isn: bitstring,
+            resp_transport: bitstring, resp_gc: bitstring,
+            =v, =nc, nl: nonce, proof_l: bitstring, =km0));
+    if c_resp = c && resp_gc = group_ctx then
+    let full_transcript = (caller_half, (resp_isn, resp_transport, c_resp)) in
+    let root = pbkdf2_root(passphrase, v, nc, nl, id_c, id_l, zero_cookie, zero_cookie, group_ctx) in
+    (* BUG (CRYPTO-01): proof binds only km0, omitting full_transcript *)
+    let expected_proof_l = hmac(root, (dom_handshake_legacy, role_listener, km0)) in
+    if proof_l = expected_proof_l then
+    event CallerConfirmed(v, id_c, id_l, nc, nl, km0, full_transcript, group_ctx).
+
+let Listener(passphrase: bitstring, cookie_secret: key, v: version,
+             listener_transport: bitstring, expected_gc: bitstring) =
+    new id_l: sockid;
+    in(io, (id_c_ind: sockid, ind_isn: bitstring, ind_transport: bitstring));
+    let issued_cookie = syn_cookie(cookie_secret, id_c_ind, ind_transport) in
+    out(io, (id_l, issued_cookie));
+
+    in(io, (id_c: sockid, c_in: cookie, concl_isn: bitstring,
+            concl_transport: bitstring, gc_in: bitstring,
+            =v, nc: nonce, km0: bitstring));
+    if c_in = syn_cookie(cookie_secret, id_c, concl_transport) && gc_in = expected_gc then
+    new nl: nonce;
+    let caller_half = (concl_isn, concl_transport, c_in) in
+    let full_transcript = (caller_half, (concl_isn, listener_transport, c_in)) in
+    let root = pbkdf2_root(passphrase, v, nc, nl, id_c, id_l, zero_cookie, zero_cookie, gc_in) in
+    (* BUG (CRYPTO-01): proof binds only km0, omitting full_transcript *)
+    let proof_l = hmac(root, (dom_handshake_legacy, role_listener, km0)) in
+    event ListenerChallenged(v, id_c, id_l, nc, nl, km0, full_transcript, gc_in);
+    out(io, (id_l, c_in, concl_isn, listener_transport, gc_in, v, nc, nl, proof_l, km0)).
+
+process
+    new shared_passphrase: bitstring;
+    new listener_cookie_secret: key;
+    new caller_isn: bitstring;
+    new caller_transport: bitstring;
+    new listener_transport: bitstring;
+    new group_ctx: bitstring;
+    out(io, (caller_isn, caller_transport, listener_transport, group_ctx));
+    (
+        (!Caller(shared_passphrase, v_acp1_unicast, caller_isn, caller_transport, group_ctx))
+      | (!Listener(shared_passphrase, listener_cookie_secret, v_acp1_unicast, listener_transport, group_ctx))
+    )

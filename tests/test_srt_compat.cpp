@@ -8227,6 +8227,12 @@ void exercise_session_authentication_connections(bool acp1)
                                secret.data(), static_cast<int>(secret.size())),
                     0);
 #ifdef ENABLE_AEAD_API_PREVIEW
+                if (acp1 && mode != 2) {
+                    REQUIRE_EQ(srt_setsockflag(socket, SRTO_CRYPTOMODE, &mode,
+                                   sizeof(mode)),
+                        SRT_ERROR);
+                    continue;
+                }
                 REQUIRE_EQ(srt_setsockflag(
                                socket, SRTO_CRYPTOMODE, &mode, sizeof(mode)),
                     0);
@@ -8251,6 +8257,11 @@ void exercise_session_authentication_connections(bool acp1)
                 REQUIRE_EQ(srt_setsockflag(
                                socket, SRTO_LATENCY, &latency, sizeof(latency)),
                     0);
+            }
+            if (acp1 && mode != 2) {
+                REQUIRE_EQ(srt_close(caller), 0);
+                REQUIRE_EQ(srt_close(listener), 0);
+                continue;
             }
             sockaddr_in address {};
             address.sin_family = AF_INET;

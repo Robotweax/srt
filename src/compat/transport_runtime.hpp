@@ -7,6 +7,7 @@
 #include "robotweax/srt/session.hpp"
 #include "robotweax/srt/socket_options.hpp"
 #include "robotweax/srt/udp.hpp"
+#include "compat/acp1_group_context.hpp"
 #include "compat/dispatch_transmit_state.hpp"
 #include "compat/runtime_scheduler.hpp"
 #include "compat/standby_rtt_service.hpp"
@@ -589,6 +590,7 @@ public:
         HandshakeAction handshake_replay_response{};
         bool handshake_replay_enabled = false;
         std::uint32_t handshake_replay_peer_cookie = 0;
+        Acp1CallerTranscript acp1_caller_transcript {};
         std::shared_ptr<CryptoSession> crypto;
         // Receive-direction key-material state recorded during setup when no
         // local session exists, e.g. NOSECRET after answering the peer's KMREQ
@@ -1081,6 +1083,7 @@ private:
     std::uint64_t last_peer_activity_microseconds_ = 0;
     HandshakeAction handshake_replay_response_{};
     std::uint32_t handshake_replay_peer_cookie_ = 0;
+    Acp1CallerTranscript acp1_caller_transcript_ {};
     std::shared_ptr<CryptoSession> crypto_;
     CryptoState receiver_key_state_ = CryptoState::unsecured;
     // Non-null only during poll(), while mutex_ is held. Counts actual UDP
