@@ -179,6 +179,7 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::vector<DatagramEnvelope> entries_;
+    std::size_t capacity_ = 1U;
     std::size_t head_ = 0;
     std::size_t size_ = 0;
     ReadyFunction ready_handler_ = nullptr;

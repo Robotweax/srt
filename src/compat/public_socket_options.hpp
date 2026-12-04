@@ -79,6 +79,9 @@ struct PublicSocketOptions {
     bool multicast_interface_set = false;
     IpEndpoint multicast_interface {};
     std::int32_t multicast_time_to_live = 1;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    std::int32_t peer_auth_max_setup_per_ip = 2;
+#endif
 };
 
 [[nodiscard]] constexpr bool standby_rtt_enabled(

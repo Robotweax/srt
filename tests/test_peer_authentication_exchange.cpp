@@ -9,15 +9,23 @@
 #include "robotweax/srt/socket_options.hpp"
 #include "srt/srt.h"
 #include "compat/socket_registry.hpp"
+#include "compat/handshake_flight_assembler.hpp"
 #include "compat/peer_authentication_handshake.hpp"
+#include "compat/peer_credentials.hpp"
 #include "compat/listener_handshake_sources.hpp"
 #include "compat/runtime_work_executor_service.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <fstream>
 #include <vector>
 #include <future>
 #include <thread>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
 
 using namespace robotweax::srt;
 namespace pa = robotweax::srt::peer_authentication;
@@ -2831,9 +2839,18 @@ struct ProofWaitListener {
         while (!caller.ready(Clock::now())) {
             const auto left = std::chrono::duration_cast<milliseconds>(
                 deadline - Clock::now());
-            if (left.count() <= 0
-                || !udp.wait_readable(static_cast<int>(left.count())).ready)
+            if (left.count() <= 0)
                 return Outcome::unanswered;
+            const auto wait_ms = std::min<long long>(left.count(), 250);
+            if (!udp.wait_readable(static_cast<int>(wait_ms)).ready) {
+                const auto retried = caller.retry(Clock::now());
+                if (retried.failed)
+                    return Outcome::rejected;
+                for (std::size_t i = 0; i < retried.size; ++i)
+                    REQUIRE(
+                        udp.send_to(retried.outgoing[i].view(), destination));
+                continue;
+            }
             const auto received = udp.receive_from(wire);
             REQUIRE(received);
             auto result = caller.receive(
@@ -2881,16 +2898,16 @@ TEST(
     REQUIRE(test.attempt(silent, false, milliseconds {1000})
         == Outcome::proof_withheld);
     const auto held = ProofWaitListener::Clock::now();
-    // The honest caller arrives while that claim holds the setup slot. It is
-    // admitted once the proof wait has passed, well before the connection
-    // timeout of three seconds that the claim used to cost.
+    // The honest caller arrives while that claim holds a pending setup entry.
+    // With the bounded parallel pending-setup table (#476), it enters a second
+    // slot and completes immediately without waiting for the silent claim's
+    // proof wait to expire.
     REQUIRE(
         test.attempt(honest, true, milliseconds {6000}) == Outcome::completed);
     const auto waited = ProofWaitListener::since(held);
     REQUIRE(waited < ProofWaitListener::bound);
     REQUIRE(ProofWaitListener::bound < ProofWaitListener::connection_timeout);
-    // It did wait for the silent claim; the slot is still serial.
-    REQUIRE(waited >= ProofWaitListener::wait - milliseconds {300});
+    REQUIRE(waited < milliseconds {800});
     test.accept_one();
 }
 
@@ -2900,13 +2917,16 @@ TEST(
     ProofWaitListener test;
     using Outcome = ProofWaitListener::Outcome;
     using std::chrono::milliseconds;
-    // One source repeats the silent claim; every time an honest caller that
-    // arrives behind it is admitted within the same bound.
-    UdpSocket silent;
-    REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+    // One source repeats silent claims; each time an honest caller arriving
+    // behind it is admitted within the proof-wait bound, even when the
+    // per-source cap of two pending setups is reached.
     for (unsigned round = 0; round < 3; ++round) {
-        REQUIRE(test.attempt(silent, false, milliseconds {3000})
-            == Outcome::proof_withheld);
+        UdpSocket silent;
+        REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto silent_outcome =
+            test.attempt(silent, false, milliseconds {3000});
+        REQUIRE(silent_outcome == Outcome::proof_withheld
+            || silent_outcome == Outcome::unanswered);
         const auto held = ProofWaitListener::Clock::now();
         UdpSocket honest;
         REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
@@ -2947,6 +2967,346 @@ TEST(
         test.attempt(late, true, milliseconds {6000}) == Outcome::completed);
     REQUIRE(ProofWaitListener::since(again) < milliseconds {1000});
     test.accept_one();
+}
+
+TEST(parallel_listener_setup_honest_caller_not_delayed_by_silent_claims)
+{
+    ProofWaitListener test;
+    using Outcome = ProofWaitListener::Outcome;
+    using std::chrono::milliseconds;
+    // A silent cookie-valid claim holds one pending entry for the 1.5 s proof
+    // wait, while an honest caller arriving right behind it enters a parallel
+    // slot and completes well below the proof wait.
+    UdpSocket silent;
+    REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE(test.attempt(silent, false, milliseconds {3000})
+        == Outcome::proof_withheld);
+    const auto started = ProofWaitListener::Clock::now();
+    UdpSocket honest;
+    REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE(
+        test.attempt(honest, true, milliseconds {3000}) == Outcome::completed);
+    REQUIRE(ProofWaitListener::since(started) < milliseconds {800});
+    test.accept_one();
+}
+
+TEST(parallel_listener_setup_per_source_cap_and_terminal_cleanup)
+{
+    ProofWaitListener test;
+    using Outcome = ProofWaitListener::Outcome;
+    using std::chrono::milliseconds;
+    // Two silent cookie-valid claims from the same source fill the per-source
+    // cap of 2 concurrent pending setups.
+    UdpSocket silent1, silent2;
+    REQUIRE_EQ(silent1.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE_EQ(silent2.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE(test.attempt(silent1, false, milliseconds {3000})
+        == Outcome::proof_withheld);
+    REQUIRE(test.attempt(silent2, false, milliseconds {3000})
+        == Outcome::proof_withheld);
+
+    // A third claim from the same source is dropped while both per-source
+    // slots are occupied, so it cannot consume a third table slot.
+    UdpSocket third;
+    REQUIRE_EQ(third.bind(IpEndpoint::loopback(0)), Error::none);
+    const auto third_outcome = test.attempt(third, false, milliseconds {400});
+    REQUIRE(third_outcome == Outcome::unanswered
+        || third_outcome == Outcome::rejected);
+
+    // Closing the listener with active pending setups retires every entry
+    // cleanly through the single terminal cleanup path.
+    REQUIRE_EQ(srt_close(test.listener), 0);
+    test.listener = SRT_INVALID_SOCK;
+}
+
+TEST(parallel_listener_setup_configurable_per_ip_quota_and_rss_budget)
+{
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::milliseconds;
+    (void)public_key(1); // skip backends without P-256
+
+    const auto current_rss_bytes = []() -> std::size_t {
+#if defined(__APPLE__)
+        mach_task_basic_info info {};
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                reinterpret_cast<task_info_t>(&info), &count)
+            == KERN_SUCCESS) {
+            return static_cast<std::size_t>(info.resident_size);
+        }
+#elif defined(__linux__)
+        std::ifstream statm("/proc/self/statm");
+        std::size_t total_pages = 0;
+        std::size_t resident_pages = 0;
+        if (statm >> total_pages >> resident_pages) {
+            const long page_size = sysconf(_SC_PAGESIZE);
+            if (page_size > 0) {
+                return resident_pages * static_cast<std::size_t>(page_size);
+            }
+        }
+#endif
+        return 0U;
+    };
+
+    REQUIRE_EQ(srt_startup(), 0);
+    struct Cleanup {
+        ~Cleanup()
+        {
+            (void)srt_cleanup();
+        }
+    } cleanup;
+
+    const auto listener = srt_create_socket();
+    REQUIRE(listener != SRT_INVALID_SOCK);
+    struct SocketGuard {
+        SRTSOCKET s = SRT_INVALID_SOCK;
+        ~SocketGuard()
+        {
+            if (s != SRT_INVALID_SOCK) {
+                (void)srt_close(s);
+            }
+        }
+    } guard {listener};
+
+    // Default per-IP quota is 2; bounds are 1..64.
+    std::int32_t quota = 0;
+    int quota_size = static_cast<int>(sizeof(quota));
+    REQUIRE_EQ(
+        srt_getsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP,
+            &quota, &quota_size),
+        0);
+    REQUIRE_EQ(quota, 2);
+
+    for (const std::int32_t invalid : {0, -1, 65}) {
+        REQUIRE_EQ(
+            srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP,
+                &invalid, sizeof(invalid)),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+    }
+
+    const std::int32_t max_quota = 64;
+    REQUIRE_EQ(
+        srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP,
+            &max_quota, sizeof(max_quota)),
+        0);
+    quota = 0;
+    quota_size = static_cast<int>(sizeof(quota));
+    REQUIRE_EQ(
+        srt_getsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP,
+            &quota, &quota_size),
+        0);
+    REQUIRE_EQ(quota, 64);
+
+    constexpr std::string_view password = "packet adapter test passphrase";
+    const int gcm = 2;
+    const int key_length = 16;
+    const int enabled = 1;
+    const int conntimeo = 6000;
+    REQUIRE_EQ(srt_setsockflag(listener, SRTO_PASSPHRASE, password.data(),
+                   static_cast<int>(password.size())),
+        0);
+    REQUIRE_EQ(
+        srt_setsockflag(listener, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
+    REQUIRE_EQ(srt_setsockflag(
+                   listener, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_SESSIONAUTH, &enabled,
+                   sizeof(enabled)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                   &enabled, sizeof(enabled)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(
+                   listener, SRTO_ROBOTWEAX_PEERAUTH_KEY, scalar(2).data(), 32),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                   public_key(1).data(), 64),
+        0);
+    REQUIRE_EQ(srt_setsockflag(
+                   listener, SRTO_CONNTIMEO, &conntimeo, sizeof(conntimeo)),
+        0);
+
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                   sizeof(address)),
+        0);
+    REQUIRE_EQ(srt_listen(listener, 64), 0);
+    int addr_size = sizeof(address);
+    REQUIRE_EQ(srt_getsockname(
+                   listener, reinterpret_cast<sockaddr*>(&address), &addr_size),
+        0);
+    const IpEndpoint destination =
+        IpEndpoint::loopback(ntohs(address.sin_port));
+
+    // Open 64 concurrent pending silent setups (32 burst + 16 + 16 respecting
+    // the per-source crypto admission token bucket while staying inside the
+    // 3 s proof wait) and verify process RSS growth stays <= 16 MiB.
+    const std::size_t rss_before = current_rss_bytes();
+    std::vector<UdpSocket> silent_sockets(64);
+    for (auto& udp : silent_sockets) {
+        REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
+    }
+    const auto open_silent_batch = [&](std::size_t begin, std::size_t end) {
+        std::array<std::byte, 1500> wire {};
+        for (std::size_t i = begin; i < end; ++i) {
+            auto options = peer_handshake_options(true);
+            PeerHandshake caller(
+                peer_handshake_configuration(true, options), options);
+            const auto started = Clock::now();
+            const auto deadline = started + milliseconds {2500};
+            auto initial = caller.start(started, deadline);
+            REQUIRE_EQ(initial.size, 1U);
+            REQUIRE(silent_sockets[i].send_to(
+                initial.outgoing[0].view(), destination));
+            bool got_m2 = false;
+            while (!got_m2 && Clock::now() < deadline) {
+                if (!silent_sockets[i].wait_readable(200).ready) {
+                    const auto retried = caller.retry(Clock::now());
+                    for (std::size_t k = 0; k < retried.size; ++k) {
+                        REQUIRE(silent_sockets[i].send_to(
+                            retried.outgoing[k].view(), destination));
+                    }
+                    continue;
+                }
+                const auto received = silent_sockets[i].receive_from(wire);
+                REQUIRE(received);
+                const auto step = caller.receive(
+                    std::span {wire}.first(received.bytes_transferred),
+                    Clock::now());
+                REQUIRE(!step.failed);
+                if (step.size == 2U) {
+                    got_m2 = true;
+                    break;
+                }
+                for (std::size_t k = 0; k < step.size; ++k) {
+                    REQUIRE(silent_sockets[i].send_to(
+                        step.outgoing[k].view(), destination));
+                }
+            }
+            REQUIRE(got_m2);
+        }
+    };
+
+    open_silent_batch(0, 32);
+    std::this_thread::sleep_for(milliseconds {1100});
+    open_silent_batch(32, 48);
+    std::this_thread::sleep_for(milliseconds {1100});
+    open_silent_batch(48, 64);
+
+    const std::size_t rss_after = current_rss_bytes();
+    // AddressSanitizer retains freed transient allocations in quarantine, so
+    // enforce the strict 16 MiB process RSS budget on non-ASan builds.
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr bool asan_enabled = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    constexpr bool asan_enabled = true;
+#else
+    constexpr bool asan_enabled = false;
+#endif
+#else
+    constexpr bool asan_enabled = false;
+#endif
+    if (!asan_enabled && rss_before != 0U && rss_after > rss_before) {
+        constexpr std::size_t budget_bytes = 16U * 1024U * 1024U;
+        REQUIRE(rss_after - rss_before <= budget_bytes);
+    }
+
+    REQUIRE_EQ(srt_close(guard.s), 0);
+    guard.s = SRT_INVALID_SOCK;
+}
+
+TEST(parallel_listener_setup_flight_assembler_and_credentials_seams)
+{
+    (void)public_key(1); // skip backends without P-256
+
+    // 1. Opaque PeerCredentials handle (shared_ptr<const PeerCredentials>).
+    std::shared_ptr<const compat::PeerCredentials> creds;
+    REQUIRE_EQ(compat::MemoryP256PeerCredentials::create(
+                   default_crypto_provider(), scalar(1), creds),
+        Error::none);
+    REQUIRE(creds != nullptr);
+    REQUIRE_EQ(creds->public_key().size(), 64U);
+    REQUIRE_EQ(creds->key_identifier().size(), 32U);
+    std::array<std::byte, 64> signature {};
+    const std::array<std::byte, 4> msg {
+        std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+    REQUIRE_EQ(creds->sign_p256_sha256(msg, signature), Error::none);
+    std::array<std::byte, 64> pub {};
+    std::copy(
+        creds->public_key().begin(), creds->public_key().end(), pub.begin());
+    REQUIRE_EQ(
+        default_crypto_provider().verify_p256_sha256(pub, msg, signature),
+        Error::none);
+    std::array<std::byte, 32> secret {};
+    std::size_t written = 1U;
+    REQUIRE_EQ(
+        creds->decapsulate_static(msg, secret, written), Error::unsupported);
+    REQUIRE_EQ(written, 0U);
+
+    // 2. HandshakeFlightAssembler: contiguous multi-slice reassembly,
+    //    byte-identical slice-0 envelope check, overlap/gap/limit rejection.
+    using Assembler = compat::HandshakeFlightAssembler;
+    using Status = Assembler::IngestStatus;
+    Assembler assembler;
+    std::array<std::byte, 6> slice0 {std::byte {10}, std::byte {11},
+        std::byte {12}, std::byte {13}, std::byte {14}, std::byte {15}};
+    std::array<std::byte, 4> slice1 {
+        std::byte {20}, std::byte {21}, std::byte {22}, std::byte {23}};
+    std::array<std::byte, 4> env0 {
+        std::byte {0xaa}, std::byte {0xbb}, std::byte {0xcc}, std::byte {0xdd}};
+    compat::HandshakeSliceHeader h0 {
+        .version = 2,
+        .suite_id = 1,
+        .slice_idx = 0,
+        .slice_count = 2,
+        .mode_flags = compat::peer_auth_mode_flag_group_profile,
+        .total_body_len = 10,
+        .slice_offset = 0,
+    };
+    compat::HandshakeSliceHeader h1 = h0;
+    h1.slice_idx = 1;
+    h1.slice_offset = 6;
+
+    REQUIRE_EQ(assembler.ingest(h0, slice0, env0), Status::accepted);
+    // Byte-identical slice-0 retransmit is accepted as duplicate.
+    REQUIRE_EQ(assembler.ingest(h0, slice0, env0), Status::duplicate);
+    // Mutated outer HSv5 envelope on slice-0 retransmit is rejected.
+    auto bad_env = env0;
+    bad_env[0] ^= std::byte {0x01};
+    REQUIRE_EQ(assembler.ingest(h0, slice0, bad_env), Status::invalid);
+    // Non-zero slice carrying companion HSv5 envelope is rejected.
+    REQUIRE_EQ(assembler.ingest(h1, slice1, env0), Status::invalid);
+    // Overlapping slice is rejected.
+    auto overlap_h1 = h1;
+    overlap_h1.slice_offset = 5;
+    REQUIRE_EQ(assembler.ingest(overlap_h1, slice1), Status::invalid);
+    // Valid slice 1 completes the flight.
+    REQUIRE_EQ(assembler.ingest(h1, slice1), Status::complete);
+    REQUIRE(assembler.complete());
+    REQUIRE_EQ(assembler.received_bitmap(), 0x03U);
+    REQUIRE_EQ(assembler.assembled_body().size(), 10U);
+    REQUIRE_EQ(assembler.assembled_body()[0], std::byte {10});
+    REQUIRE_EQ(assembler.assembled_body()[9], std::byte {23});
+
+    // Gap between slices is rejected.
+    assembler.reset();
+    auto gap_h0 = h0;
+    gap_h0.total_body_len = 11;
+    auto gap_h1 = h1;
+    gap_h1.total_body_len = 11;
+    gap_h1.slice_offset = 7;
+    REQUIRE_EQ(assembler.ingest(gap_h0, slice0, env0), Status::accepted);
+    REQUIRE_EQ(assembler.ingest(gap_h1, slice1), Status::invalid);
+
+    // > 8 slices rejected.
+    assembler.reset();
+    auto too_many = h0;
+    too_many.slice_count = 9;
+    REQUIRE_EQ(assembler.ingest(too_many, slice0, env0), Status::invalid);
 }
 
 TEST(peer_auth_public_listener_rejects_wrong_password_and_untrusted_identity)

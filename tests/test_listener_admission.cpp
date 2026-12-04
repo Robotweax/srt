@@ -20,7 +20,7 @@ struct ListenerRuntimeTestAccess {
     {
         std::lock_guard lock(runtime.mutex_);
         if (runtime.result_work_active_ || runtime.result_work_scheduled_
-            || runtime.setup_context_)
+            || !runtime.active_setups_.empty())
             return false;
         runtime.result_work_scheduled_ = true;
         return true;
@@ -41,14 +41,18 @@ struct ListenerRuntimeTestAccess {
     static auto actor(ListenerRuntime& runtime)
     {
         std::lock_guard lock(runtime.mutex_);
-        return runtime.setup_actor_;
+        return runtime.active_setups_.empty()
+            ? std::shared_ptr<ListenerConnectionSetupActor> {}
+            : runtime.active_setups_.front().actor;
     }
     static SRT_ERRNO complete(ListenerRuntime& runtime,
         const ListenerConnectionSetupActorResult& result)
     {
         auto context = [&] {
             std::lock_guard lock(runtime.mutex_);
-            return runtime.setup_context_;
+            return runtime.active_setups_.empty()
+                ? std::shared_ptr<ListenerRuntime::SetupContext> {}
+                : runtime.active_setups_.front().context;
         }();
         REQUIRE(context);
         clear_last_error();

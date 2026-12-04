@@ -491,7 +491,6 @@ ListenerConnectionSetupActor::ListenerConnectionSetupActor(
 {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (peer_authentication_) {
-        early_data_.reserve(64);
         peer_executor_ = acquire_runtime_work_executor();
     }
 #endif

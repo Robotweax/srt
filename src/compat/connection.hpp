@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace robotweax::srt::compat {
 
@@ -39,6 +40,10 @@ private:
     friend struct ListenerRuntimeTestAccess;
     struct ResultContext;
     struct SetupContext;
+    struct ActiveSetup {
+        std::shared_ptr<SetupContext> context;
+        std::shared_ptr<ListenerConnectionSetupActor> actor;
+    };
 
     static void result_ready(void* context) noexcept;
     static void run_result_task(void* context) noexcept;
@@ -70,14 +75,20 @@ private:
     ListenerAdmissionBudget crypto_budget_;
     ListenerAdmissionBudget group_overflow_budget_;
     std::condition_variable result_idle_;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    static constexpr std::size_t maximum_concurrent_peer_auth_setups = 64U;
+    static constexpr std::size_t
+        maximum_concurrent_peer_auth_setups_per_source = 2U;
+    static constexpr std::chrono::seconds peer_auth_stale_eviction_age {1};
+#endif
     bool closed_ = false;
+    bool admission_paused_ = false;
     bool result_work_scheduled_ = false;
     bool result_work_pending_ = false;
     bool result_work_active_ = false;
     std::thread::id result_work_thread_ {};
     std::shared_ptr<ListenerHandshakeActor> handshake_actor_;
-    std::shared_ptr<ListenerConnectionSetupActor> setup_actor_;
-    std::shared_ptr<SetupContext> setup_context_;
+    std::vector<ActiveSetup> active_setups_;
     std::shared_ptr<RuntimeWorkExecutor> work_executor_;
     std::shared_ptr<ResultContext> result_context_;
 };
