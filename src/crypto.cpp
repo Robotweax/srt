@@ -308,6 +308,21 @@ Error CryptoSession::establish_session_authentication(
         peer_socket_id, local_cookie, peer_cookie, group_context);
 }
 
+Error CryptoSession::establish_and_verify_session_authentication(
+    const SessionAuthenticationParameters& peer,
+    std::span<const std::byte> initial_material, std::uint32_t local_socket_id,
+    std::uint32_t peer_socket_id, std::uint32_t local_cookie,
+    std::uint32_t peer_cookie, std::span<const std::byte> group_context,
+    std::span<const std::byte> transcript) noexcept
+{
+    if (!session_authentication_)
+        return Error::invalid_state;
+    return session_authentication_->establish_and_verify(
+        std::span {passphrase_}.first(passphrase_size_), peer, initial_material,
+        local_socket_id, peer_socket_id, local_cookie, peer_cookie,
+        group_context, transcript);
+}
+
 SharedTransmitKeySchedule::SharedTransmitKeySchedule(
     Configuration configuration, CryptoProvider& provider) noexcept
     : provider_(provider)

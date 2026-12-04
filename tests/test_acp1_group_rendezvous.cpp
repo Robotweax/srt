@@ -63,7 +63,7 @@ struct Groups {
     std::vector<SRTSOCKET> handles;
     std::array<SRTSOCKET, 2> groups {};
     bool ipv6 = false, paths = false, sync = false;
-    Groups(SRT_GROUP_TYPE type, bool gcm = false, bool v6 = false,
+    Groups(SRT_GROUP_TYPE type, bool gcm = true, bool v6 = false,
         bool labels = false, bool standby = false, bool blocking = false)
         : ipv6(v6)
         , paths(labels)
@@ -259,6 +259,19 @@ TEST(acp1_group_rendezvous_ctr_gcm_ipv4_ipv6_sync_async)
 #endif
                     Groups peers(type, gcm, ipv6, true,
                         type == SRT_GTYPE_BACKUP, synchronous);
+                    if (!gcm) {
+                        auto pair = peers.prepare();
+                        REQUIRE_EQ(srt_connect_group(
+                                       peers.groups[0], &pair.endpoints[0], 1),
+                            SRT_ERROR);
+                        REQUIRE_EQ(pair.endpoints[0].errorcode, SRT_ESECFAIL);
+                        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+                        for (auto& endpoint : pair.endpoints) {
+                            if (endpoint.config)
+                                srt_delete_config(endpoint.config);
+                        }
+                        continue;
+                    }
                     const auto pair = peers.join();
                     for (unsigned i = 0; i < 2; ++i) {
                         const auto record =
@@ -295,7 +308,7 @@ TEST(acp1_group_rendezvous_ctr_gcm_ipv4_ipv6_sync_async)
 TEST(acp1_group_rendezvous_late_join_replacement_rotation_and_origin)
 {
     for (const auto type : {SRT_GTYPE_BROADCAST, SRT_GTYPE_BACKUP})
-        for (const bool gcm : {false, true}) {
+        for (const bool gcm : {true}) {
 #ifndef ENABLE_AEAD_API_PREVIEW
             if (gcm)
                 continue;
@@ -678,7 +691,7 @@ void wait_failed(SRTSOCKET member)
 TEST(
     acp1_group_rendezvous_public_final_proof_blocks_bare_signed_controls_and_data)
 {
-    Groups peers(SRT_GTYPE_BACKUP, false, false, true, true);
+    Groups peers(SRT_GTYPE_BACKUP, true, false, true, true);
     auto pair = peers.prepare();
     std::array<Fault, 2> faults;
     const auto state = std::make_shared<FaultState>();
@@ -709,7 +722,7 @@ TEST(
 TEST(acp1_group_rendezvous_public_rejects_wire_metadata_and_bounds_tampering)
 {
     for (int mode = 0; mode < 8; ++mode) {
-        Groups peers(SRT_GTYPE_BACKUP, false, false, true, true);
+        Groups peers(SRT_GTYPE_BACKUP, true, false, true, true);
         for (auto group : peers.groups)
             set(group, SRTO_CONNTIMEO, 50);
         auto pair = peers.prepare();
@@ -750,7 +763,7 @@ TEST(acp1_group_rendezvous_public_rejects_wrong_secret_and_different_peer_group)
     Groups peers(SRT_GTYPE_BROADCAST);
     (void)peers.join();
     const auto third = peers.own(srt_create_group(SRT_GTYPE_BROADCAST));
-    peers.configure(third, false);
+    peers.configure(third, true);
     set(third, SRTO_RENDEZVOUS, 1);
     set(third, SRTO_RCVSYN, 0);
     set(third, SRTO_CONNTIMEO, 50);

@@ -411,3 +411,40 @@ TEST(listener_crypto_budget_bounds_distributed_and_repeated_work)
         REQUIRE(budget.admit(peer, now + std::chrono::seconds {2}));
     REQUIRE(!budget.admit(peer, now + std::chrono::seconds {2}));
 }
+
+TEST(listener_crypto_budget_groups_ipv6_addresses_by_64_prefix)
+{
+    ListenerAdmissionBudget budget;
+    const auto now = ListenerAdmissionBudget::Clock::time_point {};
+    auto same_prefix = IpEndpoint::ipv6_any(5000);
+    same_prefix.address = {
+        0x20,
+        0x01,
+        0x0d,
+        0xb8,
+        0x00,
+        0x01,
+        0x00,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+    };
+    for (unsigned i = 0; i < ListenerAdmissionBudget::source_burst; ++i) {
+        same_prefix.address[15] = static_cast<std::uint8_t>(i + 1U);
+        same_prefix.port = static_cast<std::uint16_t>(5000U + i);
+        REQUIRE(budget.admit(same_prefix, now));
+    }
+    same_prefix.address[8] = 0xde;
+    same_prefix.address[15] = 0xff;
+    REQUIRE(!budget.admit(same_prefix, now));
+
+    auto distinct_prefix = same_prefix;
+    distinct_prefix.address[7] = 0x03;
+    REQUIRE(budget.admit(distinct_prefix, now));
+}

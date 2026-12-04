@@ -23,6 +23,7 @@ inline constexpr std::uint8_t acp1_group_session_version = 5;
 inline constexpr std::size_t acp1_group_context_size = 88;
 inline constexpr std::uint8_t acp1_group_rendezvous_session_version = 6;
 inline constexpr std::size_t acp1_group_rendezvous_context_size = 96;
+inline constexpr std::size_t acp1_maximum_transcript_size = 2048;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
 // Component-only profile; deliberately excluded from is_acp1_session_version
 // so production handshakes continue to reject it.
@@ -113,12 +114,22 @@ public:
     // whose peer proof failed, so that a forged setup response cannot
     // consume the session. The caller nonce and started state are kept.
     [[nodiscard]] Error retract_unverified() noexcept;
+    [[nodiscard]] Error establish_and_verify(
+        std::span<const std::byte> passphrase,
+        const SessionAuthenticationParameters& peer,
+        std::span<const std::byte> initial_material,
+        std::uint32_t local_socket_id, std::uint32_t peer_socket_id,
+        std::uint32_t local_cookie = 0, std::uint32_t peer_cookie = 0,
+        std::span<const std::byte> group_context = {},
+        std::span<const std::byte> transcript = {}) noexcept;
     [[nodiscard]] Error handshake_proof(bool caller,
         std::span<const std::byte> initial_material,
-        SessionAuthenticationParameters& output) noexcept;
+        SessionAuthenticationParameters& output,
+        std::span<const std::byte> transcript = {}) noexcept;
     [[nodiscard]] bool verify_handshake(bool caller,
         std::span<const std::byte> initial_material,
-        const SessionAuthenticationParameters& peer) noexcept;
+        const SessionAuthenticationParameters& peer,
+        std::span<const std::byte> transcript = {}) noexcept;
 
     [[nodiscard]] const SessionAuthenticationParameters&
     parameters() const noexcept
@@ -154,6 +165,14 @@ private:
 #endif
     [[nodiscard]] Error fec_mac(bool caller, std::uint64_t counter,
         const DataHeader& header, std::span<const std::byte> parity,
+        std::span<std::byte, 32> output) noexcept;
+    [[nodiscard]] Error mac_with_key(std::span<const std::byte, 32> key,
+        std::uint8_t domain, bool caller, std::uint64_t counter,
+        std::span<const std::byte> input,
+        std::span<std::byte, 32> output) noexcept;
+    [[nodiscard]] Error handshake_mac(std::span<const std::byte, 32> key,
+        bool caller, std::span<const std::byte> initial_material,
+        std::span<const std::byte> transcript,
         std::span<std::byte, 32> output) noexcept;
     [[nodiscard]] Error mac(std::uint8_t domain, bool caller,
         std::uint64_t counter, std::span<const std::byte> input,

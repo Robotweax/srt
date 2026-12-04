@@ -1227,7 +1227,8 @@ void set_key_material_state_response(
     const std::shared_ptr<DatagramInbox>& setup_inbox = {},
     const std::shared_ptr<GroupRecord>& admitted_group = {},
     StandbyRttIdentity standby_rtt_identity = {},
-    bool standby_rtt_caller = true) noexcept
+    bool standby_rtt_caller = true,
+    const Acp1CallerTranscript* acp1_caller_transcript = nullptr) noexcept
 {
     std::shared_ptr<ConnectionRuntime> runtime;
     std::optional<ConnectionRuntime::Configuration> configuration;
@@ -1236,6 +1237,13 @@ void set_key_material_state_response(
         SocketOptions runtime_options = socket.native_options;
         runtime_options.constrain_to_address_family(
             socket.peer_endpoint.wire_family());
+        if (runtime_options.experimental_acp1()
+            && (socket.crypto == nullptr
+                || !socket.crypto->authenticated_data_enabled()
+                || socket.crypto->session_authentication() == nullptr
+                || !socket.crypto->session_authentication()->ready())) {
+            return fail(SRT_ESECFAIL);
+        }
         const SequenceNumber peer_wire_initial_sequence {
             socket.peer_connection_initial_sequence};
         const auto group = admitted_group
@@ -1306,6 +1314,9 @@ void set_key_material_state_response(
                 : *handshake_replay_response,
             .handshake_replay_enabled = handshake_replay_response != nullptr,
             .handshake_replay_peer_cookie = handshake_replay_peer_cookie,
+            .acp1_caller_transcript = acp1_caller_transcript == nullptr
+                ? Acp1CallerTranscript {}
+                : *acp1_caller_transcript,
             .crypto = socket.crypto,
             .receiver_key_state = socket.receiver_key_state,
         });
@@ -1544,7 +1555,11 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
             && (!socket->native_options.session_authentication()
                 || !socket->native_options.encryption_enabled()
                 || !socket->native_options.enforced_encryption()
+                || !configured_aes_gcm(socket->native_options)
                 || socket->public_options.rendezvous
+                || socket->public_options.multicast_independent
+                || socket->public_options.multicast_source_set
+                || socket->public_options.multicast_coordinated
                 || socket->native_options.maximum_segment_size() < 256U))
             return fail(SRT_ESECFAIL);
         // IF_OFFERED admits labeled or standby-RTT peers as a group member,
@@ -2070,45 +2085,94 @@ public:
                 local_parameters =
                     setup_.crypto->session_authentication()->parameters();
             } else if (message.packet.request == HandshakeRequest::conclusion) {
+                auto* authentication = setup_.crypto->session_authentication();
+                if (authentication == nullptr)
+                    return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+                const bool group_auth = setup_.options.experimental_acp1()
+                    && setup_.configuration.has_group_membership;
+                if (group_auth && !message.has_group_membership)
+                    return ignore_unverified_response(SRT_REJ_GROUP);
+                if (!message.has_handshake_extension
+                    || message.extension_type
+                        != HandshakeExtensionType::handshake_response)
+                    return ignore_unverified_response(SRT_REJ_ROGUE);
+                const std::uint16_t advertised =
+                    message.packet.encryption_field;
+                const bool key_length_matches = advertised == 0U
+                    || key_length_for_encryption_field(advertised)
+                        == setup_.crypto_key_length;
+                const bool has_response = message.has_key_material_extension
+                    && message.key_material_extension_type
+                        == HandshakeExtensionType::key_material_response;
+                const auto pending_material =
+                    setup_.crypto->pending_key_material();
+                if (!message.has_session_authentication || !has_response
+                    || !key_length_matches
+                    || message.key_material.view().size()
+                        != pending_material.size()
+                    || !std::equal(message.key_material.view().begin(),
+                        message.key_material.view().end(),
+                        pending_material.begin())) {
+                    return ignore_unverified_response(
+                        has_response && key_length_matches ? SRT_REJ_BADSECRET
+                                                           : SRT_REJ_UNSECURE);
+                }
                 const auto context =
                     acp1_group_context(setup_.configuration.group_membership,
                         message.group_membership,
                         setup_.configuration.path_identifier,
                         message.has_standby_rtt, message.standby_rtt);
-                const bool group_auth = setup_.options.experimental_acp1()
-                    && setup_.configuration.has_group_membership;
-                if (group_auth && !message.has_group_membership)
-                    return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_GROUP);
-                if (!message.has_session_authentication
-                    || !message.has_key_material_extension)
-                    return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
-                const auto established =
-                    setup_.crypto->establish_session_authentication(
-                        message.session_authentication,
-                        setup_.configuration.local_socket_id,
-                        message.packet.socket_id, 0, 0,
-                        group_auth ? std::span<const std::byte> {context}
-                                   : std::span<const std::byte> {});
+                Acp1CallerTranscript caller_transcript {};
+                Acp1Transcript full_transcript {};
+                if (setup_.options.experimental_acp1()) {
+                    const auto& local_cfg = driver_.protocol().configuration();
+                    caller_transcript = acp1_caller_transcript_from_local(
+                        local_cfg.initial_sequence,
+                        local_cfg.maximum_transmission_unit,
+                        local_cfg.flow_window, local_cfg.encryption_field,
+                        driver_.protocol().cookie(),
+                        local_cfg.extension_parameters,
+                        local_cfg.congestion_controller, local_cfg.require_npd,
+                        local_cfg.stream_id,
+                        local_cfg.packet_filter_configuration);
+                    full_transcript = acp1_transcript_with_wire_responder(
+                        caller_transcript, message);
+                }
                 // A response that does not prove the passphrase is not the
                 // listener's: it changes nothing and setup keeps waiting for
                 // the listener's own retry. A bounded number are tolerated,
                 // so that each one costs at most one session KDF.
-                if (established == Error::invalid_key_material)
-                    return ignore_unverified_response(SRT_REJ_UNSECURE);
-                if (established != Error::none)
-                    return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
-                auto* authentication = setup_.crypto->session_authentication();
-                if (!authentication->verify_handshake(false,
-                        message.key_material.view(),
-                        message.session_authentication)) {
-                    if (authentication->retract_unverified() != Error::none)
+                if (!authentication->ready()) {
+                    const Error established =
+                        setup_.crypto
+                            ->establish_and_verify_session_authentication(
+                                message.session_authentication,
+                                message.key_material.view(),
+                                setup_.configuration.local_socket_id,
+                                message.packet.socket_id, 0, 0,
+                                group_auth
+                                    ? std::span<const std::byte> {context}
+                                    : std::span<const std::byte> {},
+                                full_transcript.view());
+                    if (established != Error::none) {
+                        if (established == Error::invalid_key_material) {
+                            return ignore_unverified_response(
+                                SRT_REJ_BADSECRET);
+                        }
                         return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                    }
+                } else if (!authentication->verify_handshake(false,
+                               message.key_material.view(),
+                               message.session_authentication,
+                               full_transcript.view())) {
                     return ignore_unverified_response(SRT_REJ_BADSECRET);
                 }
-                if (authentication->handshake_proof(
-                        true, message.key_material.view(), local_parameters)
+                if (authentication->handshake_proof(true,
+                        message.key_material.view(), local_parameters,
+                        full_transcript.view())
                     != Error::none)
                     return reject_peer(SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                acp1_caller_transcript_ = caller_transcript;
             } else {
                 return 0;
             }
@@ -2233,7 +2297,9 @@ public:
                 setup_.options.session_authentication()
                     ? &protocol.session_confirmation()
                     : nullptr,
-                0U, inbox_, {}, protocol.standby_rtt_identity(), true)
+                0U, inbox_, {}, protocol.standby_rtt_identity(), true,
+                setup_.options.experimental_acp1() ? &acp1_caller_transcript_
+                                                   : nullptr)
             == SRT_ERROR) {
             return fail_connect(socket_,
                 static_cast<SRT_ERRNO>(last_error().code),
@@ -2477,6 +2543,7 @@ private:
     bool defer_peer_rejection_ = false;
     static constexpr unsigned maximum_unverified_responses = 4;
     unsigned unverified_responses_ = 0;
+    Acp1CallerTranscript acp1_caller_transcript_ {};
     std::optional<CallerPeerRejection> peer_rejection_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<hybrid::StartupSession> startup_;
@@ -3582,10 +3649,6 @@ public:
         }
         if (machine_.ignores_setup_message(decoded.message))
             return std::nullopt;
-        peer_maximum_segment_size_ =
-            decoded.message.packet.maximum_transmission_unit;
-        peer_handshake_timestamp_ = decoded.control.timestamp;
-        peer_socket_id_ = decoded.message.packet.socket_id;
 
         const bool wire_rejection =
             static_cast<std::int32_t>(decoded.message.packet.request) >= 1'000;
@@ -3649,9 +3712,18 @@ public:
         const bool handshake_response = decoded.message.has_handshake_extension
             && decoded.message.extension_type
                 == HandshakeExtensionType::handshake_response;
-        if (!wire_rejection
-            && prepare_authentication(decoded.message, event_role) == SRT_ERROR)
-            return SRT_ERROR;
+        if (!wire_rejection) {
+            const int auth_status =
+                prepare_authentication(decoded.message, event_role);
+            if (auth_status == SRT_ERROR)
+                return SRT_ERROR;
+            if (auth_status > 0)
+                return std::nullopt;
+        }
+        peer_maximum_segment_size_ =
+            decoded.message.packet.maximum_transmission_unit;
+        peer_handshake_timestamp_ = decoded.control.timestamp;
+        peer_socket_id_ = decoded.message.packet.socket_id;
         if (event_role == RendezvousRole::responder && handshake_request) {
             const bool valid_key_material_request =
                 decoded.message.has_key_material_extension
@@ -3758,15 +3830,32 @@ public:
     }
 
 private:
+    static constexpr unsigned maximum_unverified_responses = 4U;
+
+    [[nodiscard]] int ignore_or_fail_authentication(int reason) noexcept
+    {
+        if (++invalid_authentication_packets_ > maximum_unverified_responses)
+            return fail_connect(*socket_, SRT_ESECFAIL, 0, reason);
+        return 1;
+    }
+
     [[nodiscard]] int prepare_group_authentication(
         const HandshakeMessage& message, RendezvousRole role, bool request,
-        bool response) noexcept
+        bool response,
+        std::array<std::byte, acp1_group_rendezvous_context_size>&
+            candidate_context,
+        bool allow_transient_drop) noexcept
     {
+        const auto fail_group = [&]() noexcept -> int {
+            return allow_transient_drop
+                ? ignore_or_fail_authentication(SRT_REJ_GROUP)
+                : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP);
+        };
         const auto& config = setup_.configuration;
         if (!config.has_group_membership)
             return message.has_group_membership || message.has_path_identifier
                     || message.has_standby_rtt
-                ? fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP)
+                ? fail_group()
                 : 0;
         const auto& peer = message.group_membership;
         if (!message.has_group_membership
@@ -3782,7 +3871,7 @@ private:
             || message.has_standby_rtt != config.require_standby_rtt
             || (request && role != RendezvousRole::responder)
             || (response && role != RendezvousRole::initiator))
-            return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP);
+            return fail_group();
         const auto group = GroupRegistry::instance().find(
             static_cast<SRTSOCKET>(config.group_membership.group_id));
         if (!group)
@@ -3795,14 +3884,13 @@ private:
                     *group, static_cast<SRTSOCKET>(peer.group_id));
         }
         if (rejected)
-            return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP);
+            return fail_group();
         StandbyRttIdentity standby {};
         if (config.require_standby_rtt) {
             if (request) {
                 if (!message.standby_rtt.is_offer()
                     || message.standby_rtt.caller == config.standby_rtt_nonce)
-                    return fail_connect(
-                        *socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP);
+                    return fail_group();
                 standby = {.caller = message.standby_rtt.caller,
                     .listener = config.standby_rtt_nonce};
             } else {
@@ -3811,13 +3899,12 @@ private:
                                ? message.standby_rtt.caller
                                : message.standby_rtt.listener)
                         != config.standby_rtt_nonce)
-                    return fail_connect(
-                        *socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP);
+                    return fail_group();
                 standby = message.standby_rtt;
             }
         }
         const bool initiator = role == RendezvousRole::initiator;
-        const auto context = acp1_group_rendezvous_context(
+        candidate_context = acp1_group_rendezvous_context(
             initiator ? config.group_membership : peer,
             initiator ? peer : config.group_membership, config.path_identifier,
             config.require_standby_rtt, standby,
@@ -3826,10 +3913,8 @@ private:
             initiator ? message.packet.initial_sequence
                       : config.initial_sequence);
         if (group_authentication_context_ready_
-            && context != group_authentication_context_)
-            return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP);
-        group_authentication_context_ = context;
-        group_authentication_context_ready_ = true;
+            && candidate_context != group_authentication_context_)
+            return fail_group();
         return 0;
     }
     [[nodiscard]] int prepare_authentication(
@@ -3853,23 +3938,32 @@ private:
                 ? fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE)
                 : 0;
         }
+        const bool proof_bearing =
+            (role == RendezvousRole::initiator && response)
+            || (role == RendezvousRole::responder && agreement);
+        if (setup_.crypto == nullptr
+            || setup_.crypto->session_authentication() == nullptr)
+            return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
         if (!message.has_session_authentication
             || message.session_authentication.version
                 != (setup_.configuration.has_group_membership
                         ? acp1_group_rendezvous_session_version
                         : acp1_rendezvous_session_version)
-            || setup_.crypto == nullptr
-            || setup_.crypto->session_authentication() == nullptr)
-            return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
-        if (((request || response)
-                && message.packet.request != HandshakeRequest::conclusion)
-            || (agreement && message.has_handshake_extension))
-            return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
-        if (prepare_group_authentication(message, role, request, response)
-            == SRT_ERROR)
-            return SRT_ERROR;
+            || (((request || response)
+                    && message.packet.request != HandshakeRequest::conclusion)
+                || (agreement && message.has_handshake_extension))) {
+            return proof_bearing
+                ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
+                : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+        }
+        std::array<std::byte, acp1_group_rendezvous_context_size>
+            candidate_group_context {};
+        const int group_status = prepare_group_authentication(message, role,
+            request, response, candidate_group_context, proof_bearing);
+        if (group_status != 0)
+            return group_status;
         const auto group_context = setup_.configuration.has_group_membership
-            ? std::span<const std::byte> {group_authentication_context_}
+            ? std::span<const std::byte> {candidate_group_context}
             : std::span<const std::byte> {};
         auto* authentication = setup_.crypto->session_authentication();
         if (role == RendezvousRole::responder && request) {
@@ -3882,6 +3976,29 @@ private:
                     > message.key_material.bytes.size())
                 return fail_connect(
                     *socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+            const auto& local_cfg = machine_.configuration();
+            PacketFilterConfiguration negotiated_filter {};
+            if (message.has_packet_filter_extension) {
+                const auto filter = negotiate_packet_filter_configuration(
+                    local_cfg.packet_filter_configuration,
+                    message.packet_filter_configuration, true);
+                if (!filter
+                    || (local_cfg.receive_capacity_packets != 0U
+                        && !fec_geometry_fits_receive_capacity(
+                            filter.configuration,
+                            local_cfg.receive_capacity_packets))) {
+                    return 0;
+                }
+                negotiated_filter = filter.configuration;
+            }
+            const auto caller_transcript =
+                acp1_caller_transcript_from_wire(message);
+            const auto full_transcript = acp1_transcript_with_local_responder(
+                caller_transcript, local_cfg.initial_sequence,
+                local_cfg.maximum_transmission_unit, local_cfg.flow_window,
+                local_cfg.encryption_field, local_cfg.local_cookie,
+                local_cfg.extension_parameters, message.extension_parameters,
+                local_cfg.congestion_controller, false, negotiated_filter);
             if (!authentication->ready()) {
                 if (setup_.crypto->establish_session_authentication(
                         message.session_authentication,
@@ -3892,23 +4009,30 @@ private:
                     != Error::none)
                     return fail_connect(
                         *socket_, SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                if (setup_.configuration.has_group_membership) {
+                    group_authentication_context_ = candidate_group_context;
+                    group_authentication_context_ready_ = true;
+                }
                 authentication_initial_material_ = message.key_material;
+                authentication_transcript_ = full_transcript;
             } else if (message.session_authentication.caller_nonce
                     != authentication->parameters().caller_nonce
                 || message.key_material.size
                     != authentication_initial_material_.size
                 || !std::equal(message.key_material.view().begin(),
                     message.key_material.view().end(),
-                    authentication_initial_material_.view().begin())) {
-                return fail_connect(
-                    *socket_, SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                    authentication_initial_material_.view().begin())
+                || full_transcript != authentication_transcript_) {
+                return ignore_or_fail_authentication(SRT_REJ_BADSECRET);
             }
             SessionAuthenticationParameters local, confirmation;
-            if (authentication->handshake_proof(
-                    false, authentication_initial_material_.view(), local)
+            if (authentication->handshake_proof(false,
+                    authentication_initial_material_.view(), local,
+                    authentication_transcript_.view())
                     != Error::none
                 || authentication->handshake_proof(true,
-                       authentication_initial_material_.view(), confirmation)
+                       authentication_initial_material_.view(), confirmation,
+                       authentication_transcript_.view())
                     != Error::none
                 || machine_.set_session_authentication(local, confirmation)
                     != Error::none)
@@ -3926,24 +4050,48 @@ private:
                 || !std::equal(message.key_material.view().begin(),
                     message.key_material.view().end(),
                     authentication_initial_material_.view().begin()))
-                return fail_connect(
-                    *socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
-            if (!authentication->ready()
-                && setup_.crypto->establish_session_authentication(
-                       message.session_authentication,
-                       setup_.configuration.local_socket_id,
-                       message.packet.socket_id,
-                       setup_.configuration.local_cookie,
-                       message.packet.syn_cookie, group_context)
-                    != Error::none)
-                return fail_connect(
-                    *socket_, SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                return ignore_or_fail_authentication(SRT_REJ_UNSECURE);
+            const auto& local_cfg = machine_.configuration();
+            const auto caller_transcript = acp1_caller_transcript_from_local(
+                local_cfg.initial_sequence, local_cfg.maximum_transmission_unit,
+                local_cfg.flow_window, local_cfg.encryption_field,
+                local_cfg.local_cookie, local_cfg.extension_parameters,
+                local_cfg.congestion_controller, false, local_cfg.stream_id,
+                local_cfg.packet_filter_configuration);
+            const auto full_transcript =
+                acp1_transcript_with_wire_responder(caller_transcript, message);
+            if (!authentication->ready()) {
+                const Error established =
+                    setup_.crypto->establish_and_verify_session_authentication(
+                        message.session_authentication,
+                        authentication_initial_material_.view(),
+                        setup_.configuration.local_socket_id,
+                        message.packet.socket_id,
+                        setup_.configuration.local_cookie,
+                        message.packet.syn_cookie, group_context,
+                        full_transcript.view());
+                if (established != Error::none) {
+                    if (established == Error::invalid_key_material)
+                        return ignore_or_fail_authentication(SRT_REJ_BADSECRET);
+                    return fail_connect(
+                        *socket_, SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                }
+                if (setup_.configuration.has_group_membership) {
+                    group_authentication_context_ = candidate_group_context;
+                    group_authentication_context_ready_ = true;
+                }
+                acp1_caller_transcript_ = caller_transcript;
+                authentication_transcript_ = full_transcript;
+            } else if (!authentication->verify_handshake(false,
+                           authentication_initial_material_.view(),
+                           message.session_authentication,
+                           full_transcript.view())) {
+                return ignore_or_fail_authentication(SRT_REJ_BADSECRET);
+            }
             SessionAuthenticationParameters local;
-            if (!authentication->verify_handshake(false,
-                    authentication_initial_material_.view(),
-                    message.session_authentication)
-                || authentication->handshake_proof(
-                       true, authentication_initial_material_.view(), local)
+            if (authentication->handshake_proof(true,
+                    authentication_initial_material_.view(), local,
+                    full_transcript.view())
                     != Error::none
                 || machine_.set_session_authentication(
                        local, message.session_authentication)
@@ -3957,9 +4105,9 @@ private:
             if (!authentication->ready()
                 || !authentication->verify_handshake(true,
                     authentication_initial_material_.view(),
-                    message.session_authentication))
-                return fail_connect(
-                    *socket_, SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
+                    message.session_authentication,
+                    authentication_transcript_.view()))
+                return ignore_or_fail_authentication(SRT_REJ_BADSECRET);
             peer_authenticated_ = true;
             return 0;
         }
@@ -4112,7 +4260,11 @@ private:
                 microseconds_since(origin_), handshake_timestamp, replay,
                 machine_.peer_cookie(), inbox_, {},
                 machine_.standby_rtt_identity(),
-                machine_.role() == RendezvousRole::initiator)
+                machine_.role() == RendezvousRole::initiator,
+                setup_.options.experimental_acp1()
+                        && machine_.role() == RendezvousRole::initiator
+                    ? &acp1_caller_transcript_
+                    : nullptr)
             == SRT_ERROR) {
             return fail_connect(*socket_,
                 static_cast<SRT_ERRNO>(last_error().code),
@@ -4148,7 +4300,10 @@ private:
     std::array<std::byte, acp1_group_rendezvous_context_size>
         group_authentication_context_ {};
     bool group_authentication_context_ready_ = false;
+    unsigned invalid_authentication_packets_ = 0U;
     KeyMaterialBuffer authentication_initial_material_ {};
+    Acp1CallerTranscript acp1_caller_transcript_ {};
+    Acp1Transcript authentication_transcript_ {};
     HandshakeAction replay_response_;
     PacketTimestamp peer_handshake_timestamp_ {};
 };
@@ -4699,6 +4854,12 @@ int connect_socket(
             && (!socket->native_options.session_authentication()
                 || !socket->native_options.encryption_enabled()
                 || !socket->native_options.enforced_encryption()
+                || !configured_aes_gcm(socket->native_options)
+                || socket->group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+                || socket->public_options.multicast_group_set
+                || socket->public_options.multicast_independent
+                || socket->public_options.multicast_source_set
+                || socket->public_options.multicast_coordinated
                 || socket->native_options.maximum_segment_size() < 256U))
             return fail(SRT_ESECFAIL);
         if (socket->public_options.rendezvous
@@ -5573,7 +5734,15 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         && (!native_options.session_authentication()
             || !native_options.encryption_enabled()
             || !native_options.enforced_encryption()
-            || public_options.rendezvous
+            || !configured_aes_gcm(native_options) || public_options.rendezvous
+            || public_options.multicast_group_set
+            || public_options.multicast_independent
+            || public_options.multicast_source_set
+            || public_options.multicast_coordinated
+            || (conclusion.has_group_membership
+                && conclusion.group_membership.type == GroupType::multicast)
+            || conclusion.has_multicast_dispatch
+            || conclusion.has_multicast_source
             || native_options.maximum_segment_size() < 256U)) {
         policy_rejected = true;
         policy_rejection = SRT_REJ_UNSECURE;
@@ -5789,6 +5958,38 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
 
     if (!policy_rejected && !peer_enabled
         && native_options.session_authentication()) {
+        Acp1Transcript listener_transcript {};
+        if (native_options.experimental_acp1()) {
+            PacketFilterConfiguration negotiated_filter {};
+            if (conclusion.has_packet_filter_extension) {
+                negotiated_filter = negotiate_packet_filter_configuration(
+                    native_options.packet_filter_configuration(),
+                    conclusion.packet_filter_configuration)
+                                        .configuration;
+            }
+            const std::size_t listener_key_length = crypto != nullptr
+                    && crypto->receiver_state() == CryptoState::secured
+                ? crypto->key_length()
+                : native_options.configured_encryption_key_length();
+            const std::uint16_t local_enc = static_cast<std::uint16_t>(
+                encryption_field_for_key_length(listener_key_length));
+            const std::uint16_t wire_enc = local_enc != 0U
+                ? local_enc
+                : conclusion.packet.encryption_field;
+            const auto caller_transcript =
+                acp1_caller_transcript_from_wire(conclusion);
+            listener_transcript = acp1_transcript_with_local_responder(
+                caller_transcript,
+                admission.initial.message.packet.initial_sequence,
+                static_cast<std::uint32_t>(public_options.maximum_segment_size),
+                advertised_flow_window(native_options, public_options),
+                wire_enc, admission.validated_cookie,
+                native_options.handshake_parameters(),
+                conclusion.extension_parameters,
+                native_options.congestion_controller(),
+                public_options.npd_policy == ROBOTWEAX_SRT_EXTENSION_REQUIRED,
+                negotiated_filter);
+        }
         if (crypto == nullptr
             || crypto->start_session_authentication(false,
                    native_options.experimental_acp1()
@@ -5805,11 +6006,13 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                        ? std::span<const std::byte> {group_context}
                        : std::span<const std::byte> {})
                 != Error::none
-            || crypto->session_authentication()->handshake_proof(
-                   false, conclusion.key_material.view(), session_response)
+            || crypto->session_authentication()->handshake_proof(false,
+                   conclusion.key_material.view(), session_response,
+                   listener_transcript.view())
                 != Error::none
-            || crypto->session_authentication()->handshake_proof(
-                   true, conclusion.key_material.view(), session_confirmation)
+            || crypto->session_authentication()->handshake_proof(true,
+                   conclusion.key_material.view(), session_confirmation,
+                   listener_transcript.view())
                 != Error::none) {
             policy_rejected = true;
             policy_rejection = SRT_REJ_BADSECRET;

@@ -3,11 +3,23 @@
 ACP1 is an **experimental, unstable prototype**, behind
 `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON` (default `OFF`). It is not a supported
 security profile or a release compatibility promise. The wire values below
-are provisional. ACP1 sources were included in the completed
-[whole-repository security source review](security-review-2026-11-04.md).
-That static review does not establish protocol certification or change the
-separate support decision under [issue #190](https://github.com/Robotweax/srt/issues/190).
-This prototype does not close that issue or the legacy KM replay issue
+are provisional.
+
+**Qualification and provenance ([issue #190](https://github.com/Robotweax/srt/issues/190)):**
+Symbolic protocol properties—confidentiality of initial and rotated `AES-GCM`
+keys, mutual injective agreement on the canonical two-peer handshake transcript
+(`v3`–`v6`), directional `0x7f05` runtime-control authenticity, and `#112`
+key-rotation binding, paired with a negative non-vacuity mutant
+(`formal/mutants/acp1_unauthenticated_transcript_mutant.pv`)—are machine-checked
+in CI with checksum-pinned ProVerif 2.05 (`formal/acp1_session_auth.pv`,
+`tools/run_proverif.py`). C++20 implementation properties are qualified via
+deterministic known-answer and wire-tampering suites, `LibFuzzer`
+(`fuzz_acp1_control_open`), `ASan`/`UBSan`, cross-provider (`OpenSSL` /
+`Mbed TLS` / `BCrypt`) interop, the
+[whole-repository security source review](security-review-2026-11-04.md), and
+maintainer + AI-assisted cryptographic source audit. **Provenance disclosure:**
+ACP1 has **not** undergone an external third-party human cryptographic audit,
+and legacy unauthenticated sessions remain subject to
 [#112](https://github.com/Robotweax/srt/issues/112).
 
 ## Opt-in and compatibility
@@ -15,17 +27,20 @@ This prototype does not close that issue or the legacy KM replay issue
 Build both peers explicitly:
 
 ```sh
-cmake -S . -B build-acp1 -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON
+cmake -S . -B build-acp1 -DENABLE_AEAD_API_PREVIEW=ON -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON
 cmake --build build-acp1 --parallel
 ctest --test-dir build-acp1 -R acp1 --output-on-failure
 ```
 
-Enable both boolean options before connection setup, configure a high-entropy
-passphrase, and keep enforced encryption enabled:
+Enable both boolean options and `SRTO_CRYPTOMODE=2` (`AES-GCM`) before
+connection setup, configure a high-entropy passphrase, and keep enforced
+encryption enabled:
 
 ```c
 bool enabled = true;
-/* Check both return values; configure SRTO_PASSPHRASE securely as well. */
+int aes_gcm = 2;
+/* Check all return values; configure SRTO_PASSPHRASE securely as well. */
+srt_setsockflag(socket, SRTO_CRYPTOMODE, &aes_gcm, sizeof(aes_gcm));
 srt_setsockflag(socket, SRTO_ROBOTWEAX_SESSIONAUTH, &enabled, sizeof(enabled));
 srt_setsockflag(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED, &enabled, sizeof(enabled));
 ```
@@ -35,10 +50,16 @@ srt_setsockflag(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED, &enabled, sizeof(enabled))
 | `SRTO_ROBOTWEAX_ACP1_REQUIRED` (`0x0100000c`) | PRE boolean, default false; inherited by accepted sockets and group members |
 | `SRTO_ROBOTWEAX_ACP1_ACTIVE` (`0x0100000d`) | Read-only boolean; established ACP1 connection, or required group with at least one connected member and every connected member ACTIVE |
 
-Both options return `SRT_EINVOP` in builds without the experimental gate.
-Enabling REQUIRED does not implicitly enable SESSIONAUTH, encryption or GCM;
-missing prerequisites fail connect/listen with `SRT_ESECFAIL`. Listener
-admission revalidates final callback settings. Required policy uses strict
+Both options return `SRT_EINVOP` in builds without the experimental gate, and
+configuring `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON` requires
+`ENABLE_AEAD_API_PREVIEW=ON`.
+Enabling REQUIRED does not implicitly enable SESSIONAUTH, encryption or
+`AES-GCM` (`SRTO_CRYPTOMODE=2`); missing prerequisites, `AUTO` (`0`) or
+`AES-CTR` (`1`) fail connect/listen/group-connect with `SRT_ESECFAIL`, and
+setting `SRTO_CRYPTOMODE` away from `2` while ACP1 is enabled is rejected.
+Multicast dispatch groups (`ROBOTWEAX_SRT_GTYPE_MULTICAST`) and multicast socket
+options (`SRTO_ROBOTWEAX_MCAST_*`) reject both ACP1 and `SRTO_RENDEZVOUS`.
+Listener admission revalidates final callback settings. Required policy uses strict
 negotiation with no Prefer mode or fallback. ACTIVE remains false during setup,
 in a listener callback, on a listening socket and after failed/terminal setup.
 
@@ -94,8 +115,8 @@ statistics and liveness mutations. Tags do not encrypt control content.
 | Runtime KMREQ/KMRSP | Existing session-bound KM counters/tag, additionally inside ACP1 |
 | FEC parity | Existing separate session-bound FEC envelope, with the negotiated version-3/4/5/6 root/domain |
 | Backup standby RTT request/echo (`0x7f12`) | Version-5 ACP1 envelope before monitoring state; no reliability/liveness mutation |
-| Source DATA | Existing chosen cipher; ACP1 does not change the DATA wire format |
-| Handshake | Existing nonce/socket-ID/role/initial-KM proofs, with the negotiated version-3/4/5/6 root/domain |
+| Source DATA | Mandatory `AES-GCM` (`SRTO_CRYPTOMODE=2`); ACP1 rejects `AUTO` and `AES-CTR` |
+| Handshake | Nonce/socket-ID/role/initial-KM proofs plus canonical two-peer handshake transcript (`v3`–`v6`) |
 
 Nested envelopes, unknown envelope versions and other user-defined runtime
 controls are rejected. New runtime subtypes must receive an explicit coverage
@@ -103,13 +124,17 @@ decision before they are enabled. Existing semantic/window validation still
 applies after successful authentication; a valid MAC is not permission to
 ignore packet bounds or sequence rules.
 
-AES-CTR source DATA remains unauthenticated and malleable. An attacker can still
-forge DATA or exploit its consequences, including eliciting authentic controls
-from a receiver. Select AES-GCM separately (`ENABLE_AEAD_API_PREVIEW=ON`,
-`SRTO_CRYPTOMODE=2`) for source-DATA integrity. ACP1 does not authenticate a
-complete handshake transcript: Stream ID, implementation identity, transport
-settings and other extension fields remain outside its proof. Neither CTR nor
-ACP1 should be described as protecting the entire transport.
+ACP1 mandates `AES-GCM` (`ENABLE_AEAD_API_PREVIEW=ON`, `SRTO_CRYPTOMODE=2`) so
+unauthenticated malleable `AES-CTR` source DATA cannot elicit authentic receiver
+controls or truncate streams. On real `v3`–`v6` handshakes, both proofs also
+bind a canonical two-peer handshake transcript covering Caller/Initiator and
+Listener/Responder `initial_sequence`, `maximum_transmission_unit`,
+`flow_window`, `encryption_field`, `syn_cookie`, `HSREQ`/`HSRSP` (`srt_version`,
+`flags`, receiver/sender TSBPD delays), `congestion_controller`, `npd`,
+`stream_id`, and negotiated `packet_filter` (compressed under `RWSRT-SESSION-<v>`
+domain `5` and bound with `KM_0` under domain `6`). Informational
+`implementation_identity` remains outside the proof, and ACP1 still should not
+be described as a reviewed general-purpose transport security layer.
 
 Other limits include denial of service, traffic analysis, packets withheld or
 reordered beyond the replay window, malicious peers/passphrase holders, weak
@@ -297,7 +322,10 @@ Forged high counters and invalid tags never advance the window. Provider
 failures and sender counter exhaustion fail closed, with no bare-control
 fallback. The receiver drops a bad packet without terminating the connection.
 
-A UDP retry after EAGAIN retains the exact sealed bytes and counter. A protocol
+A UDP retry after EAGAIN retains the exact sealed bytes and counter; when a
+queued cumulative `ACK`, `NAK`, or `ACKACK` is superseded while deferred sends
+are pending, the replacement moves to the tail of the pending FIFO so wire
+transmission preserves monotonically increasing outer counters. A protocol
 retry, including KM timer retries, gets a new outer counter. Inner KM counters
 still increase only when material changes; retries retain the inner ID/body,
 and responses echo that ID. This permits recovery from a lost KMRSP while

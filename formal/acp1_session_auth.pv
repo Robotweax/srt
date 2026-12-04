@@ -1,0 +1,211 @@
+(* SPDX-License-Identifier: MIT *)
+(* Formal Dolev-Yao model of Robotweax SRT Experimental ACP1 (v3..v6) *)
+(* Covers canonical two-peer handshake transcript binding (CRYPTO-01), *)
+(* cookie-bound transactional establishment (CRYPTO-02), directional *)
+(* 0x7f05 runtime control envelopes, #112 inner/outer KM rotation, *)
+(* and mandatory AES-GCM (SRTO_CRYPTOMODE=2, CRYPTO-07). *)
+
+free io: channel.
+
+type key.
+type nonce.
+type sockid.
+type cookie.
+type version.
+type domain.
+type role.
+
+const v_acp1_unicast: version [data].
+const v_acp1_group: version [data].
+
+const dom_handshake_legacy: domain [data].
+const dom_kmreq: domain [data].
+const dom_kmrsp: domain [data].
+const dom_fec: domain [data].
+const dom_transcript: domain [data].
+const dom_handshake_v3_v6: domain [data].
+const dom_acp1_ctrl: domain [data].
+
+const role_caller: role [data].
+const role_listener: role [data].
+
+const zero_cookie: cookie [data].
+const ctr_0: bitstring [data].
+const ctr_1: bitstring [data].
+const km_ctr_1: bitstring [data].
+const ctype_ack: bitstring [data].
+const ctype_kmreq: bitstring [data].
+
+(* Cryptographic primitives *)
+fun pbkdf2_root(bitstring, version, nonce, nonce, sockid, sockid, cookie, cookie, bitstring): key.
+fun pbkdf2_kek(bitstring, nonce): key.
+fun aes_wrap(key, key): bitstring.
+reduc forall kek: key, sek: key; aes_unwrap(kek, aes_wrap(kek, sek)) = sek.
+
+fun hmac(key, bitstring): bitstring.
+fun hkdf_expand_ctrl(key, role): key.
+
+fun aead_enc(key, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: key, iv: bitstring, aad: bitstring, m: bitstring;
+    aead_dec(k, iv, aad, aead_enc(k, iv, aad, m)) = m.
+
+(* Stateless SipHash-2-4 SYN cookie (deliberately excludes ISN per router) *)
+fun syn_cookie(key, sockid, bitstring): cookie.
+
+(* Secret payloads for confidentiality queries *)
+free secret_payload_initial: bitstring [private].
+free secret_payload_rotated: bitstring [private].
+
+(* Security events *)
+event ListenerChallenged(version, sockid, sockid, nonce, nonce, bitstring, bitstring, bitstring).
+event CallerConfirmed(version, sockid, sockid, nonce, nonce, bitstring, bitstring, bitstring).
+event ListenerConfirmed(version, sockid, sockid, nonce, nonce, bitstring, bitstring, bitstring).
+event CallerSentControl(sockid, sockid, key, bitstring, bitstring).
+event ListenerAcceptedControl(sockid, sockid, key, bitstring, bitstring).
+event CallerSentRotation(sockid, sockid, key, bitstring).
+event ListenerAcceptedRotation(sockid, sockid, key, bitstring).
+
+(* Security queries *)
+query attacker(secret_payload_initial).
+query attacker(secret_payload_rotated).
+
+query v: version, ic: sockid, il: sockid, nc: nonce, nl: nonce, km: bitstring, tr: bitstring, gc: bitstring;
+    inj-event(CallerConfirmed(v, ic, il, nc, nl, km, tr, gc))
+        ==> inj-event(ListenerChallenged(v, ic, il, nc, nl, km, tr, gc)).
+
+query v: version, ic: sockid, il: sockid, nc: nonce, nl: nonce, km: bitstring, tr: bitstring, gc: bitstring;
+    inj-event(ListenerConfirmed(v, ic, il, nc, nl, km, tr, gc))
+        ==> inj-event(CallerConfirmed(v, ic, il, nc, nl, km, tr, gc)).
+
+query ic: sockid, il: sockid, kc: key, ctr: bitstring, body: bitstring;
+    event(ListenerAcceptedControl(ic, il, kc, ctr, body))
+        ==> event(CallerSentControl(ic, il, kc, ctr, body)).
+
+query ic: sockid, il: sockid, root: key, km1: bitstring;
+    inj-event(ListenerAcceptedRotation(ic, il, root, km1))
+        ==> inj-event(CallerSentRotation(ic, il, root, km1)).
+
+let Caller(passphrase: bitstring, v: version, caller_isn: bitstring,
+           caller_transport: bitstring, group_ctx: bitstring) =
+    new id_c: sockid;
+    (* Flight 1: INDUCTION *)
+    out(io, (id_c, caller_isn, caller_transport));
+    in(io, (id_l_ind: sockid, c: cookie));
+    if c <> zero_cookie then
+    (* Flight 3: CONCLUSION offer with initial KMREQ *)
+    new nc: nonce;
+    new km_salt0: nonce;
+    new sek0: key;
+    let kek0 = pbkdf2_kek(passphrase, km_salt0) in
+    let km0 = (km_salt0, aes_wrap(kek0, sek0)) in
+    let caller_half = (caller_isn, caller_transport, c) in
+    out(io, (id_c, c, caller_isn, caller_transport, group_ctx, v, nc, km0));
+
+    (* Flight 4: CONCLUSION response (must echo learned cookie != 0; CRYPTO-02) *)
+    in(io, (id_l: sockid, c_resp: cookie, resp_isn: bitstring,
+            resp_transport: bitstring, resp_gc: bitstring,
+            =v, =nc, nl: nonce, proof_l: bitstring, =km0));
+    if c_resp = c && resp_gc = group_ctx then
+    let full_transcript = (caller_half, (resp_isn, resp_transport, c_resp)) in
+    let root = pbkdf2_root(passphrase, v, nc, nl, id_c, id_l, zero_cookie, zero_cookie, group_ctx) in
+    let td_l = hmac(root, (dom_transcript, role_listener, full_transcript)) in
+    let expected_proof_l = hmac(root, (dom_handshake_v3_v6, role_listener, td_l, km0)) in
+    if proof_l = expected_proof_l then
+    let td_c = hmac(root, (dom_transcript, role_caller, full_transcript)) in
+    let proof_c = hmac(root, (dom_handshake_v3_v6, role_caller, td_c, km0)) in
+    event CallerConfirmed(v, id_c, id_l, nc, nl, km0, full_transcript, group_ctx);
+    (* Flight 5: AGREEMENT confirmation *)
+    out(io, (id_c, id_l, c, v, nc, nl, proof_c));
+
+    (* Runtime: directional ACP1 control keys + mandatory AES-GCM DATA + KM rotation *)
+    let k_caller = hkdf_expand_ctrl(root, role_caller) in
+    new ack_seq: bitstring;
+    let ctrl_body = (ctype_ack, ack_seq) in
+    event CallerSentControl(id_c, id_l, k_caller, ctr_0, ctrl_body);
+    let ctrl_tag = hmac(k_caller, (dom_acp1_ctrl, id_l, ctr_0, ctrl_body)) in
+    out(io, (id_l, ctr_0, ctrl_body, ctrl_tag));
+
+    new data_iv0: bitstring;
+    let aad0 = (caller_isn, id_l) in
+    out(io, (aad0, data_iv0, aead_enc(sek0, data_iv0, aad0, secret_payload_initial)));
+
+    (* Runtime KM rotation (#112): inner 0x7f03 counter + outer 0x7f05 counter *)
+    new km_salt1: nonce;
+    new sek1: key;
+    let kek1 = pbkdf2_kek(passphrase, km_salt1) in
+    let km1 = (km_salt1, aes_wrap(kek1, sek1)) in
+    event CallerSentRotation(id_c, id_l, root, km1);
+    let inner_km_tag = hmac(root, (dom_kmreq, role_caller, km_ctr_1, km1)) in
+    let inner_km_pkt = (ctype_kmreq, km_ctr_1, km1, inner_km_tag) in
+    event CallerSentControl(id_c, id_l, k_caller, ctr_1, inner_km_pkt);
+    let outer_km_tag = hmac(k_caller, (dom_acp1_ctrl, id_l, ctr_1, inner_km_pkt)) in
+    out(io, (id_l, ctr_1, inner_km_pkt, outer_km_tag));
+
+    new data_iv1: bitstring;
+    let aad1 = (resp_isn, id_l) in
+    out(io, (aad1, data_iv1, aead_enc(sek1, data_iv1, aad1, secret_payload_rotated))).
+
+let Listener(passphrase: bitstring, cookie_secret: key, v: version,
+             listener_transport: bitstring, expected_gc: bitstring) =
+    new id_l: sockid;
+    (* Stateless INDUCTION router: cookie excludes ISN *)
+    in(io, (id_c_ind: sockid, ind_isn: bitstring, ind_transport: bitstring));
+    let issued_cookie = syn_cookie(cookie_secret, id_c_ind, ind_transport) in
+    out(io, (id_l, issued_cookie));
+
+    (* CONCLUSION admission *)
+    in(io, (id_c: sockid, c_in: cookie, concl_isn: bitstring,
+            concl_transport: bitstring, gc_in: bitstring,
+            =v, nc: nonce, km0: bitstring));
+    if c_in = syn_cookie(cookie_secret, id_c, concl_transport) && gc_in = expected_gc then
+    let (km_salt0: nonce, wrapped_sek0: bitstring) = km0 in
+    let kek0 = pbkdf2_kek(passphrase, km_salt0) in
+    let sek0 = aes_unwrap(kek0, wrapped_sek0) in
+    new nl: nonce;
+    let caller_half = (concl_isn, concl_transport, c_in) in
+    let full_transcript = (caller_half, (concl_isn, listener_transport, c_in)) in
+    let root = pbkdf2_root(passphrase, v, nc, nl, id_c, id_l, zero_cookie, zero_cookie, gc_in) in
+    let td_l = hmac(root, (dom_transcript, role_listener, full_transcript)) in
+    let proof_l = hmac(root, (dom_handshake_v3_v6, role_listener, td_l, km0)) in
+    event ListenerChallenged(v, id_c, id_l, nc, nl, km0, full_transcript, gc_in);
+    out(io, (id_l, c_in, concl_isn, listener_transport, gc_in, v, nc, nl, proof_l, km0));
+
+    (* AGREEMENT confirmation *)
+    in(io, (=id_c, =id_l, =c_in, =v, =nc, =nl, proof_c: bitstring));
+    let td_c = hmac(root, (dom_transcript, role_caller, full_transcript)) in
+    let expected_proof_c = hmac(root, (dom_handshake_v3_v6, role_caller, td_c, km0)) in
+    if proof_c = expected_proof_c then
+    event ListenerConfirmed(v, id_c, id_l, nc, nl, km0, full_transcript, gc_in);
+
+    (* Runtime control reception *)
+    let k_caller = hkdf_expand_ctrl(root, role_caller) in
+    in(io, (=id_l, rx_ctr: bitstring, rx_body: bitstring, rx_tag: bitstring));
+    if rx_tag = hmac(k_caller, (dom_acp1_ctrl, id_l, rx_ctr, rx_body)) then
+    event ListenerAcceptedControl(id_c, id_l, k_caller, rx_ctr, rx_body);
+
+    (* Runtime KM rotation reception *)
+    in(io, (=id_l, rx_km_outer_ctr: bitstring,
+            (=ctype_kmreq, rx_km_inner_ctr: bitstring, km1_in: bitstring, rx_km_inner_tag: bitstring),
+            rx_km_outer_tag: bitstring));
+    let inner_pkt = (ctype_kmreq, rx_km_inner_ctr, km1_in, rx_km_inner_tag) in
+    if rx_km_outer_tag = hmac(k_caller, (dom_acp1_ctrl, id_l, rx_km_outer_ctr, inner_pkt)) then
+    if rx_km_inner_ctr = km_ctr_1
+       && rx_km_inner_tag = hmac(root, (dom_kmreq, role_caller, rx_km_inner_ctr, km1_in)) then
+    let (km_salt1: nonce, wrapped_sek1: bitstring) = km1_in in
+    let sek1 = aes_unwrap(pbkdf2_kek(passphrase, km_salt1), wrapped_sek1) in
+    event ListenerAcceptedRotation(id_c, id_l, root, km1_in).
+
+process
+    new shared_passphrase: bitstring;
+    new listener_cookie_secret: key;
+    new caller_isn: bitstring;
+    new caller_transport: bitstring;
+    new listener_transport: bitstring;
+    new group_ctx: bitstring;
+    out(io, (caller_isn, caller_transport, listener_transport, group_ctx));
+    (
+        (!Caller(shared_passphrase, v_acp1_unicast, caller_isn, caller_transport, group_ctx))
+      | (!Listener(shared_passphrase, listener_cookie_secret, v_acp1_unicast, listener_transport, group_ctx))
+      | (!Caller(shared_passphrase, v_acp1_group, caller_isn, caller_transport, group_ctx))
+      | (!Listener(shared_passphrase, listener_cookie_secret, v_acp1_group, listener_transport, group_ctx))
+    )

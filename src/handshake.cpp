@@ -954,7 +954,9 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
         }
         if (state_ == HandshakeState::awaiting_conclusion_response
             && incoming.request == HandshakeRequest::conclusion
-            && (incoming.syn_cookie == cookie_ || incoming.syn_cookie == 0U)) {
+            && (incoming.syn_cookie == cookie_
+                || (!configuration_.require_session_authentication
+                    && incoming.syn_cookie == 0U))) {
             if (incoming.version != handshake_version_5) {
                 return reject_locally(version_rejection_reason);
             }

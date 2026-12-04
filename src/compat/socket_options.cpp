@@ -1377,6 +1377,12 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             return invalid_parameter();
         }
         if (parsed
+            && (socket.group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+                || options.multicast_group_set || options.multicast_independent
+                || options.multicast_source_set
+                || options.multicast_coordinated))
+            return invalid_parameter();
+        if (parsed
             && (path_identifier_enabled(options)
                 || standby_rtt_enabled(options))
             && !(socket.group_id != SRT_INVALID_SOCK
@@ -1458,7 +1464,8 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
     case SRTO_ROBOTWEAX_MULTICAST: {
         if (!socket.listen_callback_active
             || socket.incoming_group_type != ROBOTWEAX_SRT_GTYPE_MULTICAST
-            || value == nullptr || value_size <= 0
+            || socket.native_options.experimental_acp1() || value == nullptr
+            || value_size <= 0
             || value_size
                 > static_cast<int>(socket.incoming_multicast_key.size()))
             return invalid_parameter();
@@ -1471,7 +1478,10 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
     case SRTO_ROBOTWEAX_MCAST_COORDINATED: {
         bool parsed = false;
         if (socket.listen_callback_active || socket.group_id != SRT_INVALID_SOCK
-            || !read_boolean(value, value_size, parsed))
+            || !read_boolean(value, value_size, parsed)
+            || (parsed
+                && (options.rendezvous
+                    || socket.native_options.experimental_acp1())))
             return invalid_parameter();
         options.multicast_coordinated = parsed;
         return 0;
@@ -1481,7 +1491,9 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
         if (socket.listen_callback_active
             || !read_boolean(value, value_size, parsed)
             || (parsed
-                && (options.rendezvous || options.transmission_type != SRTT_LIVE
+                && (options.rendezvous
+                    || socket.native_options.experimental_acp1()
+                    || options.transmission_type != SRTT_LIVE
                     || (socket.group_id != SRT_INVALID_SOCK
                         && socket.group_type
                             != ROBOTWEAX_SRT_GTYPE_MULTICAST))))
@@ -1492,6 +1504,7 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
     case SRTO_ROBOTWEAX_MCAST_SOURCE: {
         IpEndpoint endpoint;
         if (socket.listen_callback_active || socket.group_id != SRT_INVALID_SOCK
+            || options.rendezvous || socket.native_options.experimental_acp1()
             || decode_ip_endpoint(static_cast<const sockaddr*>(value),
                    value_size, endpoint, true)
                 == SRT_ERROR
@@ -1717,6 +1730,13 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
         bool parsed = false;
         if (!read_boolean(value, value_size, parsed))
+            return invalid_parameter();
+        if (parsed
+            && (socket.group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+                || socket.incoming_group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+                || options.multicast_group_set || options.multicast_independent
+                || options.multicast_source_set
+                || options.multicast_coordinated))
             return invalid_parameter();
         if (socket.group_id != SRT_INVALID_SOCK
             && parsed != socket.native_options.experimental_acp1())

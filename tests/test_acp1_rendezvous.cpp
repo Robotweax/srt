@@ -265,12 +265,23 @@ TEST(acp1_rendezvous_public_rotates_ctr_gcm_ipv4_ipv6_sync_async)
                     set(handles[i], SRTO_KMPREANNOUNCE, 1);
                     set(handles[i], SRTO_KMREFRESHRATE, 8);
 #ifdef ENABLE_AEAD_API_PREVIEW
+                    if (mode != 2) {
+                        REQUIRE_EQ(srt_setsockflag(handles[i], SRTO_CRYPTOMODE,
+                                       &mode, sizeof(mode)),
+                            SRT_ERROR);
+                        continue;
+                    }
                     set(handles[i], SRTO_CRYPTOMODE, mode);
 #endif
                     if (asynchronous)
                         set(handles[i], SRTO_RCVSYN, 0);
                     bind_loopback(handles[i], ipv6, addresses[i], sizes[i]);
                     REQUIRE(!active(handles[i]));
+                }
+                if (mode != 2) {
+                    for (auto handle : handles)
+                        REQUIRE_EQ(srt_close(handle), 0);
+                    continue;
                 }
                 int left = SRT_ERROR, right = SRT_ERROR;
                 std::thread first([&] {
@@ -339,6 +350,7 @@ TEST(acp1_rendezvous_public_rejects_unprotected_peer_and_wrong_secret)
         for (unsigned i = 0; i < 2; ++i) {
             const bool protected_peer = scenario == 2 || i == scenario;
             if (protected_peer) {
+                set(handles[i], SRTO_CRYPTOMODE, 2);
                 set(handles[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
                 set(handles[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
             }
@@ -458,6 +470,7 @@ TEST(acp1_rendezvous_public_requires_final_proof_despite_signed_early_controls)
     const auto state = std::make_shared<ProofFaultState>();
     std::array<ProofFault, 2> faults;
     for (int i = 0; i < 2; ++i) {
+        set(handles[i], SRTO_CRYPTOMODE, 2);
         set(handles[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
         set(handles[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
         set(handles[i], SRTO_RENDEZVOUS, 1);
@@ -526,6 +539,12 @@ TEST(acp1_rendezvous_file_stream_rotates_ctr_and_gcm)
             set(handles[i], SRTO_KMPREANNOUNCE, 1);
             set(handles[i], SRTO_KMREFRESHRATE, 8);
 #ifdef ENABLE_AEAD_API_PREVIEW
+            if (mode != 2) {
+                REQUIRE_EQ(srt_setsockflag(handles[i], SRTO_CRYPTOMODE, &mode,
+                               sizeof(mode)),
+                    SRT_ERROR);
+                continue;
+            }
             set(handles[i], SRTO_CRYPTOMODE, mode);
 #endif
             constexpr std::string_view secret =
@@ -534,6 +553,11 @@ TEST(acp1_rendezvous_file_stream_rotates_ctr_and_gcm)
                            secret.data(), secret.size()),
                 0);
             bind_loopback(handles[i], false, addresses[i], sizes[i]);
+        }
+        if (mode != 2) {
+            for (auto handle : handles)
+                REQUIRE_EQ(srt_close(handle), 0);
+            continue;
         }
         int left = SRT_ERROR, right = SRT_ERROR;
         std::thread first([&] {
@@ -633,6 +657,7 @@ TEST(acp1_rendezvous_rejects_failed_transport_staging_before_publication)
     std::array<int, 2> sizes {};
     std::array<MssFault, 2> faults;
     for (unsigned i = 0; i < 2; ++i) {
+        set(handles[i], SRTO_CRYPTOMODE, 2);
         set(handles[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
         set(handles[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
         set(handles[i], SRTO_RENDEZVOUS, 1);
@@ -663,6 +688,160 @@ TEST(acp1_rendezvous_rejects_failed_transport_staging_before_publication)
     for (auto handle : handles) {
         REQUIRE(srt_getsockstate(handle) != SRTS_CONNECTED);
         REQUIRE(!active(handle));
+    }
+}
+
+namespace {
+struct RendezvousTranscriptFault {
+    std::shared_ptr<compat::DatagramChannel> channel;
+    unsigned mode =
+        0; // 0 = ISN+1, 1 = flow_window=32, 2 = TSBPD+16, 3 = 2 forged HSRSPs
+    std::atomic_uint altered {0};
+    ~RendezvousTranscriptFault()
+    {
+        if (channel)
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+};
+
+UdpIoResult rendezvous_transcript_fault_hook(
+    std::span<const std::byte> bytes, IpEndpoint peer, void* opaque) noexcept
+{
+    auto& state = *static_cast<RendezvousTranscriptFault*>(opaque);
+    const auto decoded = decode_handshake_datagram(bytes);
+    if (!decoded
+        || decoded.message.packet.request != HandshakeRequest::conclusion
+        || !decoded.message.has_handshake_extension
+        || decoded.message.extension_type
+            != HandshakeExtensionType::handshake_response
+        || !decoded.message.has_session_authentication) {
+        return state.channel->socket.send_to(bytes, peer);
+    }
+    if (state.mode == 3) {
+        if (state.altered.load() == 0U) {
+            auto extensions =
+                bytes.subspan(packet_header_size + handshake_size);
+            while (!extensions.empty()) {
+                const auto ext = decode_extension(extensions);
+                if (!ext)
+                    break;
+                if (ext.extension.type
+                    == HandshakeExtensionType::session_authentication) {
+                    const auto auth_offset = static_cast<std::size_t>(
+                        ext.extension.content.data() - bytes.data());
+                    for (unsigned i = 0; i < 2; ++i) {
+                        std::array<std::byte, 1500> forged {};
+                        std::copy(bytes.begin(), bytes.end(), forged.begin());
+                        forged[auth_offset + 36] ^=
+                            static_cast<std::byte>(0x21U + i * 5U);
+                        forged[auth_offset + 68] ^=
+                            static_cast<std::byte>(0x91U + i * 3U);
+                        (void)state.channel->socket.send_to(
+                            std::span {forged}.first(bytes.size()), peer);
+                        ++state.altered;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+                    break;
+                }
+                extensions = extensions.subspan(ext.bytes_consumed);
+            }
+        }
+        return state.channel->socket.send_to(bytes, peer);
+    }
+
+    std::array<std::byte, 1500> copy {};
+    std::copy(bytes.begin(), bytes.end(), copy.begin());
+    if (state.mode == 0) {
+        const std::uint32_t shifted =
+            decoded.message.packet.initial_sequence.advanced(1).value();
+        for (unsigned i = 0; i < 4; ++i)
+            copy[24 + i] = std::byte(shifted >> (24U - 8U * i));
+        ++state.altered;
+    } else if (state.mode == 1) {
+        const std::uint32_t throttled = 32U;
+        for (unsigned i = 0; i < 4; ++i)
+            copy[32 + i] = std::byte(throttled >> (24U - 8U * i));
+        ++state.altered;
+    } else if (state.mode == 2) {
+        auto extensions = bytes.subspan(packet_header_size + handshake_size);
+        while (!extensions.empty()) {
+            const auto ext = decode_extension(extensions);
+            if (!ext)
+                break;
+            if (ext.extension.type
+                == HandshakeExtensionType::handshake_response) {
+                const auto offset = static_cast<std::size_t>(
+                    ext.extension.content.data() - bytes.data());
+                copy[offset + 9] ^= std::byte {0x10};
+                ++state.altered;
+                break;
+            }
+            extensions = extensions.subspan(ext.bytes_consumed);
+        }
+    }
+    return state.channel->socket.send_to(
+        std::span {copy}.first(bytes.size()), peer);
+}
+} // namespace
+
+TEST(acp1_rendezvous_rejects_wire_tampering_and_tolerates_bounded_forged_proofs)
+{
+    constexpr std::string_view secret = "acp1-rendezvous-transcript-fixture";
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        Sockets sockets;
+        const std::array handles {sockets.create(), sockets.create()};
+        std::array<sockaddr_storage, 2> addresses {};
+        std::array<int, 2> sizes {};
+        std::array<RendezvousTranscriptFault, 2> faults;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (mode == 0) {
+                set(handles[i], SRTO_TRANSTYPE, SRTT_FILE);
+                set(handles[i], SRTO_MESSAGEAPI, 0);
+            }
+            set(handles[i], SRTO_CRYPTOMODE, 2);
+            set(handles[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+            set(handles[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+            set(handles[i], SRTO_RENDEZVOUS, 1);
+            set(handles[i], SRTO_CONNTIMEO, mode == 3 ? 1000 : 150);
+            set(handles[i], SRTO_RCVTIMEO, 1500);
+            set(handles[i], SRTO_SNDTIMEO, 1500);
+            REQUIRE_EQ(srt_setsockflag(handles[i], SRTO_PASSPHRASE,
+                           secret.data(), secret.size()),
+                0);
+            bind_loopback(handles[i], false, addresses[i], sizes[i]);
+            faults[i].channel =
+                compat::SocketRegistry::instance().find(handles[i])->channel;
+            faults[i].mode = mode;
+            faults[i].channel->set_send_hook_for_testing(
+                rendezvous_transcript_fault_hook, &faults[i]);
+        }
+        int left = SRT_ERROR, right = SRT_ERROR;
+        std::thread first([&] {
+            left = srt_connect(handles[0],
+                reinterpret_cast<sockaddr*>(&addresses[1]), sizes[1]);
+        });
+        std::thread second([&] {
+            right = srt_connect(handles[1],
+                reinterpret_cast<sockaddr*>(&addresses[0]), sizes[0]);
+        });
+        first.join();
+        second.join();
+        REQUIRE((faults[0].altered.load() + faults[1].altered.load()) > 0U);
+        if (mode < 3) {
+            REQUIRE_EQ(left, SRT_ERROR);
+            REQUIRE_EQ(right, SRT_ERROR);
+            for (auto handle : handles) {
+                REQUIRE(srt_getsockstate(handle) != SRTS_CONNECTED);
+                REQUIRE(!active(handle));
+            }
+        } else {
+            REQUIRE_EQ(left, 0);
+            REQUIRE_EQ(right, 0);
+            for (auto handle : handles) {
+                REQUIRE_EQ(srt_getsockstate(handle), SRTS_CONNECTED);
+                REQUIRE(active(handle));
+            }
+        }
     }
 }
 #endif

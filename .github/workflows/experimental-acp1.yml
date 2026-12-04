@@ -8,8 +8,11 @@ on:
       - 'include/**'
       - 'tests/**'
       - 'fuzz/**'
+      - 'formal/**'
       - 'CMakeLists.txt'
       - 'interop/run_mbedtls_peers.py'
+      - 'tools/build_proverif.py'
+      - 'tools/run_proverif.py'
       - '.github/workflows/experimental-acp1.yml'
   pull_request:
     paths:
@@ -17,8 +20,11 @@ on:
       - 'include/**'
       - 'tests/**'
       - 'fuzz/**'
+      - 'formal/**'
       - 'CMakeLists.txt'
       - 'interop/run_mbedtls_peers.py'
+      - 'tools/build_proverif.py'
+      - 'tools/run_proverif.py'
       - '.github/workflows/experimental-acp1.yml'
   workflow_dispatch:
 
@@ -110,10 +116,40 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cmake -S . -B acp1-fuzz -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON -DROBOTWEAX_SRT_BUILD_FUZZERS=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_BUILD_FUZZERS=ON \
             -DROBOTWEAX_SRT_BUILD_TESTS=OFF -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
             -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
           cmake --build acp1-fuzz --target fuzz_acp1_control_open --parallel 4
           mkdir acp1-corpus
           python3 -c "import struct; open('acp1-corpus/keepalive','wb').write(struct.pack('!IIIII',0x80010000,0,7,102,0))"
           acp1-fuzz/fuzz_acp1_control_open acp1-corpus -runs=2000 -max_len=1500 -timeout=5
+
+  formal:
+    name: ACP1 ProVerif formal verification
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OCaml compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ocaml
+      - name: Build checksum-pinned ProVerif 2.05
+        run: python3 tools/build_proverif.py --output proverif-tool
+      - name: Verify ACP1 protocol model and CRYPTO-01 non-vacuity mutant
+        run: |
+          python3 tools/run_proverif.py \
+            --proverif proverif-tool/bin/proverif \
+            --model formal/acp1_session_auth.pv \
+            --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
+            --output acp1-evidence/proverif.json
+      - name: Preserve formal verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acp1-proverif
+          path: acp1-evidence/proverif.json
+          if-no-files-found: ignore

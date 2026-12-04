@@ -41,6 +41,9 @@ bool equal(
     unsigned difference = 0;
     for (std::size_t i = 0; i < left.size(); ++i)
         difference |= std::to_integer<unsigned>(left[i] ^ right[i]);
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(difference));
+#endif
     return difference == 0;
 }
 void put64(std::span<std::byte, 8> out, std::uint64_t value) noexcept
@@ -161,11 +164,9 @@ Error SessionAuthentication::establish(std::span<const std::byte> passphrase,
         if (!equal(peer.caller_nonce, parameters_.caller_nonce)
             || zero(peer.listener_nonce))
             return Error::invalid_key_material;
-        parameters_.listener_nonce = peer.listener_nonce;
     } else {
         if (!peer.is_offer())
             return Error::invalid_key_material;
-        parameters_.caller_nonce = peer.caller_nonce;
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     compat::hybrid::Context hybrid_context;
@@ -176,13 +177,15 @@ Error SessionAuthentication::establish(std::span<const std::byte> passphrase,
 #else
     std::array<std::byte, 112 + acp1_group_rendezvous_context_size> salt {};
 #endif
+    const auto& caller_nonce =
+        caller_ ? parameters_.caller_nonce : peer.caller_nonce;
+    const auto& listener_nonce =
+        caller_ ? peer.listener_nonce : parameters_.listener_nonce;
     std::copy(domain_label.begin(), domain_label.end(), salt.begin());
     salt[14] =
         std::byte {static_cast<unsigned char>('0' + parameters_.version)};
-    std::copy(parameters_.caller_nonce.begin(), parameters_.caller_nonce.end(),
-        salt.begin() + 16);
-    std::copy(parameters_.listener_nonce.begin(),
-        parameters_.listener_nonce.end(), salt.begin() + 48);
+    std::copy(caller_nonce.begin(), caller_nonce.end(), salt.begin() + 16);
+    std::copy(listener_nonce.begin(), listener_nonce.end(), salt.begin() + 48);
     put64(std::span {salt}.subspan<80, 8>(),
         caller_ ? local_socket_id : peer_socket_id);
     put64(std::span {salt}.subspan<88, 8>(),
@@ -197,13 +200,16 @@ Error SessionAuthentication::establish(std::span<const std::byte> passphrase,
     std::copy(group_context.begin(), group_context.end(),
         salt.begin() + context_offset);
     const auto salt_size = context_offset + group_context.size();
+    std::array<std::byte, 32> candidate_key {};
     const auto result = provider_.pbkdf2_hmac_sha1(
-        passphrase, std::span {salt}.first(salt_size), 2048, key_);
+        passphrase, std::span {salt}.first(salt_size), 2048, candidate_key);
     if (result != Error::none) {
-        provider_.secure_erase(key_);
+        provider_.secure_erase(candidate_key);
         return result;
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    std::array<std::byte, 32> candidate_caller_control {};
+    std::array<std::byte, 32> candidate_listener_control {};
     if (control_version(parameters_.version)) {
         // RFC 5869 single-block Expand, with the session root as PRK.
         std::array<std::byte, 18> info {};
@@ -213,15 +219,30 @@ Error SessionAuthentication::establish(std::span<const std::byte> passphrase,
         info[17] = std::byte {1};
         for (const bool caller : {true, false}) {
             info[16] = std::byte {static_cast<unsigned char>(caller ? 1 : 2)};
-            const auto derived = provider_.hmac_sha256(key_, info,
-                caller ? caller_control_key_ : listener_control_key_);
+            const auto derived = provider_.hmac_sha256(candidate_key, info,
+                caller ? candidate_caller_control : candidate_listener_control);
             if (derived != Error::none) {
-                provider_.secure_erase(key_);
-                provider_.secure_erase(caller_control_key_);
-                provider_.secure_erase(listener_control_key_);
+                provider_.secure_erase(candidate_key);
+                provider_.secure_erase(candidate_caller_control);
+                provider_.secure_erase(candidate_listener_control);
                 return derived;
             }
         }
+    }
+#endif
+    if (caller_) {
+        parameters_.listener_nonce = peer.listener_nonce;
+    } else {
+        parameters_.caller_nonce = peer.caller_nonce;
+    }
+    key_ = candidate_key;
+    provider_.secure_erase(candidate_key);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    if (control_version(parameters_.version)) {
+        caller_control_key_ = candidate_caller_control;
+        listener_control_key_ = candidate_listener_control;
+        provider_.secure_erase(candidate_caller_control);
+        provider_.secure_erase(candidate_listener_control);
     }
 #endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -257,22 +278,173 @@ Error SessionAuthentication::retract_unverified() noexcept
     ready_ = false;
     return Error::none;
 }
-Error SessionAuthentication::mac(std::uint8_t domain, bool caller,
-    std::uint64_t counter, std::span<const std::byte> input,
-    std::span<std::byte, 32> output) noexcept
+
+Error SessionAuthentication::establish_and_verify(
+    std::span<const std::byte> passphrase,
+    const SessionAuthenticationParameters& peer,
+    std::span<const std::byte> initial_material, std::uint32_t local_socket_id,
+    std::uint32_t peer_socket_id, std::uint32_t local_cookie,
+    std::uint32_t peer_cookie, std::span<const std::byte> group_context,
+    std::span<const std::byte> transcript) noexcept
 {
-    auto maximum = last_sent_.size();
+    if (!started_ || ready_ || !caller_ || passphrase.empty()
+        || !local_socket_id || !peer_socket_id)
+        return Error::invalid_state;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (peer_authentication_)
+        return Error::invalid_state;
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+    if (hybrid_version(parameters_.version) && hybrid_revoked_)
+        return Error::invalid_state;
+#endif
+    if (!transcript.empty()
+        && (!is_acp1_session_version(parameters_.version)
+            || transcript.size() > acp1_maximum_transcript_size))
+        return Error::invalid_state;
+    const bool rendezvous =
+        parameters_.version == acp1_rendezvous_session_version
+        || parameters_.version == acp1_group_rendezvous_session_version;
+    if (rendezvous
+            ? (!local_cookie || !peer_cookie || local_cookie == peer_cookie)
+            : (local_cookie != 0 || peer_cookie != 0))
+        return Error::invalid_key_material;
+    const auto context_size = parameters_.version == acp1_group_session_version
+        ? acp1_group_context_size
+        : parameters_.version == acp1_group_rendezvous_session_version
+        ? acp1_group_rendezvous_context_size
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+        : hybrid_version(parameters_.version) ? hybrid_control_context_size
+#endif
+                                              : 0U;
+    auto maximum_material = last_sent_.size();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (hybrid_version(parameters_.version))
-        maximum = hybrid_control_maximum_proof_material;
+        maximum_material = hybrid_control_maximum_proof_material;
 #endif
-    if (!ready_ || input.size() > maximum)
+    if (group_context.size() != context_size
+        || initial_material.size() > maximum_material
+        || peer.version != parameters_.version || !peer.is_proof()
+        || !equal(peer.caller_nonce, parameters_.caller_nonce))
+        return Error::invalid_key_material;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+    compat::hybrid::Context hybrid_context;
+    if (hybrid_version(parameters_.version)
+        && !compat::hybrid::decode(group_context, hybrid_context))
+        return Error::invalid_key_material;
+    std::array<std::byte, 112 + hybrid_control_context_size> salt {};
+#else
+    std::array<std::byte, 112 + acp1_group_rendezvous_context_size> salt {};
+#endif
+    std::copy(domain_label.begin(), domain_label.end(), salt.begin());
+    salt[14] =
+        std::byte {static_cast<unsigned char>('0' + parameters_.version)};
+    std::copy(parameters_.caller_nonce.begin(), parameters_.caller_nonce.end(),
+        salt.begin() + 16);
+    std::copy(peer.listener_nonce.begin(), peer.listener_nonce.end(),
+        salt.begin() + 48);
+    put64(std::span {salt}.subspan<80, 8>(), local_socket_id);
+    put64(std::span {salt}.subspan<88, 8>(), peer_socket_id);
+    if (rendezvous) {
+        put64(std::span {salt}.subspan<96, 8>(), local_cookie);
+        put64(std::span {salt}.subspan<104, 8>(), peer_cookie);
+    }
+    const auto context_offset = rendezvous ? 112U : 96U;
+    std::copy(group_context.begin(), group_context.end(),
+        salt.begin() + context_offset);
+    const auto salt_size = context_offset + group_context.size();
+    std::array<std::byte, 32> candidate_key {};
+    const auto result = provider_.pbkdf2_hmac_sha1(
+        passphrase, std::span {salt}.first(salt_size), 2048, candidate_key);
+    if (result != Error::none) {
+        provider_.secure_erase(candidate_key);
+        return result;
+    }
+    std::array<std::byte, 32> expected_proof {};
+    const Error mac_result = handshake_mac(
+        candidate_key, false, initial_material, transcript, expected_proof);
+    const bool valid =
+        mac_result == Error::none && equal(expected_proof, peer.proof);
+    provider_.secure_erase(expected_proof);
+    if (!valid) {
+        provider_.secure_erase(candidate_key);
+        return mac_result == Error::none ? Error::invalid_key_material
+                                         : mac_result;
+    }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    std::array<std::byte, 32> candidate_caller_control {};
+    std::array<std::byte, 32> candidate_listener_control {};
+    if (control_version(parameters_.version)) {
+        std::array<std::byte, 18> info {};
+        constexpr char label[] = "RWSRT-ACP1-1";
+        for (std::size_t i = 0; i < sizeof(label) - 1; ++i)
+            info[i] = std::byte {static_cast<unsigned char>(label[i])};
+        info[17] = std::byte {1};
+        for (const bool caller : {true, false}) {
+            info[16] = std::byte {static_cast<unsigned char>(caller ? 1 : 2)};
+            const auto derived = provider_.hmac_sha256(candidate_key, info,
+                caller ? candidate_caller_control : candidate_listener_control);
+            if (derived != Error::none) {
+                provider_.secure_erase(candidate_key);
+                provider_.secure_erase(candidate_caller_control);
+                provider_.secure_erase(candidate_listener_control);
+                return derived;
+            }
+        }
+    }
+#endif
+    parameters_.listener_nonce = peer.listener_nonce;
+    key_ = candidate_key;
+    provider_.secure_erase(candidate_key);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    if (control_version(parameters_.version)) {
+        caller_control_key_ = candidate_caller_control;
+        listener_control_key_ = candidate_listener_control;
+        provider_.secure_erase(candidate_caller_control);
+        provider_.secure_erase(candidate_listener_control);
+    }
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+    if (hybrid_version(parameters_.version)) {
+        std::copy(group_context.begin(), group_context.end(),
+            hybrid_context_.begin());
+        hybrid_local_socket_id_ = local_socket_id;
+        hybrid_peer_socket_id_ = peer_socket_id;
+        hybrid_peer_confirmed_ = true;
+    }
+#endif
+    ready_ = true;
+    return Error::none;
+}
+
+Error SessionAuthentication::mac_with_key(std::span<const std::byte, 32> key,
+    std::uint8_t domain, bool caller, std::uint64_t counter,
+    std::span<const std::byte> input, std::span<std::byte, 32> output) noexcept
+{
+    auto maximum = last_sent_.size();
+    if (domain == 5) {
+        if (!is_acp1_session_version(parameters_.version))
+            return Error::invalid_state;
+        maximum = acp1_maximum_transcript_size;
+    } else if (domain == 6) {
+        if (!is_acp1_session_version(parameters_.version))
+            return Error::invalid_state;
+        maximum = 32U + 2U + last_sent_.size();
+    }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+    else if (hybrid_version(parameters_.version)) {
+        maximum = hybrid_control_maximum_proof_material;
+    }
+#endif
+    if (input.size() > maximum)
         return Error::invalid_state;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
-    std::array<std::byte, 28 + hybrid_control_maximum_proof_material> bytes {};
+    constexpr std::size_t scratch_payload = std::max(
+        acp1_maximum_transcript_size, hybrid_control_maximum_proof_material);
 #else
-    std::array<std::byte, 156> bytes {};
+    constexpr std::size_t scratch_payload = acp1_maximum_transcript_size;
 #endif
+    std::array<std::byte, 28 + scratch_payload> bytes {};
     std::copy(domain_label.begin(), domain_label.end(), bytes.begin());
     bytes[14] =
         std::byte {static_cast<unsigned char>('0' + parameters_.version)};
@@ -290,30 +462,79 @@ Error SessionAuthentication::mac(std::uint8_t domain, bool caller,
     bytes[27] = std::byte(input.size());
     std::copy(input.begin(), input.end(), bytes.begin() + 28);
     return provider_.hmac_sha256(
-        key_, std::span {bytes}.first(28 + input.size()), output);
+        key, std::span {bytes}.first(28 + input.size()), output);
 }
+
+Error SessionAuthentication::handshake_mac(std::span<const std::byte, 32> key,
+    bool caller, std::span<const std::byte> initial_material,
+    std::span<const std::byte> transcript,
+    std::span<std::byte, 32> output) noexcept
+{
+    if (transcript.empty())
+        return mac_with_key(key, 1, caller, 0, initial_material, output);
+    if (!is_acp1_session_version(parameters_.version)
+        || initial_material.size() > last_sent_.size()
+        || transcript.size() > acp1_maximum_transcript_size)
+        return Error::invalid_state;
+    std::array<std::byte, 32> transcript_digest {};
+    const Error digested =
+        mac_with_key(key, 5, caller, 0, transcript, transcript_digest);
+    if (digested != Error::none) {
+        provider_.secure_erase(transcript_digest);
+        return digested;
+    }
+    std::array<std::byte, 32 + 2 + 128> combined {};
+    std::copy(
+        transcript_digest.begin(), transcript_digest.end(), combined.begin());
+    provider_.secure_erase(transcript_digest);
+    combined[32] = std::byte(initial_material.size() >> 8U);
+    combined[33] = std::byte(initial_material.size());
+    std::copy(initial_material.begin(), initial_material.end(),
+        combined.begin() + 34);
+    const Error result = mac_with_key(key, 6, caller, 0,
+        std::span {combined}.first(34 + initial_material.size()), output);
+    provider_.secure_erase(combined);
+    return result;
+}
+
+Error SessionAuthentication::mac(std::uint8_t domain, bool caller,
+    std::uint64_t counter, std::span<const std::byte> input,
+    std::span<std::byte, 32> output) noexcept
+{
+    if (!ready_)
+        return Error::invalid_state;
+    return mac_with_key(key_, domain, caller, counter, input, output);
+}
+
 Error SessionAuthentication::handshake_proof(bool caller,
     std::span<const std::byte> initial_material,
-    SessionAuthenticationParameters& output) noexcept
+    SessionAuthenticationParameters& output,
+    std::span<const std::byte> transcript) noexcept
 {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (peer_authentication_)
         return Error::invalid_state;
 #endif
+    if (!ready_)
+        return Error::invalid_state;
     output = parameters_;
     if (hybrid_version(parameters_.version) && caller != caller_)
         return Error::invalid_state;
-    return mac(1, caller, 0, initial_material, output.proof);
+    return handshake_mac(
+        key_, caller, initial_material, transcript, output.proof);
 }
+
 bool SessionAuthentication::verify_handshake(bool caller,
     std::span<const std::byte> initial_material,
-    const SessionAuthenticationParameters& peer) noexcept
+    const SessionAuthenticationParameters& peer,
+    std::span<const std::byte> transcript) noexcept
 {
-    if (hybrid_version(parameters_.version) && caller == caller_)
+    if (!ready_ || (hybrid_version(parameters_.version) && caller == caller_))
         return false;
     auto expected = parameters_;
-    const bool valid =
-        mac(1, caller, 0, initial_material, expected.proof) == Error::none
+    const bool valid = handshake_mac(key_, caller, initial_material, transcript,
+                           expected.proof)
+            == Error::none
         && expected.matches(peer);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (valid && hybrid_version(parameters_.version))

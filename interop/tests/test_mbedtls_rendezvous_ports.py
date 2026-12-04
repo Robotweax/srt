@@ -66,6 +66,6 @@ class MbedTlsRendezvousPortsTests(unittest.TestCase):
                     patch.object(peers, 'run_scenario', scenario), \
                     redirect_stdout(io.StringIO()):
                 peers.main()
-            self.assertEqual(len(server_commands), 12)
-            self.assertEqual(len(json.loads((root/'result.json').read_text())), 12)
+            self.assertEqual(len(server_commands), 6)
+            self.assertEqual(len(json.loads((root/'result.json').read_text())), 6)
         self.assertFalse(active)

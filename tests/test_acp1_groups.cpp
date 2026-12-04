@@ -47,7 +47,7 @@ bool flag(SRTSOCKET s, SRT_SOCKOPT o)
     REQUIRE_EQ(srt_getsockflag(s, o, &v, &n), 0);
     return v;
 }
-void configure(SRTSOCKET s, bool acp = true, bool gcm = false)
+void configure(SRTSOCKET s, bool acp = true, bool gcm = true)
 {
     set(s, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
     if (acp)
@@ -185,6 +185,32 @@ TEST(acp1_groups_broadcast_backup_rotation_late_join_replacement_and_policy)
                 set(group, SRTO_ROBOTWEAX_STANDBYRTT_REQUIRED, 1);
             }
             REQUIRE(!flag(group, SRTO_ROBOTWEAX_ACP1_ACTIVE));
+            if (!gcm) {
+                sockaddr_in reject_address {};
+                reject_address.sin_family = AF_INET;
+                reject_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                REQUIRE_EQ(srt_bind(listener,
+                               reinterpret_cast<sockaddr*>(&reject_address),
+                               sizeof(reject_address)),
+                    0);
+                REQUIRE_EQ(srt_listen(listener, 8), SRT_ERROR);
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+                reject_address.sin_port = htons(9);
+                auto* config = srt_create_config();
+                REQUIRE(config);
+                REQUIRE_EQ(
+                    srt_config_add(config, SRTO_ROBOTWEAX_PATHID, "path-a", 6),
+                    0);
+                auto endpoint = srt_prepare_endpoint(nullptr,
+                    reinterpret_cast<const sockaddr*>(&reject_address),
+                    sizeof(reject_address));
+                endpoint.config = config;
+                REQUIRE_EQ(srt_connect_group(group, &endpoint, 1), SRT_ERROR);
+                srt_delete_config(config);
+                REQUIRE_EQ(endpoint.errorcode, SRT_ESECFAIL);
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+                continue;
+            }
             sockaddr_in address {};
             address.sin_family = AF_INET;
             address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

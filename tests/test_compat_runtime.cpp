@@ -14641,7 +14641,188 @@ TEST(acp1_runtime_splits_sparse_naks_to_fit_small_mss)
     REQUIRE(naks > 1U);
     REQUIRE(!fixture.runtime->broken());
 }
+
+TEST(
+    acp1_runtime_superseded_controls_under_backpressure_keep_monotonic_counters)
+{
+    AcpRuntimeFixture fixture;
+    struct BlockedWire {
+        std::vector<std::vector<std::byte>> accepted;
+        bool blocked = true;
+    } wire_state;
+    fixture.channel->set_send_hook_for_testing(
+        [](std::span<const std::byte> bytes, Ipv4Endpoint,
+            void* context) noexcept -> UdpIoResult {
+            auto& state = *static_cast<BlockedWire*>(context);
+            if (state.blocked)
+                return UdpIoResult {.error = Error::would_block};
+            state.accepted.emplace_back(bytes.begin(), bytes.end());
+            return UdpIoResult {.bytes_transferred = bytes.size()};
+        },
+        &wire_state);
+
+    auto deliver_full_ack = [&](std::uint32_t ack_seq, std::uint32_t next_seq) {
+        std::array<std::byte, 64> ack_payload {};
+        const auto encoded = encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::full,
+                .acknowledgement_number = ack_seq,
+                .next_sequence = SequenceNumber {next_seq},
+                .round_trip_time_microseconds = 1000,
+                .round_trip_time_variance_microseconds = 200,
+                .available_receive_buffer_packets = 128},
+            ack_payload);
+        REQUIRE(encoded);
+        std::array<std::byte, 256> raw {}, sealed {};
+        const auto packet_encoded = encode_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement,
+                    .type_specific = ack_seq,
+                    .timestamp = PacketTimestamp {static_cast<std::uint32_t>(
+                        fixture.now)},
+                    .destination_socket_id = 200},
+                .payload =
+                    std::span {ack_payload}.first(encoded.bytes_written)},
+            raw);
+        REQUIRE(packet_encoded);
+        std::size_t written = packet_encoded.bytes_written;
+        REQUIRE_EQ(fixture.caller.session_authentication()->seal_control(
+                       std::span {raw}.first(written), sealed, written),
+            Error::none);
+        fixture.deliver(std::span {sealed}.first(written));
+    };
+
+    // 1. Seed initial ACKACK at the head of pending_datagram_head_ under EAGAIN.
+    deliver_full_ack(1, 900);
+
+    // 2. Enqueue 65 KMRSP controls behind the queued ACKACK while still blocked.
+    std::array<std::byte, 256> km {};
+    std::size_t km_size = 0;
+    REQUIRE_EQ(fixture.caller.session_authentication()->seal(
+                   false, fixture.initial_material, km, km_size),
+        Error::none);
+    const auto km_body = std::span {km}.first(km_size);
+    for (unsigned i = 0; i < 65; ++i) {
+        fixture.now += 100;
+        fixture.deliver(fixture.wire(ControlType::user_defined, km_body,
+            authenticated_key_request_subtype));
+    }
+
+    // 3. Trigger a newer ACKACK that supersedes the head ACKACK with a counter
+    // > 64 ahead of the earliest queued KMRSP.
+    fixture.now += 100;
+    deliver_full_ack(2, 900);
+    REQUIRE(wire_state.accepted.empty());
+
+    // 4. Unblock UDP and flush all pending controls. Every emitted control must
+    // arrive in strictly increasing counter order and pass open_control().
+    wire_state.blocked = false;
+    for (unsigned step = 0; step < 4; ++step) {
+        fixture.now += 2'000;
+        (void)fixture.runtime->poll();
+    }
+    REQUIRE(wire_state.accepted.size() >= 66U);
+    for (const auto& datagram : wire_state.accepted) {
+        const auto outer = decode_packet(datagram);
+        REQUIRE(outer);
+        PacketView inner;
+        REQUIRE(fixture.caller.session_authentication()->open_control(
+            outer.packet, inner));
+    }
+    REQUIRE(!fixture.runtime->broken());
+}
 #endif
+
+TEST(session_auth_ctr_fec_parity_does_not_extend_idle_timeout)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const Ipv4Endpoint peer {.address = {192, 0, 2, 91}, .port = 14'601};
+    const CryptoConfiguration crypto_configuration {
+        .passphrase = "session-auth-fec-idle-fixture",
+        .mode = CryptoMode::aes_ctr,
+        .key_length = 16,
+    };
+    CryptoSession sender_crypto {crypto_configuration};
+    auto receiver_crypto =
+        std::make_shared<CryptoSession>(crypto_configuration);
+    REQUIRE_EQ(sender_crypto.start_initiator(), Error::none);
+    REQUIRE_EQ(receiver_crypto->accept_key_material(
+                   sender_crypto.pending_key_material(), true),
+        Error::none);
+    REQUIRE_EQ(sender_crypto.acknowledge_key_material(
+                   receiver_crypto->key_material_response(), true),
+        Error::none);
+    REQUIRE_EQ(sender_crypto.start_session_authentication(
+                   true, session_authentication_version),
+        Error::none);
+    REQUIRE_EQ(receiver_crypto->start_session_authentication(
+                   false, session_authentication_version),
+        Error::none);
+    REQUIRE_EQ(
+        receiver_crypto->establish_session_authentication(
+            sender_crypto.session_authentication()->parameters(), 200, 100),
+        Error::none);
+    REQUIRE_EQ(
+        sender_crypto.establish_session_authentication(
+            receiver_crypto->session_authentication()->parameters(), 100, 200),
+        Error::none);
+
+    SocketOptions options;
+    REQUIRE_EQ(
+        options.set_passphrase("session-auth-fec-idle-fixture"), Error::none);
+    REQUIRE_EQ(
+        options.set(SocketOption::session_authentication, 1), Error::none);
+    REQUIRE_EQ(
+        options.set_packet_filter("fec,cols:2,rows:1,arq:never"), Error::none);
+    options.set_effective_packet_filter(options.packet_filter_configuration());
+
+    std::uint64_t now = 1'000'000;
+    ConnectionRuntime runtime {{
+        .channel = channel,
+        .peer = peer,
+        .local_socket_id = 200,
+        .peer_socket_id = 100,
+        .initial_sequence = SequenceNumber {900},
+        .flow_window_packets = 256,
+        .options = options,
+        .origin = ConnectionRuntime::Clock::now(),
+        .handshake_arrival_microseconds = now,
+        .peer_idle_timeout_milliseconds = 5,
+        .crypto = receiver_crypto,
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+
+    // Deliver authenticated parity packets without reconstructing source DATA.
+    for (unsigned step = 0; step < 3; ++step) {
+        now += 2'000;
+        std::array<std::byte, 8> raw_parity {};
+        REQUIRE_EQ(
+            encode_fec_control_header(
+                {.group_index = -1, .flags_recovery = 0, .length_recovery = 4},
+                raw_parity),
+            Error::none);
+        DataHeader header {
+            .sequence = SequenceNumber {901U + step * 2U},
+            .message_number = 0,
+            .timestamp = PacketTimestamp {static_cast<std::uint32_t>(now)},
+            .destination_socket_id = 200,
+        };
+        std::array<std::byte, 128> sealed_parity {};
+        std::size_t written = 0;
+        REQUIRE_EQ(sender_crypto.session_authentication()->seal_fec(
+                       header, raw_parity, sealed_parity, written),
+            Error::none);
+        runtime.process_packet(
+            {.kind = PacketKind::data,
+                .data = header,
+                .payload = std::span {sealed_parity}.first(written)},
+            peer);
+    }
+    (void)runtime.poll();
+    REQUIRE(runtime.broken());
+}
 
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_ACP1) && defined(ENABLE_AEAD_API_PREVIEW)
 TEST(acp1_runtime_gcm_fec_recovers_with_authenticated_parity_and_controls)

@@ -473,7 +473,18 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
 
     option_lock.unlock();
     if (result == SRT_INVALID_SOCK) {
-        set_last_error(SRT_ECONNSETUP);
+        if (endpoint_count > 0 && endpoints[0].errorcode == SRT_ESECFAIL) {
+            bool all_secfail = true;
+            for (int index = 0; index < endpoint_count; ++index) {
+                if (endpoints[index].errorcode != SRT_ESECFAIL) {
+                    all_secfail = false;
+                    break;
+                }
+            }
+            set_last_error(all_secfail ? SRT_ESECFAIL : SRT_ECONNSETUP);
+        } else {
+            set_last_error(SRT_ECONNSETUP);
+        }
         return SRT_ERROR;
     }
     if (!description.block_until_connected) {

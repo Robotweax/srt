@@ -147,6 +147,10 @@ public:
     {
         return standby_rtt_identity_;
     }
+    [[nodiscard]] const Configuration& configuration() const noexcept
+    {
+        return configuration_;
+    }
     [[nodiscard]] HandshakeActions start() noexcept;
     [[nodiscard]] Error set_key_material_request(
         const KeyMaterialBuffer& request,

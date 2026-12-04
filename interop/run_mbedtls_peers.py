@@ -111,7 +111,7 @@ def main():
     environment=os.environ.copy()
     environment['SRT_INTEROP_PASSPHRASE']=secrets.token_hex(16)
     results=[]
-    for mode in ['ctr','gcm']:
+    for mode in (['gcm'] if args.acp1 else ['ctr','gcm']):
         for auth in ([True] if args.acp1 else [False,True]):
             for key in [16,24,32]:
                 for caller,listener in [(args.mbedtls_peer,args.openssl_peer),(args.openssl_peer,args.mbedtls_peer)]:

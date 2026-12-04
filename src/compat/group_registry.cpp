@@ -1473,6 +1473,9 @@ bool GroupRegistry::prepare_dispatch(SRTSOCKET listener,
             : IpEndpoint {};
         prepared->dispatch->multicast_time_to_live =
             listener_public_options.multicast_time_to_live;
+        if (listener_native_options.experimental_acp1()) {
+            return false;
+        }
         if (listener_native_options.encryption_enabled()) {
             // One schedule for the sender's lifetime; members attach it to
             // their own sessions and announce its generations themselves.

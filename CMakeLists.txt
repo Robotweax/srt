@@ -87,6 +87,10 @@ option(ENABLE_MAXREXMITBW "Enable optional retransmission bandwidth limit" OFF)
 option(ENABLE_AEAD_API_PREVIEW
     "Enable the version-pinned AES-GCM extension API" OFF)
 
+if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1 AND NOT ENABLE_AEAD_API_PREVIEW)
+    message(FATAL_ERROR "Experimental ACP1 requires ENABLE_AEAD_API_PREVIEW=ON")
+endif()
+
 if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH AND NOT ENABLE_AEAD_API_PREVIEW)
     message(FATAL_ERROR "Experimental peer authentication requires ENABLE_AEAD_API_PREVIEW=ON")
 endif()
