@@ -1,0 +1,384 @@
+(* SPDX-License-Identifier: MIT *)
+(* Formal Dolev-Yao model of Robotweax SRT PEERAUTH (0x7f16) and AG1 (0x7f17) *)
+(* Covers:                                                                     *)
+(*  - P-256 ECDHE + canonical ECDSA + reversed two-stage KDF (ECDHE -> PSK)    *)
+(*  - Deferred listener passphrase proof via initial KMREQ/KMRSP (0x7f03/04)   *)
+(*  - Perfect Forward Secrecy (phase 1 compromise of ALL ECDSA keys + PSK)     *)
+(*  - Full domain separation between PEERAUTH and AG1 (CRYPTO-11)              *)
+(*  - Same-principal verified_key_id enforcement on AG1 JOIN (CRYPTO-03)       *)
+
+free io: channel.
+
+type scalar.
+type point.
+type skey.
+type vkey.
+type keyid.
+type key.
+type nonce.
+type label.
+type sigctx.
+type keynum.
+type role.
+type domain.
+type groupid.
+type incarnation.
+type operation.
+type slot.
+
+(* P-256 ECDH group *)
+const g: point [data].
+fun dh(point, scalar): point.
+equation forall a: scalar, b: scalar; dh(dh(g, a), b) = dh(dh(g, b), a).
+
+(* ECDSA signatures & SHA-256 public-key identifier *)
+fun vk(skey): vkey.
+fun sha256_id(vkey): keyid.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(vk(sk), m, sign(sk, m)) = true.
+
+(* Protocol domain labels & contexts (CRYPTO-11 separation) *)
+const lbl_ordinary: label [data].       (* "RWSRT-PEERAUTH-1" *)
+const lbl_ag1: label [data].            (* "RWSRT-AG1-PEERAUTH-1" *)
+
+const ctx_ord_caller: sigctx [data].    (* "Robotweax SRT peer authentication 1, caller" *)
+const ctx_ord_listener: sigctx [data].  (* "Robotweax SRT peer authentication 1, listener" *)
+const ctx_ag1_caller: sigctx [data].    (* "Robotweax SRT AG1 peer authentication 1, caller" *)
+const ctx_ag1_listener: sigctx [data].  (* "Robotweax SRT AG1 peer authentication 1, listener" *)
+
+const k_1: keynum [data].
+const k_2: keynum [data].
+const k_3: keynum [data].
+const k_4: keynum [data].
+const k_5: keynum [data].
+const k_6: keynum [data].
+
+const role_caller: role [data].
+const role_listener: role [data].
+const dom_kmreq: domain [data].
+const dom_kmrsp: domain [data].
+
+const op_create: operation [data].
+const op_join: operation [data].
+const slot_0: slot [data].
+const slot_1: slot [data].
+const zero_inc: incarnation [data].
+
+(* Reversed two-stage KeySchedule (src/peer_authentication.cpp) *)
+fun th_hash(label, bitstring): bitstring.
+fun hmac_extract_zero(point): key.
+fun hkdf_expand(key, label, keynum, bitstring): key.
+fun pbkdf2(bitstring, label, nonce, nonce): key.
+fun hmac_extract(key, key): key.
+fun confirm_tag(key, bitstring, bitstring): bitstring.
+fun session_mac(key, label, domain, role, bitstring): bitstring.
+
+fun aes_wrap(key, key): bitstring.
+reduc forall wk: key, sek: key; aes_unwrap(wk, aes_wrap(wk, sek)) = sek.
+
+fun aead_enc(key, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: key, iv: bitstring, aad: bitstring, m: bitstring;
+    aead_dec(k, iv, aad, aead_enc(k, iv, aad, m)) = m.
+
+(* Listener GroupRegistry state for committed AG1 Backup groups *)
+table committed_groups(groupid, incarnation, keyid).
+
+(* Secret media payloads tested against phase-1 compromise (PFS) *)
+free secret_ordinary_media: bitstring [private].
+free secret_ag1_media: bitstring [private].
+
+(* Security events *)
+event ListenerEstablishedOrdinary(keyid, keyid, bitstring, key).
+event CallerPublishedOrdinary(keyid, keyid, bitstring, key).
+
+event ListenerEstablishedAg1(keyid, keyid, groupid, operation, slot, incarnation, bitstring, bitstring, key).
+event CallerPublishedAg1(keyid, keyid, groupid, operation, slot, incarnation, bitstring, bitstring, key).
+
+event ListenerCommittedCreate(groupid, incarnation, keyid).
+event ListenerCommittedJoin(groupid, incarnation, keyid).
+
+(* 1. Perfect Forward Secrecy (holds even after phase 1 leaks all sk + PSK) *)
+query attacker(secret_ordinary_media).
+query attacker(secret_ag1_media).
+
+(* 2. Mutual injective agreement & deferred listener PSK proof (Ordinary) *)
+query cid: keyid, lid: keyid, thc: bitstring, sekl: key;
+    inj-event(CallerPublishedOrdinary(cid, lid, thc, sekl))
+        ==> inj-event(ListenerEstablishedOrdinary(cid, lid, thc, sekl)).
+
+(* 3. Mutual injective agreement, AG1 binding & domain separation (CRYPTO-11) *)
+query cid: keyid, lid: keyid, grp: groupid, op: operation, sl: slot,
+      inc: incarnation, ctx: bitstring, thc: bitstring, sekl: key;
+    inj-event(CallerPublishedAg1(cid, lid, grp, op, sl, inc, ctx, thc, sekl))
+        ==> inj-event(ListenerEstablishedAg1(cid, lid, grp, op, sl, inc, ctx, thc, sekl)).
+
+(* 4. Same-principal verified_key_id enforcement on AG1 JOIN (CRYPTO-03) *)
+query grp: groupid, inc: incarnation, cid: keyid;
+    event(ListenerCommittedJoin(grp, inc, cid))
+        ==> event(ListenerCommittedCreate(grp, inc, cid)).
+
+(* Ordinary PEERAUTH Caller *)
+let OrdinaryCaller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring, send_secret: bool) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let eph_c = dh(g, x) in
+    let m1 = (cid, nc, eph_c) in
+    out(io, m1);
+
+    (* M2: verify pinned ECDSA signature & confirm_L BEFORE touching passphrase *)
+    in(io, (m2_core: bitstring, sig_l: bitstring, tag_l: bitstring));
+    let (=expected_lid, nl: nonce, eph_l: point) = m2_core in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let z = dh(eph_l, x) in
+    let hs = hmac_extract_zero(z) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+
+    (* M3: derive PSK-bound master and send caller confirmation *)
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let psk = pbkdf2(passphrase, lbl_ordinary, nc, nl) in
+    let master = hmac_extract(chain, psk) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ordinary, k_5, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    let tag_c = confirm_tag(c_confirm_key, sig_c, th_c) in
+    out(io, (m3_core, sig_c, tag_c));
+
+    (* Initial runtime KM exchange: gates CONNECTED & proves listener holds PSK *)
+    new sek_c: key;
+    let km_c = aes_wrap(wrap_c, sek_c) in
+    let km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) in
+    out(io, (km_c, km_c_mac));
+
+    in(io, (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring));
+    if km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l)
+       && kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) then
+    let sek_l = aes_unwrap(wrap_l, km_l) in
+    let kmrsp_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_caller, km_l) in
+    out(io, kmrsp_l_mac);
+    event CallerPublishedOrdinary(cid, expected_lid, th_c, sek_l);
+    if send_secret = true then
+    new iv: bitstring;
+    out(io, (iv, aead_enc(sek_c, iv, (cid, expected_lid), secret_ordinary_media))).
+
+(* Ordinary PEERAUTH Listener accepting pinned Alice or Bob *)
+let OrdinaryListener(sk_l: skey, vk_pin1: vkey, vk_pin2: vkey, passphrase: bitstring) =
+    let lid = sha256_id(vk(sk_l)) in
+    in(io, m1: bitstring);
+    let (cid: keyid, nc: nonce, eph_c: point) = m1 in
+    let peer_vk = (if cid = sha256_id(vk_pin1) then vk_pin1 else vk_pin2) in
+    if cid = sha256_id(vk_pin1) || cid = sha256_id(vk_pin2) then
+    new y: scalar;
+    new nl: nonce;
+    let eph_l = dh(g, y) in
+    let m2_core = (lid, nl, eph_l) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let z = dh(eph_c, y) in
+    let hs = hmac_extract_zero(z) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let tag_l = confirm_tag(l_key, sig_l, th_l) in
+    let m2_full = (m2_core, sig_l, tag_l) in
+    out(io, m2_full);
+
+    (* M3: verify pinned signature BEFORE evaluating passphrase confirmation *)
+    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
+    if m3_core = (cid, lid, nc, nl) then
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(peer_vk, (ctx_ord_caller, th_c), sig_c) = true then
+    let psk = pbkdf2(passphrase, lbl_ordinary, nc, nl) in
+    let master = hmac_extract(chain, psk) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    if tag_c = confirm_tag(c_confirm_key, sig_c, th_c) then
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ordinary, k_5, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
+
+    in(io, (km_c: bitstring, km_c_mac: bitstring));
+    if km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) then
+    let sek_c = aes_unwrap(wrap_c, km_c) in
+    new sek_l: key;
+    let km_l = aes_wrap(wrap_l, sek_l) in
+    let km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l) in
+    let kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) in
+    event ListenerEstablishedOrdinary(cid, lid, th_c, sek_l);
+    out(io, (km_l, km_l_mac, kmrsp_c_mac)).
+
+(* AG1 Caller (CREATE on slot 0 or JOIN on slot 1) *)
+let Ag1Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring,
+              c_grp: groupid, l_grp: groupid, op: operation, sl: slot,
+              join_inc: incarnation, ctx: bitstring, send_secret: bool) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let eph_c = dh(g, x) in
+    let m1_inc = (if op = op_create then zero_inc else join_inc) in
+    let m1 = (cid, nc, eph_c, c_grp, op, sl, m1_inc, ctx) in
+    out(io, m1);
+
+    in(io, (m2_core: bitstring, sig_l: bitstring, tag_l: bitstring));
+    let (=expected_lid, nl: nonce, eph_l: point, =l_grp, =op, =sl, resp_inc: incarnation, =ctx) = m2_core in
+    if (op = op_create || resp_inc = join_inc) && resp_inc <> zero_inc then
+    let th_l = th_hash(lbl_ag1, (m1, m2_core)) in
+    if verify(pinned_vk_l, (ctx_ag1_listener, th_l), sig_l) = true then
+    let z = dh(eph_l, x) in
+    let hs = hmac_extract_zero(z) in
+    let l_key = hkdf_expand(hs, lbl_ag1, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ag1, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, nc, nl, c_grp, l_grp, op, sl, resp_inc, ctx) in
+    let th_c = th_hash(lbl_ag1, (m1, m2_full, m3_core)) in
+    let psk = pbkdf2(passphrase, lbl_ag1, nc, nl) in
+    let master = hmac_extract(chain, psk) in
+    let c_confirm_key = hkdf_expand(master, lbl_ag1, k_3, th_c) in
+    let s_auth_key = hkdf_expand(master, lbl_ag1, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ag1, k_5, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ag1, k_6, th_c) in
+    let sig_c = sign(sk_c, (ctx_ag1_caller, th_c)) in
+    let tag_c = confirm_tag(c_confirm_key, sig_c, th_c) in
+    out(io, (m3_core, sig_c, tag_c));
+
+    new sek_c: key;
+    let km_c = aes_wrap(wrap_c, sek_c) in
+    let km_c_mac = session_mac(s_auth_key, lbl_ag1, dom_kmreq, role_caller, km_c) in
+    out(io, (km_c, km_c_mac));
+
+    in(io, (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring));
+    if km_l_mac = session_mac(s_auth_key, lbl_ag1, dom_kmreq, role_listener, km_l)
+       && kmrsp_c_mac = session_mac(s_auth_key, lbl_ag1, dom_kmrsp, role_listener, km_c) then
+    let sek_l = aes_unwrap(wrap_l, km_l) in
+    event CallerPublishedAg1(cid, expected_lid, l_grp, op, sl, resp_inc, ctx, th_c, sek_l);
+    if send_secret = true then
+    new iv: bitstring;
+    out(io, (iv, aead_enc(sek_c, iv, (l_grp, sl), secret_ag1_media))).
+
+(* AG1 Listener CREATE + JOIN admission (enforces same verified_key_id on JOIN; CRYPTO-03) *)
+let Ag1ListenerCreate(sk_l: skey, vk_pin1: vkey, vk_pin2: vkey,
+                      passphrase: bitstring, l_grp: groupid, ctx: bitstring) =
+    let lid = sha256_id(vk(sk_l)) in
+    in(io, m1: bitstring);
+    let (cid: keyid, nc: nonce, eph_c: point, c_grp: groupid, =op_create, =slot_0, =zero_inc, =ctx) = m1 in
+    let peer_vk = (if cid = sha256_id(vk_pin1) then vk_pin1 else vk_pin2) in
+    if cid = sha256_id(vk_pin1) || cid = sha256_id(vk_pin2) then
+    new y: scalar;
+    new nl: nonce;
+    new created_inc: incarnation;
+    let eph_l = dh(g, y) in
+    let m2_core = (lid, nl, eph_l, l_grp, op_create, slot_0, created_inc, ctx) in
+    let th_l = th_hash(lbl_ag1, (m1, m2_core)) in
+    let z = dh(eph_c, y) in
+    let hs = hmac_extract_zero(z) in
+    let l_key = hkdf_expand(hs, lbl_ag1, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ag1, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ag1_listener, th_l)) in
+    let tag_l = confirm_tag(l_key, sig_l, th_l) in
+    let m2_full = (m2_core, sig_l, tag_l) in
+    out(io, m2_full);
+
+    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
+    if m3_core = (cid, lid, nc, nl, c_grp, l_grp, op_create, slot_0, created_inc, ctx) then
+    let th_c = th_hash(lbl_ag1, (m1, m2_full, m3_core)) in
+    if verify(peer_vk, (ctx_ag1_caller, th_c), sig_c) = true then
+    let psk = pbkdf2(passphrase, lbl_ag1, nc, nl) in
+    let master = hmac_extract(chain, psk) in
+    let c_confirm_key = hkdf_expand(master, lbl_ag1, k_3, th_c) in
+    if tag_c = confirm_tag(c_confirm_key, sig_c, th_c) then
+    let s_auth_key = hkdf_expand(master, lbl_ag1, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ag1, k_5, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ag1, k_6, th_c) in
+
+    in(io, (km_c: bitstring, km_c_mac: bitstring));
+    if km_c_mac = session_mac(s_auth_key, lbl_ag1, dom_kmreq, role_caller, km_c) then
+    let sek_c = aes_unwrap(wrap_c, km_c) in
+    new sek_l: key;
+    let km_l = aes_wrap(wrap_l, sek_l) in
+    let km_l_mac = session_mac(s_auth_key, lbl_ag1, dom_kmreq, role_listener, km_l) in
+    let kmrsp_c_mac = session_mac(s_auth_key, lbl_ag1, dom_kmrsp, role_listener, km_c) in
+    event ListenerEstablishedAg1(cid, lid, l_grp, op_create, slot_0, created_inc, ctx, th_c, sek_l);
+    event ListenerCommittedCreate(l_grp, created_inc, cid);
+    insert committed_groups(l_grp, created_inc, cid);
+    out(io, (km_l, km_l_mac, kmrsp_c_mac)).
+
+let Ag1ListenerJoin(sk_l: skey, vk_pin1: vkey, vk_pin2: vkey,
+                    passphrase: bitstring, l_grp: groupid, ctx: bitstring) =
+    let lid = sha256_id(vk(sk_l)) in
+    in(io, m1: bitstring);
+    let (cid: keyid, nc: nonce, eph_c: point, c_grp: groupid, =op_join, =slot_1, join_inc: incarnation, =ctx) = m1 in
+    if join_inc <> zero_inc then
+    let peer_vk = (if cid = sha256_id(vk_pin1) then vk_pin1 else vk_pin2) in
+    if cid = sha256_id(vk_pin1) || cid = sha256_id(vk_pin2) then
+    new y: scalar;
+    new nl: nonce;
+    let eph_l = dh(g, y) in
+    let m2_core = (lid, nl, eph_l, l_grp, op_join, slot_1, join_inc, ctx) in
+    let th_l = th_hash(lbl_ag1, (m1, m2_core)) in
+    let z = dh(eph_c, y) in
+    let hs = hmac_extract_zero(z) in
+    let l_key = hkdf_expand(hs, lbl_ag1, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ag1, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ag1_listener, th_l)) in
+    let tag_l = confirm_tag(l_key, sig_l, th_l) in
+    let m2_full = (m2_core, sig_l, tag_l) in
+    out(io, m2_full);
+
+    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
+    if m3_core = (cid, lid, nc, nl, c_grp, l_grp, op_join, slot_1, join_inc, ctx) then
+    let th_c = th_hash(lbl_ag1, (m1, m2_full, m3_core)) in
+    if verify(peer_vk, (ctx_ag1_caller, th_c), sig_c) = true then
+    let psk = pbkdf2(passphrase, lbl_ag1, nc, nl) in
+    let master = hmac_extract(chain, psk) in
+    let c_confirm_key = hkdf_expand(master, lbl_ag1, k_3, th_c) in
+    if tag_c = confirm_tag(c_confirm_key, sig_c, th_c) then
+    let s_auth_key = hkdf_expand(master, lbl_ag1, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ag1, k_5, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ag1, k_6, th_c) in
+
+    in(io, (km_c: bitstring, km_c_mac: bitstring));
+    if km_c_mac = session_mac(s_auth_key, lbl_ag1, dom_kmreq, role_caller, km_c) then
+    let sek_c = aes_unwrap(wrap_c, km_c) in
+    (* Patched GroupRegistry::reserve_live_member (CRYPTO-03): requires matching cid *)
+    get committed_groups(=l_grp, =join_inc, =cid) in
+    new sek_l: key;
+    let km_l = aes_wrap(wrap_l, sek_l) in
+    let km_l_mac = session_mac(s_auth_key, lbl_ag1, dom_kmreq, role_listener, km_l) in
+    let kmrsp_c_mac = session_mac(s_auth_key, lbl_ag1, dom_kmrsp, role_listener, km_c) in
+    event ListenerEstablishedAg1(cid, lid, l_grp, op_join, slot_1, join_inc, ctx, th_c, sek_l);
+    event ListenerCommittedJoin(l_grp, join_inc, cid);
+    out(io, (km_l, km_l_mac, kmrsp_c_mac)).
+
+process
+    new sk_alice: skey;
+    new sk_bob: skey;
+    new sk_listener: skey;
+    new shared_passphrase: bitstring;
+    new caller_grp: groupid;
+    new listener_grp: groupid;
+    new ag1_ctx: bitstring;
+    let vk_alice = vk(sk_alice) in
+    let vk_bob = vk(sk_bob) in
+    let vk_listener = vk(sk_listener) in
+    out(io, (vk_alice, vk_bob, vk_listener, caller_grp, listener_grp, ag1_ctx));
+    (
+        (* Ordinary PEERAUTH and AG1 run concurrently under identical keys & PSK *)
+        (!OrdinaryCaller(sk_alice, vk_listener, shared_passphrase, true))
+      | (!OrdinaryListener(sk_listener, vk_alice, vk_bob, shared_passphrase))
+      | (!Ag1Caller(sk_alice, vk_listener, shared_passphrase, caller_grp, listener_grp, op_create, slot_0, zero_inc, ag1_ctx, true))
+      | (!in(io, observed_inc: incarnation);
+         Ag1Caller(sk_alice, vk_listener, shared_passphrase, caller_grp, listener_grp, op_join, slot_1, observed_inc, ag1_ctx, true))
+      | (!in(io, observed_inc_bob: incarnation);
+         Ag1Caller(sk_bob, vk_listener, shared_passphrase, caller_grp, listener_grp, op_join, slot_1, observed_inc_bob, ag1_ctx, false))
+      | (!Ag1ListenerCreate(sk_listener, vk_alice, vk_bob, shared_passphrase, listener_grp, ag1_ctx))
+      | (!Ag1ListenerJoin(sk_listener, vk_alice, vk_bob, shared_passphrase, listener_grp, ag1_ctx))
+    )

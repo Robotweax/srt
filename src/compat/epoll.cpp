@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/epoll.hpp"
 #include "compat/process_owned.hpp"
 
@@ -66,7 +67,7 @@ using SystemPollDescriptor = pollfd;
 #endif
 
 struct PollRecord {
-    std::mutex mutex;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
     // Declared before subscriptions: watches unlink before their observer dies.
     ReadinessObserver observer;
     std::vector<SRTSOCKET> changed_scratch;
@@ -171,7 +172,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::unordered_map<int, std::shared_ptr<PollRecord>> polls_;
     int next_id_ = 1;
 };
@@ -223,7 +224,7 @@ private:
 
 [[nodiscard]] SubjectReadiness group_readiness(SRTSOCKET handle)
 {
-    const auto group = GroupRegistry::instance().find(handle);
+    const auto group = GroupRegistry::instance().find_receive_group(handle);
     if (group == nullptr) {
         const bool closed =
             GroupRegistry::instance().state(handle) == SRTS_CLOSED;
@@ -403,10 +404,10 @@ void set_subscription(
     // A group watch binds to the group's readiness source once the group
     // record is known; only a group subscribed before its record exists
     // stays a wildcard that any change refreshes.
-    replacement.watch =
-        std::make_unique<ReadinessWatch>(record.observer, socket,
-            is_group_handle(socket)
-                && GroupRegistry::instance().find(socket) == nullptr);
+    replacement.watch = std::make_unique<ReadinessWatch>(record.observer,
+        socket,
+        is_group_handle(socket)
+            && GroupRegistry::instance().find_receive_group(socket) == nullptr);
     auto [entry, inserted] = record.user_sockets.try_emplace(socket);
     (void)inserted;
     remove_ready(record, entry->second);

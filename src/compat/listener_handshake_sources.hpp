@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "compat/listener_handshake_router.hpp"
@@ -122,8 +123,8 @@ private:
     RuntimeScheduler& scheduler_;
     std::uint64_t affinity_ = 0;
     std::shared_ptr<HandshakeInbox> inbox_;
-    std::mutex mutex_;
-    std::condition_variable ready_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::array<ListenerHandshakeSourceEvent, 2> events_ {};
     std::size_t head_ = 0;
     std::size_t size_ = 0;
@@ -224,9 +225,9 @@ private:
     std::shared_ptr<void> time_window_context_;
     std::shared_ptr<ListenerHandshakeEventSource> source_;
     std::vector<ListenerHandshakeActorResult> results_;
-    mutable std::mutex mutex_;
-    std::condition_variable ready_;
-    std::condition_variable completed_;
+    mutable ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
+    ::robotweax::srt::compat::lks::ConditionVariable completed_;
     ResultReadyFunction result_ready_handler_ = nullptr;
     std::shared_ptr<void> result_ready_context_;
     std::size_t head_ = 0;

@@ -4,6 +4,16 @@ All notable project changes are recorded in this file. Robotweax SRT uses
 semantic project versions independently from the compatible Haivision SRT API
 version returned by `srt_getversion()`.
 
+## 0.4.0 (unreleased)
+
+- Add an experimental authenticated Backup group profile for synthetic testing
+  on macOS and Linux. A listener can authenticate a CREATE or JOIN request
+  and explicitly commit the member before it can deliver media. Group
+  admission and all AG1 build options default to off. A member never refreshes
+  its traffic keys: it ends cleanly, with a reported reason, after 2^24
+  sequence numbers (about 2 h 27 min at 20 Mb/s). Members that joined together
+  end together unless the application replaces them in time.
+
 ## 0.3.7 — Supported opt-ins and transport fixes
 
 - Support [Windows x64 BCrypt](docs/windows-bcrypt.md) as an explicit build

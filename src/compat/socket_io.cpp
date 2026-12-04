@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/socket_io.hpp"
 #include "compat/process_owned.hpp"
 
@@ -499,7 +500,9 @@ private:
             entries_.end());
     }
 
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::binding>
+        mutex_;
     std::vector<BindingEntry> entries_;
 };
 

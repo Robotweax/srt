@@ -52,6 +52,8 @@ struct GroupRuntimeSendState {
 // stable member order. Busy/full returns before sealing; release all guards
 // before waiting. Never acquire registry/group metadata or do I/O while guards live.
 class GroupRuntimeAdmission {
+    using RuntimeLock = std::unique_lock<decltype(ConnectionRuntime::mutex_)>;
+
 public:
     using Binding = std::shared_ptr<const GroupSendBinding>;
     using Clock = ConnectionRuntime::Clock;
@@ -108,14 +110,14 @@ public:
             : status_(status)
         {
         }
-        Guard(std::shared_ptr<ConnectionRuntime>, Binding,
-            std::unique_lock<std::mutex>, DataHeader, std::size_t,
-            std::uint64_t now, std::uint64_t expiration,
+        Guard(std::shared_ptr<ConnectionRuntime>, Binding, RuntimeLock,
+            DataHeader, std::size_t, std::uint64_t now,
+            std::uint64_t expiration,
             std::optional<std::uint64_t> crypto_generation,
             GroupOriginalDelivery) noexcept;
         std::shared_ptr<ConnectionRuntime> runtime_;
         Binding binding_;
-        std::unique_lock<std::mutex> lock_;
+        RuntimeLock lock_;
         std::shared_ptr<const GroupPacketEncoder::Packet> packet_;
         DataHeader header_ {};
         std::size_t plaintext_size_ = 0;
@@ -173,8 +175,7 @@ public:
             result_.status = status;
         }
         RecoveryGuard(std::shared_ptr<ConnectionRuntime> runtime,
-            std::unique_lock<std::mutex> lock, SequenceNumber next,
-            Recovery result,
+            RuntimeLock lock, SequenceNumber next, Recovery result,
             std::optional<GroupRuntimeSendState::RecoveryKeyLease>
                 key_lease) noexcept
             : runtime_(std::move(runtime))
@@ -185,7 +186,7 @@ public:
         {
         }
         std::shared_ptr<ConnectionRuntime> runtime_;
-        std::unique_lock<std::mutex> lock_;
+        RuntimeLock lock_;
         SequenceNumber next_ {};
         Recovery result_;
         std::optional<GroupRuntimeSendState::RecoveryKeyLease> key_lease_;

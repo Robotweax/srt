@@ -1,8 +1,10 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "compat/listener_connection_setup.hpp"
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "compat/peer_authentication_handshake.hpp"
+#include "compat/peer_setup_observation.hpp"
 #include "compat/runtime_work_executor.hpp"
 #endif
 #include "compat/runtime_scheduler.hpp"
@@ -99,8 +101,8 @@ private:
     RuntimeScheduler& scheduler_;
     std::uint64_t affinity_ = 0;
     std::shared_ptr<DatagramInbox> inbox_;
-    std::mutex mutex_;
-    std::condition_variable ready_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::array<ListenerConnectionSetupSourceEvent, 8> events_ {};
     std::size_t head_ = 0;
     std::size_t size_ = 0;
@@ -134,9 +136,14 @@ struct ListenerConnectionSetupActorResult {
         ListenerConnectionSetupDispatchStatus::invalid;
     bool has_peer_handshake = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    PeerSetupObservation peer_observation {};
     std::array<PeerAuthenticationHandshake::Datagram, 2> peer_datagrams {};
     std::size_t peer_datagram_count = 0;
     std::vector<DatagramEnvelope> early_data {};
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::optional<PeerAuthenticationHandshake::PreparedProof>
+        live_ag1_prepared {};
+#endif
 #endif
 };
 
@@ -181,6 +188,14 @@ public:
     [[nodiscard]] bool reject(int rejection_reason) noexcept;
     void close() noexcept;
     void stop() noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Call before start(); the actor reads it without synchronization.
+    void set_ag1_observations_for_testing(
+        std::shared_ptr<ag1::ReceiveObservations> observations) noexcept
+    {
+        ag1_observations_ = std::move(observations);
+    }
+#endif
 
     [[nodiscard]] ListenerConnectionSetupActorResult wait() noexcept;
     [[nodiscard]] bool try_pop(
@@ -236,6 +251,9 @@ private:
     std::uint32_t peer_retry_milliseconds_ = 250;
     std::vector<DatagramEnvelope> early_data_;
 #endif
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::shared_ptr<ag1::ReceiveObservations> ag1_observations_;
+#endif
     std::shared_ptr<RuntimeScheduler> scheduler_;
     std::uint64_t affinity_ = 0;
     std::shared_ptr<DatagramInbox> inbox_;
@@ -244,9 +262,9 @@ private:
     std::uint32_t local_socket_id_ = 0;
     std::shared_ptr<ListenerConnectionSetupEventSource> source_;
     std::vector<ListenerConnectionSetupActorResult> results_;
-    mutable std::mutex mutex_;
-    std::condition_variable ready_;
-    std::condition_variable completed_;
+    mutable ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
+    ::robotweax::srt::compat::lks::ConditionVariable completed_;
     ResultReadyFunction result_ready_handler_ = nullptr;
     std::shared_ptr<void> result_ready_context_;
     std::size_t head_ = 0;

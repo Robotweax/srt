@@ -21,6 +21,7 @@ class Admission {
 public:
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
+    enum class Ag1Mode { proof_only_join, live_create, live_join };
     Admission(CryptoProvider& provider, bool caller) noexcept
         : provider_(provider)
         , exchange_(provider, caller)
@@ -31,8 +32,26 @@ public:
     Admission(const Admission&) = delete;
     Admission& operator=(const Admission&) = delete;
 
-    [[nodiscard]] Error configure(
-        const SocketOptions& options, Time deadline, Time now) noexcept;
+    [[nodiscard]] Error configure(const SocketOptions& options, Time deadline,
+        Time now, const Ag1Binding* ag1 = nullptr,
+        Ag1Mode mode = Ag1Mode::proof_only_join) noexcept;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    [[nodiscard]] Error encode_live_binding(Message flight,
+        std::span<std::byte, extension_header_size + 80> output) const noexcept
+    {
+        return exchange_.encode_live_binding(flight, output);
+    }
+    [[nodiscard]] std::optional<Ag1CreateIds>
+    create_confirmation_ids() const noexcept
+    {
+        return exchange_.ag1_create_ids(Message::confirmation);
+    }
+    [[nodiscard]] std::optional<Ag1CreateIds>
+    create_response_ids() const noexcept
+    {
+        return exchange_.ag1_create_ids(Message::response);
+    }
+#endif
     [[nodiscard]] Error prepare_offer(
         std::uint8_t key_length, Record& output, Time now) noexcept;
     [[nodiscard]] Error bind_offer(
@@ -67,11 +86,38 @@ public:
         return state_ == State::failed;
     }
     [[nodiscard]] bool ready_to_publish(Time now) noexcept;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    [[nodiscard]] std::shared_ptr<CryptoSession> retain_live_crypto(
+        Time now) noexcept
+    {
+        return live_ag1_ && ready_to_publish(now) ? crypto_ : nullptr;
+    }
+    [[nodiscard]] const KeyMaterialBuffer& initial_live_request() const noexcept
+    {
+        return initial_request_;
+    }
+#endif
     // Only a fully confirmed session can escape this coordinator. The socket
     // must still install it atomically before publishing CONNECTED/accept.
     [[nodiscard]] std::shared_ptr<CryptoSession> release_crypto(
         Time now) noexcept;
     [[nodiscard]] std::span<const std::byte> peer_public_key(Time now) noexcept;
+    [[nodiscard]] std::optional<Digest> selected_local_identity() const noexcept
+    {
+        return selected_local_identity_;
+    }
+
+    [[nodiscard]] std::optional<ObjectId> exchange_object_id() const noexcept
+    {
+        return exchange_.object_id();
+    }
+    // Historical label of the actual session allocated by install_keys. Once
+    // released, this does not report current lifetime or permission to use it.
+    [[nodiscard]] std::optional<ObjectId> crypto_object_id() const noexcept
+    {
+        return crypto_object_id_;
+    }
+
     // Exact public flight bytes survive key import for loss/retry handling.
     [[nodiscard]] std::span<const std::byte> cached(
         Message message, Time now) noexcept;
@@ -93,13 +139,21 @@ private:
     void update_ready() noexcept;
     CryptoProvider& provider_;
     Exchange exchange_;
+    std::optional<Digest> selected_local_identity_;
     bool caller_;
+    bool proof_only_ = false;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    bool live_ag1_ = false;
+    KeyMaterialBuffer initial_request_;
+    KeyMaterialBuffer initial_response_;
+#endif
     State state_ = State::fresh;
     Time deadline_ {};
     CryptoConfiguration configuration_ {};
     std::array<char, maximum_passphrase_size> passphrase_ {};
     std::size_t passphrase_size_ = 0;
     std::shared_ptr<CryptoSession> crypto_;
+    std::optional<ObjectId> crypto_object_id_;
     std::array<Flight, 3> flights_ {};
     std::array<std::byte, 64> peer_ {};
 };

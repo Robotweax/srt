@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "compat/transport_runtime.hpp"
@@ -55,7 +56,7 @@ private:
     void discard_before_locked(SequenceNumber consumed) noexcept;
     void drop_batch_locked(std::size_t index) noexcept;
     std::weak_ptr<ReadinessSource> source_;
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::vector<RetainedGroupReceiveBatch> batches_;
     std::size_t packets_ = 0;
     std::size_t bytes_ = 0;

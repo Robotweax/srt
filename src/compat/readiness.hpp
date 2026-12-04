@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "srt/srt.h"
@@ -40,7 +41,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     ReadinessWatch* first_ = nullptr;
     std::atomic_bool observed_ = false;
     std::atomic<std::uint64_t> low_in_ {0};
@@ -69,8 +70,8 @@ private:
     void invalidate(ReadinessWatch& watch) noexcept;
     void remove_dirty(ReadinessWatch& watch) noexcept;
     void change_wildcards(int delta) noexcept;
-    std::mutex mutex_;
-    std::condition_variable changed_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable changed_;
     std::uint64_t generation_ = 1;
     bool all_dirty_ = true;
     ReadinessWatch* dirty_ = nullptr;

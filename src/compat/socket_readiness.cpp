@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/socket_readiness.hpp"
 #include "compat/thread_name.hpp"
 #include "robotweax/srt/udp.hpp"
@@ -286,12 +287,12 @@ struct SocketReadiness::State {
     int queue = -1;
 #endif
 
-    std::mutex mutex;
-    std::condition_variable poll_finished;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
+    ::robotweax::srt::compat::lks::ConditionVariable poll_finished;
     std::uint64_t poll_epoch = 0;
     std::uint64_t completed_poll_epoch = 0;
     std::size_t cancellation_waiters = 0;
-    std::mutex wake_mutex;
+    ::robotweax::srt::compat::lks::Mutex<> wake_mutex;
     UdpSocket wake_socket;
     IpEndpoint wake_endpoint {};
     std::vector<Entry> entries;

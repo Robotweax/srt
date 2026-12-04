@@ -1,6 +1,10 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "compat/closed_handle_history.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_live_prepared.hpp"
+#endif
 #include "compat/dispatch_transmit_state.hpp"
 #include "compat/public_socket_options.hpp"
 
@@ -144,9 +148,40 @@ struct DispatchGroupState {
     std::uint32_t repeat_threshold = 0;
 };
 
+namespace ag1 {
+struct CallerConfiguration;
+}
 struct GroupRecord {
-    mutable std::mutex mutex;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Protected by option_mutex then mutex when replaced; mutex for reads.
+    // Public-value configuration plus weak references, never credential custody.
+    std::shared_ptr<const ag1::CallerConfiguration> ag1_configuration;
+    std::uint64_t ag1_configuration_generation = 0;
+#endif
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::group>
+        mutex;
     GroupCategory category = GroupCategory::bonding;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveSlot {
+        std::shared_ptr<ag1::PreparedMember> member;
+        SRT_SOCKGROUPDATA row {};
+    };
+    // The registry and readers protect slot ownership with mutex. A slot is
+    // visible only through its exact member's atomic publication.
+    bool live_ag1_receive = false;
+    std::uint32_t live_ag1_receive_capacity_packets = 0;
+    std::array<LiveSlot, 2> live_ag1_slots {};
+    [[nodiscard]] std::array<std::uint64_t, 2>
+    live_generations_locked() const noexcept
+    {
+        std::array<std::uint64_t, 2> generations {};
+        for (std::size_t index = 0; index < live_ag1_slots.size(); ++index)
+            if (const auto& member = live_ag1_slots[index].member)
+                generations[index] = member->published_generation();
+        return generations;
+    }
+#endif
     // Present exactly when category == dispatch; a bonding record never
     // allocates it.
     std::unique_ptr<DispatchGroupState> dispatch;
@@ -162,11 +197,13 @@ struct GroupRecord {
     // Group I/O is serialized independently from membership mutation. No
     // potentially blocking member operation may hold `mutex`.
     // Serialize option updates without holding metadata across member I/O.
-    mutable std::mutex option_mutex;
-    mutable std::mutex send_mutex;
-    mutable std::mutex receive_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::group_option>
+        option_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> send_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
     // At most one bounded payload-copy staging batch per group during close.
-    mutable std::mutex receive_retirement_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<> receive_retirement_mutex;
     SRTSOCKET handle = SRT_INVALID_SOCK;
     SRT_GROUP_TYPE type = SRT_GTYPE_UNDEFINED;
     std::uint64_t generation = 0;
@@ -283,11 +320,44 @@ public:
     };
 
     [[nodiscard]] static GroupRegistry& instance() noexcept;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveGroupView {
+        std::array<SRT_SOCKGROUPDATA, 2> members {};
+        std::size_t size = 0;
+        std::uint32_t send_sequence = 0;
+        std::uint32_t receive_sequence = 0;
+    };
+    [[nodiscard]] int32_t reserve_live_member(SRTSOCKET listener,
+        ag1::PreparedMember::Snapshot snapshot, const SRT_SOCKGROUPDATA& row,
+        std::uint32_t initial_sequence, std::uint32_t receive_capacity_packets,
+        const PublicSocketOptions& options,
+        ag1::PreparedMember::Clock::time_point expiry,
+        ag1::PreparedMember::RetireSocket retire,
+        std::shared_ptr<ag1::PreparedMember>& member) noexcept;
+    [[nodiscard]] std::optional<LiveGroupView> live_group_view(
+        SRTSOCKET group) noexcept;
+    void remove_live_member(
+        const ag1::PreparedMember::Snapshot& snapshot) noexcept;
+    [[nodiscard]] std::shared_ptr<ReadinessSource> staged_live_readiness(
+        const ag1::PreparedMember::Snapshot& snapshot) noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // MG-E1A-2 only. Applies the released non-admitted alignment branch to
+    // the reserved Group record and returns the sequence for the child.
+    [[nodiscard]] bool align_pending_live_member_for_testing(
+        const ag1::PreparedMember::Snapshot& snapshot,
+        std::uint32_t wire_sequence, std::uint32_t& applied_sequence,
+        bool& seeded) noexcept;
+#endif
+#endif
 
     [[nodiscard]] SRTSOCKET create(SRT_GROUP_TYPE type) noexcept;
     [[nodiscard]] std::shared_ptr<GroupRecord> find(
         SRTSOCKET group) noexcept;
     [[nodiscard]] SRT_SOCKSTATUS state(SRTSOCKET group) noexcept;
+    // Only receive, receive readiness and receive-side observations can
+    // resolve an authenticated listener Group.
+    [[nodiscard]] std::shared_ptr<GroupRecord> find_receive_group(
+        SRTSOCKET group) noexcept;
     [[nodiscard]] int data(
         SRTSOCKET group, SRT_SOCKGROUPDATA* output,
         std::size_t* inout_size) noexcept;
@@ -422,8 +492,25 @@ private:
         clear();
     }
 
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::group_registry>
+        mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<GroupRecord>> groups_;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    // Private binding and lifetime stay separate from ordinary Group lookup.
+    struct LiveGroup {
+        SRTSOCKET listener = SRT_INVALID_SOCK;
+        std::shared_ptr<GroupRecord> receive;
+        ag1::PreparedMember::Snapshot binding {};
+        bool closing = false;
+        bool retiring_incumbent = false;
+        bool was_published = false;
+    };
+    std::unordered_map<SRTSOCKET, LiveGroup> live_groups_;
+    [[nodiscard]] bool close_live_group(SRTSOCKET group) noexcept;
+    [[nodiscard]] std::shared_ptr<GroupRecord> find_live_receive_group(
+        SRTSOCKET group) noexcept;
+#endif
     // One entry per bonded open listener; removed when the listener closes.
     std::unordered_map<SRTSOCKET, std::uint64_t> listener_bond_scopes_;
     ClosedHandleHistory closed_handles_;

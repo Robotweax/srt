@@ -37,6 +37,17 @@ public:
         return std::clamp(connection_timeout / 2, listener_proof_wait_minimum,
             listener_proof_wait_maximum);
     }
+    // Separate cap for listener runtime KM completion after M3 is verified, so
+    // a long setup deadline (such as a 30 s AG1 relay ticket) cannot hold the
+    // listener setup slot open after proofs finish.
+    static constexpr std::chrono::milliseconds listener_km_wait_minimum {1000};
+    static constexpr std::chrono::milliseconds listener_km_wait_maximum {3000};
+    [[nodiscard]] static constexpr std::chrono::milliseconds listener_km_wait(
+        std::chrono::milliseconds connection_timeout) noexcept
+    {
+        return std::clamp(connection_timeout / 2, listener_km_wait_minimum,
+            listener_km_wait_maximum);
+    }
     struct Datagram {
         std::array<std::byte,
             packet_header_size + peer_authentication::maximum_payload_size>
@@ -52,6 +63,8 @@ public:
         std::array<Datagram, 2> outgoing {};
         std::size_t size = 0;
         bool ready = false;
+        bool private_m3_verified = false;
+        bool private_changed_m1_refused = false;
         bool failed = false;
         // Set with failed on a caller when the peer sent an explicit
         // rejection. It is unauthenticated, as in the legacy handshake.
@@ -60,7 +73,22 @@ public:
     PeerAuthenticationHandshake(HandshakeMachine::Configuration configuration,
         const SocketOptions& options,
         CryptoProvider& provider = default_crypto_provider(),
-        std::optional<Time> timestamp_origin = std::nullopt) noexcept;
+        std::optional<Time> timestamp_origin = std::nullopt,
+        std::optional<peer_authentication::Ag1Binding> ag1 = std::nullopt,
+        peer_authentication::Admission::Ag1Mode mode =
+            peer_authentication::Admission::Ag1Mode::proof_only_join) noexcept;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct PreparedProof {
+        peer_authentication::Digest key_id {};
+        peer_authentication::Ag1CreateIds ids {};
+        std::shared_ptr<CryptoSession> crypto;
+        KeyMaterialBuffer initial_request {};
+        Time expiry {};
+    };
+    [[nodiscard]] bool live_ag1() const noexcept;
+    [[nodiscard]] std::optional<PreparedProof> prepared_proof(
+        Time now) noexcept;
+#endif
     ~PeerAuthenticationHandshake();
     PeerAuthenticationHandshake(const PeerAuthenticationHandshake&) = delete;
     PeerAuthenticationHandshake& operator=(
@@ -81,6 +109,23 @@ public:
         Time now) noexcept;
     [[nodiscard]] std::span<const std::byte> peer_public_key(Time now) noexcept;
     [[nodiscard]] const HandshakeMachine* transport(Time now) noexcept;
+    [[nodiscard]] std::optional<peer_authentication::Digest>
+    selected_local_identity() const noexcept
+    {
+        return admission_.selected_local_identity();
+    }
+
+    [[nodiscard]] std::optional<peer_authentication::ObjectId>
+    exchange_object_id() const noexcept
+    {
+        return admission_.exchange_object_id();
+    }
+    [[nodiscard]] std::optional<peer_authentication::ObjectId>
+    crypto_object_id() const noexcept
+    {
+        return admission_.crypto_object_id();
+    }
+
     [[nodiscard]] std::uint32_t peer_socket_id() const noexcept
     {
         return peer_socket_id_;
@@ -110,6 +155,13 @@ private:
     void emit_proof(HandshakeAction action,
         const peer_authentication::Record& record, Result& result,
         Time now) noexcept;
+    [[nodiscard]] Error insert_ag1_binding_record(
+        Datagram& output, std::span<const std::byte> offer, std::uint32_t mtu
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        ,
+        std::span<const std::byte> create_binding
+#endif
+        ) noexcept;
     void emit_cached(peer_authentication::Message message, Result& result,
         Time now) noexcept;
     void emit_key_request(Result& result, Time now) noexcept;
@@ -122,15 +174,22 @@ private:
     HandshakeMachine transport_;
     peer_authentication::Admission admission_;
     bool caller_;
+    const std::optional<peer_authentication::Ag1Binding> ag1_;
+    const peer_authentication::Admission::Ag1Mode ag1_mode_;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    PreparedProof live_proof_ {};
+#endif
     State state_ = State::fresh;
     // Socket owners share this origin with DATA; standalone adapters may
     // default to their start time. Deadline checks remain independent.
     std::optional<Time> timestamp_origin_;
-    Time origin_ {}, started_ {}, deadline_ {}, proof_deadline_ {};
+    Time origin_ {}, started_ {}, deadline_ {}, proof_deadline_ {},
+        km_deadline_ {};
     std::uint32_t peer_socket_id_ = 0;
     unsigned retries_ = 0;
     std::uint8_t key_length_ = 0;
     Handshake offer_header_ {};
+    bool changed_m1_refused_ = false;
 };
 } // namespace robotweax::srt::compat
 #endif

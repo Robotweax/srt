@@ -612,7 +612,17 @@ ListenerConnectionSetupActorResult ListenerConnectionSetupActor::wait() noexcept
             .failure = failure_,
         };
     }
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC 13 at -O2 reports the disengaged optional<PreparedProof> inside the
+// moved result as possibly uninitialized. The optional is value-initialized
+// in every slot; only the diagnostic is wrong.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
     ListenerConnectionSetupActorResult result = std::move(results_[head_]);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     head_ = (head_ + 1U) % results_.size();
     --size_;
     if (result.kind == ListenerConnectionSetupActorResultKind::setup
@@ -971,9 +981,24 @@ void ListenerConnectionSetupActor::process_inbox() noexcept
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (peer_authentication_) {
         if (packet && packet.packet.kind == PacketKind::data) {
-            if (packet.packet.data.destination_socket_id == local_socket_id_
+            if (
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                !peer_authentication_->live_ag1() &&
+#endif
+                packet.packet.data.destination_socket_id == local_socket_id_
                 && early_data_.size() < 64)
                 early_data_.push_back(envelope);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            if (ag1_observations_ && peer_authentication_->live_ag1()) {
+                const auto& data = packet.packet.data;
+                ag1_observations_->count_pre_commit_drop();
+                ag1_observations_->record({.child = data.destination_socket_id,
+                    .sequence = data.sequence.value(),
+                    .message = data.message_number,
+                    .stage = ag1::ReceiveObservations::Stage::setup_actor,
+                    .boundary = static_cast<std::uint8_t>(data.boundary)});
+            }
+#endif
             source->acknowledge_inbox();
             return;
         }
@@ -1052,11 +1077,27 @@ void ListenerConnectionSetupActor::handle_peer_result(
     output.failure = ListenerConnectionSetupDispatchStatus::completed;
     output.setup.protocol = ListenerHandshakeProtocol::hsv5;
     output.setup.error = result.error;
+    // Serialized actor owns these reads; consumers receive values, never a
+    // concurrently queried handshake pointer. No AG1 slot is involved.
+    output.peer_observation.selected =
+        peer_authentication_->selected_local_identity();
+    output.peer_observation.exchange =
+        peer_authentication_->exchange_object_id();
+    output.peer_observation.crypto = peer_authentication_->crypto_object_id();
+    output.peer_observation.gone = result.failed;
+    output.peer_observation.private_m3_verified = result.private_m3_verified;
+    output.peer_observation.private_changed_m1_refused =
+        result.private_changed_m1_refused;
     output.peer_datagrams = std::move(result.outgoing);
     output.peer_datagram_count = result.size;
     output.peer_handshake = admission_.conclusion.message;
     output.has_peer_handshake = true;
     output.peer_control = control ? *control : admission_.conclusion.control;
+    if (result.private_m3_verified) {
+        output.setup.outcome = ListenerConnectionSetupOutcome::closed;
+        finish_setup(std::move(output));
+        return;
+    }
     if (result.failed) {
         output.setup.outcome = ListenerConnectionSetupOutcome::rejected;
         output.setup.rejection_reason = 11; // uniform UNSECURE; no proof oracle
@@ -1070,6 +1111,34 @@ void ListenerConnectionSetupActor::handle_peer_result(
         finish_setup(std::move(output));
         return;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (result.ready && peer_authentication_->live_ag1()) {
+        output.live_ag1_prepared = peer_authentication_->prepared_proof(
+            std::chrono::steady_clock::now());
+        if (!output.live_ag1_prepared) {
+            finish_failure(ListenerConnectionSetupDispatchStatus::invalid);
+            return;
+        }
+        const auto* transport =
+            peer_authentication_->transport(std::chrono::steady_clock::now());
+        if (!transport || !transport->has_peer_extension_parameters()) {
+            finish_failure(ListenerConnectionSetupDispatchStatus::invalid);
+            return;
+        }
+        output.runtime.peer_extension_parameters =
+            transport->peer_extension_parameters();
+        output.runtime.has_peer_extension_parameters = true;
+        output.runtime.peer_flow_window = transport->peer_flow_window();
+        output.runtime.peer_identity = transport->peer_identity();
+        output.runtime.peer_stream_id = transport->peer_stream_id();
+        output.runtime.has_peer_stream_id = transport->has_peer_stream_id();
+        output.runtime.packet_filter = transport->negotiated_packet_filter();
+        output.setup.outcome = ListenerConnectionSetupOutcome::running;
+        // KM ownership transfers only once, after finishing the setup actor.
+        finish_setup(std::move(output));
+        return;
+    }
+#endif
     if (result.ready) {
         const auto* transport =
             peer_authentication_->transport(std::chrono::steady_clock::now());

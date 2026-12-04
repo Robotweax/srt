@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
 #include "robotweax/srt/standby_rtt.hpp"
@@ -26,7 +27,7 @@ public:
 
 private:
     [[nodiscard]] std::uint64_t now() const noexcept;
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     StandbyRttBudget budget_;
     std::optional<Lease> selected_;
     std::uint64_t next_claim_ = 0;

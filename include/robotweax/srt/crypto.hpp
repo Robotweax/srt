@@ -504,6 +504,19 @@ public:
     [[nodiscard]] Error start_peer_authentication(
         const peer_authentication::Exchange& exchange) noexcept;
 #endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    // One traffic key for the life of the session. No successor key is
+    // prepared, and sending stops after `positions` consumed sequence
+    // numbers. Zero leaves the ordinary rotation in place.
+    void set_single_key_limit(std::uint64_t positions) noexcept
+    {
+        single_key_limit_ = positions;
+    }
+    [[nodiscard]] std::uint64_t single_key_limit() const noexcept
+    {
+        return single_key_limit_;
+    }
+#endif
     [[nodiscard]] Error start_initiator() noexcept;
     [[nodiscard]] Error start_session_authentication(bool caller,
         std::uint8_t version = session_authentication_version) noexcept;
@@ -876,6 +889,9 @@ private:
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     bool peer_authentication_ = false;
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::uint64_t single_key_limit_ = 0;
 #endif
     CryptoProvider& provider_;
     std::unique_ptr<SessionAuthentication> session_authentication_;

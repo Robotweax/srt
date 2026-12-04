@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "peer_authentication_admission.hpp"
+#include "ag1_r6_crypto_fixtures.hpp"
 
 #include <algorithm>
 
@@ -17,10 +18,16 @@ void Admission::erase_passphrase() noexcept
 }
 void Admission::abort() noexcept
 {
+    selected_local_identity_.reset();
     exchange_.abort();
     crypto_.reset();
+    crypto_object_id_.reset();
     erase_passphrase();
     peer_.fill(std::byte {});
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    initial_request_ = {};
+    initial_response_ = {};
+#endif
     for (auto& flight : flights_)
         flight.size = 0;
     state_ = State::failed;
@@ -41,8 +48,8 @@ bool Admission::active(Time now) noexcept
     return state_ == State::proofs || state_ == State::keys
         || state_ == State::ready;
 }
-Error Admission::configure(
-    const SocketOptions& options, Time deadline, Time now) noexcept
+Error Admission::configure(const SocketOptions& options, Time deadline,
+    Time now, const Ag1Binding* ag1, Ag1Mode mode) noexcept
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
@@ -51,11 +58,26 @@ Error Admission::configure(
         abort();
         return Error::invalid_state;
     }
-    const auto error = options.configure_peer_authentication(exchange_);
+    auto error = Error::none;
+    if (ag1) {
+        error = caller_ && mode == Ag1Mode::proof_only_join
+            ? Error::invalid_state
+            : exchange_.select_ag1(*ag1, mode == Ag1Mode::live_create);
+        proof_only_ = error == Error::none && mode == Ag1Mode::proof_only_join;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        live_ag1_ = error == Error::none && mode != Ag1Mode::proof_only_join;
+#else
+        if (mode != Ag1Mode::proof_only_join)
+            error = Error::unsupported;
+#endif
+    }
+    if (error == Error::none)
+        error = options.configure_peer_authentication(exchange_);
     if (error != Error::none) {
         abort();
         return error;
     }
+    selected_local_identity_ = exchange_.selected_local_identity();
     configuration_ = options.crypto_configuration();
     std::copy(options.passphrase().begin(), options.passphrase().end(),
         passphrase_.begin());
@@ -112,6 +134,8 @@ Error Admission::install_keys() noexcept
 {
     try {
         crypto_ = std::make_shared<CryptoSession>(configuration_, provider_);
+        // Label this actual allocation, never configuration/template construction.
+        crypto_object_id_ = new_object_id();
     } catch (...) {
         abort();
         return Error::cryptographic_failure;
@@ -121,6 +145,21 @@ Error Admission::install_keys() noexcept
         abort();
         return error;
     }
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    {
+        std::shared_ptr<SharedTransmitKeySchedule> offered;
+        {
+            std::lock_guard lock(ag1_r6::setup_schedule_probe.mutex);
+            offered = ag1_r6::setup_schedule_probe.schedule;
+        }
+        if (offered) {
+            ag1_r6::setup_schedule_probe.offered.fetch_add(1U);
+            if (crypto_->attach_shared_transmit_schedule(std::move(offered))
+                == Error::none)
+                ag1_r6::setup_schedule_probe.accepted.fetch_add(1U);
+        }
+    }
+#endif
     // Cache only public wire bytes/identity, then erase the duplicate key
     // schedule and passphrase. CryptoSession now owns the sole runtime keys.
     for (unsigned i = 0; i < flights_.size(); ++i) {
@@ -158,6 +197,12 @@ Error Admission::accept_confirmation(
     }
     const auto error = proof_result(exchange_.accept_confirmation(payload,
         std::as_bytes(std::span {passphrase_}.first(passphrase_size_))));
+    if (proof_only_ && error == Error::none) {
+        // The proof result goes to the private setup observer. Erase the
+        // exchange without ever creating a runtime CryptoSession.
+        abort();
+        return Error::none;
+    }
     return error == Error::none ? install_keys() : error;
 }
 std::span<const std::byte> Admission::cached(Message message, Time now) noexcept
@@ -208,6 +253,30 @@ Error Admission::accept_key_control(bool response,
     std::span<const std::byte> material;
     if (!crypto_->session_authentication()->open(response, input, material))
         return Error::authentication_failure;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_) {
+        auto& cached = response ? initial_response_ : initial_request_;
+        if (material.empty() || material.size() > cached.bytes.size()
+            || (cached.size != 0
+                && !std::ranges::equal(material, cached.view()))) {
+            abort();
+            return Error::invalid_key_material;
+        }
+        if (cached.size != 0) {
+            // Identical initial material can be retried in a newly authenticated
+            // control envelope. It must not reinstall or rotate either key.
+            if (response)
+                return Error::none;
+            const auto error = crypto_->session_authentication()->seal(
+                true, crypto_->key_material_response(), output, written);
+            if (error != Error::none)
+                abort();
+            return error;
+        }
+        std::ranges::copy(material, cached.bytes.begin());
+        cached.size = material.size();
+    }
+#endif
     auto error = response ? crypto_->acknowledge_key_material(material, false)
                           : crypto_->accept_key_material(material, false);
     if (error == Error::none && !response)

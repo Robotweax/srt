@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/runtime_work_executor.hpp"
 #include "compat/thread_name.hpp"
 #include "compat/socket_registry.hpp"
@@ -21,9 +22,9 @@ struct RuntimeWorkExecutor::State {
     Configuration configuration;
     std::vector<Task> entries;
     std::vector<std::thread> workers;
-    mutable std::mutex mutex;
-    std::mutex lifecycle_mutex;
-    std::condition_variable ready;
+    mutable ::robotweax::srt::compat::lks::Mutex<> mutex;
+    ::robotweax::srt::compat::lks::Mutex<> lifecycle_mutex;
+    ::robotweax::srt::compat::lks::ConditionVariable ready;
     std::size_t head = 0;
     std::size_t size = 0;
     std::size_t executing = 0;

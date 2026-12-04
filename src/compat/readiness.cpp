@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/readiness.hpp"
 #include "compat/process_owned.hpp"
 
@@ -14,7 +15,7 @@ namespace robotweax::srt::compat {
 // Lock order: hub/source -> observer. No observer callback takes a socket,
 // runtime or poll-record lock, and state queries never hold an observer lock.
 struct ReadinessHub {
-    std::mutex mutex;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
     ReadinessObserver* observers = nullptr;
     ReadinessObserver* wildcards = nullptr;
     std::atomic_bool has_wildcards = false;
@@ -219,8 +220,8 @@ bool ReadinessWatch::bind(std::shared_ptr<ReadinessSource> source) noexcept
 namespace {
 
 struct SignalState {
-    std::mutex mutex;
-    std::condition_variable changed;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
+    ::robotweax::srt::compat::lks::ConditionVariable changed;
     std::atomic<std::uint64_t> generation {1};
     std::atomic<std::size_t> waiters {0};
     void retire_at_exit() noexcept { }

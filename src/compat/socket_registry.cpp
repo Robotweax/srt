@@ -1,5 +1,12 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/hybrid/hybrid_setup.hpp"
 #include "compat/socket_registry.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_live_prepared.hpp"
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+#include "compat/ag1_observer.hpp"
+#endif
 #include "compat/thread_name.hpp"
 #include "compat/process_owned.hpp"
 #include "compat/logging.hpp"
@@ -32,8 +39,8 @@ constexpr auto deferred_close_poll_interval =
     std::chrono::milliseconds{10};
 
 struct RuntimeLifecycle {
-    std::mutex mutex;
-    std::condition_variable changed;
+    ::robotweax::srt::compat::lks::Mutex<> mutex;
+    ::robotweax::srt::compat::lks::ConditionVariable changed;
     std::uint32_t startup_count = 0;
     bool cleaning = false;
     // A late srt_cleanup() from an application destructor still locks this.
@@ -382,9 +389,11 @@ private:
         }
     }
 
-    std::mutex mutex_;
-    std::mutex service_mutex_;
-    std::condition_variable changed_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::close_service>
+        service_mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable changed_;
     std::vector<DeferredClose> closes_;
     std::size_t payload_capacity_ = 0;
     std::size_t close_limit_ = maximum_deferred_closes;
@@ -431,6 +440,14 @@ void shutdown_record(
     std::shared_ptr<ConnectHandshakeOperation> connect_handshake_operation;
     std::thread connect_worker;
     std::uint32_t protocol_socket_id = 0;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    std::shared_ptr<ag1::ListenerObserver> ag1_observer;
+    std::shared_ptr<const ag1::ListenerConfiguration> ag1_configuration;
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::shared_ptr<ag1::PreparedWatch> live_ag1_watch;
+    std::shared_ptr<ag1::PreparedMember> live_ag1_member;
+#endif
     bool synchronous_linger = false;
     bool asynchronous_linger = false;
     std::int32_t linger_seconds = 0;
@@ -461,6 +478,29 @@ void shutdown_record(
                 record->member_generation, record->runtime);
         }
         record->state = SRTS_CLOSING;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        live_ag1_watch = std::move(record->live_ag1_listener_watch);
+        live_ag1_member = std::move(record->live_ag1_prepared);
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        ag1_configuration = std::move(record->ag1_configuration);
+        ag1_observer = std::move(record->ag1_observer);
+        if (ag1_observer)
+            ag1_observer->close(); // atomic-only invalidation under X
+        if (record->peer_setup_fixture) {
+            auto& observation = *record->peer_setup_fixture;
+            // A proof-only child closes immediately after verified M3.
+            observation = {
+                .selected = {},
+                .exchange = {},
+                .crypto = {},
+                .gone = true,
+                .private_m3_verified = observation.private_m3_verified,
+                .private_changed_m1_refused =
+                    observation.private_changed_m1_refused,
+            };
+        }
+#endif
         protocol_socket_id = record->protocol_socket_id;
         channel = std::move(record->channel);
         multicast_transmitter = std::move(record->multicast_transmit_channel);
@@ -480,6 +520,15 @@ void shutdown_record(
         connect_worker = std::move(record->connect_worker);
         record->pending_accepts.store(0U, std::memory_order_release);
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_member) {
+        (void)live_ag1_member->cancel();
+        GroupRegistry::instance().remove_live_member(
+            live_ag1_member->reservation());
+    }
+    if (live_ag1_watch)
+        live_ag1_watch->stop();
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (startup)
         startup->close();
@@ -702,6 +751,15 @@ SRT_SOCKSTATUS SocketRegistry::state(SRTSOCKET socket) noexcept
     return refresh_state(record);
 }
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+void SocketRecord::observe_live_ag1_publication() noexcept
+{
+    if (state == SRTS_CONNECTING && runtime && live_ag1_prepared
+        && live_ag1_prepared->published_generation() != 0)
+        state = SRTS_CONNECTED;
+}
+#endif
+
 SRT_SOCKSTATUS SocketRegistry::refresh_state(
     const std::shared_ptr<SocketRecord>& record) noexcept
 {
@@ -716,6 +774,9 @@ SRT_SOCKSTATUS SocketRegistry::refresh_state(
     std::uint64_t member_generation = 0;
     {
         std::lock_guard lock(record->mutex);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        record->observe_live_ag1_publication();
+#endif
         if (record->state == SRTS_CONNECTED && record->runtime != nullptr
             && record->runtime->terminal()) {
             record->state = SRTS_BROKEN;

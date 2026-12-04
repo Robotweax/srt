@@ -1,4 +1,8 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/connection.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_live_member_api.hpp"
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "compat/handshake_flight_assembler.hpp"
 #include "compat/peer_credentials.hpp"
@@ -114,7 +118,7 @@ constexpr auto listener_cookie_window = std::chrono::seconds{60};
 // that handoff burst while retaining a strict per-setup memory bound.
 constexpr std::size_t setup_inbox_capacity = 256U;
 
-std::mutex accept_bond_scope_mutex;
+::robotweax::srt::compat::lks::Mutex<> accept_bond_scope_mutex;
 std::uint64_t next_accept_bond_scope = 1U;
 
 [[nodiscard]] std::uint64_t allocate_accept_bond_scope() noexcept
@@ -1220,9 +1224,9 @@ void set_key_material_state_response(
     message.has_key_material_extension = true;
 }
 
-[[nodiscard]] int attach_runtime(SocketRecord& socket,
-    const std::shared_ptr<DatagramChannel>& channel, Clock::time_point origin,
-    std::uint64_t handshake_arrival_microseconds,
+[[nodiscard]] int attach_runtime(
+    SocketRecord& socket, const std::shared_ptr<DatagramChannel>& channel,
+    Clock::time_point origin, std::uint64_t handshake_arrival_microseconds,
     PacketTimestamp peer_handshake_timestamp,
     const HandshakeAction* handshake_replay_response = nullptr,
     std::uint32_t handshake_replay_peer_cookie = 0U,
@@ -1230,7 +1234,12 @@ void set_key_material_state_response(
     const std::shared_ptr<GroupRecord>& admitted_group = {},
     StandbyRttIdentity standby_rtt_identity = {},
     bool standby_rtt_caller = true,
-    const Acp1CallerTranscript* acp1_caller_transcript = nullptr) noexcept
+    const Acp1CallerTranscript* acp1_caller_transcript = nullptr
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    ,
+    std::optional<ConnectionRuntime::LiveAg1> live_ag1 = std::nullopt
+#endif
+    ) noexcept
 {
     std::shared_ptr<ConnectionRuntime> runtime;
     std::optional<ConnectionRuntime::Configuration> configuration;
@@ -1246,8 +1255,34 @@ void set_key_material_state_response(
                 || !socket.crypto->session_authentication()->ready())) {
             return fail(SRT_ESECFAIL);
         }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (live_ag1
+            && runtime_options.set(SocketOption::session_authentication, 1)
+                != Error::none)
+            return fail(SRT_ESECFAIL);
+#endif
         const SequenceNumber peer_wire_initial_sequence {
             socket.peer_connection_initial_sequence};
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (live_ag1 && live_ag1->member
+            && ag1::align_pending_member_for_testing.load(
+                std::memory_order_acquire)) {
+            const auto& member = *live_ag1->member;
+            ag1::AlignmentEvent event {
+                .child = socket.protocol_socket_id,
+                .group = member.reservation().listener_group_socket,
+                .wire_sequence = socket.peer_connection_initial_sequence,
+            };
+            if (GroupRegistry::instance().align_pending_live_member_for_testing(
+                    member.reservation(), event.wire_sequence,
+                    event.applied_sequence, event.seeded_group_cursor)) {
+                socket.peer_connection_initial_sequence =
+                    event.applied_sequence;
+                event.member_published = member.published_generation() != 0;
+                ag1::alignment_events_for_testing.record(event);
+            }
+        }
+#endif
         const auto group = admitted_group
             ? admitted_group
             : GroupRegistry::instance().find(socket.group_id);
@@ -1321,6 +1356,9 @@ void set_key_material_state_response(
                 : *acp1_caller_transcript,
             .crypto = socket.crypto,
             .receiver_key_state = socket.receiver_key_state,
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            .live_ag1 = std::move(live_ag1),
+#endif
         });
     } catch (const std::bad_alloc&) {
         return fail(SRT_ENOBUF);
@@ -1548,6 +1586,11 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     // the mutex, and again before the commit, since a post option or the state
     // may have changed meanwhile.
     const auto validate_locked = [&]() -> int {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (socket->live_ag1_caller
+            || (socket->live_ag1_listener_watch && !socket->listen_callback))
+            return fail(SRT_EINVOP);
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         if (socket->native_options.peer_authentication_required()
             && !socket->native_options.peer_authentication_configured())
@@ -1777,6 +1820,9 @@ struct CallerSetup {
     bool shared_handshake_key = false;
     bool data_sender = false;
     std::int32_t timeout_milliseconds = 0;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::optional<SocketRecord::LiveAg1CallerSelection> live_ag1;
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     hybrid::ConclusionCapture conclusions;
 #endif
@@ -2802,7 +2848,12 @@ private:
             return;
         }
         if (!setup_.channel->register_setup_inbox(
-                setup_.configuration.local_socket_id, peer_, inbox_)) {
+                setup_.configuration.local_socket_id, peer_, inbox_
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                ,
+                0U, setup_.live_ag1.has_value()
+#endif
+                    )) {
             finish(fail_connect(*socket_, SRT_ECONNSETUP, 0));
             return;
         }
@@ -2836,8 +2887,23 @@ private:
             try {
                 peer_handshake_ = std::make_unique<PeerAuthenticationHandshake>(
                     setup_.configuration, setup_.options,
-                    default_crypto_provider(), origin_);
-                peer_early_data_.reserve(64);
+                    default_crypto_provider(), origin_
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                    ,
+                    setup_.live_ag1 ? std::optional {setup_.live_ag1->binding}
+                                    : std::nullopt,
+                    setup_.live_ag1 && setup_.live_ag1->create
+                        ? peer_authentication::Admission::Ag1Mode::live_create
+                        : setup_.live_ag1
+                        ? peer_authentication::Admission::Ag1Mode::live_join
+                        : peer_authentication::Admission::Ag1Mode::
+                              proof_only_join
+#endif
+                );
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                if (!setup_.live_ag1)
+#endif
+                    peer_early_data_.reserve(64);
             } catch (...) {
                 finish(fail_connect(*socket_, SRT_ENOBUF));
                 return;
@@ -3014,7 +3080,11 @@ private:
             const auto bytes = std::span {envelope.bytes}.first(envelope.size);
             const auto packet = decode_packet(bytes);
             if (packet && packet.packet.kind == PacketKind::data) {
-                if (packet.packet.data.destination_socket_id
+                if (
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                    !setup_.live_ag1 &&
+#endif
+                    packet.packet.data.destination_socket_id
                         == setup_.configuration.local_socket_id
                     && peer_early_data_.size() < 64)
                     peer_early_data_.push_back(envelope);
@@ -3152,6 +3222,26 @@ private:
             return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
         std::array<std::byte, 64> authenticated_peer {};
         std::copy(key.begin(), key.end(), authenticated_peer.begin());
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        std::optional<ConnectionRuntime::LiveAg1> live_runtime;
+        std::optional<peer_authentication::Ag1CreateIds> live_ids;
+        if (setup_.live_ag1) {
+            const auto proof = peer_handshake_->prepared_proof(now);
+            if (!proof)
+                return fail_connect(
+                    *socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+            live_ids = proof->ids;
+            auto end_state = ag1::make_live_end_state();
+            if (!end_state)
+                return fail_connect(*socket_, SRT_ENOBUF);
+            live_runtime.emplace(ConnectionRuntime::LiveAg1 {
+                .member = {},
+                .initial_request = proof->initial_request,
+                .km_expiry = proof->expiry,
+                .end = std::move(end_state),
+            });
+        }
+#endif
         auto crypto = peer_handshake_->release_crypto(now);
         if (!crypto)
             return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
@@ -3160,6 +3250,10 @@ private:
             if (socket_->state != SRTS_CONNECTING)
                 return fail(SRT_ESCLOSED);
             socket_->crypto = std::move(crypto);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (live_runtime)
+                socket_->live_ag1_end = live_runtime->end;
+#endif
             socket_->receiver_key_state = CryptoState::secured;
             // A connected socket never signs or derives from passphrase again.
             socket_->native_options.forget_peer_authentication_key();
@@ -3175,9 +3269,14 @@ private:
                 peer_handshake_->peer_socket_id(),
                 peer_response_.packet.maximum_transmission_unit, *protocol))
             return fail_connect(*socket_, SRT_ECONNSETUP);
-        if (attach_runtime(*socket_, setup_.channel, origin_,
-                peer_arrival_microseconds_, peer_timestamp_, nullptr, 0U,
-                inbox_, {}, {}, true)
+        if (attach_runtime(
+                *socket_, setup_.channel, origin_, peer_arrival_microseconds_,
+                peer_timestamp_, nullptr, 0U, inbox_, {}, {}, true, nullptr
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                ,
+                std::move(live_runtime)
+#endif
+                    )
             == SRT_ERROR)
             return fail_connect(*socket_,
                 static_cast<SRT_ERRNO>(last_error().code),
@@ -3189,6 +3288,18 @@ private:
         }
         if (!runtime)
             return fail_connect(*socket_, SRT_ESCLOSED);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (setup_.live_ag1) {
+            {
+                std::lock_guard lock(socket_->mutex);
+                if (socket_->state != SRTS_CONNECTING)
+                    return fail(SRT_ESCLOSED);
+                socket_->live_ag1_caller_ids = live_ids;
+            }
+            publish_connected_state(*socket_, SRTS_CONNECTED);
+            return 0;
+        }
+#endif
         for (const auto& envelope : peer_early_data_) {
             const auto packet =
                 decode_packet(std::span {envelope.bytes}.first(envelope.size));
@@ -3378,8 +3489,8 @@ private:
     CallerHandshakeSendContext send_context_;
     Clock::time_point origin_ {};
     Clock::time_point overall_deadline_ {};
-    mutable std::mutex state_mutex_;
-    std::condition_variable completed_signal_;
+    mutable ::robotweax::srt::compat::lks::Mutex<> state_mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable completed_signal_;
     std::thread::id active_thread_ {};
     std::thread::id callback_thread_ {};
     bool callback_reserved_ = false;
@@ -4796,8 +4907,8 @@ private:
     std::shared_ptr<DatagramInbox> inbox_;
     std::shared_ptr<CallerHandshakeEventSource> source_;
     std::optional<RendezvousHandshakeSession> session_;
-    mutable std::mutex state_mutex_;
-    std::condition_variable completed_signal_;
+    mutable ::robotweax::srt::compat::lks::Mutex<> state_mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable completed_signal_;
     std::thread::id active_thread_ {};
     std::thread::id callback_thread_ {};
     bool callback_reserved_ = false;
@@ -4854,6 +4965,22 @@ int connect_socket(
         if (socket->native_options.peer_authentication_required()
             && !socket->native_options.peer_authentication_configured())
             return fail(SRT_ESECFAIL);
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (socket->live_ag1_caller
+            && (socket->group_id != SRT_INVALID_SOCK
+                || socket->public_options.group_connect
+                || socket->public_options.rendezvous
+                || socket->public_options.transmission_type != SRTT_LIVE
+                || !socket->public_options.message_api
+                || socket->public_options.stream_id.size == 0
+                || !socket->native_options.peer_authentication_required()
+                || socket->native_options.crypto_configuration().mode
+                    != CryptoMode::aes_gcm
+                || socket->native_options.configured_encryption_key_length()
+                    != 32
+                || socket->native_options.experimental_acp1()))
+            return fail(SRT_EINVOP);
 #endif
         if (socket->native_options.experimental_acp1()
             && (!socket->native_options.session_authentication()
@@ -5133,6 +5260,15 @@ int connect_socket(
             socket->peer_connection_initial_sequence =
                 socket->connection_initial_sequence;
         }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        else if (socket->live_ag1_caller
+            && socket->live_ag1_caller->initial_sequence) {
+            socket->connection_initial_sequence =
+                *socket->live_ag1_caller->initial_sequence;
+            socket->peer_connection_initial_sequence =
+                socket->connection_initial_sequence;
+        }
+#endif
         setup.channel = socket->channel;
         setup.timeout_milliseconds =
             socket->public_options.connection_timeout_milliseconds;
@@ -5195,6 +5331,13 @@ int connect_socket(
             socket->public_options.path_identifier;
         setup.configuration.require_session_authentication =
             socket->native_options.session_authentication();
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        setup.live_ag1 = socket->live_ag1_caller;
+        // The option can change between configuration and connect.
+        if (setup.live_ag1
+            && !ag1::key_refresh_rate_allows_lifetime(socket->native_options))
+            return fail(SRT_EINVPARAM);
+#endif
         setup.options = socket->native_options;
         setup.enforced_encryption =
             socket->native_options.enforced_encryption();
@@ -5351,6 +5494,10 @@ struct ListenerRuntime::SetupContext {
             <= 3U * unauthenticated_bytes_received;
     }
 #endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::optional<robotweax_srt_private_ag1_selection_v1> live_ag1_selection;
+    Clock::time_point live_ag1_expiry {};
+#endif
     std::unique_ptr<SetupRouteGuard> setup_route;
     ListenerGroupAdmission group_admission;
     ApprovedCookieContext cookie_context;
@@ -5392,6 +5539,14 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     std::int32_t timeout_milliseconds = 0;
     srt_listen_callback_fn* listen_callback = nullptr;
     void* listen_callback_opaque = nullptr;
+    bool private_profile_callback = false;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    std::shared_ptr<ag1::PreparedWatch> live_ag1_watch;
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    std::optional<peer_authentication::Ag1Binding> ag1_binding;
+    auto ag1_mode = peer_authentication::Admission::Ag1Mode::proof_only_join;
+#endif
     {
         std::lock_guard lock(listener->mutex);
         if (listener->state == SRTS_CLOSED) {
@@ -5416,7 +5571,17 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         timeout_milliseconds = public_options.connection_timeout_milliseconds;
         listen_callback = listener->listen_callback;
         listen_callback_opaque = listener->listen_callback_opaque;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
+        private_profile_callback = listener->private_profile_callback;
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        live_ag1_watch = listener->live_ag1_listener_watch;
+        private_profile_callback =
+            private_profile_callback || live_ag1_watch != nullptr;
+#endif
     }
+    if (private_profile_callback && !listen_callback)
+        return fail_accept(SRT_ECONNREJ);
     if (channel == nullptr || listener_inbox == nullptr) {
         return fail_accept(SRT_EUNBOUNDSOCK);
     }
@@ -5452,6 +5617,8 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         if (status == ListenerAcceptReserveStatus::closed)
             return fail_accept(SRT_ESCLOSED);
         if (status == ListenerAcceptReserveStatus::full) {
+            if (private_profile_callback)
+                return fail_accept(SRT_EASYNCRCV);
             const auto& conclusion = admission.conclusion.message;
             if (!conclusion.has_group_membership)
                 return fail_accept(SRT_EASYNCRCV);
@@ -5552,13 +5719,21 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     group_admission.member_handle = accepted_handle;
     group_admission.member = accepted;
     group_admission.endpoint = initial.peer;
-    const HandshakeMessage& conclusion = admission.conclusion.message;
-    group_admission.path_identifier = conclusion.path_identifier;
+    const HandshakeMessage& original_conclusion = admission.conclusion.message;
+    HandshakeMessage private_transport_conclusion;
+    if (private_profile_callback)
+        private_transport_conclusion = original_conclusion;
+    const HandshakeMessage& conclusion = private_profile_callback
+        ? private_transport_conclusion
+        : original_conclusion;
+    if (!private_profile_callback)
+        group_admission.path_identifier = conclusion.path_identifier;
     // An IF_OFFERED Listener policy becomes this connection's strict setting
     // before the listen callback runs: REQUIRED when the caller offered the
     // extension, OFF otherwise. The callback, every later check, the HSv5
     // response and the accepted socket then see one bilateral decision.
-    resolve_offered_extensions(public_options, conclusion);
+    if (!private_profile_callback)
+        resolve_offered_extensions(public_options, conclusion);
     const bool has_stream_id =
         selected_protocol == ListenerHandshakeProtocol::hsv5
         && conclusion.has_stream_id_extension
@@ -5572,6 +5747,14 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         accepted->public_options.stream_id =
             has_stream_id ? conclusion.stream_id : StreamId {};
         accepted->native_options = native_options;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        accepted->live_ag1_setup_watch = live_ag1_watch;
+#endif
+        accepted->private_profile_callback = private_profile_callback;
+        if (private_profile_callback)
+            accepted->native_options.clear_peer_authentication();
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         accepted->hybrid_startup_options = startup_options;
 #endif
@@ -5616,37 +5799,45 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             if (accepted->has_incoming_peer_authentication)
                 accepted->incoming_peer_authentication = offered.key_identifier;
 #endif
-            accepted->incoming_peer_handshake = {};
-            accepted->incoming_peer_identity =
-                conclusion.implementation_identity;
-            if (conclusion.has_handshake_extension
-                && conclusion.extension_type
-                    == HandshakeExtensionType::handshake_request) {
-                const auto& peer = conclusion.extension_parameters;
-                accepted->incoming_peer_handshake = {
-                    .abi_version = ROBOTWEAX_SRT_PEER_HANDSHAKE_VERSION,
-                    .available = 1,
-                    .srt_version = peer.srt_version,
-                    .flags = peer.flags,
-                    .receiver_delay_milliseconds =
-                        peer.receiver_tsbpd_delay_milliseconds,
-                    .sender_delay_milliseconds =
-                        peer.sender_tsbpd_delay_milliseconds,
-                };
+            if (!private_profile_callback) {
+                accepted->incoming_peer_handshake = {};
+                accepted->incoming_peer_identity =
+                    conclusion.implementation_identity;
+                if (conclusion.has_handshake_extension
+                    && conclusion.extension_type
+                        == HandshakeExtensionType::handshake_request) {
+                    const auto& peer = conclusion.extension_parameters;
+                    accepted->incoming_peer_handshake = {
+                        .abi_version = ROBOTWEAX_SRT_PEER_HANDSHAKE_VERSION,
+                        .available = 1,
+                        .srt_version = peer.srt_version,
+                        .flags = peer.flags,
+                        .receiver_delay_milliseconds =
+                            peer.receiver_tsbpd_delay_milliseconds,
+                        .sender_delay_milliseconds =
+                            peer.sender_tsbpd_delay_milliseconds,
+                    };
+                }
+                accepted->incoming_peer_group = conclusion.has_group_membership
+                    ? static_cast<SRTSOCKET>(
+                          conclusion.group_membership.group_id)
+                    : SRT_INVALID_SOCK;
+                accepted->incoming_group_domain = 0;
+                accepted->incoming_group_type =
+                    selected_protocol == ListenerHandshakeProtocol::hsv5
+                        && conclusion.has_group_membership
+                    ? compatible_group_type(conclusion.group_membership.type)
+                    : SRT_GTYPE_UNDEFINED;
             }
-            accepted->incoming_peer_group = conclusion.has_group_membership
-                ? static_cast<SRTSOCKET>(conclusion.group_membership.group_id)
-                : SRT_INVALID_SOCK;
-            accepted->incoming_group_domain = 0;
-            accepted->incoming_group_type =
-                selected_protocol == ListenerHandshakeProtocol::hsv5
-                    && conclusion.has_group_membership
-                ? compatible_group_type(conclusion.group_membership.type)
-                : SRT_GTYPE_UNDEFINED;
         }
         int callback_result = SRT_ERROR;
         try {
+            lks::no_locks();
             RuntimeCallbackScope callback_scope;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            ag1::LiveSelectionScope live_selection(
+                live_ag1_watch ? accepted_handle : SRT_INVALID_SOCK);
+#endif
             callback_result = listen_callback(listen_callback_opaque,
                 accepted_handle, static_cast<int>(conclusion.packet.version),
                 reinterpret_cast<const sockaddr*>(&peer_address),
@@ -5680,7 +5871,63 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             accepted->incoming_multicast_key = {};
             accepted->incoming_multicast_key_size = 0U;
             accepted->listen_callback_active = false;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            if (live_ag1_watch) {
+                const auto& selection = accepted->live_ag1_selection;
+                if (!selection) {
+                    callback_result = SRT_ERROR;
+                } else if (selection->profile == 1) {
+                    if (!original_conclusion.has_group_membership
+                        || !has_stream_id) {
+                        callback_result = SRT_ERROR;
+                    } else {
+                        setup_context->live_ag1_selection = *selection;
+                        auto& binding = ag1_binding.emplace();
+                        binding.caller_group = selection->caller_group_id;
+                        binding.listener_group = selection->listener_group_id;
+                        binding.slot = selection->slot;
+                        std::memcpy(binding.context.data(), selection->context,
+                            binding.context.size());
+                        std::memcpy(binding.incarnation.data(),
+                            selection->incarnation, binding.incarnation.size());
+                        ag1_mode = selection->operation == 1
+                            ? peer_authentication::Admission::Ag1Mode::
+                                  live_create
+                            : peer_authentication::Admission::Ag1Mode::
+                                  live_join;
+                        // Keep the original M1 for the proof adapter.
+                        private_transport_conclusion.has_group_membership =
+                            false;
+                    }
+                }
+            }
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            if (private_profile_callback) {
+                const auto& selected = accepted->selected_child_profile;
+                const bool live_selected =
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                    setup_context->live_ag1_selection.has_value();
+#else
+                    false;
+#endif
+                if (!has_stream_id || (!live_selected && !selected)
+                    || !accepted->native_options
+                        .peer_authentication_configured()
+                    || accepted->public_options.group_connect
+                    || accepted->public_options.multicast_group_set) {
+                    callback_result = SRT_ERROR;
+                } else if (!live_selected && selected->ag1) {
+                    if (!original_conclusion.has_group_membership)
+                        callback_result = SRT_ERROR;
+                    ag1_binding = selected->binding;
+                    private_transport_conclusion.has_group_membership = false;
+                }
+                public_options = accepted->public_options;
+                native_options = accepted->native_options;
+                timeout_milliseconds =
+                    public_options.connection_timeout_milliseconds;
+            }
             accepted->has_incoming_peer_authentication = false;
             accepted->incoming_peer_authentication = {};
 #endif
@@ -5704,7 +5951,10 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         }
     }
 
-    {
+    if (private_profile_callback) {
+        resolve_offered_extensions(public_options, conclusion);
+        group_admission.path_identifier = conclusion.path_identifier;
+    } else {
         std::lock_guard lock(accepted->mutex);
         public_options = accepted->public_options;
         native_options = accepted->native_options;
@@ -6141,7 +6391,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             setup_context->peer_authentication =
                 std::make_shared<PeerAuthenticationHandshake>(
                     configuration.hsv5, native_options,
-                    default_crypto_provider(), origin);
+                    default_crypto_provider(), origin, ag1_binding, ag1_mode);
             configuration.peer_authentication =
                 setup_context->peer_authentication;
         } catch (...) {
@@ -6160,8 +6410,29 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     if (setup_inbox == nullptr) {
         return close_with_error(SRT_ENOBUF);
     }
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::shared_ptr<ag1::ReceiveObservations> ag1_observations;
+    if (setup_context->live_ag1_selection) {
+        try {
+            ag1_observations = std::make_shared<ag1::ReceiveObservations>();
+        } catch (...) {
+            return close_with_error(SRT_ENOBUF);
+        }
+        std::lock_guard lock(accepted->mutex);
+        accepted->ag1_receive_observations = ag1_observations;
+    }
+#endif
     if (!channel->register_setup_inbox(accepted->protocol_socket_id,
-            initial.peer, setup_inbox, caller_socket_id)) {
+            initial.peer, setup_inbox, caller_socket_id
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            ,
+            setup_context->live_ag1_selection.has_value()
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                ,
+            ag1_observations
+#endif
+#endif
+            )) {
         return close_with_error(SRT_ECONNSETUP);
     }
     setup_context->setup_inbox = setup_inbox;
@@ -6209,6 +6480,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     if (policy_rejected && !setup_actor->reject(policy_rejection)) {
         return close_with_error(SRT_ECONNSETUP);
     }
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    setup_actor->set_ag1_observations_for_testing(std::move(ag1_observations));
+#endif
     setup_context->actor = setup_actor;
     setup_context->operation = setup_operation;
 
@@ -6359,8 +6633,20 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                 : (listener_closed ? SRT_ESCLOSED : SRT_ETHREAD));
     }
 
-    const ListenerConnectionSetupDispatchStatus started = setup_actor->start(
-        origin + std::chrono::milliseconds {timeout_milliseconds});
+    auto setup_expiry =
+        origin + std::chrono::milliseconds {timeout_milliseconds};
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (setup_context->live_ag1_selection) {
+        const auto ticket_deadline = std::chrono::nanoseconds {
+            setup_context->live_ag1_selection->relay_ticket_deadline_ns};
+        setup_expiry = std::min(setup_expiry,
+            Clock::time_point {
+                std::chrono::duration_cast<Clock::duration>(ticket_deadline)});
+        setup_context->live_ag1_expiry = setup_expiry;
+    }
+#endif
+    const ListenerConnectionSetupDispatchStatus started =
+        setup_actor->start(setup_expiry);
     if (started != ListenerConnectionSetupDispatchStatus::completed) {
         return abandon_start(
             started == ListenerConnectionSetupDispatchStatus::full
@@ -6803,6 +7089,12 @@ bool ListenerRuntime::process_setup_result(
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     context->last_progress = Clock::now();
+    {
+        std::lock_guard lock(context->accepted->mutex);
+        if (context->accepted->peer_setup_fixture
+            && context->accepted->state == SRTS_CONNECTING)
+            *context->accepted->peer_setup_fixture = result.peer_observation;
+    }
     for (std::size_t i = 0; i < result.peer_datagram_count; ++i) {
         const auto view = result.peer_datagrams[i].view();
         context->unauthenticated_bytes_sent += view.size();
@@ -6811,6 +7103,116 @@ bool ListenerRuntime::process_setup_result(
         if (!sent)
             return finish_setup_context(
                 context, false, SRT_ESOCKFAIL, sent.system_error);
+    }
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (result.live_ag1_prepared) {
+        if (!context->live_ag1_selection)
+            return finish_setup_context(context, false, SRT_ESECFAIL);
+        const auto& selection = *context->live_ag1_selection;
+        const auto& proof = *result.live_ag1_prepared;
+        // SocketRegistry never reissues a child handle.
+        const auto child_generation =
+            static_cast<std::uint64_t>(context->accepted_handle);
+        ag1::PreparedMember::Snapshot snapshot {};
+        snapshot.relay_ticket_id = selection.relay_ticket_id;
+        snapshot.attempt_id = child_generation;
+        snapshot.member_generation = child_generation;
+        snapshot.member_socket = context->accepted_handle;
+        snapshot.listener_group_socket = SRT_INVALID_SOCK;
+        snapshot.caller_group_id = selection.caller_group_id;
+        snapshot.listener_group_id = selection.listener_group_id;
+        snapshot.operation = selection.operation;
+        snapshot.slot = selection.slot;
+        std::memcpy(
+            snapshot.verified_key_id, proof.key_id.data(), proof.key_id.size());
+        std::memcpy(
+            snapshot.context, selection.context, sizeof(snapshot.context));
+        std::memcpy(snapshot.creation_id, proof.ids.creation.data(),
+            proof.ids.creation.size());
+        std::memcpy(snapshot.incarnation, proof.ids.incarnation.data(),
+            proof.ids.incarnation.size());
+        if (ag1::stage_live_ag1_prepared(context->accepted, snapshot,
+                context->live_ag1_expiry,
+                static_cast<SRTSOCKET>(context->listener->protocol_socket_id),
+                proof.crypto)
+            != ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
+            return finish_setup_context(context, false, SRT_ECONNSETUP);
+        }
+        const ConnectedNegotiation negotiation {
+            .peer_srt_version =
+                result.runtime.peer_extension_parameters.srt_version,
+            .live_options = negotiate_live_options(
+                context->native_options.handshake_parameters(),
+                result.runtime.peer_extension_parameters),
+            .packet_filter = result.runtime.packet_filter,
+            .peer_stream_id = result.runtime.peer_stream_id,
+            .has_peer_stream_id = result.runtime.has_peer_stream_id,
+            .peer_flow_window = result.runtime.peer_flow_window,
+            .peer_identity = result.runtime.peer_identity,
+        };
+        std::shared_ptr<ag1::PreparedMember> prepared;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        std::shared_ptr<ag1::ReceiveObservations> ag1_observations;
+#endif
+        {
+            std::lock_guard lock(context->accepted->mutex);
+            prepared = context->accepted->live_ag1_prepared;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+            ag1_observations = context->accepted->ag1_receive_observations;
+#endif
+        }
+        if (!prepared
+            || !stage_connected_transport(*context->accepted,
+                context->initial.peer, context->caller_socket_id,
+                result.peer_handshake.packet.maximum_transmission_unit,
+                negotiation))
+            return finish_setup_context(context, false, SRT_ESCLOSED);
+
+        auto receive_readiness =
+            GroupRegistry::instance().staged_live_readiness(
+                prepared->reservation());
+        if (!receive_readiness)
+            return finish_setup_context(context, false, SRT_ECONNSETUP);
+
+        // Stop all setup ownership before moving the crypto session into the
+        // runtime. The route swap and all failure-capable staging precede offer.
+        context->actor->stop();
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (ag1_observations)
+            ag1::run_promotion_hook(ag1::PromotionPhase::actor_stopped,
+                context->accepted->protocol_socket_id);
+#endif
+        ConnectionRuntime::LiveAg1 live_member {prepared, proof.initial_request,
+            proof.expiry, std::move(receive_readiness)
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+                              ,
+            std::move(ag1_observations)
+#endif
+        };
+        live_member.end = ag1::make_live_end_state();
+        if (!live_member.end)
+            return finish_setup_context(context, false, SRT_ENOBUF);
+        {
+            std::lock_guard lock(context->accepted->mutex);
+            context->accepted->live_ag1_end = live_member.end;
+        }
+        if (attach_runtime(*context->accepted, context->channel,
+                context->origin, microseconds_since(context->origin),
+                result.peer_control.timestamp, nullptr, 0, context->setup_inbox,
+                {}, {}, false, nullptr, std::move(live_member))
+            == SRT_ERROR) {
+            const auto error = last_error();
+            return finish_setup_context(context, false,
+                static_cast<SRT_ERRNO>(error.code), error.system_error);
+        }
+        const bool resumed = finish_setup_context(context, true);
+        if (resumed
+            && ag1::offer_live_ag1_prepared(context->accepted)
+                != ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
+            SocketRegistry::instance().close_failed(context->accepted_handle);
+        }
+        return resumed;
     }
 #endif
     Clock::time_point ignored_retry_deadline = Clock::now();
@@ -7122,6 +7524,10 @@ bool ListenerRuntime::finish_setup_context(
     if (!connected) {
         return true;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (context->live_ag1_selection)
+        return true; // Committed live members use only the private watch.
+#endif
 
     IpEndpoint peer;
     SRTSOCKET public_handle = context->accepted_handle;

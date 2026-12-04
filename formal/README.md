@@ -2,39 +2,70 @@
 
 This directory contains executable [ProVerif 2.05](https://proverif.inria.fr/)
 symbolic protocol models for Robotweax SRT's experimental authenticated
-runtime-control profile (`ACP1`, `v3`–`v6`) alongside a negative regression
-mutant that checks non-vacuity.
+runtime-control profile (`ACP1`, `v3`–`v6`), mutual peer authentication
+(`PEERAUTH`, `0x7f16`), and authenticated Backup-group member (`AG1`, `0x7f17`)
+profiles, together with negative regression mutants that check non-vacuity.
 
-## Scope and Assurance Boundary
+## Models and Proved Properties
 
-- **What ProVerif proves**: Under the symbolic Dolev-Yao adversary model (where
-  an active attacker controls the network and can intercept, drop, reorder,
-  replay, reflect, and forge arbitrary messages, subject to idealized
-  cryptographic primitives), `acp1_session_auth.pv` proves:
-  1. Confidentiality of initial and rotated `AES-GCM` stream traffic keys (`SEK`)
+1. **`acp1_session_auth.pv`** (`ACP1`, `v3`–`v6`):
+   - Confidentiality of initial and rotated `AES-GCM` stream traffic keys (`SEK`)
      and payloads against attackers without the shared passphrase.
-  2. Mutual injective agreement between Caller and Listener on the full
+   - Mutual injective agreement between Caller and Listener on the full
      handshake tuple `(version, caller_socket_id, listener_socket_id,
      caller_nonce, listener_nonce, KM_0, two_peer_transcript, group_context)`
      (`CRYPTO-01`, `CRYPTO-02`).
-  3. Authenticity and directional separation of `0x7f05` runtime controls
+   - Authenticity and directional separation of `0x7f05` runtime controls
      (`K_caller` vs `K_listener`), preventing reflection and unauthenticated
      control injection.
-  4. Injective freshness and session binding of runtime `KMREQ` key rotations
+   - Injective freshness and session binding of runtime `KMREQ` key rotations
      (`#112`).
-- **Negative mutant (`mutants/acp1_unauthenticated_transcript_mutant.pv`)**:
-  Reproduces the pre-fix `CRYPTO-01` construction where `handshake_proof` MACs
-  only `KM_0` without the two-peer handshake transcript. `tools/run_proverif.py`
-  verifies that ProVerif derives a concrete active MITM counterexample
-  (`RESULT ... is false.`), confirming the positive model's queries are
-  reachable and non-vacuous.
-- **What ProVerif does not prove**: Symbolic models idealize `HMAC-SHA256`,
-  `PBKDF2`, and `AES-GCM` and do not inspect C++20 memory safety, parser bounds,
-  sliding-window bit-shifts, constant-time execution, or side channels. Those
-  implementation properties are covered separately by deterministic unit/KAT
-  suites, negative wire-tampering tests, `LibFuzzer`, and `ASan`/`UBSan` CI.
-  Neither symbolic verification nor AI-assisted source audit is a third-party
-  human cryptographic audit.
+2. **`peer_authentication_ag1.pv`** (`5` correspondence and secrecy queries):
+   - Models `PEERAUTH` (`"RWSRT-PEERAUTH-1"`) and `AG1` (`"RWSRT-AG1-PEERAUTH-1"`)
+     executing concurrently over one network under identical pinned P-256 ECDSA
+     identities (`Alice`, `Bob`, `Listener`) and one shared passphrase.
+   - Proves confidentiality of directional `SEK` media payloads, mutual
+     injective agreement on full 3-flight transcripts and AG1 group bindings,
+     deferred listener passphrase confirmation via initial `0x7f03`/`0x7f04`
+     `KMREQ`/`KMRSP`, cross-profile domain separation (`CRYPTO-11`), and
+     same-principal `verified_key_id` enforcement on AG1 `JOIN` (`CRYPTO-03`).
+3. **`peer_authentication_pfs.pv`** (`4` two-phase forward-secrecy queries):
+   - Models sessions established in `phase 0` followed by total compromise in
+     `phase 1` of **both** peers' long-term ECDSA signing scalars **and** the
+     shared passphrase (`out(io, (sk_caller, sk_listener, shared_passphrase))`).
+   - Proves `not attacker_p1(...)` for both caller-to-listener and
+     listener-to-caller `AES-GCM` media in `PEERAUTH` and `AG1`.
+4. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
+   - Declares `weaksecret weak_passphrase.` and proves that an active network
+     adversary without a pinned ECDSA private key obtains **zero** offline
+     dictionary / passphrase-guessing oracle from `M1`, `M2`, or rejected `M3`
+     attempts in either `PEERAUTH` or `AG1`.
+
+## Non-Vacuity Regression Mutants
+
+1. **`mutants/acp1_unauthenticated_transcript_mutant.pv`** (`CRYPTO-01`):
+   - Reproduces the pre-fix `CRYPTO-01` construction where `handshake_proof` MACs
+     only `KM_0` without the two-peer handshake transcript. `tools/run_proverif.py`
+     verifies that ProVerif derives a concrete active MITM counterexample
+     (`RESULT ... is false.`), confirming the positive model's queries are
+     reachable and non-vacuous.
+2. **`mutants/ag1_join_missing_key_id_mutant.pv`** (`CRYPTO-03`):
+   - Reproduces the pre-fix `GroupRegistry::reserve_live_member` check that
+     verified `incarnation` on `JOIN` without checking `verified_key_id`.
+   - `tools/run_proverif.py` asserts that ProVerif derives `Bob`'s concrete
+     Slot-1 hijack trace (`RESULT ... is false.`), confirming non-vacuity.
+
+## Scope and Assurance Boundary
+
+Symbolic verification idealizes P-256 group operations, ECDSA, `SHA-256`,
+`HMAC-SHA256`, `PBKDF2`, AES key wrap, and `AES-GCM` under the Dolev-Yao model.
+It does not inspect C++20 memory safety, wire parser bounds, sliding-window
+bit-shifts, AEAD `2^24` key-lifetime counters, socket lifecycle locking, or
+side-channel resistance; those properties are qualified separately by
+deterministic unit/KAT suites, negative wire-tampering and
+`KeyLifetimeMutant` suites, `LibFuzzer`, and `ASan`/`UBSan` CI. Neither
+ProVerif verification nor AI-assisted source audit is an external third-party
+human cryptographic audit.
 
 ## Running Locally
 
@@ -46,6 +77,10 @@ python3 tools/build_proverif.py --output build-proverif
 python3 tools/run_proverif.py \
   --proverif build-proverif/bin/proverif \
   --model formal/acp1_session_auth.pv \
+  --model formal/peer_authentication_ag1.pv \
+  --model formal/peer_authentication_pfs.pv \
+  --model formal/peer_authentication_weaksecret.pv \
   --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
-  --output build-proverif/acp1-results.json
+  --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
+  --output build-proverif/results.json
 ```

@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Robotweax GmbH and contributors
 #include "compat/random_identity.hpp"
@@ -177,7 +178,7 @@ private:
         return mixed & handle_half_mask;
     }
 
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::unique_ptr<PayloadCipher> keystream_cipher_;
     std::unique_ptr<PayloadCipher> permutation_cipher_;
     Block counter_ {};

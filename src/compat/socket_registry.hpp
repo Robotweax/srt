@@ -1,6 +1,14 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #pragma once
 
+#include "compat/ag1_child_profile.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "robotweax/srt/private/ag1_live_member_v1.h"
+#include "compat/ag1_key_lifetime.hpp"
+#include "peer_authentication.hpp"
+#endif
 #include "compat/closed_handle_history.hpp"
+#include "compat/peer_setup_observation.hpp"
 #include "compat/public_socket_options.hpp"
 #include "robotweax/srt/implementation_identity.hpp"
 
@@ -23,6 +31,14 @@ namespace robotweax::srt::compat {
 
 template <typename T> class ProcessOwned;
 
+namespace ag1 {
+class ListenerObserver;
+struct ListenerConfiguration;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+class PreparedWatch;
+class PreparedMember;
+#endif
+}
 class ListenerRuntime;
 class ConnectHandshakeOperation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -38,8 +54,12 @@ struct SocketRecord {
 
     // Serialize option validation, mutation and runtime publication.
     // Acquire before mutex; never hold mutex while applying runtime options.
-    mutable std::mutex option_mutex;
-    mutable std::mutex mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::socket_option>
+        option_mutex;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::socket>
+        mutex;
     SRT_SOCKSTATUS state = SRTS_INIT;
     PublicSocketOptions public_options;
     SocketOptions native_options;
@@ -100,6 +120,34 @@ struct SocketRecord {
     bool has_peer_endpoint = false;
     bool listen_callback_active = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Explicit private AG1 registration only; ordinary children reserve no slots.
+    std::shared_ptr<ag1::ListenerObserver> ag1_observer;
+    // Immutable public view + weak references, protected by this socket's X.
+    std::shared_ptr<const ag1::ListenerConfiguration> ag1_configuration;
+    std::uint64_t ag1_configuration_generation = 0;
+    std::shared_ptr<PeerSetupObservation> peer_setup_fixture;
+    bool private_profile_callback = false;
+    std::optional<Ag1ChildProfile> selected_child_profile;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveAg1CallerSelection {
+        peer_authentication::Ag1Binding binding;
+        bool create = false;
+        std::optional<std::uint32_t> initial_sequence;
+    };
+    std::optional<LiveAg1CallerSelection> live_ag1_caller;
+    std::optional<peer_authentication::Ag1CreateIds> live_ag1_caller_ids;
+    std::shared_ptr<ag1::PreparedWatch> live_ag1_listener_watch;
+    std::weak_ptr<ag1::PreparedWatch> live_ag1_setup_watch;
+    std::optional<robotweax_srt_private_ag1_selection_v1> live_ag1_selection;
+    std::shared_ptr<ag1::PreparedMember> live_ag1_prepared;
+    std::shared_ptr<ag1::LiveEndState> live_ag1_end;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Listener children only. Set once before the setup route is registered.
+    std::shared_ptr<ag1::ReceiveObservations> ag1_receive_observations;
+#endif
+    // Caller holds mutex. Publication itself is the token's leaf transition.
+    void observe_live_ag1_publication() noexcept;
+#endif
     // Claimed identifier only; availability is restricted to the callback.
     bool has_authenticated_peer = false;
     std::array<std::byte, 64> authenticated_peer {};
@@ -161,7 +209,9 @@ private:
     ~SocketRegistry() = default;
     void retire_at_exit() noexcept;
 
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::socket_registry>
+        mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>> sockets_;
     ClosedHandleHistory closed_handles_;
     // Allocation position in the handle permutation; never reset, so no

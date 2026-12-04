@@ -1,3 +1,5 @@
+#include "compat/ag1_lock_diagnostics.hpp"
+#include "ag1_r6_crypto_fixtures.hpp"
 #include "robotweax/srt/crypto.hpp"
 
 #include "robotweax/srt/codec.hpp"
@@ -233,12 +235,20 @@ CryptoSession::CryptoSession(
 Error CryptoSession::start_peer_authentication(
     const peer_authentication::Exchange& exchange) noexcept
 {
+    bool schedule_attached = shared_schedule_ != nullptr;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::schedule_guard_mutant.load(std::memory_order_acquire)
+        == ag1_r6::ScheduleGuardMutant::start_ignores_schedule)
+        schedule_attached = false;
+    ag1_r6::start_refused_by_schedule_guard.store(
+        schedule_attached, std::memory_order_release);
+#endif
     if (!exchange.ready_for_key_exchange()
         || configuration_error_ != Error::none || !enabled()
         || peer_authentication_ || session_authentication_
         || configured_mode_ != CryptoMode::aes_gcm || !aes_gcm_enabled_
         || negotiation_context_ != CryptoNegotiationContext::caller_listener
-        || shared_schedule_ || sender_state_ != CryptoState::unsecured
+        || schedule_attached || sender_state_ != CryptoState::unsecured
         || receiver_state_ != CryptoState::unsecured)
         return Error::invalid_state;
     const auto transmit = exchange.wrapping_key(exchange.is_caller());
@@ -251,8 +261,8 @@ Error CryptoSession::start_peer_authentication(
         new (std::nothrow) SessionAuthentication(provider_));
     if (!authentication)
         return Error::cryptographic_failure;
-    const auto imported = authentication->import_peer_key(
-        exchange.is_caller(), std::span<const std::byte, 32>(root.data(), 32));
+    const auto imported = authentication->import_peer_key(exchange.is_caller(),
+        std::span<const std::byte, 32>(root.data(), 32), exchange.is_ag1());
     if (imported != Error::none)
         return imported;
     // Salt is IV material only in this profile, never input to a runtime PBKDF.
@@ -348,7 +358,7 @@ SharedTransmitKeySchedule::~SharedTransmitKeySchedule()
 
 Error SharedTransmitKeySchedule::initialize() noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     if (initialized_) {
         return Error::none;
     }
@@ -373,7 +383,7 @@ Error SharedTransmitKeySchedule::initialize() noexcept
 
 bool SharedTransmitKeySchedule::initialized() const noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     return initialized_;
 }
 
@@ -401,14 +411,14 @@ SharedTransmitKeySchedule::preannouncement_packets() const noexcept
 void SharedTransmitKeySchedule::copy_salt(
     std::span<std::byte, srt_salt_size> destination) const noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     std::copy(salt_.begin(), salt_.end(), destination.begin());
 }
 
 std::uint64_t SharedTransmitKeySchedule::position_of(
     SequenceNumber sequence) noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     const std::int64_t distance = sequence.distance_from(frontier_sequence_);
     if (distance > 0) {
         frontier_position_ += static_cast<std::uint64_t>(distance);
@@ -421,14 +431,14 @@ std::uint64_t SharedTransmitKeySchedule::position_of(
 
 std::uint64_t SharedTransmitKeySchedule::frontier_position() const noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     return frontier_position_;
 }
 
 Error SharedTransmitKeySchedule::advance_unused(
     SequenceNumber first, std::uint32_t packets) noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     const auto distance = first.distance_from(frontier_sequence_);
     if (!initialized_ || packets == 0U || packets >= SequenceNumber::half_range
         || distance < 0) {
@@ -492,7 +502,7 @@ Error SharedTransmitKeySchedule::generate_locked(
 Error SharedTransmitKeySchedule::key_for(
     std::uint64_t generation, std::span<std::byte> destination) noexcept
 {
-    std::lock_guard lock(mutex_);
+    ::robotweax::srt::compat::lks::NativeGuard lock(mutex_);
     if (!initialized_ || destination.size() < configuration_.key_length) {
         return Error::invalid_state;
     }
@@ -1085,7 +1095,13 @@ Error CryptoSession::attach_shared_transmit_schedule(
     std::shared_ptr<SharedTransmitKeySchedule> schedule) noexcept
 {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    if (peer_authentication_)
+    bool authenticated = peer_authentication_;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::schedule_guard_mutant.load(std::memory_order_acquire)
+        == ag1_r6::ScheduleGuardMutant::attach_ignores_peer_authentication)
+        authenticated = false;
+#endif
+    if (authenticated)
         return Error::invalid_state;
 #endif
 
@@ -1736,6 +1752,12 @@ Error CryptoSession::prepare_rotation() noexcept
 {
     if (!enabled() || shared_schedule_ != nullptr)
         return Error::none;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U) {
+        // One key for the life of the session: never prepare a successor.
+        return Error::none;
+    }
+#endif
     if (unacknowledged_sending_) {
         // No peer can acknowledge a successor; rotation happens locally.
         return Error::none;
@@ -1809,6 +1831,13 @@ Error CryptoSession::prepare_data_packet(std::uint64_t position) noexcept
             || packets_on_active_key_ >= maximum_sequences_per_key - skipped) {
             return Error::cryptographic_failure;
         }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        if (single_key_limit_ != 0U
+            && (skipped >= single_key_limit_
+                || packets_on_active_key_ >= single_key_limit_ - skipped)) {
+            return Error::cryptographic_failure;
+        }
+#endif
         packets_on_active_key_ += skipped;
     }
     prepared_packet_sent_ = false;
@@ -1824,6 +1853,17 @@ Error CryptoSession::note_sequences_consumed(std::uint64_t count) noexcept
     if (packets_on_active_key_ > maximum_sequences_per_key - count) {
         return Error::cryptographic_failure;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U) {
+        // Fail closed at the limit instead of rotating.
+        if (count > single_key_limit_
+            || packets_on_active_key_ > single_key_limit_ - count) {
+            return Error::cryptographic_failure;
+        }
+        packets_on_active_key_ += count;
+        return Error::none;
+    }
+#endif
     const std::uint64_t refresh = effective_refresh_rate();
     const std::uint64_t before = packets_on_active_key_;
     packets_on_active_key_ += count;
@@ -1899,6 +1939,10 @@ bool CryptoSession::ready_to_send_data() const noexcept
         && (!rotation_prepared_ || directional_key_pending_)) {
         return false;
     }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U)
+        return packets_on_active_key_ < single_key_limit_;
+#endif
     const std::uint64_t next_packet_count =
         packets_on_active_key_ + 1U;
     if (next_packet_count < effective_refresh_rate()
@@ -2470,6 +2514,14 @@ Error CryptoSession::seal(const DataHeader& header,
     }
     EncryptionKey selector = active_sender_key_;
     KeySlot* slot = transmit_slot(active_sender_key_);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+        == ag1_r6::KeyLifetimeMutant::ag1_seal_uses_receive_key) {
+        if (KeySlot* wrong = receive_slot(active_sender_key_);
+            wrong != nullptr && wrong->ready())
+            slot = wrong;
+    }
+#endif
     if (shared_schedule_ != nullptr) {
         const Error shared = ensure_shared_key(header.sequence, slot, selector);
         if (shared != Error::none) {

@@ -10,16 +10,32 @@
 #include "srt/srt.h"
 #include "compat/socket_registry.hpp"
 #include "compat/handshake_flight_assembler.hpp"
+#include "compat/ag1_observer.hpp"
 #include "compat/peer_authentication_handshake.hpp"
 #include "compat/peer_credentials.hpp"
 #include "compat/listener_handshake_sources.hpp"
 #include "compat/runtime_work_executor_service.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "robotweax/srt/private/ag1_live_member_v1.h"
+#include "compat/group_registry.hpp"
+#include "compat/ag1_live_member_api.hpp"
+#include "ag1_r6_crypto_fixtures.hpp"
+#include <poll.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <csignal>
+#include <cstdio>
+#include <sys/wait.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <fstream>
 #include <vector>
 #include <future>
+#include <iostream>
 #include <thread>
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -84,6 +100,9 @@ public:
              signatures = 0, agreements = 0, verifications = 0, generations = 0;
     unsigned fixed_ephemeral =
         0; // Test-only known ECDH scalar for active-attacker cases.
+    std::byte fixed_nonce {}; // Only used by the synthetic FA-2 evidence case.
+    std::byte fixed_create_id {};
+    unsigned create_id_draws = 0;
     bool fault() noexcept
     {
         return ++operations == fail_at;
@@ -176,6 +195,17 @@ public:
         if (fault()) {
             secure_erase(out);
             return Error::cryptographic_failure;
+        }
+        if (out.size() == 16U) {
+            ++create_id_draws;
+            if (fixed_create_id != std::byte {}) {
+                std::fill(out.begin(), out.end(), fixed_create_id);
+                return Error::none;
+            }
+        }
+        if (fixed_nonce != std::byte {} && out.size() == pa::Digest {}.size()) {
+            std::fill(out.begin(), out.end(), fixed_nonce);
+            return Error::none;
         }
         return real.random_bytes(out);
     }
@@ -4513,3 +4543,7756 @@ TEST(peer_auth_public_connected_sockets_erase_passphrase_in_options)
             0);
     }
 }
+TEST(g1_selected_identity_is_copied_from_successfully_configured_exchange)
+{
+    pa::Exchange child(default_crypto_provider(), false);
+    REQUIRE(!child.selected_local_identity());
+    auto identity = scalar(2);
+    REQUIRE_EQ(child.configure(identity, public_key(1)), Error::none);
+    pa::Digest expected {};
+    REQUIRE_EQ(
+        default_crypto_provider().sha256(public_key(2), expected), Error::none);
+    const auto selected = child.selected_local_identity();
+    REQUIRE(selected);
+    REQUIRE_EQ(*selected, expected);
+    identity = scalar(3); // mutation of input is not a new child selection
+    REQUIRE_EQ(*child.selected_local_identity(), expected);
+    child.abort();
+    REQUIRE(!child.selected_local_identity());
+    REQUIRE_EQ(*selected, expected); // owned public value remains usable
+    pa::Exchange refused(default_crypto_provider(), false);
+    REQUIRE_EQ(refused.configure(scalar(2), {}), Error::invalid_key_material);
+    REQUIRE(!refused.selected_local_identity());
+}
+TEST(
+    g1_selected_identity_survives_key_install_without_retaining_exchange_secret)
+{
+    AdmissionPair p;
+    REQUIRE(!p.listener.selected_local_identity());
+    p.proofs(); // install_keys erases Exchange's secret schedule and identity handle
+    pa::Digest expected {};
+    REQUIRE_EQ(
+        default_crypto_provider().sha256(public_key(2), expected), Error::none);
+    REQUIRE(p.listener.selected_local_identity());
+    REQUIRE_EQ(*p.listener.selected_local_identity(), expected);
+    REQUIRE(!p.listener.ready_to_publish(
+        p.now)); // selected is not admission/proof publication
+    p.listener.abort();
+    REQUIRE(!p.listener.selected_local_identity());
+}
+
+TEST(g1_T09a_distinct_actual_exchange_objects_have_distinct_labels)
+{
+    pa::Exchange a(default_crypto_provider(), false),
+        b(default_crypto_provider(), false);
+    REQUIRE(a.object_id());
+    REQUIRE(b.object_id());
+    REQUIRE(!(a.object_id() == b.object_id()));
+    REQUIRE_EQ(a.object_id()->process, b.object_id()->process);
+    REQUIRE_EQ(a.configure(scalar(2), public_key(1)), Error::none);
+    REQUIRE_EQ(b.configure(scalar(2), public_key(1)), Error::none);
+    REQUIRE_EQ(a.selected_local_identity(), b.selected_local_identity());
+    REQUIRE(!(a.object_id() == b.object_id()));
+}
+TEST(g1_T09b_same_actual_exchange_label_survives_secret_cleanup)
+{
+    pa::Exchange a(default_crypto_provider(), false);
+    const auto id = a.object_id();
+    REQUIRE(id);
+    REQUIRE_EQ(a.configure(scalar(2), public_key(1)), Error::none);
+    REQUIRE_EQ(a.object_id(), id);
+    a.abort();
+    REQUIRE_EQ(a.object_id(), id);
+    REQUIRE(!a.selected_local_identity()); // object existence is not proof
+}
+TEST(
+    g1_context_session_label_starts_at_allocation_and_is_historical_after_release)
+{
+    PacketAdmissionPair a, b;
+    REQUIRE(a.listener.exchange_object_id());
+    REQUIRE(!a.listener.crypto_object_id());
+    a.proofs();
+    b.proofs();
+    const auto exchange = a.listener.exchange_object_id(),
+               crypto = a.listener.crypto_object_id();
+    REQUIRE(crypto);
+    REQUIRE(!(exchange == crypto));
+    REQUIRE(!(crypto == b.listener.crypto_object_id()));
+    a.confirm_keys();
+    auto owned = a.listener.release_crypto(a.now);
+    REQUIRE(owned);
+    REQUIRE_EQ(a.listener.crypto_object_id(), crypto);
+    owned.reset(); // label is historical, not a runtime object lifetime query
+    REQUIRE_EQ(a.listener.crypto_object_id(), crypto);
+    a.listener.abort();
+    REQUIRE(!a.listener.crypto_object_id());
+    REQUIRE_EQ(a.listener.exchange_object_id(), exchange);
+}
+
+namespace {
+// Actual UDP peers, actual listener callback and acceptance; no AG1 reservation.
+struct G1ListenerFixture {
+    PublicPeerSockets sockets;
+    struct Child {
+        std::shared_ptr<compat::SocketRecord> record;
+        std::shared_ptr<compat::PeerSetupObservation> observation;
+        SRTSOCKET handle = SRT_INVALID_SOCK;
+    };
+    std::mutex mutex;
+    std::vector<Child> children;
+    bool same_key, use_defaults;
+    unsigned first_key = 2;
+    G1ListenerFixture(bool same, bool defaults, unsigned selected_first = 2)
+        : same_key(same)
+        , use_defaults(defaults)
+        , first_key(selected_first)
+    {
+        constexpr std::string_view password = "packet adapter test passphrase";
+        REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_PASSPHRASE,
+                       password.data(), password.size()),
+            0);
+        REQUIRE_EQ(srt_listen_callback(sockets.listener, observe, this), 0);
+        sockets.listen();
+    }
+    ~G1ListenerFixture()
+    {
+        // Close stops callback/setup owners before fixture storage disappears.
+        (void)srt_close(sockets.listener);
+        for (const auto& c : children)
+            (void)srt_close(c.handle);
+    }
+    static int observe(
+        void* opaque, SRTSOCKET handle, int, const sockaddr*, const char*)
+    {
+        auto& f = *static_cast<G1ListenerFixture*>(opaque);
+        try {
+            auto record = compat::SocketRegistry::instance().find(handle);
+            if (!record)
+                return -1;
+            auto observation = std::make_shared<compat::PeerSetupObservation>();
+            std::size_t index;
+            {
+                std::lock_guard lock(f.mutex);
+                index = f.children.size();
+            }
+            if (index >= 2)
+                return -1;
+            if (!f.use_defaults) {
+                const auto identity =
+                    scalar(index == 0 || f.same_key ? f.first_key : 3);
+                if (srt_setsockflag(handle, SRTO_ROBOTWEAX_PEERAUTH_KEY,
+                        identity.data(), 32)
+                    != 0)
+                    return -1;
+            }
+            {
+                std::lock_guard lock(record->mutex);
+                record->peer_setup_fixture = observation;
+            }
+            {
+                std::lock_guard lock(f.mutex);
+                f.children.push_back({record, observation, handle});
+            }
+            return 0;
+        } catch (...) {
+            return -1;
+        }
+    }
+    Child child(std::size_t i)
+    {
+        std::lock_guard lock(mutex);
+        REQUIRE(i < children.size());
+        return children[i];
+    }
+    compat::PeerSetupObservation read(std::size_t i)
+    {
+        auto c = child(i);
+        std::lock_guard lock(c.record->mutex);
+        REQUIRE(!c.record->ag1_observer);
+        return *c.observation;
+    }
+    void no_accept()
+    {
+        const bool async = false;
+        REQUIRE_EQ(srt_setsockflag(
+                       sockets.listener, SRTO_RCVSYN, &async, sizeof(async)),
+            0);
+        REQUIRE_EQ(
+            srt_accept(sockets.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    }
+    SRTSOCKET accept(std::size_t i)
+    {
+        const bool blocking = true;
+        REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_RCVSYN, &blocking,
+                       sizeof(blocking)),
+            0);
+        const auto result = srt_accept(sockets.listener, nullptr, nullptr);
+        REQUIRE_EQ(result, child(i).handle);
+        std::array<std::byte, 64> peer {};
+        int length = 64;
+        REQUIRE_EQ(srt_getsockflag(result, SRTO_ROBOTWEAX_PEERAUTH_PEER,
+                       peer.data(), &length),
+            0);
+        REQUIRE_EQ(peer, public_key(1));
+        return result;
+    }
+};
+struct G1ControlledCaller {
+    SocketOptions options;
+    std::unique_ptr<PeerHandshake> handshake;
+    UdpSocket udp;
+    IpEndpoint destination;
+    PeerHandshake::Result held;
+    PeerHandshake::Time deadline;
+    unsigned receive_index = 0;
+    std::uint32_t fixture_socket_id = 0;
+    bool completing = false;
+    explicit G1ControlledCaller(
+        const sockaddr_in& address, unsigned key, std::uint32_t socket_id)
+        : options(peer_handshake_options(true))
+        , destination(IpEndpoint::loopback(ntohs(address.sin_port)))
+    {
+        REQUIRE_EQ(options.set_peer_authentication_trusted(public_key(key)),
+            Error::none);
+        fixture_socket_id = socket_id;
+        auto config = peer_handshake_configuration(true, options);
+        config.local_socket_id = socket_id;
+        handshake = std::make_unique<PeerHandshake>(config, options);
+        REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
+    }
+    void send(const PeerHandshake::Result& result)
+    {
+        for (std::size_t i = 0; i < result.size; ++i)
+            REQUIRE(udp.send_to(result.outgoing[i].view(), destination));
+    }
+    PeerHandshake::Result receive()
+    {
+        REQUIRE(std::chrono::steady_clock::now() < deadline);
+        ++receive_index;
+        if (!udp.wait_readable(1000).ready)
+            throw std::runtime_error("G1 fixture caller "
+                + std::to_string(fixture_socket_id)
+                + (completing ? " completion" : " selection") + " receive "
+                + std::to_string(receive_index) + " timed out");
+        std::array<std::byte, 1500> wire {};
+        auto received = udp.receive_from(wire);
+        REQUIRE(received);
+        auto result = handshake->receive(
+            std::span {wire}.first(received.bytes_transferred),
+            std::chrono::steady_clock::now());
+        REQUIRE(!result.failed);
+        return result;
+    }
+    void select()
+    {
+        auto now = std::chrono::steady_clock::now();
+        deadline = now + std::chrono::seconds(5);
+        send(handshake->start(now, deadline));
+        // M3+KMREQ are withheld. Receipt and verification of M2 establishes
+        // actual selection before the test changes defaults or chooses order.
+        for (;;) {
+            auto result = receive();
+            if (result.size == 2) {
+                held = std::move(result);
+                break;
+            }
+            send(result);
+        }
+        REQUIRE(!handshake->ready(std::chrono::steady_clock::now()));
+    }
+    void finish(unsigned expected_key)
+    {
+        completing = true;
+        send(held);
+        while (!handshake->ready(std::chrono::steady_clock::now()))
+            send(receive());
+        REQUIRE(
+            equal(handshake->peer_public_key(std::chrono::steady_clock::now()),
+                public_key(expected_key)));
+    }
+};
+void g1_actual_listener_pair(bool reverse, bool same, bool defaults)
+{
+    G1ListenerFixture f(same, defaults);
+    G1ControlledCaller a(f.sockets.address, 2, 12001),
+        b(f.sockets.address, same ? 2 : 3, 12002);
+    a.select();
+    auto selected_a = f.read(0);
+    REQUIRE(selected_a.selected);
+    REQUIRE(selected_a.exchange);
+    REQUIRE(!selected_a.crypto);
+    REQUIRE(!selected_a.gone);
+    pa::Digest expected_a {}, expected_b {};
+    REQUIRE_EQ(default_crypto_provider().sha256(public_key(2), expected_a),
+        Error::none);
+    REQUIRE_EQ(
+        default_crypto_provider().sha256(public_key(same ? 2 : 3), expected_b),
+        Error::none);
+    REQUIRE_EQ(*selected_a.selected, expected_a);
+    if (defaults) {
+        REQUIRE_EQ(srt_setsockflag(f.sockets.listener,
+                       SRTO_ROBOTWEAX_PEERAUTH_KEY, scalar(3).data(), 32),
+            0);
+        REQUIRE_EQ(f.read(0).selected, selected_a.selected);
+        f.no_accept();
+        a.finish(2);
+        f.accept(0);
+        // The current listener admits only one pending setup. T08 needs a
+        // later child, not simultaneous pending children or reversed finish.
+        f.no_accept();
+    }
+    b.select();
+    auto selected_b = f.read(1);
+    REQUIRE(selected_b.exchange);
+    REQUIRE(selected_b.selected);
+    REQUIRE_EQ(*selected_b.selected, expected_b);
+    REQUIRE_EQ(f.read(0).selected, selected_a.selected);
+    REQUIRE(!(selected_a.exchange == selected_b.exchange));
+    REQUIRE(f.child(0).observation.get() != f.child(1).observation.get());
+    f.no_accept();
+    if (defaults) {
+        b.finish(3);
+        f.accept(1);
+    } else if (reverse) {
+        b.finish(same ? 2 : 3);
+        f.accept(1);
+        f.no_accept();
+        a.finish(2);
+        f.accept(0);
+    } else {
+        a.finish(2);
+        f.accept(0);
+        f.no_accept();
+        b.finish(same ? 2 : 3);
+        f.accept(1);
+    }
+    auto final_a = f.read(0), final_b = f.read(1);
+    REQUIRE_EQ(final_a.selected, selected_a.selected);
+    REQUIRE_EQ(final_b.selected, selected_b.selected);
+    REQUIRE_EQ(final_a.exchange, selected_a.exchange);
+    REQUIRE_EQ(final_b.exchange, selected_b.exchange);
+    REQUIRE(final_a.crypto);
+    REQUIRE(final_b.crypto);
+    REQUIRE(!(final_a.crypto == final_b.crypto));
+    REQUIRE(!(final_a.exchange == final_a.crypto));
+    {
+        auto listener =
+            compat::SocketRegistry::instance().find(f.sockets.listener);
+        std::lock_guard lock(listener->mutex);
+        REQUIRE(!listener->ag1_observer);
+    }
+    REQUIRE_EQ(srt_close(f.child(0).handle), 0);
+    REQUIRE(f.read(0).gone);
+    REQUIRE(!f.read(0).selected);
+    REQUIRE(!f.read(0).crypto);
+    REQUIRE_EQ(f.read(1).selected, final_b.selected);
+    REQUIRE(!f.read(1).gone);
+}
+}
+TEST(g1_T05a_real_listener_distinct_keys_complete_a_then_b)
+{
+    SKIP_UNLESS(false,
+        "BLOCKED: one active listener setup; scope decision required, not "
+        "accepted G1 evidence");
+    g1_actual_listener_pair(false, false, false);
+}
+TEST(g1_T05b_real_listener_distinct_keys_complete_b_then_a)
+{
+    SKIP_UNLESS(false,
+        "BLOCKED: one active listener setup; scope decision required, not "
+        "accepted G1 evidence");
+    g1_actual_listener_pair(true, false, false);
+}
+TEST(g1_T05c_real_listener_same_key_distinct_child_and_crypto_objects)
+{
+    SKIP_UNLESS(false,
+        "BLOCKED pending T05 disposition; sequential substitute not approved");
+    g1_actual_listener_pair(false, true, false);
+}
+TEST(g1_T08a_real_selected_child_survives_listener_default_change)
+{
+    SKIP_UNLESS(false,
+        "BLOCKED: public pre-connection guard rejects live listener key "
+        "change; scope decision required");
+    g1_actual_listener_pair(false, false, true);
+}
+TEST(g1_T08b_real_later_child_uses_changed_listener_default)
+{
+    SKIP_UNLESS(false,
+        "BLOCKED: public pre-connection guard rejects live listener key "
+        "change; scope decision required");
+    g1_actual_listener_pair(true, false, true);
+}
+
+TEST(g1_single_real_child_copy_out_matches_proof_and_closes_without_pool)
+{
+    G1ListenerFixture f(false, false);
+    G1ControlledCaller a(f.sockets.address, 2, 12001);
+    a.select();
+    const auto selected = f.read(0);
+    REQUIRE(selected.selected);
+    REQUIRE(selected.exchange);
+    REQUIRE(!selected.crypto);
+    pa::Digest expected {};
+    REQUIRE_EQ(
+        default_crypto_provider().sha256(public_key(2), expected), Error::none);
+    REQUIRE_EQ(*selected.selected, expected);
+    REQUIRE(!selected.gone);
+    f.no_accept();
+    a.finish(2);
+    f.accept(0);
+    const auto completed = f.read(0);
+    REQUIRE_EQ(completed.selected, selected.selected);
+    REQUIRE_EQ(completed.exchange, selected.exchange);
+    REQUIRE(completed.crypto);
+    REQUIRE(!(completed.crypto == completed.exchange));
+    REQUIRE_EQ(srt_close(f.child(0).handle), 0);
+    const auto closed = f.read(0);
+    REQUIRE(closed.gone);
+    REQUIRE(!closed.selected);
+    REQUIRE(!closed.exchange);
+    REQUIRE(!closed.crypto);
+}
+
+namespace {
+void g1_real_wrong_pin(unsigned listener_key, unsigned wrong_pin)
+{
+    G1ListenerFixture f(false, false, listener_key);
+    G1ControlledCaller caller(f.sockets.address, wrong_pin, 13001);
+    const auto now = std::chrono::steady_clock::now();
+    caller.deadline = now + std::chrono::seconds(5);
+    caller.send(caller.handshake->start(now, caller.deadline));
+    caller.send(caller.receive()); // actual cookie response produces M1
+    REQUIRE(caller.udp.wait_readable(1000).ready);
+    std::array<std::byte, 1500> wire {};
+    const auto received = caller.udp.receive_from(wire);
+    REQUIRE(received);
+    const auto rejected = caller.handshake->receive(
+        std::span {wire}.first(received.bytes_transferred),
+        std::chrono::steady_clock::now());
+    REQUIRE(rejected.failed);
+    REQUIRE(!rejected.ready);
+    REQUIRE_EQ(rejected.size, 0U);
+    REQUIRE(caller.handshake->peer_public_key(std::chrono::steady_clock::now())
+            .empty());
+    REQUIRE(
+        !caller.handshake->release_crypto(std::chrono::steady_clock::now()));
+    REQUIRE(!caller.handshake->crypto_object_id());
+    const auto selected = f.read(0);
+    REQUIRE(selected.selected);
+    REQUIRE(!selected.crypto);
+    pa::Digest expected {};
+    REQUIRE_EQ(
+        default_crypto_provider().sha256(public_key(listener_key), expected),
+        Error::none);
+    REQUIRE_EQ(
+        *selected.selected, expected); // local selection, never remote proof
+    f.no_accept();
+    auto child = f.child(0);
+    {
+        std::lock_guard lock(child.record->mutex);
+        REQUIRE(!child.record->has_authenticated_peer);
+        REQUIRE(!child.record->ag1_observer);
+    }
+    REQUIRE_EQ(srt_close(child.handle), 0);
+    REQUIRE(f.read(0).gone);
+    REQUIRE(!f.read(0).selected);
+}
+}
+TEST(g1_T06a_real_caller_pins_other_listener_key)
+{
+    g1_real_wrong_pin(2, 3);
+}
+TEST(g1_T06b_real_caller_reverse_wrong_listener_pin)
+{
+    g1_real_wrong_pin(3, 2);
+}
+
+TEST(g1_T10b_structural_peer_group_offer_refused_before_listener_crypto)
+{
+    PacketAdmissionPair p;
+    p.discovery();
+    auto group_offer = p.offer.outgoing[0];
+    const GroupMembership membership {.group_id = group_handle_mask | 17U,
+        .type = GroupType::backup,
+        .flags = 0U,
+        .weight = 1U};
+    const auto added = encode_group_membership(
+        membership, std::span {group_offer.bytes}.subspan(group_offer.size));
+    REQUIRE(added);
+    group_offer.size += added.bytes_written;
+    const auto decoded = decode_handshake_datagram(group_offer.view());
+    REQUIRE(decoded);
+    REQUIRE(decoded.message.has_group_membership);
+    REQUIRE(decoded.message.has_peer_authentication);
+    REQUIRE_EQ(decoded.message.group_membership.type, GroupType::backup);
+    REQUIRE_EQ(
+        pa::validate_payload(decoded.message.peer_authentication_payload.view(),
+            pa::Message::offer),
+        Error::none);
+    REQUIRE_EQ(p.lp.operations, 0U);
+    const auto rejected = p.listener.receive(group_offer.view(), p.now);
+    REQUIRE(rejected.failed);
+    REQUIRE_EQ(rejected.error, Error::authentication_failure);
+    REQUIRE_EQ(rejected.size, 0U);
+    REQUIRE(!rejected.ready);
+    REQUIRE_EQ(p.lp.operations,
+        0U); // valid parser path, then profile guard before configure
+    REQUIRE(!p.listener.selected_local_identity());
+    REQUIRE(!p.listener.crypto_object_id());
+    REQUIRE(p.listener.peer_public_key(p.now).empty());
+    REQUIRE(!p.listener.release_crypto(p.now));
+}
+TEST(g1_T10c_internal_group_negotiator_refused_before_callback_or_proof)
+{
+    auto options = peer_handshake_options(false);
+    auto configuration = peer_handshake_configuration(false, options);
+    bool called = false;
+    configuration.group_membership_context = &called;
+    configuration.group_membership_negotiator =
+        +[](const GroupMembership&, GroupMembership&, void* context) noexcept {
+            *static_cast<bool*>(context) = true;
+            return true;
+        };
+    TrackingProvider provider;
+    PeerHandshake listener(configuration, options, provider);
+    const PeerHandshake::Time now {};
+    const auto refused = listener.start(now, now + std::chrono::seconds(5));
+    REQUIRE(refused.failed);
+    REQUIRE_EQ(refused.error, Error::invalid_state);
+    REQUIRE_EQ(refused.size, 0U);
+    REQUIRE(!called);
+    REQUIRE_EQ(provider.operations, 0U);
+    REQUIRE(!listener.selected_local_identity());
+    REQUIRE(!listener.crypto_object_id());
+    // Same otherwise valid options and setup without negotiation are accepted.
+    configuration.group_membership_negotiator = nullptr;
+    configuration.group_membership_context = nullptr;
+    PeerHandshake ordinary(configuration, options, provider);
+    REQUIRE(!ordinary.start(now, now + std::chrono::seconds(5)).failed);
+}
+namespace {
+void check_real_child_close_and_replacement()
+{
+    G1ListenerFixture f(false, false);
+    G1ControlledCaller a(f.sockets.address, 2, 14001);
+    a.select();
+    a.finish(2);
+    f.accept(0);
+    const auto old = f.read(0);
+    REQUIRE(old.exchange);
+    REQUIRE(old.crypto);
+    const auto old_handle = f.child(0).handle;
+    REQUIRE_EQ(srt_close(old_handle), 0);
+    REQUIRE(f.read(0).gone);
+    G1ControlledCaller b(f.sockets.address, 3, 14002);
+    b.select();
+    b.finish(3);
+    f.accept(1);
+    const auto replacement = f.read(1);
+    REQUIRE(replacement.exchange);
+    REQUIRE(replacement.crypto);
+    REQUIRE(f.child(1).handle
+        != old_handle); // native registry intentionally never reissues handles
+    REQUIRE(!(old.exchange == replacement.exchange));
+    REQUIRE(!(old.crypto == replacement.crypto));
+    REQUIRE_EQ(old.exchange->process, replacement.exchange->process);
+    REQUIRE(f.read(0).gone);
+    REQUIRE(!f.read(0).exchange);
+    REQUIRE(!f.read(0).crypto);
+    REQUIRE(!replacement.gone);
+    REQUIRE_EQ(old.crypto->process, replacement.crypto->process);
+    REQUIRE(replacement.exchange->object > old.exchange->object);
+    REQUIRE(replacement.crypto->object > old.crypto->object);
+    REQUIRE(old.exchange->generation != 0U);
+    REQUIRE(old.crypto->generation != 0U);
+    REQUIRE(replacement.exchange->generation != 0U);
+    REQUIRE(replacement.crypto->generation != 0U);
+}
+} // namespace
+
+TEST(g1_real_child_close_and_replacement_keep_old_observation_gone)
+{
+    check_real_child_close_and_replacement();
+}
+
+TEST(g1_T09c1_real_child_close_replacement)
+{
+    check_real_child_close_and_replacement();
+}
+
+namespace {
+void g1_cancel_independent_adapter(bool cancel_a)
+{
+    PacketAdmissionPair a, b;
+    for (auto* p : {&a, &b}) {
+        p->discovery();
+        p->response = p->listener.receive(p->offer.outgoing[0].view(), p->now);
+        REQUIRE(!p->response.failed);
+        REQUIRE_EQ(p->response.size, 1U);
+        REQUIRE(p->listener.selected_local_identity());
+    }
+    auto& cancelled = cancel_a ? a : b;
+    auto& survivor = cancel_a ? b : a;
+    const auto selected = survivor.listener.selected_local_identity();
+    const auto identity = survivor.listener.exchange_object_id();
+    REQUIRE(identity);
+    REQUIRE(!(identity == cancelled.listener.exchange_object_id()));
+    cancelled.listener.abort();
+    cancelled.caller.abort();
+    REQUIRE(!cancelled.listener.selected_local_identity());
+    REQUIRE(!cancelled.listener.crypto_object_id());
+    REQUIRE(!cancelled.listener.release_crypto(cancelled.now));
+    REQUIRE_EQ(cancelled.lp.handles, 0U);
+    REQUIRE_EQ(cancelled.cp.handles, 0U);
+    survivor.confirmation = survivor.caller.receive(
+        survivor.response.outgoing[0].view(), survivor.now);
+    REQUIRE(!survivor.confirmation.failed);
+    REQUIRE_EQ(survivor.confirmation.size, 2U);
+    survivor.listener_keys = survivor.listener.receive(
+        survivor.confirmation.outgoing[0].view(), survivor.now);
+    REQUIRE(!survivor.listener_keys.failed);
+    REQUIRE_EQ(survivor.listener_keys.size, 1U);
+    survivor.confirm_keys();
+    REQUIRE_EQ(survivor.listener.selected_local_identity(), selected);
+    REQUIRE_EQ(survivor.listener.exchange_object_id(), identity);
+    REQUIRE(
+        equal(survivor.listener.peer_public_key(survivor.now), public_key(1)));
+    REQUIRE(
+        equal(survivor.caller.peer_public_key(survivor.now), public_key(2)));
+    REQUIRE(survivor.listener.release_crypto(survivor.now));
+    REQUIRE(!cancelled.listener.selected_local_identity());
+    REQUIRE(!cancelled.listener.crypto_object_id());
+    REQUIRE(cancelled.listener.peer_public_key(cancelled.now).empty());
+    REQUIRE(cancelled.caller.peer_public_key(cancelled.now).empty());
+    REQUIRE(!cancelled.listener.release_crypto(cancelled.now));
+    REQUIRE(!cancelled.caller.release_crypto(cancelled.now));
+    REQUIRE_EQ(cancelled.lp.handles, 0U);
+    REQUIRE_EQ(cancelled.cp.handles, 0U);
+}
+}
+// Frozen T07a/b coverage is limited to independent ordinary adapters.
+TEST(g1_cancel_adapter_a_after_selection_b_survives)
+{
+    g1_cancel_independent_adapter(true);
+}
+TEST(g1_cancel_adapter_b_after_selection_a_survives)
+{
+    g1_cancel_independent_adapter(false);
+}
+
+TEST(g1_observer_same_exchange_crypto_progression_preserves_precrypto_lease)
+{
+    namespace ag = robotweax::srt::compat::ag1;
+    AdmissionPair p;
+    p.configure();
+    p.offer();
+    p.response();
+    auto record = std::make_shared<robotweax::srt::compat::SocketRecord>();
+    record->state = SRTS_LISTENING;
+    auto owner = ag::ListenerObserver::register_listener(record);
+    REQUIRE(owner);
+    auto child = owner->reserve(ag::ChildKind::authenticated_group);
+    REQUIRE_EQ(child.child->publish(p.listener), ag::ObserveStatus::available);
+    auto before = child.child->acquire();
+    REQUIRE(before.lease);
+    REQUIRE(!before.lease->read().snapshot.crypto_object);
+    p.confirmation();
+    REQUIRE_EQ(p.listener.accept_confirmation(p.m3, p.now), Error::none);
+    REQUIRE(p.listener.crypto_object_id());
+    REQUIRE_EQ(child.child->publish(p.listener), ag::ObserveStatus::available);
+    auto after = child.child->acquire();
+    REQUIRE(after.lease);
+    REQUIRE_EQ(after.lease->read().snapshot.exchange_object,
+        before.lease->read().snapshot.exchange_object);
+    REQUIRE_EQ(after.lease->read().snapshot.crypto_object,
+        p.listener.crypto_object_id());
+    REQUIRE(!before.lease->read().snapshot.crypto_object);
+    REQUIRE_EQ(before.lease->read().snapshot.revision, 1U);
+    REQUIRE_EQ(after.lease->read().snapshot.revision, 2U);
+}
+
+namespace {
+// FA-2 is private test data. No socket, registry, membership or KM API consumes it.
+struct Fa2Binding {
+    pa::Digest context {std::byte {0x90}, std::byte {0xdc}, std::byte {0xb9},
+        std::byte {0xe1}, std::byte {0xfc}, std::byte {0xd8}, std::byte {0x7f},
+        std::byte {0x51}, std::byte {0x1d}, std::byte {0x27}, std::byte {0xf4},
+        std::byte {0x16}, std::byte {0xaa}, std::byte {0x0f}, std::byte {0x8e},
+        std::byte {0x0a}, std::byte {0x1b}, std::byte {0xb8}, std::byte {0xdc},
+        std::byte {0xc8}, std::byte {0x68}, std::byte {0x14}, std::byte {0x29},
+        std::byte {0x7a}, std::byte {0x82}, std::byte {0x22}, std::byte {0x9c},
+        std::byte {0x71}, std::byte {0x90}, std::byte {0xc1}, std::byte {0x85},
+        std::byte {0x4b}};
+    std::array<std::byte, 16> incarnation {std::byte {1}, std::byte {2},
+        std::byte {3}, std::byte {4}, std::byte {5}, std::byte {6},
+        std::byte {7}, std::byte {8}, std::byte {9}, std::byte {10},
+        std::byte {11}, std::byte {12}, std::byte {13}, std::byte {14},
+        std::byte {15}, std::byte {16}};
+    std::uint32_t caller_group = 0x40000011;
+    std::uint32_t listener_group = 0x40000022;
+    std::uint8_t slot = 0;
+    std::uint16_t revision = 1;
+    friend bool operator==(const Fa2Binding&, const Fa2Binding&) = default;
+};
+
+using Fa2Bytes = std::vector<std::byte>;
+using Fa2Time = pa::Admission::Time;
+using Fa2Phase = pa::Message;
+
+Fa2Bytes fa2_prefix(Fa2Phase phase, const Fa2Binding& binding)
+{
+    const bool response = phase == Fa2Phase::response;
+    const bool confirmation = phase == Fa2Phase::confirmation;
+    std::array<std::byte, 512> storage {};
+    std::span<std::byte> tail = storage;
+    Handshake h;
+    h.encryption_field = 4;
+    h.extension_field = handshake_extension_flag_config;
+    if (!confirmation)
+        h.extension_field |= handshake_extension_flag_handshake;
+    h.initial_sequence = SequenceNumber {response ? 200U : 100U};
+    h.socket_id = response ? 1002U : 1001U;
+    h.syn_cookie = 0x12345678;
+    h.request = confirmation ? HandshakeRequest::agreement
+                             : HandshakeRequest::conclusion;
+    REQUIRE_EQ(encode_handshake(h, tail.first(handshake_size)), Error::none);
+    tail = tail.subspan(handshake_size);
+    if (!confirmation) {
+        HandshakeExtensionParameters parameters;
+        parameters.flags = 0x3f;
+        const auto params = encode_handshake_parameters(response
+                ? HandshakeExtensionType::handshake_response
+                : HandshakeExtensionType::handshake_request,
+            parameters, tail);
+        REQUIRE(params);
+        tail = tail.subspan(params.bytes_written);
+        const auto stream = encode_stream_id("fa2-proof", tail);
+        REQUIRE(stream);
+        tail = tail.subspan(stream.bytes_written);
+        const auto live = encode_extension_text(
+            HandshakeExtensionType::congestion, "live", tail);
+        REQUIRE(live);
+        tail = tail.subspan(live.bytes_written);
+    }
+    const GroupMembership group {
+        .group_id = response ? binding.listener_group : binding.caller_group,
+        .type = GroupType::backup,
+        .flags = 0,
+        .weight = 0};
+    const auto group_record = encode_group_membership(group, tail);
+    REQUIRE(group_record);
+    REQUIRE_EQ(group_record.bytes_written, 12U);
+    tail = tail.subspan(group_record.bytes_written);
+    auto ag1 = tail.first(84);
+    ag1[0] = std::byte {0x7f};
+    ag1[1] = std::byte {0x17};
+    ag1[3] = std::byte {20};
+    ag1[4] = std::byte(binding.revision >> 8U);
+    ag1[5] = std::byte(binding.revision & 0xffU);
+    ag1[6] = std::byte(static_cast<unsigned>(phase));
+    ag1[7] = std::byte {2}; // Frozen operation byte, not a JOIN action.
+    ag1[8] = std::byte {2}; // Backup.
+    ag1[9] = std::byte(binding.slot);
+    std::copy(binding.incarnation.begin(), binding.incarnation.end(),
+        ag1.begin() + 28);
+    ag1[45] = std::byte {32};
+    std::copy(binding.context.begin(), binding.context.end(), ag1.begin() + 52);
+    return {storage.begin(),
+        storage.end() - static_cast<std::ptrdiff_t>(tail.size() - ag1.size())};
+}
+
+Fa2Bytes fa2_frame(const pa::Record& record, const Fa2Binding& binding)
+{
+    auto bytes = fa2_prefix(record.message, binding);
+    std::array<std::byte, pa::maximum_payload_size> content {}, ext {};
+    std::size_t size = 0;
+    REQUIRE_EQ(pa::encode_record(record, content, size), Error::none);
+    const auto encoded =
+        encode_extension(HandshakeExtensionType::peer_authentication,
+            std::span {content}.first(size), ext);
+    REQUIRE(encoded);
+    bytes.insert(bytes.end(), ext.begin(),
+        ext.begin() + static_cast<std::ptrdiff_t>(encoded.bytes_written));
+    return bytes;
+}
+
+bool fa2_matches(
+    std::span<const std::byte> bytes, Fa2Phase phase, const Fa2Binding& binding)
+{
+    const auto prefix = fa2_prefix(phase, binding);
+    return bytes.size() == prefix.size() + 4 + pa::content_size(phase)
+        && std::equal(prefix.begin(), prefix.end(), bytes.begin())
+        && pa::validate_payload(bytes, phase) == Error::none;
+}
+
+struct Fa2Result {
+    pa::Digest proved_caller;
+    Fa2Binding group;
+    pa::ObjectId attempt;
+    Fa2Time deadline;
+    friend bool operator==(const Fa2Result&, const Fa2Result&) = default;
+};
+
+struct Fa2Attempt {
+    TrackingProvider cp, lp;
+    pa::Exchange caller {cp, true}, listener {lp, false};
+    Fa2Binding caller_expected, listener_expected;
+    Fa2Time start {};
+    Fa2Time deadline = start + std::chrono::seconds {5};
+    Fa2Bytes m1, m2, m3;
+    std::optional<Fa2Result> result;
+    unsigned publications = 0;
+
+    Error end_on_refusal(Error error)
+    {
+        if (error != Error::none) {
+            caller.abort();
+            listener.abort();
+        }
+        return error;
+    }
+    Error configure(unsigned caller_scalar = 11, unsigned caller_pin = 11,
+        unsigned listener_pin = 12)
+    {
+        auto error =
+            caller.configure(scalar(caller_scalar), public_key(listener_pin));
+        if (error == Error::none) {
+            if (caller_pin == 0)
+                error = listener.configure(scalar(12), {});
+            else
+                error = listener.configure(scalar(12), public_key(caller_pin));
+        }
+        return end_on_refusal(error);
+    }
+    void offer()
+    {
+        pa::Record offer;
+        REQUIRE_EQ(caller.prepare_offer(32, offer), Error::none);
+        m1 = fa2_frame(offer, caller_expected);
+        REQUIRE_EQ(caller.bind_offer(m1), Error::none);
+    }
+    Error respond(Fa2Time now = {})
+    {
+        if (now >= deadline
+            || !fa2_matches(m1, Fa2Phase::offer, listener_expected))
+            return end_on_refusal(Error::authentication_failure);
+        pa::Record response;
+        auto error = listener.prepare_response(m1, 32, response);
+        if (error == Error::none) {
+            m2 = fa2_frame(response, listener_expected);
+            error = listener.seal_response(m2);
+        }
+        return end_on_refusal(error);
+    }
+    Error confirm(Fa2Time now = {})
+    {
+        if (now >= deadline
+            || !fa2_matches(m2, Fa2Phase::response, caller_expected))
+            return end_on_refusal(Error::authentication_failure);
+        pa::Record confirmation;
+        auto error = caller.prepare_confirmation(m2, confirmation);
+        if (error == Error::none) {
+            m3 = fa2_frame(confirmation, caller_expected);
+            error = caller.seal_confirmation(m3, passphrase());
+        }
+        return end_on_refusal(error);
+    }
+    Error verify(std::span<const std::byte> message, Fa2Time now)
+    {
+        if (result) {
+            if (now >= deadline)
+                return Error::invalid_state;
+            return listener.accept_confirmation(message, passphrase());
+        }
+        if (now >= deadline
+            || !fa2_matches(message, Fa2Phase::confirmation, listener_expected))
+            return end_on_refusal(Error::authentication_failure);
+        auto error = listener.accept_confirmation(message, passphrase());
+        if (error != Error::none)
+            return end_on_refusal(error);
+        pa::Digest key_id {};
+        auto attempt = listener.object_id();
+        error = lp.sha256(listener.peer_public_key(), key_id);
+        if (error != Error::none || !attempt)
+            return end_on_refusal(Error::cryptographic_failure);
+        result = Fa2Result {key_id, listener_expected, *attempt, deadline};
+        ++publications;
+        return Error::none;
+    }
+    void prepare()
+    {
+        REQUIRE_EQ(configure(), Error::none);
+        offer();
+        REQUIRE_EQ(respond(), Error::none);
+        REQUIRE_EQ(confirm(), Error::none);
+    }
+    void assert_refused() const
+    {
+        REQUIRE(!result);
+        REQUIRE_EQ(publications, 0U);
+        REQUIRE(listener.failed());
+        REQUIRE(caller.failed());
+    }
+};
+
+void fa2_dump(std::string_view label, std::span<const std::byte> bytes)
+{
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::cout << "[FA2] " << label << ' ';
+    for (auto value : bytes) {
+        const auto n = std::to_integer<unsigned>(value);
+        std::cout << hex[n >> 4U] << hex[n & 15U];
+    }
+    std::cout << '\n';
+}
+}
+
+TEST(g2_fa2_P1_correct_pins_and_group)
+{
+    Fa2Attempt proof;
+    proof.cp.fixed_ephemeral = 21;
+    proof.lp.fixed_ephemeral = 22;
+    proof.cp.fixed_nonce = std::byte {0x31};
+    proof.lp.fixed_nonce = std::byte {0x32};
+    proof.prepare();
+    REQUIRE_EQ(proof.verify(proof.m3, proof.start), Error::none);
+    REQUIRE(proof.result);
+    REQUIRE_EQ(proof.publications, 1U);
+    REQUIRE(!proof.listener.failed());
+    REQUIRE(!proof.caller.failed());
+    pa::Digest expected {}, hl {}, hc {};
+    REQUIRE_EQ(proof.lp.sha256(public_key(11), expected), Error::none);
+    const auto& [proved_caller, group, attempt, deadline] = *proof.result;
+    REQUIRE_EQ(proved_caller, expected);
+    REQUIRE_EQ(group, Fa2Binding {});
+    REQUIRE_EQ(attempt, *proof.listener.object_id());
+    REQUIRE_EQ(deadline, proof.deadline);
+    REQUIRE_EQ(
+        pa::listener_transcript(proof.lp, proof.m1, proof.m2, hl), Error::none);
+    REQUIRE_EQ(
+        pa::caller_transcript(proof.lp, proof.m1, proof.m2, proof.m3, hc),
+        Error::none);
+    fa2_dump("M1", proof.m1);
+    fa2_dump("M2", proof.m2);
+    fa2_dump("M3", proof.m3);
+    fa2_dump("HL", hl);
+    fa2_dump("HC", hc);
+    fa2_dump("listener_signature", std::span {proof.m2}.last<96>().first<64>());
+    fa2_dump("caller_signature", std::span {proof.m3}.last<96>().first<64>());
+    fa2_dump("listener_public_key", public_key(12));
+    fa2_dump("caller_public_key", public_key(11));
+}
+
+TEST(g2_fa2_N1_wrong_caller_key)
+{
+    Fa2Attempt p;
+    REQUIRE_EQ(p.configure(13), Error::none);
+    p.offer();
+    REQUIRE_EQ(p.respond(), Error::authentication_failure);
+    p.assert_refused();
+}
+TEST(g2_fa2_N1b_pinned_hint_wrong_m3_signer)
+{
+    Fa2Attempt proof;
+    REQUIRE_EQ(proof.configure(), Error::none);
+    proof.offer();
+
+    const auto pinned_key = public_key(11);
+    const auto wrong_key = public_key(13);
+    auto& provider = default_crypto_provider();
+    pa::Digest pinned_id {};
+    REQUIRE_EQ(provider.sha256(pinned_key, pinned_id), Error::none);
+    pa::Record offer;
+    REQUIRE_EQ(pa::decode_record(
+                   std::span {proof.m1}.last(pa::content_size(Fa2Phase::offer)),
+                   offer),
+        Error::none);
+    REQUIRE_EQ(offer.key_identifier, pinned_id);
+
+    REQUIRE_EQ(proof.respond(), Error::none); // Listener accepted M1.
+    REQUIRE_EQ(proof.confirm(), Error::none); // Caller accepted M2.
+    REQUIRE(!proof.result);
+
+    pa::Digest hc {};
+    REQUIRE_EQ(
+        pa::caller_transcript(provider, proof.m1, proof.m2, proof.m3, hc),
+        Error::none);
+    // Use the released caller signing context and the same transcript.
+    constexpr std::string_view role =
+        "Robotweax SRT peer authentication 1, caller";
+    Fa2Bytes signed_bytes(64, std::byte {0x20});
+    const auto context = std::as_bytes(std::span {role.data(), role.size()});
+    signed_bytes.insert(signed_bytes.end(), context.begin(), context.end());
+    signed_bytes.push_back(std::byte {});
+    signed_bytes.insert(signed_bytes.end(), hc.begin(), hc.end());
+
+    std::unique_ptr<P256Key> wrong_signer;
+    REQUIRE_EQ(provider.import_p256_key(scalar(13), wrong_signer), Error::none);
+    REQUIRE(wrong_signer);
+    auto signature = std::span {proof.m3}.last<96>().first<64>();
+    REQUIRE_EQ(wrong_signer->sign_sha256(signed_bytes, signature), Error::none);
+    pa::canonicalize_signature(signature);
+    REQUIRE(pa::canonical_signature(signature));
+    REQUIRE_EQ(provider.verify_p256_sha256(wrong_key, signed_bytes, signature),
+        Error::none);
+    REQUIRE(provider.verify_p256_sha256(pinned_key, signed_bytes, signature)
+        != Error::none);
+
+    // A rejected signature cannot reach the passphrase-dependent tag check.
+    const auto verifications = proof.lp.verifications;
+    const auto derivations = proof.lp.derivations;
+    REQUIRE_EQ(
+        proof.verify(proof.m3, proof.start), Error::authentication_failure);
+    REQUIRE_EQ(proof.lp.verifications, verifications + 1U);
+    REQUIRE_EQ(proof.lp.derivations, derivations);
+    proof.assert_refused();
+}
+TEST(g2_fa2_N2_no_listener_pin)
+{
+    Fa2Attempt p;
+    REQUIRE(p.configure(11, 0) != Error::none);
+    p.assert_refused();
+}
+TEST(g2_fa2_N3_wrong_k1_pin)
+{
+    Fa2Attempt p;
+    REQUIRE_EQ(p.configure(11, 11, 13), Error::none);
+    p.offer();
+    REQUIRE_EQ(p.respond(), Error::none);
+    REQUIRE_EQ(p.confirm(), Error::authentication_failure);
+    p.assert_refused();
+}
+
+namespace {
+void fa2_reject_offer(const Fa2Binding& other)
+{
+    Fa2Attempt p;
+    REQUIRE_EQ(p.configure(), Error::none);
+    p.caller_expected = other;
+    p.offer();
+    REQUIRE_EQ(p.respond(), Error::authentication_failure);
+    p.assert_refused();
+}
+}
+TEST(g2_fa2_N4_other_context)
+{
+    Fa2Binding b;
+    b.context[0] ^= std::byte {1};
+    fa2_reject_offer(b);
+}
+TEST(g2_fa2_N5_other_incarnation)
+{
+    Fa2Binding b;
+    b.incarnation[0] ^= std::byte {1};
+    fa2_reject_offer(b);
+}
+TEST(g2_fa2_N6_other_caller_group)
+{
+    Fa2Binding b;
+    ++b.caller_group;
+    fa2_reject_offer(b);
+}
+TEST(g2_fa2_N7_other_listener_group)
+{
+    Fa2Attempt p;
+    REQUIRE_EQ(p.configure(), Error::none);
+    ++p.listener_expected.listener_group;
+    p.offer();
+    REQUIRE_EQ(p.respond(),
+        Error::none); // Signed with the correct listener key, wrong Group.
+    REQUIRE_EQ(p.confirm(), Error::authentication_failure);
+    p.assert_refused();
+}
+TEST(g2_fa2_N8_other_slot)
+{
+    Fa2Binding b;
+    b.slot = 1;
+    fa2_reject_offer(b);
+}
+
+TEST(g2_fa2_N9_replays_from_earlier_attempt)
+{
+    Fa2Attempt old;
+    old.prepare();
+    REQUIRE_EQ(old.verify(old.m3, old.start), Error::none);
+    Fa2Attempt replay_m2;
+    REQUIRE_EQ(replay_m2.configure(), Error::none);
+    replay_m2.offer();
+    replay_m2.m2 = old.m2;
+    REQUIRE(replay_m2.confirm() != Error::none);
+    replay_m2.assert_refused();
+    Fa2Attempt replay_m3;
+    replay_m3.prepare();
+    REQUIRE(replay_m3.verify(old.m3, replay_m3.start) != Error::none);
+    replay_m3.assert_refused();
+}
+
+TEST(g2_fa2_N10_deadline_ticks)
+{
+    constexpr Fa2Time::duration tick {1};
+    Fa2Attempt before;
+    before.prepare();
+    REQUIRE_EQ(before.verify(before.m3, before.deadline - tick), Error::none);
+    REQUIRE(before.result);
+    REQUIRE(!before.listener.failed());
+    for (const auto offset : {Fa2Time::duration::zero(), tick}) {
+        Fa2Attempt expired;
+        expired.prepare();
+        REQUIRE(expired.verify(expired.m3, expired.deadline + offset)
+            != Error::none);
+        expired.assert_refused();
+    }
+}
+
+TEST(g2_fa2_N11_duplicate_confirmation)
+{
+    Fa2Attempt p;
+    p.prepare();
+    REQUIRE_EQ(p.verify(p.m3, p.start), Error::none);
+    const auto first = p.result;
+    REQUIRE(first);
+    REQUIRE_EQ(p.verify(p.m3, p.start), Error::none);
+    auto changed = p.m3;
+    changed.back() ^= std::byte {1};
+    REQUIRE_EQ(p.verify(changed, p.start), Error::invalid_state);
+    REQUIRE_EQ(p.result, first);
+    REQUIRE_EQ(p.publications, 1U);
+    REQUIRE(!p.listener.failed());
+    REQUIRE(!p.caller.failed());
+}
+
+TEST(g2_fa2_N12_nonzero_creation_or_create_operation)
+{
+    for (const auto offset : {7U, 12U}) {
+        Fa2Attempt p;
+        REQUIRE_EQ(p.configure(), Error::none);
+        p.offer();
+        const auto ag1 =
+            fa2_prefix(Fa2Phase::offer, p.caller_expected).size() - 84;
+        p.m1[ag1 + offset] ^= offset == 7U ? std::byte {3} : std::byte {1};
+        REQUIRE_EQ(p.respond(), Error::authentication_failure);
+        p.assert_refused();
+    }
+}
+
+TEST(g2_fa2_N13_high_s)
+{
+    Fa2Attempt p;
+    p.prepare();
+    auto sig = std::span {p.m3}.last<96>().first<64>();
+    REQUIRE(pa::canonical_signature(sig));
+    negate_s(sig);
+    REQUIRE(!pa::canonical_signature(sig));
+    REQUIRE_EQ(p.verify(p.m3, p.start), Error::authentication_failure);
+    p.assert_refused();
+}
+
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
+namespace {
+enum class P1Profile { ordinary, ag1 };
+
+pa::Ag1Binding p1_binding()
+{
+    const Fa2Binding binding;
+    return {binding.context, binding.incarnation, binding.caller_group,
+        binding.listener_group, binding.slot};
+}
+
+struct P1Exchange {
+    TrackingProvider cp, lp;
+    pa::Exchange caller {cp, true}, listener {lp, false};
+    Fa2Bytes m1, m2, m3;
+
+    explicit P1Exchange(P1Profile profile)
+    {
+        cp.fixed_ephemeral = 21;
+        lp.fixed_ephemeral = 22;
+        cp.fixed_nonce = std::byte {0x31};
+        lp.fixed_nonce = std::byte {0x32};
+        const auto configure = [profile](pa::Exchange& endpoint, unsigned local,
+                                   unsigned peer) {
+            return profile == P1Profile::ag1
+                ? endpoint.configure_ag1(
+                      scalar(local), public_key(peer), p1_binding())
+                : endpoint.configure(scalar(local), public_key(peer));
+        };
+        REQUIRE_EQ(configure(caller, 11, 12), Error::none);
+        REQUIRE_EQ(configure(listener, 12, 11), Error::none);
+        pa::Record record;
+        REQUIRE_EQ(caller.prepare_offer(32, record), Error::none);
+        m1 = fa2_frame(record, {});
+        REQUIRE_EQ(caller.bind_offer(m1), Error::none);
+    }
+
+    void respond()
+    {
+        pa::Record record;
+        REQUIRE_EQ(listener.prepare_response(m1, 32, record), Error::none);
+        m2 = fa2_frame(record, {});
+        REQUIRE_EQ(listener.seal_response(m2), Error::none);
+    }
+
+    void confirm()
+    {
+        pa::Record record;
+        REQUIRE_EQ(caller.prepare_confirmation(m2, record), Error::none);
+        m3 = fa2_frame(record, {});
+        REQUIRE_EQ(caller.seal_confirmation(m3, passphrase()), Error::none);
+    }
+
+    void complete()
+    {
+        respond();
+        confirm();
+        REQUIRE_EQ(listener.accept_confirmation(m3, passphrase()), Error::none);
+        REQUIRE(caller.ready_for_key_exchange());
+        REQUIRE(listener.ready_for_key_exchange());
+    }
+};
+
+void p1_ascii(Fa2Bytes& bytes, std::string_view text)
+{
+    for (const auto value : text)
+        bytes.push_back(std::byte(value));
+}
+
+// Independent framing for the synthetic expectations and control/trial inputs.
+template <class Flights>
+pa::Digest p1_hash(P1Profile profile, const Flights& p, bool caller)
+{
+    Fa2Bytes bytes;
+    p1_ascii(bytes,
+        profile == P1Profile::ordinary ? "RWSRT-PEERAUTH-1"
+                                       : "RWSRT-AG1-PEERAUTH-1");
+    const auto frame = [&bytes](const Fa2Bytes& flight, bool zero_proofs) {
+        for (const auto shift : {24U, 16U, 8U, 0U})
+            bytes.push_back(std::byte((flight.size() >> shift) & 0xffU));
+        bytes.insert(bytes.end(), flight.begin(), flight.end());
+        if (zero_proofs) {
+            REQUIRE(flight.size() >= 96U);
+            std::fill(bytes.end() - 96, bytes.end(), std::byte {});
+        }
+    };
+    frame(p.m1, false);
+    frame(p.m2, !caller);
+    if (caller)
+        frame(p.m3, true);
+    pa::Digest digest;
+    REQUIRE_EQ(default_crypto_provider().sha256(bytes, digest), Error::none);
+    return digest;
+}
+
+Fa2Bytes p1_signed_message(
+    P1Profile profile, bool caller, const pa::Digest& digest)
+{
+    Fa2Bytes bytes(64, std::byte {0x20});
+    p1_ascii(bytes,
+        profile == P1Profile::ag1
+            ? (caller ? "Robotweax SRT AG1 peer authentication 1, caller"
+                      : "Robotweax SRT AG1 peer authentication 1, listener")
+            : (caller ? "Robotweax SRT peer authentication 1, caller"
+                      : "Robotweax SRT peer authentication 1, listener"));
+    bytes.push_back(std::byte {});
+    bytes.insert(bytes.end(), digest.begin(), digest.end());
+    return bytes;
+}
+
+pa::Digest p1_shared_secret()
+{
+    auto& provider = default_crypto_provider();
+    std::unique_ptr<P256Key> share;
+    REQUIRE_EQ(provider.import_p256_key(scalar(21), share), Error::none);
+    pa::Digest secret;
+    REQUIRE_EQ(share->agree(public_key(22), secret), Error::none);
+    return secret;
+}
+
+template <class Flights>
+pa::Digest p1_tag(P1Profile profile, const Flights& p, bool caller,
+    std::span<const std::byte, 64> signature)
+{
+    auto& provider = default_crypto_provider();
+    pa::KeySchedule schedule(provider, profile == P1Profile::ag1);
+    auto secret = p1_shared_secret();
+    REQUIRE_EQ(schedule.start(secret, p1_hash(profile, p, false)), Error::none);
+    provider.secure_erase(secret);
+    pa::Digest tag;
+    if (caller) {
+        const pa::Digest caller_nonce = [] {
+            pa::Digest nonce;
+            nonce.fill(std::byte {0x31});
+            return nonce;
+        }();
+        auto listener_nonce = caller_nonce;
+        listener_nonce.fill(std::byte {0x32});
+        REQUIRE_EQ(
+            schedule.derive_authenticated_keys(passphrase(), caller_nonce,
+                listener_nonce, p1_hash(profile, p, true), 32),
+            Error::none);
+        REQUIRE_EQ(schedule.caller_confirmation(signature, tag), Error::none);
+    } else {
+        REQUIRE_EQ(schedule.listener_confirmation(signature, tag), Error::none);
+    }
+    return tag;
+}
+
+void p1_trial(P1Profile receiving, bool caller, bool wrong_signature)
+{
+    const auto other =
+        receiving == P1Profile::ordinary ? P1Profile::ag1 : P1Profile::ordinary;
+    P1Exchange control(receiving), trial(receiving), foreign(other);
+    control.complete();
+    foreign.complete();
+    trial.respond();
+    if (caller)
+        trial.confirm(); // A receiving-profile M2 has already been accepted.
+    REQUIRE_EQ(trial.m1, control.m1);
+    REQUIRE_EQ(trial.m2, control.m2);
+    if (caller)
+        REQUIRE_EQ(trial.m3, control.m3);
+
+    auto input = caller ? trial.m3 : trial.m2;
+    auto proofs = std::span {input}.last<96>();
+    const auto signature = proofs.first<64>();
+    if (wrong_signature) {
+        const auto& flight = caller ? foreign.m3 : foreign.m2;
+        std::ranges::copy(
+            std::span {flight}.last<96>().first<64>(), signature.begin());
+    }
+    const auto tag =
+        p1_tag(wrong_signature ? receiving : other, trial, caller, signature);
+    REQUIRE(!std::ranges::equal(tag, proofs.last<32>()));
+    std::ranges::copy(tag, proofs.last<32>().begin());
+
+    const auto role_key = public_key(caller ? 11 : 12);
+    const auto message =
+        p1_signed_message(receiving, caller, p1_hash(receiving, trial, caller));
+    REQUIRE_EQ(default_crypto_provider().verify_p256_sha256(
+                   role_key, message, signature),
+        wrong_signature ? Error::authentication_failure : Error::none);
+    auto& endpoint = caller ? trial.listener : trial.caller;
+    auto& provider = caller ? trial.lp : trial.cp;
+    const auto verifies = provider.verifications;
+    const auto derives = provider.derivations;
+    pa::Record unused;
+    if (caller) {
+        REQUIRE_EQ(endpoint.accept_confirmation(input, passphrase()),
+            Error::authentication_failure);
+    } else {
+        REQUIRE_EQ(endpoint.prepare_confirmation(input, unused),
+            Error::authentication_failure);
+    }
+    REQUIRE_EQ(provider.verifications,
+        verifies + (caller || wrong_signature ? 1U : 0U));
+    REQUIRE_EQ(
+        provider.derivations, derives + (caller && !wrong_signature ? 1U : 0U));
+    REQUIRE(!endpoint.ready_for_key_exchange());
+
+    if (caller && wrong_signature) {
+        REQUIRE(!endpoint.failed());
+        REQUIRE_EQ(
+            endpoint.accept_confirmation(trial.m3, passphrase()), Error::none);
+        P1Exchange allowance(receiving);
+        allowance.respond();
+        allowance.confirm();
+        REQUIRE_EQ(allowance.m2, trial.m2);
+        for (unsigned refusals = 1; refusals <= 4; ++refusals) {
+            REQUIRE_EQ(
+                allowance.listener.accept_confirmation(input, passphrase()),
+                Error::authentication_failure);
+            REQUIRE_EQ(allowance.listener.failed(), refusals == 4);
+            REQUIRE(!allowance.listener.ready_for_key_exchange());
+        }
+        REQUIRE_EQ(allowance.lp.derivations, 0U);
+    } else if (caller) {
+        REQUIRE(endpoint.failed());
+        REQUIRE_EQ(endpoint.accept_confirmation(trial.m3, passphrase()),
+            Error::invalid_state);
+        REQUIRE_EQ(endpoint.accept_confirmation(foreign.m3, passphrase()),
+            Error::invalid_state);
+    } else {
+        REQUIRE(endpoint.failed());
+        REQUIRE_EQ(endpoint.prepare_confirmation(trial.m2, unused),
+            Error::invalid_state);
+        REQUIRE_EQ(endpoint.prepare_confirmation(foreign.m2, unused),
+            Error::invalid_state);
+    }
+    std::cout << "[AG1-P1] " << (caller ? "M3 " : "M2 ")
+              << (wrong_signature ? "signature refused" : "tag refused")
+              << (caller && wrong_signature ? ", pending with bounded allowance"
+                                            : ", terminal")
+              << ", receiving profile fixed\n";
+}
+
+Fa2Bytes p1_unhex(std::string_view text)
+{
+    constexpr std::string_view digits = "0123456789abcdef";
+    REQUIRE_EQ(text.size() % 2, 0U);
+    Fa2Bytes bytes;
+    for (std::size_t i = 0; i < text.size(); i += 2) {
+        const auto high = digits.find(text[i]), low = digits.find(text[i + 1]);
+        REQUIRE(high != digits.npos && low != digits.npos);
+        bytes.push_back(std::byte((high << 4) | low));
+    }
+    return bytes;
+}
+
+std::size_t p1_extension_offset(const Fa2Bytes& flight, std::uint16_t type)
+{
+    std::size_t offset = handshake_size;
+    while (offset < flight.size()) {
+        const auto extension =
+            decode_extension(std::span {flight}.subspan(offset));
+        REQUIRE(extension);
+        if (static_cast<std::uint16_t>(extension.extension.type) == type)
+            return offset;
+        offset += extension.bytes_consumed;
+    }
+    REQUIRE(false);
+    return flight.size();
+}
+
+void p1_remove_extension(Fa2Bytes& flight, std::uint16_t type)
+{
+    const auto offset = p1_extension_offset(flight, type);
+    const auto extension = decode_extension(std::span {flight}.subspan(offset));
+    REQUIRE(extension);
+    flight.erase(flight.begin() + static_cast<std::ptrdiff_t>(offset),
+        flight.begin()
+            + static_cast<std::ptrdiff_t>(offset + extension.bytes_consumed));
+}
+
+void p1_refuse_offer(P1Exchange& exchange, const Fa2Bytes& malformed)
+{
+    pa::Record unused;
+    REQUIRE_EQ(exchange.listener.prepare_response(malformed, 32, unused),
+        Error::invalid_extension);
+    REQUIRE(exchange.listener.failed());
+    REQUIRE_EQ(exchange.listener.prepare_response(exchange.m1, 32, unused),
+        Error::invalid_state);
+    REQUIRE_EQ(exchange.lp.verifications, 0U);
+    REQUIRE_EQ(exchange.lp.derivations, 0U);
+}
+
+void p1_refuse_binding_byte(std::uint16_t record, std::size_t content_offset,
+    std::byte change = std::byte {1})
+{
+    P1Exchange exchange(P1Profile::ag1);
+    auto malformed = exchange.m1;
+    malformed.at(p1_extension_offset(malformed, record) + 4 + content_offset) ^=
+        change;
+    p1_refuse_offer(exchange, malformed);
+}
+} // namespace
+
+namespace {
+constexpr std::uint16_t create_ag1_type = 0x7f17;
+constexpr std::size_t ag1_creation_offset = 8;
+constexpr std::size_t ag1_incarnation_offset = 24;
+
+std::span<std::byte> create_ag1_content(Fa2Bytes& flight)
+{
+    const auto offset = p1_extension_offset(flight, create_ag1_type);
+    return std::span {flight}.subspan(offset + 4, 80);
+}
+
+struct CreateExchange {
+    TrackingProvider cp, lp;
+    pa::Exchange caller {cp, true}, listener {lp, false};
+    Fa2Bytes m1, m2, m3;
+    Fa2Binding binding;
+
+    explicit CreateExchange(std::uint8_t slot = 0, bool fixed_ids = true)
+    {
+        binding.slot = slot;
+        cp.fixed_ephemeral = 21;
+        lp.fixed_ephemeral = 22;
+        cp.fixed_nonce = std::byte {0x31};
+        lp.fixed_nonce = std::byte {0x32};
+        if (fixed_ids) {
+            cp.fixed_create_id = std::byte(0x41 + slot);
+            lp.fixed_create_id = std::byte(0x51 + slot);
+        }
+        const pa::Ag1Binding expected {binding.context, {},
+            binding.caller_group, binding.listener_group, slot};
+        REQUIRE_EQ(
+            caller.configure_ag1_create(scalar(11), public_key(12), expected),
+            Error::none);
+        REQUIRE_EQ(
+            listener.configure_ag1_create(scalar(12), public_key(11), expected),
+            Error::none);
+        pa::Record record;
+        REQUIRE_EQ(caller.prepare_offer(32, record), Error::none);
+        m1 = frame(caller, record);
+        REQUIRE_EQ(caller.bind_offer(m1), Error::none);
+    }
+
+    Fa2Bytes frame(const pa::Exchange& sender, const pa::Record& record) const
+    {
+        const auto ids = sender.ag1_create_ids(record.message);
+        REQUIRE(ids);
+        auto flight = fa2_frame(record, binding);
+        auto ag1 = create_ag1_content(flight);
+        ag1[3] = std::byte {1};
+        std::ranges::copy(ids->creation, ag1.begin() + ag1_creation_offset);
+        std::ranges::copy(
+            ids->incarnation, ag1.begin() + ag1_incarnation_offset);
+        return flight;
+    }
+
+    void respond()
+    {
+        pa::Record record;
+        REQUIRE_EQ(listener.prepare_response(m1, 32, record), Error::none);
+        m2 = frame(listener, record);
+        REQUIRE_EQ(listener.seal_response(m2), Error::none);
+    }
+
+    void confirm()
+    {
+        pa::Record record;
+        REQUIRE_EQ(caller.prepare_confirmation(m2, record), Error::none);
+        m3 = frame(caller, record);
+        REQUIRE_EQ(caller.seal_confirmation(m3, passphrase()), Error::none);
+    }
+
+    void complete()
+    {
+        respond();
+        confirm();
+        REQUIRE_EQ(listener.accept_confirmation(m3, passphrase()), Error::none);
+        REQUIRE(caller.ready_for_key_exchange());
+        REQUIRE(listener.ready_for_key_exchange());
+    }
+};
+
+void create_vector(std::uint8_t slot)
+{
+    CreateExchange exchange(slot);
+    exchange.complete();
+    const auto offer = create_ag1_content(exchange.m1);
+    const auto response = create_ag1_content(exchange.m2);
+    const auto confirmation = create_ag1_content(exchange.m3);
+    REQUIRE_EQ(offer[5], std::byte(slot));
+    REQUIRE_EQ(response[5], offer[5]);
+    REQUIRE_EQ(confirmation[5], offer[5]);
+    REQUIRE(std::ranges::all_of(
+        offer.subspan(ag1_incarnation_offset, 16), [](std::byte value) {
+            return value == std::byte {};
+        }));
+    REQUIRE(std::ranges::equal(offer.subspan(ag1_creation_offset, 16),
+        response.subspan(ag1_creation_offset, 16)));
+    REQUIRE(std::ranges::equal(offer.subspan(ag1_creation_offset, 16),
+        confirmation.subspan(ag1_creation_offset, 16)));
+    REQUIRE(std::ranges::equal(response.subspan(ag1_incarnation_offset, 16),
+        confirmation.subspan(ag1_incarnation_offset, 16)));
+    REQUIRE_EQ(exchange.cp.create_id_draws, 1U);
+    REQUIRE_EQ(exchange.lp.create_id_draws, 1U);
+    fa2_dump("CREATE_synthetic_ECDH", p1_shared_secret());
+    fa2_dump("CREATE_synthetic_passphrase", passphrase());
+    fa2_dump("CREATE_caller_public_key", public_key(11));
+    fa2_dump("CREATE_listener_public_key", public_key(12));
+    fa2_dump("CREATE_M1", exchange.m1);
+    fa2_dump("CREATE_M2", exchange.m2);
+    fa2_dump("CREATE_M3", exchange.m3);
+    fa2_dump("CREATE_HL", p1_hash(P1Profile::ag1, exchange, false));
+    fa2_dump("CREATE_HC", p1_hash(P1Profile::ag1, exchange, true));
+    for (const bool caller : {false, true}) {
+        const auto fields =
+            std::span {caller ? exchange.m3 : exchange.m2}.last<96>();
+        const auto signature = fields.first<64>();
+        const auto tag = fields.last<32>();
+        REQUIRE(pa::canonical_signature(signature));
+        REQUIRE(std::ranges::equal(
+            p1_tag(P1Profile::ag1, exchange, caller, signature), tag));
+        fa2_dump(
+            caller ? "CREATE_caller_signature" : "CREATE_listener_signature",
+            signature);
+        fa2_dump(caller ? "CREATE_caller_tag" : "CREATE_listener_tag", tag);
+    }
+}
+
+void refuse_create_m1(CreateExchange& exchange, const Fa2Bytes& flight)
+{
+    pa::Record unused;
+    REQUIRE_EQ(exchange.listener.prepare_response(flight, 32, unused),
+        Error::invalid_extension);
+    REQUIRE(exchange.listener.failed());
+    REQUIRE_EQ(exchange.lp.create_id_draws, 0U);
+    REQUIRE_EQ(exchange.listener.prepare_response(exchange.m1, 32, unused),
+        Error::invalid_state);
+}
+
+void refuse_create_m2(CreateExchange& exchange, const Fa2Bytes& flight)
+{
+    pa::Record unused;
+    REQUIRE_EQ(exchange.caller.prepare_confirmation(flight, unused),
+        Error::invalid_extension);
+    REQUIRE(exchange.caller.failed());
+    REQUIRE_EQ(exchange.cp.verifications, 0U);
+    REQUIRE_EQ(exchange.caller.prepare_confirmation(exchange.m2, unused),
+        Error::invalid_state);
+}
+
+void refuse_create_m3(CreateExchange& exchange, const Fa2Bytes& flight)
+{
+    REQUIRE_EQ(exchange.listener.accept_confirmation(flight, passphrase()),
+        Error::invalid_extension);
+    REQUIRE(!exchange.listener.failed());
+    REQUIRE(!exchange.listener.ready_for_key_exchange());
+    REQUIRE_EQ(exchange.lp.verifications, 0U);
+    REQUIRE_EQ(exchange.lp.derivations, 0U);
+    REQUIRE_EQ(exchange.listener.accept_confirmation(exchange.m3, passphrase()),
+        Error::none);
+}
+} // namespace
+
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+TEST(ag1_live_create_m2_binding_preserves_frozen_shape)
+{
+    for (const auto slot : {std::uint8_t {0}, std::uint8_t {1}}) {
+        CreateExchange exchange(slot);
+        std::array<std::byte, extension_header_size + 80> extension {};
+        REQUIRE_EQ(exchange.listener.encode_create_response_binding(extension),
+            Error::invalid_state);
+        pa::Record response;
+        REQUIRE_EQ(
+            exchange.listener.prepare_response(exchange.m1, 32, response),
+            Error::none);
+        REQUIRE_EQ(exchange.listener.encode_create_response_binding(extension),
+            Error::none);
+
+        // Compare to the independent CREATE fixture, then sign and verify
+        // with the new record in the complete M2.
+        exchange.m2 = exchange.frame(exchange.listener, response);
+        const auto offset = p1_extension_offset(exchange.m2, create_ag1_type);
+        REQUIRE(std::ranges::equal(extension,
+            std::span {exchange.m2}.subspan(offset, extension.size())));
+        std::ranges::copy(extension, exchange.m2.begin() + offset);
+        REQUIRE_EQ(exchange.listener.seal_response(exchange.m2), Error::none);
+        exchange.confirm();
+        REQUIRE_EQ(
+            exchange.listener.accept_confirmation(exchange.m3, passphrase()),
+            Error::none);
+        REQUIRE(std::ranges::equal(
+            exchange.m2, exchange.listener.cached(pa::Message::response)));
+    }
+}
+
+TEST(ag1_live_generic_encoder_refuses_private_type)
+{
+    std::array<std::byte, 80> content {};
+    std::array<std::byte, extension_header_size + 80> encoded {};
+    REQUIRE_EQ(encode_extension(pa::ag1_record_type, content, encoded).error,
+        Error::unsupported);
+}
+#endif
+
+TEST(g2_ag1_create_vector_slot_0)
+{
+    create_vector(0);
+}
+TEST(g2_ag1_create_vector_slot_1)
+{
+    create_vector(1);
+}
+
+TEST(g2_ag1_create_zero_creation_id)
+{
+    CreateExchange exchange;
+    auto invalid = exchange.m1;
+    std::ranges::fill(
+        create_ag1_content(invalid).subspan(ag1_creation_offset, 16),
+        std::byte {});
+    refuse_create_m1(exchange, invalid);
+}
+
+TEST(g2_ag1_create_nonzero_m1_incarnation)
+{
+    CreateExchange exchange;
+    auto invalid = exchange.m1;
+    create_ag1_content(invalid)[ag1_incarnation_offset] = std::byte {1};
+    refuse_create_m1(exchange, invalid);
+}
+
+TEST(g2_ag1_create_zero_m2_incarnation)
+{
+    CreateExchange exchange;
+    exchange.respond();
+    auto invalid = exchange.m2;
+    std::ranges::fill(
+        create_ag1_content(invalid).subspan(ag1_incarnation_offset, 16),
+        std::byte {});
+    refuse_create_m2(exchange, invalid);
+}
+
+TEST(g2_ag1_create_m3_incarnation_mismatch)
+{
+    CreateExchange exchange;
+    exchange.respond();
+    exchange.confirm();
+    auto invalid = exchange.m3;
+    create_ag1_content(invalid)[ag1_incarnation_offset] ^= std::byte {1};
+    refuse_create_m3(exchange, invalid);
+}
+
+TEST(g2_ag1_create_refuses_join_shape)
+{
+    CreateExchange exchange;
+    P1Exchange join(P1Profile::ag1);
+    refuse_create_m1(exchange, join.m1);
+}
+
+TEST(g2_ag1_create_shape_refused_by_join)
+{
+    CreateExchange exchange;
+    P1Exchange join(P1Profile::ag1);
+    p1_refuse_offer(join, exchange.m1);
+}
+
+TEST(g2_ag1_create_m2_creation_id_mismatch)
+{
+    CreateExchange exchange;
+    exchange.respond();
+    auto invalid = exchange.m2;
+    create_ag1_content(invalid)[ag1_creation_offset] ^= std::byte {1};
+    refuse_create_m2(exchange, invalid);
+}
+
+TEST(g2_ag1_create_m3_creation_id_mismatch)
+{
+    CreateExchange exchange;
+    exchange.respond();
+    exchange.confirm();
+    auto invalid = exchange.m3;
+    create_ag1_content(invalid)[ag1_creation_offset] ^= std::byte {1};
+    refuse_create_m3(exchange, invalid);
+}
+
+TEST(g2_ag1_create_ag1_record_group_type)
+{
+    CreateExchange exchange;
+    auto invalid = exchange.m1;
+    create_ag1_content(invalid)[4] = std::byte {1};
+    refuse_create_m1(exchange, invalid);
+}
+
+TEST(g2_ag1_create_refuses_join_shaped_m2_and_m3)
+{
+    const auto set_join = [](Fa2Bytes& flight) {
+        auto content = create_ag1_content(flight);
+        content[3] = std::byte {2};
+        std::ranges::fill(
+            content.subspan(ag1_creation_offset, 16), std::byte {});
+    };
+
+    CreateExchange response;
+    response.respond();
+    auto m2 = response.m2;
+    set_join(m2);
+    refuse_create_m2(response, m2);
+
+    CreateExchange confirmation;
+    confirmation.respond();
+    confirmation.confirm();
+    auto m3 = confirmation.m3;
+    set_join(m3);
+    refuse_create_m3(confirmation, m3);
+}
+
+TEST(g2_ag1_create_refuses_m1_with_different_local_creation_id)
+{
+    TrackingProvider provider;
+    provider.fixed_create_id = std::byte {0x41};
+    auto binding = p1_binding();
+    binding.incarnation = {};
+    pa::Exchange caller(provider, true);
+    REQUIRE_EQ(caller.configure_ag1_create(scalar(11), public_key(12), binding),
+        Error::none);
+    pa::Record offer;
+    REQUIRE_EQ(caller.prepare_offer(32, offer), Error::none);
+    const auto ids = caller.ag1_create_ids(pa::Message::offer);
+    REQUIRE(ids);
+    auto m1 = fa2_frame(offer, {});
+    auto content = create_ag1_content(m1);
+    content[3] = std::byte {1};
+    std::ranges::fill(
+        content.subspan(ag1_incarnation_offset, 16), std::byte {});
+    auto creation = content.subspan(ag1_creation_offset, 16);
+    std::ranges::copy(ids->creation, creation.begin());
+    creation.front() ^= std::byte {1};
+    REQUIRE_EQ(caller.bind_offer(m1), Error::invalid_extension);
+    REQUIRE(caller.failed());
+    std::ranges::copy(ids->creation, creation.begin());
+    REQUIRE_EQ(caller.bind_offer(m1), Error::invalid_state);
+    REQUIRE_EQ(provider.signatures, 0U);
+}
+
+TEST(g2_ag1_create_and_join_refuse_invalid_local_incarnation)
+{
+    TrackingProvider provider;
+    auto binding = p1_binding();
+    pa::Exchange create(provider, true), join(provider, false);
+    REQUIRE_EQ(create.configure_ag1_create(scalar(11), public_key(12), binding),
+        Error::invalid_key_material);
+    binding.incarnation = {};
+    REQUIRE_EQ(join.configure_ag1(scalar(12), public_key(11), binding),
+        Error::invalid_key_material);
+    REQUIRE(create.failed());
+    REQUIRE(join.failed());
+    REQUIRE_EQ(provider.operations, 0U);
+}
+
+TEST(g2_ag1_create_fresh_ids_and_cached_retry)
+{
+    CreateExchange first(0, false), second(0, false);
+    first.complete();
+    second.complete();
+    const auto first_offer = create_ag1_content(first.m1);
+    const auto second_offer = create_ag1_content(second.m1);
+    const auto first_response = create_ag1_content(first.m2);
+    const auto second_response = create_ag1_content(second.m2);
+    REQUIRE(!std::ranges::equal(first_offer.subspan(ag1_creation_offset, 16),
+        second_offer.subspan(ag1_creation_offset, 16)));
+    REQUIRE(
+        !std::ranges::equal(first_response.subspan(ag1_incarnation_offset, 16),
+            second_response.subspan(ag1_incarnation_offset, 16)));
+    const auto signed_response = first.m2;
+    const auto signed_confirmation = first.m3;
+    pa::Record unused;
+    REQUIRE_EQ(
+        first.listener.prepare_response(first.m1, 32, unused), Error::none);
+    REQUIRE_EQ(first.listener.seal_response(first.m2), Error::none);
+    REQUIRE_EQ(
+        first.caller.prepare_confirmation(first.m2, unused), Error::none);
+    REQUIRE_EQ(
+        first.caller.seal_confirmation(first.m3, passphrase()), Error::none);
+    REQUIRE_EQ(first.listener.accept_confirmation(first.m3, passphrase()),
+        Error::none);
+    REQUIRE_EQ(first.m2, signed_response);
+    REQUIRE_EQ(first.m3, signed_confirmation);
+    REQUIRE_EQ(first.cp.create_id_draws, 1U);
+    REQUIRE_EQ(first.lp.create_id_draws, 1U);
+    REQUIRE_EQ(first.cp.signatures, 1U);
+    REQUIRE_EQ(first.lp.signatures, 1U);
+}
+
+TEST(g2_ag1_p1_ordinary_positive)
+{
+    P1Exchange exchange(P1Profile::ordinary);
+    exchange.complete();
+}
+
+TEST(g2_ag1_p1_ag1_positive)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    exchange.complete();
+}
+
+TEST(g2_ag1_p1_listener_signature_ordinary_to_ag1)
+{
+    p1_trial(P1Profile::ag1, false, true);
+}
+
+TEST(g2_ag1_p1_listener_signature_ag1_to_ordinary)
+{
+    p1_trial(P1Profile::ordinary, false, true);
+}
+
+TEST(g2_ag1_p1_caller_signature_ordinary_to_ag1)
+{
+    p1_trial(P1Profile::ag1, true, true);
+}
+
+TEST(g2_ag1_p1_caller_signature_ag1_to_ordinary)
+{
+    p1_trial(P1Profile::ordinary, true, true);
+}
+
+TEST(g2_ag1_p1_listener_tag_ordinary_to_ag1)
+{
+    p1_trial(P1Profile::ag1, false, false);
+}
+
+TEST(g2_ag1_p1_listener_tag_ag1_to_ordinary)
+{
+    p1_trial(P1Profile::ordinary, false, false);
+}
+
+TEST(g2_ag1_p1_caller_tag_ordinary_to_ag1)
+{
+    p1_trial(P1Profile::ag1, true, false);
+}
+
+TEST(g2_ag1_p1_caller_tag_ag1_to_ordinary)
+{
+    p1_trial(P1Profile::ordinary, true, false);
+}
+
+TEST(g2_ag1_p1_group_record_missing)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    auto malformed = exchange.m1;
+    p1_remove_extension(malformed, 8);
+    p1_refuse_offer(exchange, malformed);
+}
+
+TEST(g2_ag1_p1_ag1_record_missing)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    exchange.respond();
+    auto malformed = exchange.m2;
+    p1_remove_extension(malformed, 0x7f17);
+    pa::Record unused;
+    REQUIRE_EQ(exchange.caller.prepare_confirmation(malformed, unused),
+        Error::invalid_extension);
+    REQUIRE(exchange.caller.failed());
+    REQUIRE_EQ(exchange.caller.prepare_confirmation(exchange.m2, unused),
+        Error::invalid_state);
+}
+
+TEST(g2_ag1_p1_group_id_changed)
+{
+    p1_refuse_binding_byte(8, 3);
+}
+TEST(g2_ag1_p1_slot_changed)
+{
+    p1_refuse_binding_byte(0x7f17, 5);
+}
+TEST(g2_ag1_p1_incarnation_changed)
+{
+    p1_refuse_binding_byte(0x7f17, 24);
+}
+TEST(g2_ag1_p1_context_changed)
+{
+    p1_refuse_binding_byte(0x7f17, 48);
+}
+TEST(g2_ag1_p1_phase_changed)
+{
+    p1_refuse_binding_byte(0x7f17, 2);
+}
+TEST(g2_ag1_p1_operation_changed)
+{
+    p1_refuse_binding_byte(0x7f17, 3, std::byte {3});
+}
+
+TEST(g2_ag1_p1_cross_flight_mismatch)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    exchange.respond();
+    exchange.confirm();
+    auto malformed = exchange.m3;
+    // Each weight is canonical in isolation. The M3 record must echo M1.
+    malformed.at(p1_extension_offset(malformed, 8) + 11) ^= std::byte {1};
+    REQUIRE_EQ(exchange.listener.accept_confirmation(malformed, passphrase()),
+        Error::invalid_extension);
+    REQUIRE(!exchange.listener.failed());
+    REQUIRE(!exchange.listener.ready_for_key_exchange());
+    REQUIRE_EQ(exchange.lp.verifications, 0U);
+    REQUIRE_EQ(exchange.lp.derivations, 0U);
+    REQUIRE_EQ(exchange.listener.accept_confirmation(exchange.m3, passphrase()),
+        Error::none);
+}
+
+TEST(g2_ag1_p1_grammar_group_type)
+{
+    p1_refuse_binding_byte(8, 4, std::byte {3});
+}
+
+TEST(g2_ag1_p1_grammar_reserved_bytes)
+{
+    for (const auto offset : {6U, 7U, 42U, 43U})
+        p1_refuse_binding_byte(0x7f17, offset);
+}
+
+TEST(g2_ag1_p1_grammar_nonzero_join_creation_id)
+{
+    p1_refuse_binding_byte(0x7f17, 8);
+}
+
+TEST(g2_ag1_p1_grammar_feature_bitmap)
+{
+    p1_refuse_binding_byte(0x7f17, 47);
+}
+
+TEST(g2_ag1_p1_grammar_context_length)
+{
+    p1_refuse_binding_byte(0x7f17, 41);
+}
+
+TEST(g2_ag1_p1_grammar_key_length_below_32)
+{
+    for (const auto length : {16U, 24U}) {
+        P1Exchange exchange(P1Profile::ag1);
+        auto malformed = exchange.m1;
+        malformed[5] = std::byte(length / 8);
+        malformed.at(p1_extension_offset(malformed, pa::record_type) + 4 + 5) =
+            std::byte(length);
+        REQUIRE_EQ(
+            pa::validate_payload(malformed, Fa2Phase::offer), Error::none);
+        p1_refuse_offer(exchange, malformed);
+    }
+}
+
+TEST(g2_ag1_p1_grammar_m2_stream_id_echo)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    exchange.respond();
+    auto malformed = exchange.m2;
+    // Change a logical text byte and leave the Stream ID encoding canonical.
+    malformed.at(p1_extension_offset(malformed, 5) + 4 + 3) ^= std::byte {1};
+    REQUIRE_EQ(
+        pa::validate_payload(malformed, Fa2Phase::response), Error::none);
+    pa::Record unused;
+    REQUIRE_EQ(exchange.caller.prepare_confirmation(malformed, unused),
+        Error::invalid_extension);
+    REQUIRE(exchange.caller.failed());
+    REQUIRE_EQ(exchange.cp.verifications, 0U);
+    REQUIRE_EQ(exchange.cp.derivations, 0U);
+    REQUIRE_EQ(exchange.caller.prepare_confirmation(exchange.m2, unused),
+        Error::invalid_state);
+}
+
+TEST(g2_ag1_p1_grammar_handshake_extension_length)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    auto malformed = exchange.m1;
+    const auto offset = p1_extension_offset(malformed, 1);
+    const auto original =
+        decode_extension(std::span {malformed}.subspan(offset));
+    REQUIRE(original);
+    REQUIRE_EQ(original.extension.content.size(), 12U);
+    malformed.at(offset + 3) = std::byte {2};
+    const auto end = malformed.begin()
+        + static_cast<std::ptrdiff_t>(offset + original.bytes_consumed);
+    malformed.erase(end - 4, end);
+    REQUIRE_EQ(pa::validate_payload(malformed, Fa2Phase::offer), Error::none);
+    p1_refuse_offer(exchange, malformed);
+}
+
+TEST(g2_ag1_p1_grammar_handshake_flags)
+{
+    // The fixture starts with the crypt bit set and the stream bit clear.
+    p1_refuse_binding_byte(1, 7, std::byte {0x04});
+    p1_refuse_binding_byte(1, 7, std::byte {0x40});
+}
+
+TEST(g2_ag1_p1_grammar_stream_id_padding)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    auto malformed = exchange.m1;
+    const auto offset = p1_extension_offset(malformed, 5);
+    const auto original =
+        decode_extension(std::span {malformed}.subspan(offset));
+    REQUIRE(original);
+    REQUIRE_EQ(original.extension.content.size(), 12U);
+    // The codec reverses bytes within each text word. Index 8 is the
+    // final logical padding byte of the 9-byte fixture Stream ID.
+    REQUIRE_EQ(malformed.at(offset + 4 + 8), std::byte {});
+    malformed.at(offset + 4 + 8) = std::byte {1};
+    p1_refuse_offer(exchange, malformed);
+}
+
+TEST(g2_ag1_p1_grammar_live_congestion)
+{
+    p1_refuse_binding_byte(6, 0);
+}
+
+TEST(g2_ag1_p1_grammar_m3_trailing_record)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    exchange.respond();
+    exchange.confirm();
+    auto malformed = exchange.m3;
+    // A complete, surplus zero-word TLV passes ordinary framing. AG1 M3
+    // permits no record after PEERAUTH.
+    malformed.insert(malformed.end(), 4, std::byte {});
+    REQUIRE_EQ(
+        pa::validate_payload(malformed, Fa2Phase::confirmation), Error::none);
+    REQUIRE_EQ(exchange.listener.accept_confirmation(malformed, passphrase()),
+        Error::invalid_extension);
+    REQUIRE(!exchange.listener.failed());
+    REQUIRE(!exchange.listener.ready_for_key_exchange());
+    REQUIRE_EQ(exchange.lp.verifications, 0U);
+    REQUIRE_EQ(exchange.lp.derivations, 0U);
+    REQUIRE_EQ(exchange.listener.accept_confirmation(exchange.m3, passphrase()),
+        Error::none);
+}
+
+TEST(g2_ag1_p1_profile_configuration_fixed)
+{
+    P1Exchange ordinary(P1Profile::ordinary), ag1(P1Profile::ag1);
+    REQUIRE_EQ(
+        ordinary.caller.configure_ag1(scalar(11), public_key(12), p1_binding()),
+        Error::invalid_state);
+    REQUIRE_EQ(
+        ag1.caller.configure(scalar(11), public_key(12)), Error::invalid_state);
+    ordinary.complete();
+    ag1.complete();
+    REQUIRE(p1_hash(P1Profile::ordinary, ordinary, false)
+        != p1_hash(P1Profile::ag1, ag1, false));
+}
+
+TEST(g2_ag1_p1_cached_retransmission)
+{
+    P1Exchange exchange(P1Profile::ag1);
+    exchange.complete();
+    const auto caller_signatures = exchange.cp.signatures;
+    const auto listener_signatures = exchange.lp.signatures;
+    REQUIRE(std::ranges::equal(
+        exchange.listener.cached(Fa2Phase::response), exchange.m2));
+    REQUIRE(std::ranges::equal(
+        exchange.caller.cached(Fa2Phase::confirmation), exchange.m3));
+    REQUIRE_EQ(exchange.listener.seal_response(exchange.m2), Error::none);
+    REQUIRE_EQ(exchange.caller.seal_confirmation(exchange.m3, passphrase()),
+        Error::none);
+    REQUIRE_EQ(exchange.listener.accept_confirmation(exchange.m3, passphrase()),
+        Error::none);
+    REQUIRE_EQ(exchange.cp.signatures, caller_signatures);
+    REQUIRE_EQ(exchange.lp.signatures, listener_signatures);
+}
+
+TEST(g2_ag1_p1_confirmation_tag_vectors)
+{
+    P1Exchange ordinary(P1Profile::ordinary), ag1(P1Profile::ag1);
+    ordinary.complete();
+    ag1.complete();
+    REQUIRE_EQ(ordinary.m1, ag1.m1);
+    REQUIRE_EQ(ordinary.m2.size(), ag1.m2.size());
+    REQUIRE_EQ(ordinary.m3.size(), ag1.m3.size());
+    REQUIRE(std::ranges::equal(
+        std::span {ordinary.m2}.first(ordinary.m2.size() - 96),
+        std::span {ag1.m2}.first(ag1.m2.size() - 96)));
+    REQUIRE(std::ranges::equal(
+        std::span {ordinary.m3}.first(ordinary.m3.size() - 96),
+        std::span {ag1.m3}.first(ag1.m3.size() - 96)));
+    fa2_dump("AG1P1_synthetic_ECDH", p1_shared_secret());
+    fa2_dump("AG1P1_synthetic_passphrase", passphrase());
+    fa2_dump("AG1P1_listener_public_key", public_key(12));
+    fa2_dump("AG1P1_caller_public_key", public_key(11));
+    const auto dump = [](const P1Exchange& exchange, P1Profile profile,
+                          const std::string& name) {
+        fa2_dump(name + "_M1", exchange.m1);
+        fa2_dump(name + "_M2", exchange.m2);
+        fa2_dump(name + "_M3", exchange.m3);
+        fa2_dump(name + "_HL", p1_hash(profile, exchange, false));
+        fa2_dump(name + "_HC", p1_hash(profile, exchange, true));
+        for (const bool caller : {false, true}) {
+            const auto& flight = caller ? exchange.m3 : exchange.m2;
+            const auto fields = std::span {flight}.last<96>();
+            const auto signature = fields.first<64>();
+            const auto tag = fields.last<32>();
+            const auto role = name + (caller ? "_caller" : "_listener");
+            REQUIRE(std::ranges::equal(
+                p1_tag(profile, exchange, caller, signature), tag));
+            fa2_dump(role + "_signature", signature);
+            fa2_dump(role + "_tag", tag);
+        }
+    };
+    dump(ordinary, P1Profile::ordinary, "ordinary");
+    dump(ag1, P1Profile::ag1, "ag1");
+}
+
+TEST(g2_ag1_p1_ordinary_byte_identity)
+{
+    P1Exchange exchange(P1Profile::ordinary);
+    exchange.complete();
+    // The ordinary PV-1 vector, including the proofs.
+    REQUIRE_EQ(exchange.m1,
+        p1_unhex(
+            "000000050004000500000064000005dc00006400ffffffff000003e912345678"
+            "0000000000000000000000000000000000010003000105070000003f00780078"
+            "000500032d3261666f6f727000000066000600016576696c0008000240000011"
+            "020000007f170014000101020200000000000000000000000000000000000000"
+            "0102030405060708090a0b0c0d0e0f10002000000000000090dcb9e1fcd87f51"
+            "1d27f416aa0f8e0a1bb8dcc86814297a82229c7190c1854b7f16002201010100"
+            "0220000031313131313131313131313131313131313131313131313131313131"
+            "313131313250fcf686637c7b2e4ac86eb473bca53a582139f42b1523fd76364e"
+            "67399e8342e7c342667d359397b3090d1d7eb88c897cd3c33b566a8215de24a0"
+            "71d48c09041fe0ba71221dd3eddb2dd53df89f80d6198a6ec4f3510153b86bf8"
+            "b131d059"));
+    REQUIRE_EQ(exchange.m2,
+        p1_unhex(
+            "0000000500040005000000c8000005dc00006400ffffffff000003ea12345678"
+            "0000000000000000000000000000000000020003000105070000003f00780078"
+            "000500032d3261666f6f727000000066000600016576696c0008000240000022"
+            "020000007f170014000102020200000000000000000000000000000000000000"
+            "0102030405060708090a0b0c0d0e0f10002000000000000090dcb9e1fcd87f51"
+            "1d27f416aa0f8e0a1bb8dcc86814297a82229c7190c1854b7f16003a01020100"
+            "0220000032323232323232323232323232323232323232323232323232323232"
+            "32323232c0dd241a50d48f99fcc7a186a6d44e0763ec90478e1def8e36f5c4e9"
+            "50d67afb8286732ea96548b841a7cdc6eac062d8da78e57ce03ea2d60cbcd16b"
+            "d8caec6cc5ff0120df5183e36d1389493d563f061f3c6ce37256a8937978100a"
+            "894b209904807b6cd5830a858ebb15c9f2a1fc8c2d860d15038b7cff097e3df2"
+            "652b35a46a45567350f84f7ce0b2d1591d614f5ede1582d68eb513e20c5db3ea"
+            "ce07602c16282f6333bd4afddffe73ae4998244e0626ee6e6c75f34790f0c0b9"
+            "8a8335a5"));
+    REQUIRE_EQ(exchange.m3,
+        p1_unhex(
+            "000000050004000400000064000005dc00006400fffffffe000003e912345678"
+            "000000000000000000000000000000000008000240000011020000007f170014"
+            "0001030202000000000000000000000000000000000000000102030405060708"
+            "090a0b0c0d0e0f10002000000000000090dcb9e1fcd87f511d27f416aa0f8e0a"
+            "1bb8dcc86814297a82229c7190c1854b7f16001a0103010002200000e8f436f0"
+            "af4169061aafec146fd4b671542aedcf5f70347f74f2436c1533843e1e42f2cb"
+            "ed1a51e49910baecd2fd065304dd5f5fa8d0cceadac138da3e78082ccd02c5fe"
+            "1c02d295e148bf12fc957aaa12499c7c86c402aa8bdc1163fd58fa58"));
+}
+
+namespace {
+
+constexpr std::string_view child_ordinary_channel = "ordinary1";
+constexpr std::string_view child_ag1_channel = "fa2-proof";
+constexpr std::string_view child_other_ag1_channel = "ag1-other";
+constexpr std::uint32_t child_other_listener_group = group_handle_mask | 0x44;
+constexpr std::string_view child_unknown_channel = "unknown01";
+
+struct Ag1ChildListener {
+    PublicPeerSockets sockets;
+    std::shared_ptr<compat::PeerSetupObservation> observation =
+        std::make_shared<compat::PeerSetupObservation>();
+    std::shared_ptr<compat::SocketRecord> child;
+    const bool allow_unknown_callback_success;
+    std::atomic<unsigned> chosen {
+        0}; // 1 ordinary, 2 AG1, 3 no channel, 4 other AG1.
+    std::atomic<bool> installed_credentials_without_profile {false};
+    std::atomic<bool> waiting {false};
+    std::atomic<bool> continue_callback {true};
+    std::atomic<bool> stable_selection {false};
+
+    explicit Ag1ChildListener(
+        bool install_callback = true, bool allow_unknown = false)
+        : allow_unknown_callback_success(allow_unknown)
+    {
+        const int enabled = 1;
+        constexpr std::string_view password =
+            "public peer socket test passphrase";
+        REQUIRE_EQ(srt_setsockflag(sockets.listener,
+                       compat::private_ag1_profile_listener, &enabled,
+                       sizeof(enabled)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_PASSPHRASE,
+                       password.data(), password.size()),
+            0);
+        if (install_callback)
+            REQUIRE_EQ(
+                srt_listen_callback(sockets.listener, callback, this), 0);
+        sockets.listen();
+    }
+
+    ~Ag1ChildListener()
+    {
+        continue_callback.store(true);
+        (void)srt_close(sockets.listener);
+    }
+
+    static int callback(void* context, SRTSOCKET handle, int, const sockaddr*,
+        const char* stream)
+    {
+        auto& fixture = *static_cast<Ag1ChildListener*>(context);
+        const auto name = std::string_view(stream);
+        const auto profile = name == child_ag1_channel ? 2U
+            : name == child_ordinary_channel           ? 1U
+            : name == child_other_ag1_channel          ? 4U
+                                                       : 3U;
+        const auto record = compat::SocketRegistry::instance().find(handle);
+        if (!record)
+            return -1;
+        {
+            std::lock_guard lock(record->mutex);
+            fixture.child = record;
+            record->peer_setup_fixture = fixture.observation;
+        }
+        const auto set_credentials = [handle] {
+            const int required = 1;
+            const auto key = scalar(2);
+            const auto pins = public_key(1);
+            return srt_setsockflag(handle, SRTO_ROBOTWEAX_PEERAUTH_KEY,
+                       key.data(), key.size())
+                == 0
+                && srt_setsockflag(handle, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                       pins.data(), pins.size())
+                == 0
+                && srt_setsockflag(handle, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                       &required, sizeof(required))
+                == 0;
+        };
+        if (profile == 3) {
+            const bool no_selection =
+                fixture.allow_unknown_callback_success && set_credentials();
+            fixture.installed_credentials_without_profile.store(no_selection);
+            fixture.chosen.store(profile);
+            return no_selection ? 0 : -1;
+        }
+        auto binding = p1_binding();
+        if (profile == 4)
+            binding.listener_group = child_other_listener_group;
+        const compat::Ag1ChildProfile selection {
+            .ag1 = static_cast<std::uint8_t>(profile != 1), .binding = binding};
+        if (srt_setsockflag(handle, compat::private_ag1_child_profile,
+                &selection, sizeof(selection))
+                != 0
+            || !set_credentials())
+            return -1;
+        auto opposite = selection;
+        opposite.ag1 ^= 1;
+        fixture.stable_selection.store(
+            srt_setsockflag(handle, compat::private_ag1_child_profile,
+                &opposite, sizeof(opposite))
+            == SRT_ERROR);
+        fixture.chosen.store(profile);
+        fixture.waiting.store(true);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!fixture.continue_callback.load()
+            && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return fixture.continue_callback.load() ? 0 : -1;
+    }
+
+    void ordinary_caller(std::string_view stream)
+    {
+        REQUIRE_EQ(srt_setsockflag(sockets.caller, SRTO_STREAMID, stream.data(),
+                       stream.size()),
+            0);
+    }
+
+    void require_private_proof(bool changed_m1 = false)
+    {
+        REQUIRE(child);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard lock(child->mutex);
+                if (observation->private_m3_verified) {
+                    REQUIRE_EQ(
+                        observation->private_changed_m1_refused, changed_m1);
+                    REQUIRE(!observation->crypto);
+                    REQUIRE(!child->crypto);
+                    REQUIRE(!child->runtime);
+                    REQUIRE(!child->has_authenticated_peer);
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(false);
+    }
+
+    void require_no_proof(bool adapter_expected = false)
+    {
+        REQUIRE(child);
+        std::lock_guard lock(child->mutex);
+        REQUIRE(!observation->private_m3_verified);
+        if (!adapter_expected) {
+            REQUIRE(!observation->selected);
+            REQUIRE(!observation->exchange);
+        }
+        REQUIRE(!observation->crypto);
+        REQUIRE(!child->has_authenticated_peer);
+        REQUIRE(!child->runtime);
+    }
+};
+
+struct Ag1ChildCaller {
+    TrackingProvider provider;
+    pa::Exchange proof {provider, true};
+    UdpSocket udp;
+    IpEndpoint endpoint;
+    Handshake header;
+    Fa2Bytes offer;
+    const bool create;
+    const Fa2Binding wire_binding;
+
+    explicit Ag1ChildCaller(const sockaddr_in& address, bool ag1 = true,
+        bool create_group = false, Fa2Binding selected = {},
+        SequenceNumber join_wire_sequence = SequenceNumber {41})
+        : endpoint(IpEndpoint::loopback(ntohs(address.sin_port)))
+        , create(create_group)
+        , wire_binding(selected)
+    {
+        const pa::Ag1Binding binding {selected.context,
+            create ? std::array<std::byte, 16> {} : selected.incarnation,
+            selected.caller_group, selected.listener_group, selected.slot};
+        const auto configured = create
+            ? proof.configure_ag1_create(scalar(1), public_key(2), binding)
+            : ag1 ? proof.configure_ag1(scalar(1), public_key(2), binding)
+                  : proof.configure(scalar(1), public_key(2));
+        REQUIRE_EQ(configured, Error::none);
+        REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
+        auto options = peer_handshake_options(true, 32);
+        auto transport_config = peer_handshake_configuration(true, options);
+        if (selected.slot != 0) {
+            transport_config.local_socket_id += selected.slot;
+            transport_config.initial_sequence = join_wire_sequence;
+        }
+        HandshakeMachine transport(transport_config);
+        const auto induction = transport.start();
+        send_action(induction.values[0], 0);
+        const auto wire = receive();
+        const auto cookie = decode_handshake_datagram(wire);
+        REQUIRE(cookie);
+        const auto actions = transport.receive(cookie.message);
+        REQUIRE(actions.size != 0);
+        REQUIRE_EQ(actions.values[0].kind, HandshakeActionKind::send);
+        header = actions.values[0].packet;
+        REQUIRE_EQ(header.request, HandshakeRequest::conclusion);
+        header.encryption_field = 4;
+        header.extension_field = handshake_extension_flag_handshake
+            | handshake_extension_flag_config;
+        pa::Record record;
+        REQUIRE_EQ(proof.prepare_offer(32, record), Error::none);
+        offer = proof_frame(record);
+        if (!ag1) {
+            const auto end = fa2_prefix(Fa2Phase::offer, {}).size();
+            constexpr auto binding_records =
+                2 * extension_header_size + group_membership_content_size + 80;
+            offer.erase(
+                offer.begin() + end - binding_records, offer.begin() + end);
+        }
+        REQUIRE_EQ(encode_handshake(header, offer), Error::none);
+    }
+
+    Fa2Bytes proof_frame(const pa::Record& record) const
+    {
+        auto flight = fa2_frame(record, wire_binding);
+        if (create) {
+            const auto ids = proof.ag1_create_ids(record.message);
+            REQUIRE(ids);
+            auto content = create_ag1_content(flight);
+            content[3] = std::byte {1};
+            std::ranges::copy(
+                ids->creation, content.begin() + ag1_creation_offset);
+            std::ranges::copy(
+                ids->incarnation, content.begin() + ag1_incarnation_offset);
+        }
+        return flight;
+    }
+
+    void send_action(const HandshakeAction& action, std::uint32_t destination)
+    {
+        std::array<std::byte, 1500> wire {};
+        const auto encoded = encode_handshake_datagram(
+            action, PacketTimestamp {}, destination, wire);
+        REQUIRE(encoded);
+        REQUIRE(udp.send_to(
+            std::span {wire}.first(encoded.bytes_written), endpoint));
+    }
+
+    void send(std::span<const std::byte> payload, std::uint32_t destination = 0)
+    {
+        std::array<std::byte, 1500> wire {};
+        const auto encoded = encode_peer_authentication_datagram(
+            payload, PacketTimestamp {}, destination, wire);
+        REQUIRE(encoded);
+        REQUIRE(udp.send_to(
+            std::span {wire}.first(encoded.bytes_written), endpoint));
+    }
+
+    Fa2Bytes receive()
+    {
+        REQUIRE(udp.wait_readable(1500).ready);
+        std::array<std::byte, 1500> wire {};
+        const auto result = udp.receive_from(wire);
+        REQUIRE(result);
+        return {wire.begin(), wire.begin() + result.bytes_transferred};
+    }
+
+    static std::span<std::byte> stream_record(Fa2Bytes& payload)
+    {
+        auto tail = std::span {payload}.subspan(handshake_size);
+        const auto hs = decode_extension(tail);
+        REQUIRE(hs);
+        tail = tail.subspan(hs.bytes_consumed);
+        const auto stream = decode_extension(tail);
+        REQUIRE(stream);
+        REQUIRE_EQ(stream.extension.type, HandshakeExtensionType::stream_id);
+        return tail.first(stream.bytes_consumed);
+    }
+
+    static void set_stream(Fa2Bytes& payload, std::string_view name)
+    {
+        const auto stream = stream_record(payload);
+        const auto encoded = encode_stream_id(name, stream);
+        REQUIRE(encoded);
+        REQUIRE_EQ(encoded.bytes_written, stream.size());
+    }
+
+    void bind()
+    {
+        REQUIRE_EQ(proof.bind_offer(offer), Error::none);
+    }
+
+    HandshakeMessage response()
+    {
+        const auto wire = receive();
+        const auto decoded = decode_handshake_datagram(wire);
+        REQUIRE(decoded);
+        REQUIRE(decoded.message.has_peer_authentication);
+        return decoded.message;
+    }
+
+    void require_m2_binding(const HandshakeMessage& response) const
+    {
+        // Both JOIN flights carry HS, Stream ID, congestion and Group before
+        // the private binding. Only M2 can have the response flight byte.
+        const auto read_binding = [](std::span<const std::byte> payload,
+                                      HandshakeExtensionType handshake_type) {
+            auto tail = payload.subspan(handshake_size);
+            for (const auto expected :
+                {handshake_type, HandshakeExtensionType::stream_id,
+                    HandshakeExtensionType::congestion,
+                    HandshakeExtensionType::group}) {
+                const auto extension = decode_extension(tail);
+                REQUIRE(extension);
+                REQUIRE_EQ(extension.extension.type, expected);
+                tail = tail.subspan(extension.bytes_consumed);
+            }
+            const auto binding = decode_extension(tail);
+            REQUIRE(binding);
+            REQUIRE_EQ(binding.extension.type, pa::ag1_record_type);
+            REQUIRE_EQ(binding.extension.content.size(), 80U);
+            REQUIRE_EQ(tail[2], std::byte {0});
+            REQUIRE_EQ(tail[3], std::byte {20});
+            const auto record = tail.first(binding.bytes_consumed);
+            tail = tail.subspan(binding.bytes_consumed);
+
+            const auto proof_record = decode_extension(tail);
+            REQUIRE(proof_record);
+            REQUIRE_EQ(proof_record.extension.type,
+                HandshakeExtensionType::peer_authentication);
+            tail = tail.subspan(proof_record.bytes_consumed);
+            if (!tail.empty()
+                && handshake_type
+                    == HandshakeExtensionType::handshake_response) {
+                const auto identity = decode_extension(tail);
+                REQUIRE(identity);
+                REQUIRE_EQ(identity.extension.type,
+                    HandshakeExtensionType::implementation_identity);
+                tail = tail.subspan(identity.bytes_consumed);
+            }
+            REQUIRE(tail.empty());
+            return record;
+        };
+
+        const auto m1 =
+            read_binding(offer, HandshakeExtensionType::handshake_request);
+        const auto m2 =
+            read_binding(response.peer_authentication_payload.view(),
+                HandshakeExtensionType::handshake_response);
+        constexpr auto flight = extension_header_size + 2;
+        REQUIRE_EQ(m1[flight], std::byte {1});
+        REQUIRE_EQ(m2[flight], std::byte {2});
+        REQUIRE(std::ranges::equal(m1.first(flight), m2.first(flight)));
+        REQUIRE(
+            std::ranges::equal(m1.subspan(flight + 1), m2.subspan(flight + 1)));
+    }
+
+    void confirm(const HandshakeMessage& response)
+    {
+        pa::Record record;
+        REQUIRE_EQ(proof.prepare_confirmation(
+                       response.peer_authentication_payload.view(), record),
+            Error::none);
+        auto m3 = proof_frame(record);
+        auto confirm_header = header;
+        confirm_header.request = HandshakeRequest::agreement;
+        confirm_header.extension_field = handshake_extension_flag_config;
+        REQUIRE_EQ(encode_handshake(confirm_header, m3), Error::none);
+        constexpr std::string_view password =
+            "public peer socket test passphrase";
+        REQUIRE_EQ(
+            proof.seal_confirmation(m3, std::as_bytes(std::span(password))),
+            Error::none);
+        send(m3, response.packet.socket_id);
+    }
+
+    void require_refusal()
+    {
+        const auto wire = receive();
+        const auto decoded = decode_handshake_datagram(wire);
+        REQUIRE(decoded);
+        REQUIRE(static_cast<int>(decoded.message.packet.request) >= 1000);
+        REQUIRE(!decoded.message.has_peer_authentication);
+    }
+};
+
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+struct LiveAg1Listener {
+    PublicPeerSockets sockets;
+    robotweax_srt_private_ag1_watch_v1* watch = nullptr;
+    std::int32_t poll_fd = -1;
+    std::mutex selection_mutex;
+    Fa2Binding binding;
+    bool create = true;
+    // When set, the next raw caller reaches the listener through this address.
+    const sockaddr_in* via = nullptr;
+    // Admission callbacks that reached a selection, one per accepted M1.
+    std::atomic<unsigned> selections {0};
+    // When not zero, the admission callback sets this key refresh rate on
+    // the child before it selects the profile.
+    std::atomic<int> child_refresh_rate {0};
+    // Optional override for trusted peer pins and ticket lifetime in tests.
+    std::optional<std::vector<std::byte>> trusted_pins;
+    std::uint64_t ticket_lifetime_ns = 2'000'000'000ULL;
+
+    int group_poll = -1;
+
+    explicit LiveAg1Listener(
+        int listener_connect_timeout_ms = 0, int max_setup_per_ip = 0)
+    {
+        const int async = 0;
+        REQUIRE_EQ(srt_setsockflag(
+                       sockets.listener, SRTO_RCVSYN, &async, sizeof(async)),
+            0);
+        if (listener_connect_timeout_ms > 0) {
+            REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_CONNTIMEO,
+                           &listener_connect_timeout_ms,
+                           sizeof(listener_connect_timeout_ms)),
+                0);
+        }
+        if (max_setup_per_ip > 0) {
+            REQUIRE_EQ(srt_setsockflag(sockets.listener,
+                           SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP,
+                           &max_setup_per_ip, sizeof(max_setup_per_ip)),
+                0);
+        }
+        REQUIRE_EQ(robotweax_srt_private_ag1_watch_open_v1(
+                       sockets.listener, &watch, &poll_fd),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(srt_listen_callback(sockets.listener, select, this), 0);
+        sockets.listen();
+        group_poll = srt_epoll_create();
+        REQUIRE(group_poll > 0);
+    }
+
+    ~LiveAg1Listener()
+    {
+        (void)srt_epoll_release(group_poll);
+        robotweax_srt_private_ag1_watch_close_v1(watch);
+        robotweax_srt_private_ag1_watch_release_v1(watch);
+    }
+
+    static int select(
+        void* opaque, SRTSOCKET child, int, const sockaddr*, const char* stream)
+    {
+        if (std::string_view(stream) != child_ag1_channel)
+            return -1;
+        auto& listener = *static_cast<LiveAg1Listener*>(opaque);
+        listener.selections.fetch_add(1U);
+        std::lock_guard lock(listener.selection_mutex);
+        const auto& binding = listener.binding;
+        robotweax_srt_private_ag1_selection_v1 selection {};
+        selection.relay_ticket_id = listener.create ? 17 : 18;
+        selection.relay_ticket_deadline_ns =
+            robotweax_srt_private_ag1_now_ns_v1() + listener.ticket_lifetime_ns;
+        selection.caller_group_id = binding.caller_group;
+        selection.listener_group_id = binding.listener_group;
+        selection.profile = 1;
+        selection.operation = listener.create ? 1 : 2;
+        selection.slot = binding.slot;
+        std::ranges::transform(
+            binding.context, selection.context, [](std::byte byte) {
+                return std::to_integer<std::uint8_t>(byte);
+            });
+        if (!listener.create)
+            std::ranges::transform(
+                binding.incarnation, selection.incarnation, [](std::byte byte) {
+                    return std::to_integer<std::uint8_t>(byte);
+                });
+        const auto key = scalar(2);
+        const auto default_pins = public_key(1);
+        const auto pins_span = listener.trusted_pins
+            ? std::span<const std::byte>(*listener.trusted_pins)
+            : std::span<const std::byte>(default_pins);
+        const int required = 1;
+        if (const int rate = listener.child_refresh_rate.load(); rate != 0
+            && srt_setsockflag(child, SRTO_KMREFRESHRATE, &rate, sizeof(rate))
+                != 0)
+            return -1;
+        return robotweax_srt_private_ag1_select_v1(
+                   child, &selection, sizeof(selection))
+                    == ROBOTWEAX_SRT_PRIVATE_AG1_OK
+                && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_KEY,
+                       key.data(), key.size())
+                    == 0
+                && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                       pins_span.data(), pins_span.size())
+                    == 0
+                && srt_setsockflag(child, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                       &required, sizeof(required))
+                    == 0
+            ? 0
+            : -1;
+    }
+
+    void require_empty()
+    {
+        robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+                       watch, &member, &snapshot, sizeof(snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
+        REQUIRE(!member);
+    }
+};
+
+void require_unknown_ag1_statistics(SRTSOCKET member, SRTSOCKET group)
+{
+    for (const auto& [socket, unknown] :
+        {std::pair {member, SRTSOCKET {0}}, std::pair {group, SRTGROUP_MASK}}) {
+        SRT_TRACEBSTATS buffer;
+        std::memset(&buffer, 0x5a, sizeof(buffer));
+        const Fa2Bytes before(std::as_bytes(std::span {&buffer, 1}).begin(),
+            std::as_bytes(std::span {&buffer, 1}).end());
+        for (const auto queried : {unknown, socket}) {
+            REQUIRE_EQ(srt_bstats(queried, &buffer, 0), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
+            REQUIRE(std::ranges::equal(
+                std::as_bytes(std::span {&buffer, 1}), before));
+            REQUIRE_EQ(srt_bistats(queried, &buffer, 1, 1), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
+            REQUIRE(std::ranges::equal(
+                std::as_bytes(std::span {&buffer, 1}), before));
+        }
+    }
+}
+
+void require_unknown_ag1_group(SRTSOCKET group)
+{
+    for (const auto queried : {SRTGROUP_MASK, group}) {
+        SRT_SOCKGROUPDATA row;
+        ROBOTWEAX_SRT_GROUP_PATHDATA_V1 path;
+        std::memset(&row, 0x5a, sizeof(row));
+        std::memset(&path, 0x5a, sizeof(path));
+        auto count = std::size_t {91};
+        REQUIRE_EQ(srt_group_data(queried, &row, &count), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        REQUIRE_EQ(count, 91U);
+        REQUIRE_EQ(robotweax_srt_group_path_data_v1(queried, &path, &count),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        REQUIRE_EQ(count, 91U);
+        const auto sentinel = [](std::byte byte) {
+            return byte == std::byte {0x5a};
+        };
+        REQUIRE(
+            std::ranges::all_of(std::as_bytes(std::span {&row, 1}), sentinel));
+        REQUIRE(
+            std::ranges::all_of(std::as_bytes(std::span {&path, 1}), sentinel));
+    }
+}
+
+void require_ag1_rows(
+    SRTSOCKET group, std::initializer_list<SRTSOCKET> expected)
+{
+    std::array<SRT_SOCKGROUPDATA, 2> rows {};
+    std::array<ROBOTWEAX_SRT_GROUP_PATHDATA_V1, 2> paths {};
+    auto count = rows.size();
+    REQUIRE_EQ(srt_group_data(group, rows.data(), &count),
+        static_cast<int>(expected.size()));
+    REQUIRE_EQ(count, expected.size());
+    count = paths.size();
+    REQUIRE_EQ(robotweax_srt_group_path_data_v1(group, paths.data(), &count),
+        static_cast<int>(expected.size()));
+    REQUIRE_EQ(count, expected.size());
+    std::size_t index = 0;
+    for (const auto handle : expected) {
+        REQUIRE_EQ(rows[index].id, handle);
+        REQUIRE_EQ(paths[index].member_id, handle);
+        ++index;
+    }
+}
+
+struct IncumbentContribution {
+    UdpSocket udp;
+    IpEndpoint listener;
+    Fa2Bytes wire;
+    // One further packet, for an incumbent-only control before a held JOIN.
+    Fa2Bytes following;
+    int controls = 0;
+    // The member's original first flight, exactly as it went on the wire.
+    Fa2Bytes first_flight;
+};
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+enum class R6ReceiptMode {
+    measure,
+    pause,
+    race,
+    counter,
+    queued,
+    handoff,
+    fragments
+};
+
+struct R6Receipts {
+    using Clock = std::chrono::steady_clock;
+    struct Sample {
+        std::int32_t child;
+        std::uint32_t sequence, message;
+        Clock::time_point ingress, checked;
+        bool eligible;
+    };
+    std::array<Sample, 512> samples {};
+    std::atomic<std::size_t> count {0};
+    std::atomic<bool> entered {false};
+    std::atomic<bool> resume {false};
+
+    static void pause(void* opaque) noexcept
+    {
+        auto& trace = *static_cast<R6Receipts*>(opaque);
+        trace.entered.store(true, std::memory_order_release);
+        trace.resume.wait(false, std::memory_order_acquire);
+    }
+
+    static void observe(void* opaque, std::int32_t child,
+        std::uint32_t sequence, std::uint32_t message,
+        Clock::time_point ingress, Clock::time_point checked,
+        bool kept) noexcept
+    {
+        auto& trace = *static_cast<R6Receipts*>(opaque);
+        const auto index = trace.count.load(std::memory_order_relaxed);
+        if (index < trace.samples.size()) {
+            trace.samples[index] = {
+                child, sequence, message, ingress, checked, kept};
+            trace.count.store(index + 1, std::memory_order_release);
+        }
+    }
+    void require_count(std::size_t target)
+    {
+        const auto limit = Clock::now() + std::chrono::milliseconds(450);
+        while (count.load(std::memory_order_acquire) < target
+            && Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        REQUIRE_EQ(count.load(std::memory_order_acquire), target);
+    }
+};
+
+// Independent of the library under test: a UDP forwarder that passes every
+// datagram through untouched and notes what crossed the wire and when.
+struct R6WireShim {
+    using Clock = std::chrono::steady_clock;
+    struct Seen {
+        bool to_listener = false;
+        Clock::time_point at {};
+        bool data = false;
+        std::uint32_t sequence = 0, message = 0, timestamp = 0;
+        bool retransmitted = false;
+        std::uint16_t control = 0, subtype = 0;
+    };
+    int front = -1, back = -1;
+    sockaddr_in address {}, listener {}, caller {};
+    std::mutex mutex;
+    std::vector<Seen> seen;
+    std::atomic<bool> stop {false};
+    std::thread worker;
+
+    explicit R6WireShim(const sockaddr_in& target)
+        : listener(target)
+    {
+        const auto open = [](sockaddr_in* bound) {
+            const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            REQUIRE(fd >= 0);
+            sockaddr_in any {};
+            any.sin_family = AF_INET;
+            any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            REQUIRE_EQ(::bind(fd, reinterpret_cast<const sockaddr*>(&any),
+                           sizeof(any)),
+                0);
+            if (bound) {
+                socklen_t size = sizeof(*bound);
+                REQUIRE_EQ(::getsockname(
+                               fd, reinterpret_cast<sockaddr*>(bound), &size),
+                    0);
+            }
+            return fd;
+        };
+        front = open(&address);
+        back = open(nullptr);
+        worker = std::thread([this] {
+            run();
+        });
+    }
+    ~R6WireShim()
+    {
+        stop.store(true, std::memory_order_release);
+        worker.join();
+        (void)::close(front);
+        (void)::close(back);
+    }
+    R6WireShim(const R6WireShim&) = delete;
+    R6WireShim& operator=(const R6WireShim&) = delete;
+
+    void run()
+    {
+        std::array<std::byte, 2048> bytes {};
+        bool have_caller = false;
+        while (!stop.load(std::memory_order_acquire)) {
+            std::array<pollfd, 2> ready {
+                {{front, POLLIN, 0}, {back, POLLIN, 0}}};
+            if (::poll(ready.data(), ready.size(), 5) <= 0)
+                continue;
+            for (std::size_t side = 0; side < ready.size(); ++side) {
+                if (!(ready[side].revents & POLLIN))
+                    continue;
+                sockaddr_in from {};
+                socklen_t from_size = sizeof(from);
+                const auto size =
+                    ::recvfrom(ready[side].fd, bytes.data(), bytes.size(), 0,
+                        reinterpret_cast<sockaddr*>(&from), &from_size);
+                if (size <= 0)
+                    continue;
+                const auto at = Clock::now();
+                const bool to_listener = side == 0;
+                if (to_listener) {
+                    caller = from;
+                    have_caller = true;
+                } else if (!have_caller) {
+                    continue;
+                }
+                const auto& target = to_listener ? listener : caller;
+                (void)::sendto(to_listener ? back : front, bytes.data(),
+                    static_cast<std::size_t>(size), 0,
+                    reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+                Seen entry {.to_listener = to_listener, .at = at};
+                // Read the 16-byte SRT header from the raw bytes here, with
+                // no library decoder, so the capture stands on its own.
+                const auto word = [&](std::size_t index) {
+                    std::uint32_t value = 0;
+                    for (std::size_t byte = 0; byte < 4; ++byte)
+                        value = value << 8U
+                            | std::to_integer<std::uint32_t>(
+                                bytes[index * 4 + byte]);
+                    return value;
+                };
+                if (size < 16) {
+                    entry.control = 0xffff; // shorter than any SRT header
+                } else if ((word(0) & 0x80000000U) == 0U) {
+                    entry.data = true;
+                    entry.sequence = word(0) & 0x7fffffffU;
+                    entry.retransmitted = (word(1) & 0x04000000U) != 0U;
+                    entry.message = word(1) & 0x03ffffffU;
+                    entry.timestamp = word(2);
+                } else {
+                    entry.control =
+                        static_cast<std::uint16_t>(word(0) >> 16U & 0x7fffU);
+                    entry.subtype =
+                        static_cast<std::uint16_t>(word(0) & 0xffffU);
+                }
+                std::lock_guard lock(mutex);
+                seen.push_back(entry);
+            }
+        }
+    }
+    [[nodiscard]] std::vector<Seen> snapshot()
+    {
+        std::lock_guard lock(mutex);
+        return seen;
+    }
+    [[nodiscard]] std::vector<Seen> caller_data()
+    {
+        auto all = snapshot();
+        std::erase_if(all, [](const Seen& entry) {
+            return !entry.to_listener || !entry.data;
+        });
+        return all;
+    }
+    static std::int64_t ns(Clock::time_point at)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            at.time_since_epoch())
+            .count();
+    }
+};
+
+void require_no_r6_alignment(
+    const robotweax_srt_private_ag1_snapshot_v1& snapshot,
+    compat::ConnectionRuntime& runtime, SequenceNumber wire)
+{
+    const auto child = static_cast<std::uint32_t>(snapshot.member_socket);
+    std::size_t events = 0;
+    compat::ag1::AlignmentEvent event;
+    for (std::size_t index = 0;
+        compat::ag1::alignment_events_for_testing.read(index, event); ++index) {
+        if (event.child != child)
+            continue;
+        ++events;
+        std::cout << "R6_ALIGNMENT_EVENT child=" << event.child
+                  << " group=" << event.group << " wire=" << event.wire_sequence
+                  << " applied=" << event.applied_sequence
+                  << " seeded=" << event.seeded_group_cursor
+                  << " published=" << event.member_published << '\n';
+    }
+    const auto applied = runtime.ag1_receive_alignment_for_testing();
+    std::cout << "R6_ALIGNMENT child=" << child
+              << " operation=" << int(snapshot.operation)
+              << " events=" << events << " wire=" << applied.wire
+              << " applied=" << applied.applied << '\n';
+    REQUIRE(compat::ag1::alignment_events_for_testing.offered()
+        <= compat::ag1::AlignmentEvents::capacity);
+    REQUIRE_EQ(events, 0U);
+    REQUIRE_EQ(applied.wire, wire.value());
+    REQUIRE_EQ(applied.applied, applied.wire);
+}
+
+// MG-KM-1 and MG-KM-2 are selected from the environment, one at a time.
+struct R6ScheduleGuardMutant {
+    R6ScheduleGuardMutant()
+    {
+        const auto set = [](const char* name) {
+            const auto value = std::getenv(name);
+            return value && std::string_view(value) == "1";
+        };
+        auto mutant = ag1_r6::ScheduleGuardMutant::none;
+        if (set("ROBOTWEAX_AG1_R6_MG_KM_1"))
+            mutant = ag1_r6::ScheduleGuardMutant::start_ignores_schedule;
+        else if (set("ROBOTWEAX_AG1_R6_MG_KM_2"))
+            mutant =
+                ag1_r6::ScheduleGuardMutant::attach_ignores_peer_authentication;
+        ag1_r6::schedule_guard_mutant.store(mutant);
+    }
+    ~R6ScheduleGuardMutant()
+    {
+        ag1_r6::schedule_guard_mutant.store(ag1_r6::ScheduleGuardMutant::none);
+    }
+};
+
+// Offers one shared schedule to every live session as its keys start, and
+// requires that none took it.
+struct R6SetupScheduleOffer {
+    std::uint64_t offered, accepted;
+    R6SetupScheduleOffer()
+        : offered(ag1_r6::setup_schedule_probe.offered.load())
+        , accepted(ag1_r6::setup_schedule_probe.accepted.load())
+    {
+        auto schedule = std::make_shared<SharedTransmitKeySchedule>(
+            SharedTransmitKeySchedule::Configuration {.key_length = 32,
+                .mode = CryptoMode::aes_gcm,
+                .refresh_rate_packets = 64,
+                .preannouncement_packets = 16,
+                .origin = SequenceNumber {1}});
+        std::lock_guard lock(ag1_r6::setup_schedule_probe.mutex);
+        ag1_r6::setup_schedule_probe.schedule = std::move(schedule);
+    }
+    ~R6SetupScheduleOffer()
+    {
+        std::lock_guard lock(ag1_r6::setup_schedule_probe.mutex);
+        ag1_r6::setup_schedule_probe.schedule.reset();
+    }
+    void require_refused(std::uint64_t members) const
+    {
+        const auto now_offered =
+            ag1_r6::setup_schedule_probe.offered.load() - offered;
+        const auto now_accepted =
+            ag1_r6::setup_schedule_probe.accepted.load() - accepted;
+        std::cout << "R6_SETUP_SCHEDULE_OFFER offered=" << now_offered
+                  << " accepted=" << now_accepted << '\n';
+        REQUIRE(now_offered >= members);
+        REQUIRE_EQ(now_accepted, 0U);
+    }
+};
+
+// Judged while the JOIN is held beside a contributing incumbent, in the one
+// live incarnation both belong to.
+void require_r6_key_isolation(CryptoSession& held_caller,
+    compat::ConnectionRuntime& held,
+    const robotweax_srt_private_ag1_snapshot_v1& incumbent,
+    const IncumbentContribution& continued)
+{
+    // The held member's own keys do not open the incumbent's contribution.
+    const auto decoded = decode_packet(continued.wire);
+    REQUIRE(decoded && decoded.packet.kind == PacketKind::data);
+    const auto budget = SocketOptions {}.payload_budget(
+        IpAddressFamily::ipv4, CryptoMode::aes_gcm);
+    const auto protected_payload =
+        decode_protected_payload(decoded.packet.payload, budget);
+    REQUIRE(protected_payload);
+    std::array<std::byte, 1500> plain {};
+    const auto opened = held_caller.open(decoded.packet.data,
+        protected_payload.payload.ciphertext,
+        protected_payload.payload.authentication_tag,
+        std::span {plain}.first(protected_payload.payload.ciphertext.size()));
+    REQUIRE(opened != Error::none);
+
+    // Neither live listener child accepts a shared Group transmit schedule.
+    const auto record =
+        compat::SocketRegistry::instance().find(incumbent.member_socket);
+    REQUIRE(record);
+    std::shared_ptr<compat::ConnectionRuntime> established;
+    {
+        std::lock_guard lock(record->mutex);
+        established = record->runtime;
+    }
+    REQUIRE(established);
+    auto schedule = std::make_shared<SharedTransmitKeySchedule>(
+        SharedTransmitKeySchedule::Configuration {.key_length = 32,
+            .mode = CryptoMode::aes_gcm,
+            .refresh_rate_packets = 64,
+            .preannouncement_packets = 16,
+            .origin = SequenceNumber {1}});
+    const auto held_attach = held.attach_shared_schedule_for_testing(schedule);
+    const auto incumbent_attach =
+        established->attach_shared_schedule_for_testing(schedule);
+    std::cout << "R6_KEY_ISOLATION incumbent=" << incumbent.member_socket
+              << " held_opens_incumbent_data=" << (opened == Error::none)
+              << " held_schedule_refused="
+              << (held_attach == Error::invalid_state)
+              << " incumbent_schedule_refused="
+              << (incumbent_attach == Error::invalid_state) << '\n';
+    REQUIRE_EQ(held_attach, Error::invalid_state);
+    REQUIRE_EQ(incumbent_attach, Error::invalid_state);
+}
+
+// What the listener sent a member, as the shim saw it. Before the commit, or
+// for a member that was never committed, only setup, the authenticated key
+// exchange, keepalive and shutdown are allowed. DATA is never allowed.
+void require_r6_held_controls(
+    R6WireShim& shim, std::optional<R6WireShim::Clock::time_point> commit)
+{
+    std::size_t handshakes = 0, requests = 0, responses = 0, held = 0;
+    for (const auto& entry : shim.snapshot()) {
+        if (entry.to_listener)
+            continue;
+        const bool before = !commit || entry.at < *commit;
+        std::cout << "R6_HELD_CONTROL data=" << entry.data << " control=0x"
+                  << std::hex << entry.control << " subtype=0x" << entry.subtype
+                  << std::dec << " captured_ns=" << R6WireShim::ns(entry.at)
+                  << " held=" << before << '\n';
+        REQUIRE(!entry.data);
+        if (!before)
+            continue;
+        ++held;
+        const auto type = static_cast<ControlType>(entry.control);
+        const bool request = type == ControlType::user_defined
+            && entry.subtype == authenticated_key_request_subtype;
+        const bool response = type == ControlType::user_defined
+            && entry.subtype == authenticated_key_response_subtype;
+        handshakes += type == ControlType::handshake;
+        requests += request;
+        responses += response;
+        REQUIRE(type == ControlType::handshake || type == ControlType::keepalive
+            || type == ControlType::shutdown || request || response);
+    }
+    std::cout << "R6_HELD_CONTROLS held=" << held << " handshake=" << handshakes
+              << " key_request=" << requests << " key_response=" << responses
+              << '\n';
+    // Not vacuous: the held window carried the proof and both key controls.
+    REQUIRE(handshakes >= 1);
+    REQUIRE(requests >= 1);
+    REQUIRE(responses >= 2); // the initial response and the exact retry
+}
+
+// Holds the setup-to-runtime handoff open while one more datagram arrives.
+struct R6Handoff {
+    using Clock = std::chrono::steady_clock;
+    const bool queue;
+    std::shared_ptr<compat::DatagramChannel> channel;
+    compat::ag1::PromotionHook hook {};
+    std::mutex mutex;
+    Ag1ChildCaller* caller = nullptr;
+    Fa2Bytes wire;
+    std::atomic<bool> observed {false};
+    std::atomic<std::uint64_t> entered_ns {0}, released_ns {0};
+
+    R6Handoff(SRTSOCKET listener, bool queue_setup_data)
+        : queue(queue_setup_data)
+    {
+        const auto record = compat::SocketRegistry::instance().find(listener);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            channel = record->channel;
+        }
+        REQUIRE(channel);
+        if (queue)
+            channel->queue_ag1_setup_data_for_testing();
+        hook.function = pause;
+        hook.context = this;
+        compat::ag1::promotion_hook_for_testing.store(
+            &hook, std::memory_order_release);
+    }
+    ~R6Handoff()
+    {
+        compat::ag1::promotion_hook_for_testing.store(
+            nullptr, std::memory_order_release);
+    }
+    void arm(Ag1ChildCaller& sender, Fa2Bytes datagram)
+    {
+        std::lock_guard lock(mutex);
+        caller = &sender;
+        wire = std::move(datagram);
+    }
+
+    static void pause(
+        void* opaque, compat::ag1::PromotionPhase phase, std::uint32_t) noexcept
+    {
+        auto& self = *static_cast<R6Handoff*>(opaque);
+        const bool wanted = self.queue
+            ? phase == compat::ag1::PromotionPhase::actor_stopped
+            : phase == compat::ag1::PromotionPhase::route_swapped;
+        if (!wanted)
+            return;
+        std::lock_guard lock(self.mutex);
+        if (!self.caller)
+            return;
+        const auto count = [&] {
+            return self.queue
+                ? self.channel->ag1_setup_data_queued_for_testing()
+                : self.channel->ag1_stamped_for_testing();
+        };
+        const auto before = count();
+        self.entered_ns.store(
+            compat::ag1::ReceiveObservations::stamp(Clock::now()));
+        if (!self.caller->udp.send_to(self.wire, self.caller->endpoint))
+            return;
+        // Queued: the channel must have placed it in the setup inbox.
+        // Handoff: the channel must have stamped it while this thread still
+        // holds the routing lock, so its dispatch waits for the swap.
+        const auto limit = Clock::now() + std::chrono::milliseconds(400);
+        while (count() == before && Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        self.observed.store(count() != before, std::memory_order_release);
+        self.released_ns.store(
+            compat::ag1::ReceiveObservations::stamp(Clock::now()));
+    }
+};
+
+using R6Record = compat::ag1::ReceiveObservations::Record;
+using R6Stage = compat::ag1::ReceiveObservations::Stage;
+
+std::vector<R6Record> r6_arrivals(
+    const compat::ag1::ReceiveObservations& seen, std::size_t expected)
+{
+    const auto limit =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    std::vector<R6Record> records;
+    for (;;) {
+        records.clear();
+        R6Record record;
+        while (records.size() < compat::ag1::ReceiveObservations::capacity
+            && seen.read(records.size(), record))
+            records.push_back(record);
+        if (records.size() >= expected
+            || std::chrono::steady_clock::now() >= limit)
+            break;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    REQUIRE(!seen.overflowed());
+    REQUIRE_EQ(seen.offered(), expected);
+    REQUIRE_EQ(records.size(), expected);
+    return records;
+}
+
+void print_r6_arrivals(std::span<const R6Record> records)
+{
+    constexpr std::array<std::string_view, 4> stages {
+        "setup_route", "promotion_drain", "runtime", "setup_actor"};
+    constexpr std::array<std::string_view, 4> boundaries {
+        "middle", "last", "first", "solo"};
+    for (const auto& record : records)
+        std::cout << "R6_ARRIVAL child=" << record.child
+                  << " sequence=" << record.sequence
+                  << " message=" << record.message
+                  << " boundary=" << boundaries[record.boundary & 3U]
+                  << " stage=" << stages[static_cast<std::size_t>(record.stage)]
+                  << " phase="
+                  << (record.post_commit ? "post_commit" : "pre_commit")
+                  << " disposition=" << (record.kept ? "kept" : "dropped")
+                  << " ingress_ns=" << record.ingress_ns << '\n';
+}
+
+void require_r6_arrival(const R6Record& record, R6Stage stage,
+    std::uint32_t sequence, bool post_commit, bool kept)
+{
+    REQUIRE_EQ(static_cast<int>(record.stage), static_cast<int>(stage));
+    REQUIRE_EQ(record.sequence, sequence);
+    REQUIRE_EQ(record.post_commit, post_commit);
+    REQUIRE_EQ(record.kept, kept);
+}
+
+std::uint64_t r6_pre_commit_dropped(SRTSOCKET child)
+{
+    std::uint64_t count = ~std::uint64_t {0};
+    int size = sizeof(count);
+    REQUIRE_EQ(srt_getsockflag(child, compat::private_ag1_pre_commit_dropped,
+                   &count, &size),
+        0);
+    REQUIRE_EQ(size, static_cast<int>(sizeof(count)));
+    return count;
+}
+
+template <class MakePiece>
+void exercise_r6_observations(R6ReceiptMode mode, LiveAg1Listener& listener,
+    Ag1ChildCaller& caller, const MakePiece& make_piece,
+    const Fa2Bytes& media_wire,
+    const std::shared_ptr<compat::ConnectionRuntime>& runtime,
+    robotweax_srt_private_ag1_prepared_v1* member,
+    const robotweax_srt_private_ag1_snapshot_v1& snapshot, R6Handoff* handoff)
+{
+    const auto child = snapshot.member_socket;
+    const auto group = snapshot.listener_group_socket;
+    const auto record = compat::SocketRegistry::instance().find(child);
+    REQUIRE(record);
+    std::shared_ptr<compat::ag1::ReceiveObservations> seen;
+    {
+        std::lock_guard lock(record->mutex);
+        seen = record->ag1_receive_observations;
+    }
+    REQUIRE(seen);
+    const auto id = static_cast<std::uint32_t>(child);
+    const auto first = caller.header.initial_sequence;
+    const auto send = [&](const Fa2Bytes& wire) {
+        REQUIRE(caller.udp.send_to(wire, caller.endpoint));
+    };
+    const auto commit = [&] {
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const int readable = SRT_EPOLL_IN;
+        REQUIRE_EQ(
+            srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+    };
+    const auto nothing_delivered = [&] {
+        std::array<char, 1500> bytes {};
+        REQUIRE_EQ(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    };
+    const auto delivered = [&] {
+        SRT_EPOLL_EVENT ready {};
+        REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+        std::array<char, 1500> bytes {};
+        const auto size =
+            srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr);
+        REQUIRE(size >= 0);
+        return std::string(bytes.data(), static_cast<std::size_t>(size));
+    };
+    constexpr std::string_view media = "synthetic contribution";
+    std::vector<R6Record> records;
+
+    if (mode == R6ReceiptMode::counter) {
+        // One copy met the setup route, the same bytes met the runtime.
+        records = r6_arrivals(*seen, 2);
+        require_r6_arrival(
+            records[0], R6Stage::setup_route, first.value(), false, false);
+        require_r6_arrival(
+            records[1], R6Stage::runtime, first.value(), false, false);
+        REQUIRE(records[0].ingress_ns != 0
+            && records[0].ingress_ns < records[1].ingress_ns);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+
+        // Exact size only; a refusal leaves the buffer and the size alone.
+        for (const int wrong : {0, 4, 7, 9, 16}) {
+            std::array<std::uint64_t, 2> sentinel {
+                0x5a5a5a5a5a5a5a5aULL, 0xa5a5a5a5a5a5a5a5ULL};
+            int size = wrong;
+            REQUIRE_EQ(
+                srt_getsockflag(child, compat::private_ag1_pre_commit_dropped,
+                    sentinel.data(), &size),
+                SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+            REQUIRE_EQ(size, wrong);
+            REQUIRE_EQ(sentinel[0], 0x5a5a5a5a5a5a5a5aULL);
+            REQUIRE_EQ(sentinel[1], 0xa5a5a5a5a5a5a5a5ULL);
+        }
+        // Read-only, and only for a live AG1 listener child.
+        std::uint64_t value = 0;
+        int size = sizeof(value);
+        REQUIRE_EQ(
+            srt_setsockflag(child, compat::private_ag1_pre_commit_dropped,
+                &value, sizeof(value)),
+            SRT_ERROR);
+        for (const SRTSOCKET other :
+            {listener.sockets.listener, listener.sockets.caller, group}) {
+            value = 0x1122334455667788ULL;
+            size = sizeof(value);
+            REQUIRE_EQ(
+                srt_getsockflag(other, compat::private_ag1_pre_commit_dropped,
+                    &value, &size),
+                SRT_ERROR);
+            REQUIRE_EQ(value, 0x1122334455667788ULL);
+            REQUIRE_EQ(size, static_cast<int>(sizeof(value)));
+        }
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+
+        commit();
+        REQUIRE_EQ(
+            r6_pre_commit_dropped(child), 2U); // commit does not clear it
+        value = 0x1122334455667788ULL;
+        size = sizeof(value);
+        REQUIRE_EQ(srt_getsockflag(group,
+                       compat::private_ag1_pre_commit_dropped, &value, &size),
+            SRT_ERROR);
+        REQUIRE_EQ(value, 0x1122334455667788ULL);
+        send(media_wire);
+        REQUIRE_EQ(delivered(), media);
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(
+            records[2], R6Stage::runtime, first.value(), true, true);
+        // A post-commit duplicate is neither stored nor a pre-commit drop.
+        send(media_wire);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(
+            records[3], R6Stage::runtime, first.value(), true, false);
+        nothing_delivered();
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 2U);
+    } else if (mode == R6ReceiptMode::queued) {
+        REQUIRE(handoff && handoff->observed.load(std::memory_order_acquire));
+        const auto held = first.advanced(700).value();
+        // The proof-time copy reached the setup actor. The copy sent after
+        // the actor stopped stayed queued until the runtime took the route.
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(
+            records[0], R6Stage::setup_actor, first.value(), false, false);
+        require_r6_arrival(
+            records[1], R6Stage::promotion_drain, held, false, false);
+        require_r6_arrival(
+            records[2], R6Stage::runtime, first.value(), false, false);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        REQUIRE(!runtime->has_received_data());
+        REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
+        commit();
+        nothing_delivered();
+        REQUIRE(!runtime->has_received_data());
+        send(media_wire);
+        REQUIRE_EQ(delivered(), media);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(
+            records[3], R6Stage::runtime, first.value(), true, true);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+    } else if (mode == R6ReceiptMode::handoff) {
+        REQUIRE(handoff && handoff->observed.load(std::memory_order_acquire));
+        const auto held = first.advanced(700).value();
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(
+            records[0], R6Stage::setup_route, first.value(), false, false);
+        // Stamped while the swap held the routing lock, decided on the
+        // runtime route with that original stamp, and discarded.
+        require_r6_arrival(records[1], R6Stage::runtime, held, false, false);
+        REQUIRE(records[1].ingress_ns >= handoff->entered_ns.load());
+        REQUIRE(records[1].ingress_ns <= handoff->released_ns.load());
+        require_r6_arrival(
+            records[2], R6Stage::runtime, first.value(), false, false);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        REQUIRE(!runtime->has_received_data());
+        commit();
+        nothing_delivered();
+        send(media_wire);
+        REQUIRE_EQ(delivered(), media);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(
+            records[3], R6Stage::runtime, first.value(), true, true);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        std::cout << "R6_HANDOFF entered_ns=" << handoff->entered_ns.load()
+                  << " ingress_ns=" << records[1].ingress_ns
+                  << " released_ns=" << handoff->released_ns.load() << '\n';
+    } else {
+        constexpr std::string_view head = "fragment-before-commit|",
+                                   tail = "fragment-after-commit";
+        const auto opening = make_piece(first, 1, MessageBoundary::first, head);
+        const auto closing =
+            make_piece(first.advanced(1), 1, MessageBoundary::last, tail);
+        records = r6_arrivals(*seen, 2);
+        send(opening);
+        records = r6_arrivals(*seen, 3);
+        require_r6_arrival(
+            records[2], R6Stage::runtime, first.value(), false, false);
+        REQUIRE_EQ(records[2].boundary,
+            static_cast<std::uint8_t>(MessageBoundary::first));
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+        commit();
+        // The closing fragment is a fresh arrival and is stored, but commit
+        // cannot supply the opening fragment that was discarded.
+        send(closing);
+        records = r6_arrivals(*seen, 4);
+        require_r6_arrival(records[3], R6Stage::runtime,
+            first.advanced(1).value(), true, true);
+        nothing_delivered();
+        // Only a new arrival of the opening fragment completes the message.
+        send(opening);
+        const auto message = delivered();
+        REQUIRE_EQ(message, std::string(head) + std::string(tail));
+        records = r6_arrivals(*seen, 5);
+        require_r6_arrival(
+            records[4], R6Stage::runtime, first.value(), true, true);
+        REQUIRE_EQ(r6_pre_commit_dropped(child), 3U);
+    }
+    print_r6_arrivals(records);
+    std::cout << "R6_PRE_COMMIT_DROPPED child=" << id
+              << " count=" << r6_pre_commit_dropped(child) << '\n';
+    for (const auto& arrival : records)
+        REQUIRE_EQ(arrival.child, id);
+    REQUIRE_EQ(srt_close(group), 0);
+}
+
+void exercise_r6_receipts(R6ReceiptMode mode, Ag1ChildCaller& caller,
+    const Fa2Bytes& datagram,
+    const std::shared_ptr<compat::ConnectionRuntime>& runtime,
+    const std::shared_ptr<compat::ag1::PreparedMember>& prepared,
+    robotweax_srt_private_ag1_prepared_v1* member, SRTSOCKET group)
+{
+    auto trace = std::make_shared<R6Receipts>();
+    struct Unblock {
+        R6Receipts& trace;
+        ~Unblock()
+        {
+            trace.resume.store(true, std::memory_order_release);
+            trace.resume.notify_all();
+        }
+    } unblock {*trace};
+    const auto probe =
+        std::make_shared<compat::ConnectionRuntime::ReceiptProbe>();
+    if (mode == R6ReceiptMode::pause)
+        probe->before = R6Receipts::pause;
+    probe->after = R6Receipts::observe;
+    probe->context = trace;
+    runtime->set_ag1_receipt_probe(probe);
+
+    const auto send = [&] {
+        return static_cast<bool>(caller.udp.send_to(datagram, caller.endpoint));
+    };
+    const auto cutoff = [&] {
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        return prepared->commit_time_for_testing();
+    };
+    R6Receipts::Clock::time_point commit;
+    std::size_t expected = 0;
+    if (mode == R6ReceiptMode::measure) {
+        for (std::size_t end = 32; end <= trace->samples.size(); end += 32) {
+            for (std::size_t index = end - 32; index < end; ++index)
+                REQUIRE(send());
+            trace->require_count(end);
+        }
+        expected = trace->samples.size();
+        commit = cutoff();
+    } else if (mode == R6ReceiptMode::pause) {
+        REQUIRE(send());
+        const auto limit =
+            R6Receipts::Clock::now() + std::chrono::milliseconds(400);
+        while (!trace->entered.load(std::memory_order_acquire)
+            && R6Receipts::Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        REQUIRE(trace->entered.load(std::memory_order_acquire));
+        commit = cutoff();
+        trace->resume.store(true, std::memory_order_release);
+        trace->resume.notify_all();
+        trace->require_count(1);
+        REQUIRE(!runtime->has_received_data());
+        REQUIRE(!prepared->accepts_receipt(
+            prepared->reservation().member_generation, commit));
+        REQUIRE(send());
+        trace->require_count(2);
+        expected = 2;
+    } else {
+        std::atomic<bool> sent {true};
+        std::jthread sender([&] {
+            for (unsigned i = 0; i < 256; ++i) {
+                if (!send())
+                    sent.store(false);
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        });
+        const auto limit =
+            R6Receipts::Clock::now() + std::chrono::milliseconds(450);
+        while (trace->count.load(std::memory_order_acquire) < 32
+            && R6Receipts::Clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        REQUIRE(trace->count.load(std::memory_order_acquire) >= 32);
+        commit = cutoff();
+        sender.join();
+        REQUIRE(sent.load());
+        expected = 256;
+        trace->require_count(expected);
+    }
+    runtime->set_ag1_receipt_probe({});
+    std::size_t pre = 0, post = 0;
+    for (const auto& sample : std::span {trace->samples}.first(expected)) {
+        const bool eligible = sample.ingress > commit;
+        REQUIRE_EQ(sample.eligible, eligible);
+        REQUIRE(sample.checked >= sample.ingress);
+        pre += !eligible;
+        post += eligible;
+        std::cout << "R6_GUARD_SAMPLE child=" << sample.child
+                  << " sequence=" << sample.sequence
+                  << " message=" << sample.message << " classification="
+                  << (eligible ? "post_commit" : "pre_commit")
+                  << " eligible=" << sample.eligible << " delay_ns="
+                  << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         sample.checked - sample.ingress)
+                         .count()
+                  << '\n';
+    }
+    REQUIRE(pre > 0);
+    std::chrono::nanoseconds longest {};
+    for (const auto& sample : std::span {trace->samples}.first(expected))
+        longest = std::max(longest,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                sample.checked - sample.ingress));
+    std::cout << "R6_GUARD_MAX samples=" << expected
+              << " max_ns=" << longest.count() << '\n';
+    if (mode == R6ReceiptMode::measure) {
+        REQUIRE_EQ(post, 0U);
+        REQUIRE(!runtime->has_received_data());
+    } else {
+        REQUIRE(post > 0);
+    }
+    REQUIRE_EQ(srt_close(group), 0);
+}
+#endif
+
+robotweax_srt_private_ag1_snapshot_v1 live_ag1_prepares_after_initial_keys(
+    LiveAg1Listener& listener, Fa2Binding expected = {},
+    const robotweax_srt_private_ag1_snapshot_v1* incumbent = nullptr,
+    bool deny = false, bool expire = false, bool overlap = false,
+    IncumbentContribution* continued = nullptr
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    ,
+    std::optional<R6ReceiptMode> receipt_mode = std::nullopt
+#endif
+)
+{
+    const bool create = incumbent == nullptr;
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = create;
+        listener.binding = expected;
+    }
+    Ag1ChildCaller caller(
+        listener.via ? *listener.via : listener.sockets.address, true, create,
+        expected, SequenceNumber {overlap ? 1U : 41U});
+    caller.bind();
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::unique_ptr<R6Handoff> handoff;
+    if (receipt_mode == R6ReceiptMode::queued
+        || receipt_mode == R6ReceiptMode::handoff)
+        handoff = std::make_unique<R6Handoff>(
+            listener.sockets.listener, *receipt_mode == R6ReceiptMode::queued);
+#endif
+    caller.send(caller.offer);
+    const auto response = caller.response();
+    listener.require_empty();
+    caller.confirm(response);
+
+    const CryptoConfiguration configuration {
+        .passphrase = "public peer socket test passphrase",
+        .mode = CryptoMode::aes_gcm,
+        .enable_aes_gcm = true,
+    };
+    CryptoSession crypto(configuration, caller.provider);
+    REQUIRE_EQ(crypto.start_peer_authentication(caller.proof), Error::none);
+
+    const auto send = [&](bool reply, std::span<const std::byte> material) {
+        std::array<std::byte, 256> sealed {}, wire {};
+        std::size_t size = 0;
+        REQUIRE_EQ(crypto.session_authentication()->seal(
+                       reply, material, sealed, size),
+            Error::none);
+        MutablePacketView packet {
+            .kind = PacketKind::control,
+            .control = {.type = ControlType::user_defined,
+                .subtype = reply ? authenticated_key_response_subtype
+                                 : authenticated_key_request_subtype,
+                .destination_socket_id = response.packet.socket_id},
+            .payload = std::span {sealed}.first(size),
+        };
+        const auto encoded = encode_packet(packet, wire);
+        REQUIRE(encoded);
+        REQUIRE(caller.udp.send_to(
+            std::span {wire}.first(encoded.bytes_written), caller.endpoint));
+    };
+    const auto receive = [&](bool reply, bool retry = false) {
+        const auto wire = caller.receive();
+        const auto packet = decode_packet(wire);
+        REQUIRE(packet);
+        REQUIRE_EQ(packet.packet.kind, PacketKind::control);
+        REQUIRE_EQ(packet.packet.control.type, ControlType::user_defined);
+        REQUIRE_EQ(packet.packet.control.subtype,
+            reply ? authenticated_key_response_subtype
+                  : authenticated_key_request_subtype);
+        std::span<const std::byte> material;
+        REQUIRE(crypto.session_authentication()->open(
+            reply, packet.packet.payload, material));
+        if (retry)
+            return Fa2Bytes(material.begin(), material.end());
+        REQUIRE_EQ(reply ? crypto.acknowledge_key_material(material, false)
+                         : crypto.accept_key_material(material, false),
+            Error::none);
+        return Fa2Bytes {};
+    };
+    receive(false);
+    listener.require_empty();
+    const auto pending = crypto.pending_key_material();
+    const Fa2Bytes initial_request(pending.begin(), pending.end());
+    send(false, initial_request);
+    receive(true);
+    listener.require_empty();
+    // Send the same valid encrypted DATA before promotion and again on the
+    // promoted route before commit. Only a new receipt after commit can enter.
+    constexpr std::string_view media = "synthetic contribution";
+    const auto make_piece = [&](SequenceNumber sequence, std::uint32_t message,
+                                MessageBoundary boundary,
+                                std::string_view media) {
+        std::array<std::byte, 1500> data {};
+        const auto budget = SocketOptions {}.payload_budget(
+            IpAddressFamily::ipv4, CryptoMode::aes_gcm);
+        const auto payload = prepare_protected_payload(
+            std::span {data}.subspan(packet_header_size), media.size(), budget);
+        REQUIRE(payload);
+        MutablePacketView header;
+        header.kind = PacketKind::data;
+        header.data.sequence = sequence;
+        header.data.message_number = message;
+        header.data.boundary = boundary;
+        header.data.in_order = true;
+        header.data.destination_socket_id = response.packet.socket_id;
+        header.data.encryption_key = crypto.sender_key_for(sequence);
+        REQUIRE(encode_packet(header, data));
+        EncryptionKey key = EncryptionKey::none;
+        REQUIRE_EQ(crypto.seal(header.data, std::as_bytes(std::span {media}),
+                       payload.payload.ciphertext,
+                       payload.payload.authentication_tag, key),
+            Error::none);
+        REQUIRE_EQ(key, header.data.encryption_key);
+        return Fa2Bytes(data.begin(),
+            data.begin() + packet_header_size + payload.bytes_written);
+    };
+    const auto make_media = [&](SequenceNumber sequence,
+                                std::uint32_t message) {
+        return make_piece(sequence, message, MessageBoundary::solo, media);
+    };
+    const auto media_wire = make_media(caller.header.initial_sequence, 1);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (handoff) {
+        // Never eligible, so it needs no valid protection: it is discarded
+        // before crypto. A distinct sequence identifies it in the record.
+        std::array<std::byte, 64> plain {};
+        MutablePacketView header;
+        header.kind = PacketKind::data;
+        header.data.sequence = caller.header.initial_sequence.advanced(700);
+        header.data.message_number = 7;
+        header.data.boundary = MessageBoundary::solo;
+        header.data.destination_socket_id = response.packet.socket_id;
+        header.payload = std::span {plain}.first(16);
+        std::array<std::byte, 128> wire {};
+        const auto encoded = encode_packet(header, wire);
+        REQUIRE(encoded);
+        handoff->arm(caller,
+            Fa2Bytes(wire.begin(), wire.begin() + encoded.bytes_written));
+    }
+#endif
+    REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
+    send(true, crypto.key_material_response());
+
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    REQUIRE(event.revents & POLLIN);
+    robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+                   listener.watch, &member, &snapshot, sizeof(snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto release = &robotweax_srt_private_ag1_release_v1;
+    const std::unique_ptr<robotweax_srt_private_ag1_prepared_v1,
+        decltype(release)>
+        prepared(member, release);
+    REQUIRE(member);
+    REQUIRE_EQ(snapshot.relay_ticket_id, create ? 17U : 18U);
+    REQUIRE(snapshot.attempt_id != 0);
+    REQUIRE(snapshot.member_generation != 0);
+    REQUIRE_EQ(snapshot.member_socket,
+        static_cast<SRTSOCKET>(response.packet.socket_id));
+    REQUIRE_EQ(srt_getsockstate(snapshot.member_socket), SRTS_CONNECTING);
+    REQUIRE(compat::is_group_handle(snapshot.listener_group_socket));
+    REQUIRE(snapshot.group_generation != 0);
+    const auto group = snapshot.listener_group_socket;
+    if (incumbent) {
+        REQUIRE_EQ(group, incumbent->listener_group_socket);
+        REQUIRE_EQ(snapshot.group_generation, incumbent->group_generation);
+        require_ag1_rows(group, {incumbent->member_socket});
+        require_unknown_ag1_statistics(snapshot.member_socket, SRTGROUP_MASK);
+    } else {
+        require_unknown_ag1_group(group);
+        require_unknown_ag1_statistics(snapshot.member_socket, group);
+        REQUIRE(!compat::GroupRegistry::instance().live_group_view(group));
+    }
+    REQUIRE_EQ(snapshot.caller_group_id, expected.caller_group);
+    REQUIRE_EQ(snapshot.listener_group_id, expected.listener_group);
+    REQUIRE_EQ(snapshot.operation, create ? 1 : 2);
+    REQUIRE_EQ(snapshot.slot, expected.slot);
+    REQUIRE(std::ranges::equal(
+        std::as_bytes(std::span {snapshot.context}), expected.context));
+    pa::Digest pin {};
+    REQUIRE_EQ(caller.provider.sha256(public_key(1), pin), Error::none);
+    REQUIRE(std::ranges::equal(
+        std::as_bytes(std::span {snapshot.verified_key_id}), pin));
+    const auto ids = create
+        ? caller.proof.ag1_create_ids(pa::Message::confirmation)
+        : std::make_optional(pa::Ag1CreateIds {{}, expected.incarnation});
+    REQUIRE(ids);
+    REQUIRE(std::ranges::equal(
+        std::as_bytes(std::span {snapshot.creation_id}), ids->creation));
+    REQUIRE(std::ranges::equal(
+        std::as_bytes(std::span {snapshot.incarnation}), ids->incarnation));
+    const auto child =
+        compat::SocketRegistry::instance().find(snapshot.member_socket);
+    REQUIRE(child);
+    std::shared_ptr<compat::ConnectionRuntime> runtime;
+    IpEndpoint caller_endpoint;
+    {
+        std::lock_guard lock(child->mutex);
+        runtime = child->runtime;
+        caller_endpoint = child->peer_endpoint;
+    }
+    REQUIRE(runtime);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Private alignment observation, judged while the member is still held.
+    require_no_r6_alignment(snapshot, *runtime, caller.header.initial_sequence);
+    if (incumbent && continued)
+        require_r6_key_isolation(crypto, *runtime, *incumbent, *continued);
+#endif
+    const auto held_stamp = std::chrono::steady_clock::now();
+    REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
+    send(false, initial_request);
+    REQUIRE_EQ(receive(true, true), initial_request);
+    listener.require_empty();
+    REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
+    REQUIRE(!runtime->has_received_data());
+    std::array<std::byte, 1500> held_read {};
+    REQUIRE_EQ(runtime->receive_message(held_read, false, -1).status,
+        compat::MessageIoStatus::invalid_state);
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (receipt_mode) {
+        std::shared_ptr<compat::ag1::PreparedMember> exact;
+        {
+            std::lock_guard lock(child->mutex);
+            exact = child->live_ag1_prepared;
+        }
+        REQUIRE(exact);
+        if (*receipt_mode >= R6ReceiptMode::counter) {
+            exercise_r6_observations(*receipt_mode, listener, caller,
+                make_piece, media_wire, runtime, member, snapshot,
+                handoff.get());
+            return snapshot;
+        }
+        exercise_r6_receipts(
+            *receipt_mode, caller, media_wire, runtime, exact, member, group);
+        return snapshot;
+    }
+#endif
+    std::array<char, 1500> contributed {};
+    REQUIRE_EQ(
+        srt_recvmsg2(group, contributed.data(), contributed.size(), nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(
+        srt_getlasterror(nullptr), incumbent ? SRT_EASYNCRCV : SRT_EINVSOCK);
+    if (incumbent) {
+        const auto held_view =
+            compat::GroupRegistry::instance().live_group_view(group);
+        REQUIRE(held_view);
+        SRT_TRACEBSTATS held_statistics {};
+        REQUIRE_EQ(srt_bstats(group, &held_statistics, 0), 0);
+        REQUIRE_EQ(held_statistics.pktRecvUniqueTotal,
+            1 + (continued ? continued->controls : 0));
+        if (continued) {
+            REQUIRE(
+                continued->udp.send_to(continued->wire, continued->listener));
+            SRT_EPOLL_EVENT pending {};
+            REQUIRE_EQ(
+                srt_epoll_uwait(listener.group_poll, &pending, 1, 800), 1);
+            REQUIRE_EQ(pending.fd, group);
+            REQUIRE_EQ(pending.events, SRT_EPOLL_IN);
+            REQUIRE_EQ(srt_recvmsg2(group, contributed.data(),
+                           contributed.size(), nullptr),
+                static_cast<int>(media.size()));
+            const auto progressed =
+                compat::GroupRegistry::instance().live_group_view(group);
+            REQUIRE(progressed);
+            REQUIRE_EQ(progressed->size, 1U);
+            REQUIRE_EQ(progressed->members[0].id, incumbent->member_socket);
+            REQUIRE_EQ(progressed->receive_sequence,
+                SequenceNumber {held_view->receive_sequence}
+                    .advanced(1)
+                    .value());
+        }
+    }
+
+    if (deny || expire) {
+        if (expire) {
+            const auto latest = std::chrono::steady_clock::now()
+                + std::chrono::nanoseconds(snapshot.remaining_ttl_ns)
+                + std::chrono::milliseconds(1);
+            std::this_thread::sleep_until(latest);
+            REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+                ROBOTWEAX_SRT_PRIVATE_AG1_EXPIRED);
+        } else {
+            const auto target =
+                incumbent ? incumbent->member_socket : snapshot.member_socket;
+            REQUIRE_EQ(srt_close(target), 0);
+            REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+                ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+        }
+        if (incumbent && expire) {
+            // A refused JOIN leaves the incumbent's Group exactly as it was.
+            require_unknown_ag1_statistics(
+                snapshot.member_socket, SRTGROUP_MASK);
+            require_ag1_rows(group, {incumbent->member_socket});
+            return snapshot;
+        }
+        require_unknown_ag1_statistics(snapshot.member_socket, group);
+        require_unknown_ag1_group(group);
+        return snapshot;
+    }
+
+    REQUIRE_EQ(srt_groupof(snapshot.member_socket), SRT_INVALID_SOCK);
+    std::promise<void> resume_reader;
+    std::promise<void> reader_sampled;
+    auto reader = std::async(std::launch::async, [&] {
+        auto pinned = compat::GroupRegistry::instance().live_group_view(group);
+        reader_sampled.set_value();
+        resume_reader.get_future().wait();
+        return pinned;
+    });
+    reader_sampled.get_future().wait();
+    const auto commit = robotweax_srt_private_ag1_commit_v1(member);
+    resume_reader.set_value();
+    REQUIRE_EQ(commit, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto before = reader.get();
+    REQUIRE_EQ(srt_groupof(snapshot.member_socket), group);
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+        ROBOTWEAX_SRT_PRIVATE_AG1_ALREADY_COMMITTED);
+    const auto after = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(after);
+    if (incumbent) {
+        require_ag1_rows(
+            group, {incumbent->member_socket, snapshot.member_socket});
+        REQUIRE(before);
+        REQUIRE_EQ(before->size, 1U);
+        REQUIRE_EQ(before->members[0].id, incumbent->member_socket);
+        REQUIRE(
+            before->receive_sequence != caller.header.initial_sequence.value());
+        REQUIRE_EQ(before->send_sequence, after->send_sequence);
+        REQUIRE_EQ(before->receive_sequence, after->receive_sequence);
+    } else {
+        REQUIRE(!before);
+        require_ag1_rows(group, {snapshot.member_socket});
+        REQUIRE_EQ(
+            after->receive_sequence, caller.header.initial_sequence.value());
+    }
+    const auto decoded_media = decode_packet(media_wire);
+    REQUIRE(decoded_media);
+    // A delayed pre-commit receipt and a missing stamp must still be dropped.
+    runtime->process_packet(decoded_media.packet, caller_endpoint, held_stamp);
+    runtime->process_packet(decoded_media.packet, caller_endpoint);
+    REQUIRE(!runtime->has_received_data());
+    REQUIRE_EQ(runtime->buffer_packet_counts().available_receive, 0U);
+    REQUIRE_EQ(srt_recvmsg2(snapshot.member_socket, contributed.data(),
+                   contributed.size(), nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+    const int readable = SRT_EPOLL_IN | SRT_EPOLL_OUT;
+    if (create)
+        REQUIRE_EQ(
+            srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+    REQUIRE(caller.udp.send_to(media_wire, caller.endpoint));
+
+    auto delivered_sequence = caller.header.initial_sequence;
+    if (overlap) {
+        // The JOIN repeats a sequence the incumbent already delivered. It
+        // reaches the member, but it cannot wake or rewind Group receive.
+        const auto limit =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!runtime->has_received_data()
+            && std::chrono::steady_clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(runtime->has_received_data());
+        REQUIRE_EQ(srt_recvmsg2(
+                       group, contributed.data(), contributed.size(), nullptr),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+        const auto cursor =
+            compat::GroupRegistry::instance().live_group_view(group);
+        REQUIRE(cursor);
+        REQUIRE_EQ(cursor->receive_sequence, after->receive_sequence);
+        delivered_sequence = delivered_sequence.advanced(1);
+        REQUIRE(caller.udp.send_to(
+            make_media(delivered_sequence, 2), caller.endpoint));
+    }
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    REQUIRE_EQ(ready.fd, group);
+    REQUIRE_EQ(ready.events, SRT_EPOLL_IN);
+    std::array<SRT_SOCKGROUPDATA, 2> delivered_rows {};
+    auto control = srt_msgctrl_default;
+    control.grpdata = delivered_rows.data();
+    control.grpdata_size = delivered_rows.size();
+    REQUIRE_EQ(
+        srt_recvmsg2(group, contributed.data(), contributed.size(), &control),
+        static_cast<int>(media.size()));
+    REQUIRE_EQ(std::string_view(contributed.data(), media.size()), media);
+    REQUIRE_EQ(control.pktseq, static_cast<int>(delivered_sequence.value()));
+    REQUIRE_EQ(control.grpdata_size, incumbent ? 2U : 1U);
+    REQUIRE_EQ(delivered_rows[incumbent ? 1 : 0].id, snapshot.member_socket);
+    const auto advanced =
+        compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(advanced);
+    REQUIRE_EQ(
+        advanced->receive_sequence, delivered_sequence.advanced(1).value());
+    REQUIRE_EQ(advanced->send_sequence, after->send_sequence);
+    REQUIRE_EQ(
+        srt_sendmsg2(group, media.data(), media.size(), nullptr), SRT_ERROR);
+    REQUIRE_EQ(srt_sendmsg2(
+                   snapshot.member_socket, media.data(), media.size(), nullptr),
+        SRT_ERROR);
+    SRT_TRACEBSTATS statistics {};
+    REQUIRE_EQ(srt_bstats(group, &statistics, 0), 0);
+    REQUIRE_EQ(statistics.pktRecvUniqueTotal,
+        incumbent ? (continued ? 3 + continued->controls : 2) : 1);
+    REQUIRE_EQ(statistics.pktRecvTotal, 0); // Group accounting is logical.
+    REQUIRE_EQ(statistics.pktSentTotal, 0);
+    REQUIRE_EQ(srt_bstats(snapshot.member_socket, &statistics, 0), 0);
+    REQUIRE_EQ(statistics.pktRecvTotal, overlap ? 2 : 1);
+    REQUIRE_EQ(statistics.pktSentTotal, 0);
+    REQUIRE_EQ(srt_accept(listener.sockets.listener, nullptr, nullptr),
+        SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    if (create && continued) {
+        continued->listener = caller.endpoint;
+        continued->wire = make_media(delivered_sequence.advanced(1), 2);
+        continued->following = make_media(delivered_sequence.advanced(2), 3);
+        std::array<std::byte, 1500> first_flight {};
+        const auto encoded_offer = encode_peer_authentication_datagram(
+            caller.offer, PacketTimestamp {}, 0, first_flight);
+        REQUIRE(encoded_offer);
+        continued->first_flight.assign(first_flight.begin(),
+            first_flight.begin() + encoded_offer.bytes_written);
+        continued->udp = std::move(caller.udp);
+    }
+    return snapshot;
+}
+#endif
+
+} // namespace
+
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#ifndef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_pre_commit_dropped_selector_is_absent_without_fixture_seam)
+{
+    PublicPeerSockets sockets;
+    for (const SRTSOCKET socket : {sockets.listener, sockets.caller}) {
+        std::uint64_t value = 0x1122334455667788ULL;
+        int size = sizeof(value);
+        REQUIRE_EQ(srt_getsockflag(socket,
+                       compat::private_ag1_pre_commit_dropped, &value, &size),
+            SRT_ERROR);
+        REQUIRE_EQ(value, 0x1122334455667788ULL);
+        REQUIRE_EQ(size, static_cast<int>(sizeof(value)));
+        REQUIRE_EQ(
+            srt_setsockflag(socket, compat::private_ag1_pre_commit_dropped,
+                &value, sizeof(value)),
+            SRT_ERROR);
+    }
+}
+#endif
+
+TEST(ag1_live_create_prepared_after_mutual_initial_keys)
+{
+    LiveAg1Listener listener;
+    const auto snapshot = live_ag1_prepares_after_initial_keys(listener);
+    REQUIRE_EQ(srt_close(snapshot.listener_group_socket), 0);
+    require_unknown_ag1_group(snapshot.listener_group_socket);
+    require_unknown_ag1_statistics(
+        snapshot.member_socket, snapshot.listener_group_socket);
+}
+
+static Fa2Binding live_join_binding(
+    const robotweax_srt_private_ag1_snapshot_v1& first)
+{
+    const auto record =
+        compat::SocketRegistry::instance().find(first.member_socket);
+    REQUIRE(record);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        {
+            std::lock_guard lock(record->mutex);
+            if (!record->connect_handshake_operation)
+                break;
+        }
+        REQUIRE(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Fa2Binding binding;
+    binding.slot = 1;
+    std::ranges::copy(std::as_bytes(std::span {first.incarnation}),
+        binding.incarnation.begin());
+    return binding;
+}
+
+TEST(ag1_live_repeated_m1_and_key_retry_yield_one_prepared_event)
+{
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    // The helper already repeats the initial key request while the member is
+    // held and requires the exact cached response and an empty watch.
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    const auto group = first.listener_group_socket;
+    REQUIRE_EQ(listener.selections.load(), 1U);
+    // The same M1 again, twice, after the member was admitted.
+    for (int repeat = 0; repeat < 2; ++repeat)
+        REQUIRE(
+            continued.udp.send_to(continued.first_flight, continued.listener));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // Each repeat is a new attempt for the listener and may reach the
+    // admission callback. It must not yield a prepared event, a second
+    // member, or an accept notification.
+    const auto repeated_selections = listener.selections.load() - 1U;
+    std::cout << "R6_REPEATED_M1 repeats=2 further_selections="
+              << repeated_selections << '\n';
+    REQUIRE(repeated_selections <= 2U);
+    listener.require_empty();
+    require_ag1_rows(group, {first.member_socket});
+    REQUIRE_EQ(srt_accept(listener.sockets.listener, nullptr, nullptr),
+        SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+    // The admitted member is undisturbed and still contributes.
+    while (continued.udp.wait_readable(0).ready) {
+        std::array<std::byte, 1500> ignored {};
+        (void)continued.udp.receive_from(ignored);
+    }
+    REQUIRE(continued.udp.send_to(continued.wire, continued.listener));
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    std::array<char, 1500> bytes {};
+    REQUIRE(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr) > 0);
+    listener.require_empty();
+    require_ag1_rows(group, {first.member_socket});
+}
+
+#ifdef ROBOTWEAX_SRT_AG1_CALLER_FIXTURE_PATH
+// Runs the command-line caller fixture as its own process against this
+// test's listener. Key, pin and passphrase reach it through files only.
+struct CallerFixtureProcess {
+    std::string directory = "/tmp/ag1-caller-fixture-XXXXXX";
+    std::string key_hex, pin_hex, output_file;
+    std::vector<std::string> files;
+    pid_t child = -1;
+    bool reaped = false;
+    static constexpr std::string_view passphrase =
+        "public peer socket test passphrase";
+
+    static std::string to_hex(std::span<const std::byte> bytes)
+    {
+        constexpr std::string_view digits = "0123456789abcdef";
+        std::string text;
+        for (const auto byte : bytes) {
+            text += digits[std::to_integer<unsigned>(byte) >> 4U];
+            text += digits[std::to_integer<unsigned>(byte) & 15U];
+        }
+        return text;
+    }
+
+    CallerFixtureProcess(const LiveAg1Listener& listener,
+        unsigned trusted_listener_key, std::vector<std::string> extra)
+    {
+        REQUIRE(::mkdtemp(directory.data()) != nullptr);
+        key_hex = to_hex(scalar(1));
+        pin_hex = to_hex(public_key(trusted_listener_key));
+        const auto write = [&](const char* name, std::string_view text) {
+            files.push_back(directory + "/" + name);
+            std::FILE* file = std::fopen(files.back().c_str(), "w");
+            REQUIRE(file != nullptr);
+            REQUIRE_EQ(
+                std::fwrite(text.data(), 1, text.size(), file), text.size());
+            REQUIRE_EQ(std::fclose(file), 0);
+            return files.back();
+        };
+        const auto key_file = write("caller.key", key_hex + "\n");
+        const auto pin_file = write("listener.pin", pin_hex + "\n");
+        const auto passphrase_file =
+            write("passphrase", std::string(passphrase) + "\n");
+        output_file = directory + "/output.jsonl";
+        files.push_back(output_file);
+        const Fa2Binding binding;
+        std::vector<std::string> arguments {
+            ROBOTWEAX_SRT_AG1_CALLER_FIXTURE_PATH, "--relay",
+            "127.0.0.1:"
+                + std::to_string(ntohs(listener.sockets.address.sin_port)),
+            "--stream-id", std::string(child_ag1_channel), "--key-file",
+            key_file, "--pin-file", pin_file, "--passphrase-file",
+            passphrase_file, "--context-hex", to_hex(binding.context),
+            "--caller-group", "0x40000011", "--listener-group", "0x40000022"};
+        arguments.insert(arguments.end(), extra.begin(), extra.end());
+        child = ::fork();
+        REQUIRE(child >= 0);
+        if (child == 0) {
+            if (std::freopen(output_file.c_str(), "w", stdout) == nullptr)
+                ::_exit(97);
+            std::vector<char*> argv;
+            for (auto& argument : arguments)
+                argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            ::execv(argv[0], argv.data());
+            ::_exit(98);
+        }
+    }
+    ~CallerFixtureProcess()
+    {
+        if (!reaped) {
+            (void)::kill(child, SIGKILL);
+            (void)::waitpid(child, nullptr, 0);
+        }
+        for (const auto& path : files)
+            (void)::unlink(path.c_str());
+        (void)::rmdir(directory.c_str());
+    }
+    CallerFixtureProcess(const CallerFixtureProcess&) = delete;
+    CallerFixtureProcess& operator=(const CallerFixtureProcess&) = delete;
+
+    // Waits for the tool, prints what it wrote and returns its exit status.
+    int finish(std::string& output)
+    {
+        int status = 0;
+        REQUIRE_EQ(::waitpid(child, &status, 0), child);
+        reaped = true;
+        std::FILE* file = std::fopen(output_file.c_str(), "r");
+        REQUIRE(file != nullptr);
+        std::array<char, 4096> chunk {};
+        for (std::size_t size;
+            (size = std::fread(chunk.data(), 1, chunk.size(), file)) > 0;)
+            output.append(chunk.data(), size);
+        (void)std::fclose(file);
+        std::cout << output;
+        REQUIRE(WIFEXITED(status));
+        // Nothing secret is echoed.
+        REQUIRE(output.find(key_hex) == std::string::npos);
+        REQUIRE(output.find(pin_hex) == std::string::npos);
+        REQUIRE(output.find(passphrase) == std::string::npos);
+        return WEXITSTATUS(status);
+    }
+
+    // The member result line for one role, or empty.
+    static std::string_view member_line(
+        std::string_view output, std::string_view role)
+    {
+        const auto wanted = "\"role\":\"" + std::string(role) + "\"";
+        std::string_view found;
+        for (std::size_t begin = 0; begin < output.size();) {
+            const auto end = std::min(output.find('\n', begin), output.size());
+            const auto line = output.substr(begin, end - begin);
+            begin = end + 1;
+            if (line.find("\"event\":\"member\"") != std::string_view::npos
+                && line.find(wanted) != std::string_view::npos)
+                found = line;
+        }
+        return found;
+    }
+};
+
+TEST(ag1_live_caller_fixture_tool_creates_joins_and_contributes)
+{
+    LiveAg1Listener listener;
+    CallerFixtureProcess tool(listener, 2,
+        {"--marker", "e2e", "--messages", "8", "--interval-ms", "25",
+            "--join-delay-ms", "400", "--join-attempts", "3", "--linger-ms",
+            "200"});
+
+    // This test plays the relay: one prepared event per member, then commit.
+    const auto admit = [&](int operation, std::uint8_t slot) {
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 4000), 1);
+        robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+                       listener.watch, &member, &snapshot, sizeof(snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        REQUIRE_EQ(snapshot.operation, operation);
+        REQUIRE_EQ(snapshot.slot, slot);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        robotweax_srt_private_ag1_release_v1(member);
+        return snapshot;
+    };
+    const auto first = admit(1, 0);
+    const auto group = first.listener_group_socket;
+    const int readable = SRT_EPOLL_IN;
+    REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = live_join_binding(first);
+    }
+    const auto second = admit(2, 1);
+    REQUIRE_EQ(second.listener_group_socket, group);
+    require_ag1_rows(group, {first.member_socket, second.member_socket});
+
+    // Marked contribution reaches the Group reader.
+    std::size_t marked = 0;
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < until) {
+        std::array<char, 1500> bytes {};
+        const auto size =
+            srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr);
+        if (size < 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        const std::string_view data(
+            bytes.data(), static_cast<std::size_t>(size));
+        REQUIRE(data.starts_with("AG1-FIXTURE marker=e2e slot="));
+        ++marked;
+    }
+    REQUIRE(marked >= 1);
+
+    std::string output;
+    REQUIRE_EQ(tool.finish(output), 0);
+    // One result per member: proof, initial keys, connected but unconfirmed.
+    for (const std::string_view role : {"create", "join"}) {
+        const auto line = CallerFixtureProcess::member_line(output, role);
+        REQUIRE(line.find("\"state\":\"connected_unconfirmed\"")
+            != std::string_view::npos);
+        REQUIRE(line.find("\"proof\":true") != std::string_view::npos);
+        REQUIRE(line.find("\"initial_km\":true") != std::string_view::npos);
+    }
+    REQUIRE(output.find("\"incarnation\":\""
+                + CallerFixtureProcess::to_hex(
+                    std::as_bytes(std::span {first.incarnation}))
+                + "\"")
+        != std::string::npos);
+}
+
+TEST(ag1_live_caller_fixture_tool_reports_a_failed_proof)
+{
+    LiveAg1Listener listener;
+    // The caller trusts a key the listener does not hold, so it cannot
+    // accept the listener's proof.
+    CallerFixtureProcess tool(listener, 3,
+        {"--mode", "create", "--messages", "2", "--connect-timeout-ms",
+            "1500"});
+    std::string output;
+    REQUIRE_EQ(tool.finish(output), 1);
+    const auto line = CallerFixtureProcess::member_line(output, "create");
+    REQUIRE(line.find("\"state\":\"failed\"") != std::string_view::npos);
+    REQUIRE(line.find("\"proof\":false") != std::string_view::npos);
+    REQUIRE(line.find("\"initial_km\":false") != std::string_view::npos);
+    REQUIRE(output.find("\"event\":\"data\"") == std::string::npos);
+    listener.require_empty();
+}
+#endif
+
+TEST(ag1_live_join_prepared_after_mutual_initial_keys)
+{
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    const auto joined = live_ag1_prepares_after_initial_keys(listener,
+        live_join_binding(first), &first, false, false, false, &continued);
+    REQUIRE(joined.member_generation != first.member_generation);
+    REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
+}
+
+TEST(ag1_live_group_receive_discards_incumbent_sequence_repeated_by_join)
+{
+    LiveAg1Listener listener;
+    const auto first = live_ag1_prepares_after_initial_keys(listener);
+    const auto joined = live_ag1_prepares_after_initial_keys(
+        listener, live_join_binding(first), &first, false, false, true);
+    REQUIRE_EQ(srt_close(joined.listener_group_socket), 0);
+}
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_r6_private_crypto_refuses_shared_schedule_in_both_orders)
+{
+    const R6ScheduleGuardMutant guard_mutant;
+    CreateExchange exchange;
+    exchange.complete();
+    const CryptoConfiguration configuration {
+        .passphrase = "synthetic fixture passphrase",
+        .mode = CryptoMode::aes_gcm,
+        .enable_aes_gcm = true,
+        .key_length = 32};
+    auto schedule = std::make_shared<SharedTransmitKeySchedule>(
+        SharedTransmitKeySchedule::Configuration {.key_length = 32,
+            .mode = CryptoMode::aes_gcm,
+            .refresh_rate_packets = 64,
+            .preannouncement_packets = 16,
+            .origin = SequenceNumber {1}});
+    // Normal directional setup provides a positive shared-schedule control.
+    CryptoSession original(configuration), normal(configuration);
+    REQUIRE_EQ(original.start_initiator(), Error::none);
+    REQUIRE_EQ(
+        normal.accept_key_material(original.pending_key_material(), true),
+        Error::none);
+    REQUIRE_EQ(normal.attach_shared_transmit_schedule(schedule), Error::none);
+    REQUIRE_EQ(normal.start_peer_authentication(exchange.caller),
+        Error::invalid_state);
+    REQUIRE(!normal.session_authentication());
+    std::cout << "R6_SCHEDULE_GUARD start_refused=1 refused_by_schedule_guard="
+              << ag1_r6::start_refused_by_schedule_guard.load() << '\n';
+    // The session's key state refuses this call as well, so the return value
+    // cannot show the schedule guard is kept. Its own refusal is observed.
+    REQUIRE(ag1_r6::start_refused_by_schedule_guard.load());
+    CryptoSession authenticated(configuration);
+    REQUIRE_EQ(
+        authenticated.start_peer_authentication(exchange.caller), Error::none);
+    REQUIRE(!ag1_r6::start_refused_by_schedule_guard.load());
+    REQUIRE_EQ(authenticated.attach_shared_transmit_schedule(schedule),
+        Error::invalid_state);
+    REQUIRE(authenticated.session_authentication());
+}
+
+TEST(ag1_r6_private_crypto_isolates_create_incarnations)
+{
+    CreateExchange first(0, false), other(1, false);
+    first.complete();
+    other.complete();
+    const CryptoConfiguration configuration {
+        .passphrase = "synthetic fixture passphrase",
+        .mode = CryptoMode::aes_gcm,
+        .enable_aes_gcm = true,
+        .key_length = 32};
+    CryptoSession first_caller(configuration), first_listener(configuration);
+    CryptoSession other_caller(configuration), other_listener(configuration);
+    REQUIRE_EQ(
+        first_caller.start_peer_authentication(first.caller), Error::none);
+    REQUIRE_EQ(
+        first_listener.start_peer_authentication(first.listener), Error::none);
+    REQUIRE_EQ(
+        other_caller.start_peer_authentication(other.caller), Error::none);
+    REQUIRE_EQ(
+        other_listener.start_peer_authentication(other.listener), Error::none);
+    REQUIRE(other_listener.accept_key_material(
+                first_caller.pending_key_material(), false)
+        != Error::none);
+    const auto install = [](CryptoSession& sender, CryptoSession& receiver) {
+        const Fa2Bytes initial(sender.pending_key_material().begin(),
+            sender.pending_key_material().end());
+        REQUIRE_EQ(receiver.accept_key_material(initial, false), Error::none);
+        REQUIRE_EQ(sender.acknowledge_key_material(
+                       receiver.key_material_response(), false),
+            Error::none);
+    };
+    install(first_caller, first_listener);
+    install(other_caller, other_listener);
+    DataHeader header {.sequence = SequenceNumber {7},
+        .message_number = 1,
+        .boundary = MessageBoundary::solo,
+        .encryption_key = first_caller.sender_key_for(SequenceNumber {7}),
+        .destination_socket_id = 42};
+    const std::array<std::byte, 3> payload {
+        std::byte {1}, std::byte {2}, std::byte {3}};
+    std::array<std::byte, payload.size()> ciphertext {}, recovered {};
+    std::array<std::byte, 16> tag {};
+    EncryptionKey key {};
+    REQUIRE_EQ(
+        first_caller.seal(header, payload, ciphertext, tag, key), Error::none);
+    REQUIRE_EQ(other_listener.open(header, ciphertext, tag, recovered),
+        Error::authentication_failure);
+    REQUIRE_EQ(
+        first_listener.open(header, ciphertext, tag, recovered), Error::none);
+    REQUIRE_EQ(recovered, payload);
+}
+
+TEST(ag1_r6_no_resend_black_box_discards_held_marker)
+{
+    using Clock = R6Receipts::Clock;
+    // Fixture guard G and the judgment period P = L + 1000 ms.
+    constexpr auto guard = std::chrono::milliseconds(1);
+    constexpr int latency_ms = 240;
+    constexpr auto period = std::chrono::milliseconds(latency_ms + 1000);
+    LiveAg1Listener listener;
+    R6WireShim shim(listener.sockets.address);
+    const auto socket = listener.sockets.caller;
+    const int key_length = 32;
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_LATENCY, &latency_ms, sizeof(latency_ms)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID, child_ag1_channel.data(),
+                   child_ag1_channel.size()),
+        0);
+    auto binding = p1_binding();
+    binding.incarnation = {};
+    REQUIRE(compat::ag1::configure_live_caller(socket, binding, true));
+    REQUIRE_EQ(
+        srt_connect(socket, reinterpret_cast<const sockaddr*>(&shim.address),
+            sizeof(shim.address)),
+        0);
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 snap {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+                   listener.watch, &handle, &snap, sizeof(snap)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto release = &robotweax_srt_private_ag1_release_v1;
+    const std::unique_ptr<robotweax_srt_private_ag1_prepared_v1,
+        decltype(release)>
+        owned(handle, release);
+
+    const auto sender = compat::SocketRegistry::instance().find(socket);
+    const auto child =
+        compat::SocketRegistry::instance().find(snap.member_socket);
+    REQUIRE(sender && child);
+    std::shared_ptr<compat::ConnectionRuntime> tx, rx;
+    std::shared_ptr<compat::ag1::PreparedMember> prepared;
+    std::shared_ptr<compat::ag1::ReceiveObservations> seen;
+    {
+        std::lock_guard lock(sender->mutex);
+        tx = sender->runtime;
+    }
+    {
+        std::lock_guard lock(child->mutex);
+        rx = child->runtime;
+        prepared = child->live_ag1_prepared;
+        seen = child->ag1_receive_observations;
+    }
+    REQUIRE(tx && rx && prepared && seen);
+    tx->disable_ag1_resends_for_testing();
+    const auto mutant = std::getenv("ROBOTWEAX_AG1_R6_MG_E1A_1");
+    const bool retain = mutant && std::string_view(mutant) == "1";
+    if (retain)
+        rx->retain_ag1_data_for_testing();
+    const auto trace = std::make_shared<R6Receipts>();
+    const auto probe =
+        std::make_shared<compat::ConnectionRuntime::ReceiptProbe>();
+    probe->after = R6Receipts::observe;
+    probe->context = trace;
+    rx->set_ag1_receipt_probe(probe);
+
+    // Three complete marked messages are held; one fresh message follows.
+    constexpr std::array<std::string_view, 3> markers {
+        "held-r6-marker-0", "held-r6-marker-1", "held-r6-marker-2"};
+    constexpr std::string_view fresh = "fresh-r6-control";
+    const auto began = Clock::now();
+    for (const auto marker : markers)
+        REQUIRE_EQ(srt_sendmsg2(socket, marker.data(), marker.size(), nullptr),
+            static_cast<int>(marker.size()));
+    trace->require_count(markers.size());
+    for (std::size_t index = 0; index < markers.size(); ++index)
+        REQUIRE(!trace->samples[index].eligible);
+    // The shim, not the library, says every marker crossed the wire once.
+    auto wire = shim.caller_data();
+    for (const auto limit = Clock::now() + std::chrono::milliseconds(400);
+        wire.size() < markers.size() && Clock::now() < limit;
+        wire = shim.caller_data())
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    REQUIRE_EQ(wire.size(), markers.size());
+    const auto last_marked = wire.back().at;
+    std::this_thread::sleep_until(
+        last_marked + guard + std::chrono::microseconds(200));
+
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(handle),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    const auto commit = prepared->commit_time_for_testing();
+    const auto hold =
+        std::chrono::duration_cast<std::chrono::microseconds>(commit - began);
+    REQUIRE(hold < std::chrono::milliseconds(80)); // well inside the latency
+    REQUIRE_EQ(rx->release_ag1_retained_for_testing(), retain);
+    const auto released = Clock::now();
+    REQUIRE_EQ(srt_sendmsg2(socket, fresh.data(), fresh.size(), nullptr),
+        static_cast<int>(fresh.size()));
+
+    // The receiver's own playout deadline for the oldest marker, from the
+    // timestamp the shim saw on the wire.
+    const auto oldest_deadline = rx->ag1_playout_deadline_for_testing(
+        PacketTimestamp {wire.front().timestamp});
+    REQUIRE(oldest_deadline);
+
+    bool fresh_delivered = false;
+    std::size_t markers_delivered = 0;
+    std::optional<Clock::time_point> marker_playout, fresh_playout;
+    const auto end = released + period;
+    while (Clock::now() < end) {
+        std::array<char, 1500> bytes {};
+        const auto size = srt_recvmsg2(
+            snap.listener_group_socket, bytes.data(), bytes.size(), nullptr);
+        if (size < 0) {
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        const auto at = Clock::now();
+        const std::string_view data(
+            bytes.data(), static_cast<std::size_t>(size));
+        const bool marked = std::ranges::find(markers, data) != markers.end();
+        REQUIRE(marked || data == fresh);
+        if (marked) {
+            ++markers_delivered;
+            if (!marker_playout)
+                marker_playout = at;
+        } else {
+            fresh_delivered = true;
+            fresh_playout = at;
+        }
+    }
+    const auto judged = Clock::now();
+    const bool marker_delivered = markers_delivered != 0;
+
+    SRT_TRACEBSTATS stats {};
+    REQUIRE_EQ(srt_bstats(socket, &stats, 0), 0);
+    wire = shim.caller_data();
+    const auto dropped = r6_pre_commit_dropped(snap.member_socket);
+    R6Record arrival;
+    std::vector<R6Record> arrivals;
+    while (seen->read(arrivals.size(), arrival))
+        arrivals.push_back(arrival);
+    const auto all = shim.snapshot();
+
+    for (const auto& entry : wire)
+        std::cout << "R6_WIRE_DATA sequence=" << entry.sequence
+                  << " message=" << entry.message
+                  << " retransmitted=" << entry.retransmitted
+                  << " packet_timestamp=" << entry.timestamp
+                  << " captured_ns=" << R6WireShim::ns(entry.at)
+                  << " before_commit=" << (entry.at < commit) << '\n';
+    for (const auto& entry : all)
+        if (!entry.to_listener)
+            std::cout << "R6_WIRE_TO_MEMBER data=" << entry.data
+                      << " control=0x" << std::hex << entry.control
+                      << " subtype=0x" << entry.subtype << std::dec
+                      << " captured_ns=" << R6WireShim::ns(entry.at)
+                      << " before_commit=" << (entry.at < commit) << '\n';
+    print_r6_arrivals(arrivals);
+    std::cout << "R6_PRE_COMMIT_DROPPED child=" << snap.member_socket
+              << " count=" << dropped << '\n';
+    std::cout << "R6_NO_RESEND hold_us=" << hold.count()
+              << " negotiated_ms=" << latency_ms
+              << " guard_ns=" << std::chrono::nanoseconds(guard).count()
+              << " arrivals=" << trace->count.load(std::memory_order_acquire)
+              << " sent=" << stats.pktSentTotal
+              << " retrans=" << stats.pktRetransTotal
+              << " fresh_delivered=" << fresh_delivered
+              << " marker_delivered=" << marker_delivered << '\n';
+    std::cout << "R6_TIMELINE last_marked_ns=" << R6WireShim::ns(last_marked)
+              << " commit_ns=" << R6WireShim::ns(commit)
+              << " release_ns=" << R6WireShim::ns(released)
+              << " oldest_deadline_ns=" << R6WireShim::ns(*oldest_deadline)
+              << " marker_playout_ns="
+              << (marker_playout ? R6WireShim::ns(*marker_playout) : 0)
+              << " fresh_playout_ns="
+              << (fresh_playout ? R6WireShim::ns(*fresh_playout) : 0)
+              << " judge_ns=" << R6WireShim::ns(judged)
+              << " period_ms=" << period.count() << '\n';
+    REQUIRE_EQ(srt_close(snap.listener_group_socket), 0);
+
+    // Validity of the schedule, identical for the positive and the mutant.
+    // Without these the row is inconclusive, whatever was delivered.
+    REQUIRE_EQ(stats.pktRetransTotal, 0);
+    REQUIRE_EQ(stats.pktSentTotal,
+        static_cast<decltype(stats.pktSentTotal)>(markers.size() + 1));
+    REQUIRE_EQ(wire.size(), markers.size() + 1);
+    for (std::size_t index = 0; index < wire.size(); ++index) {
+        REQUIRE(!wire[index].retransmitted);
+        REQUIRE_EQ(wire[index].sequence,
+            wire[0].sequence + static_cast<std::uint32_t>(index));
+        if (index < markers.size())
+            REQUIRE(wire[index].at < commit - guard);
+        else
+            REQUIRE(wire[index].at > commit);
+    }
+    REQUIRE(last_marked < commit - guard);
+    REQUIRE(commit <= released);
+    REQUIRE(released < *oldest_deadline - 4 * guard);
+    REQUIRE(judged - released >= period);
+    // Nothing but setup, the authenticated key exchange, keepalive or
+    // shutdown reaches a held member, and no DATA reaches a member at all.
+    for (const auto& entry : all) {
+        if (entry.to_listener)
+            continue;
+        REQUIRE(!entry.data);
+        if (entry.at >= commit)
+            continue;
+        const auto type = static_cast<ControlType>(entry.control);
+        const bool key_exchange = type == ControlType::user_defined
+            && (entry.subtype == authenticated_key_request_subtype
+                || entry.subtype == authenticated_key_response_subtype);
+        REQUIRE(type == ControlType::handshake || type == ControlType::keepalive
+            || type == ControlType::shutdown || key_exchange);
+    }
+
+    // The judged outcome.
+    REQUIRE(fresh_delivered);
+    REQUIRE(!marker_delivered);
+    // The library's own statement agrees with the black-box result: every
+    // held marker was discarded once and only the fresh arrival was stored.
+    REQUIRE(!seen->overflowed());
+    REQUIRE_EQ(dropped, markers.size());
+    REQUIRE_EQ(arrivals.size(), markers.size() + 1);
+    for (std::size_t index = 0; index < arrivals.size(); ++index) {
+        const bool post = index == markers.size();
+        require_r6_arrival(arrivals[index], R6Stage::runtime,
+            wire[index].sequence, post, post);
+    }
+    // The fresh message played out no earlier than its own deadline, so the
+    // deadline used above is the receiver's real one.
+    const auto fresh_deadline = rx->ag1_playout_deadline_for_testing(
+        PacketTimestamp {wire.back().timestamp});
+    REQUIRE(fresh_deadline && fresh_playout);
+    REQUIRE(*fresh_playout >= *fresh_deadline);
+}
+
+TEST(ag1_r6_held_join_keys_and_controls_are_isolated_beside_incumbent)
+{
+    const R6ScheduleGuardMutant guard_mutant;
+    const R6SetupScheduleOffer offer;
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    // Only the joining member goes through the shim; the incumbent keeps its
+    // own path and keeps contributing while the JOIN is held.
+    R6WireShim shim(listener.sockets.address);
+    listener.via = &shim.address;
+    const auto joined = live_ag1_prepares_after_initial_keys(listener,
+        live_join_binding(first), &first, false, false, false, &continued);
+    listener.via = nullptr;
+    const auto record =
+        compat::SocketRegistry::instance().find(joined.member_socket);
+    REQUIRE(record);
+    std::shared_ptr<compat::ag1::PreparedMember> prepared;
+    {
+        std::lock_guard lock(record->mutex);
+        prepared = record->live_ag1_prepared;
+    }
+    REQUIRE(prepared);
+    offer.require_refused(2);
+    require_r6_held_controls(shim, prepared->commit_time_for_testing());
+}
+
+TEST(ag1_r6_refused_join_keys_and_controls_are_isolated_beside_incumbent)
+{
+    const R6ScheduleGuardMutant guard_mutant;
+    const R6SetupScheduleOffer offer;
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    R6WireShim shim(listener.sockets.address);
+    listener.via = &shim.address;
+    // The JOIN expires at its ticket deadline and is never committed.
+    (void)live_ag1_prepares_after_initial_keys(listener,
+        live_join_binding(first), &first, false, true, false, &continued);
+    listener.via = nullptr;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    offer.require_refused(2);
+    require_r6_held_controls(shim, std::nullopt);
+    // The incumbent still contributes after the refusal.
+    const auto group = first.listener_group_socket;
+    const auto before =
+        compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(before);
+    REQUIRE(continued.udp.send_to(continued.following, continued.listener));
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    std::array<char, 1500> bytes {};
+    REQUIRE(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr) > 0);
+    const auto after = compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(after);
+    REQUIRE_EQ(after->receive_sequence,
+        SequenceNumber {before->receive_sequence}.advanced(1).value());
+}
+
+TEST(ag1_r6_held_join_applies_no_alignment_beside_active_incumbent)
+{
+    struct Restore {
+        ~Restore()
+        {
+            compat::ag1::align_pending_member_for_testing.store(false);
+        }
+    } restore;
+    const auto mutant = std::getenv("ROBOTWEAX_AG1_R6_MG_E1A_2");
+    const bool early = mutant && std::string_view(mutant) == "1";
+    LiveAg1Listener listener;
+    IncumbentContribution continued;
+    const auto first = live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, false, false, &continued);
+    const auto group = first.listener_group_socket;
+
+    // Incumbent-only control: one contribution moves the Group cursor by one.
+    const auto before =
+        compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(before);
+    REQUIRE(continued.udp.send_to(continued.wire, continued.listener));
+    SRT_EPOLL_EVENT ready {};
+    REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+    std::array<char, 1500> bytes {};
+    REQUIRE(srt_recvmsg2(group, bytes.data(), bytes.size(), nullptr) > 0);
+    const auto control =
+        compat::GroupRegistry::instance().live_group_view(group);
+    REQUIRE(control);
+    REQUIRE_EQ(control->receive_sequence,
+        SequenceNumber {before->receive_sequence}.advanced(1).value());
+    REQUIRE_EQ(control->send_sequence, before->send_sequence);
+    std::cout << "R6_INCUMBENT_CONTROL cursor_before="
+              << before->receive_sequence
+              << " cursor_after=" << control->receive_sequence << '\n';
+    continued.wire = continued.following;
+    continued.controls = 1;
+
+    // The helper repeats the same step while the JOIN is held and requires
+    // the same single advance, after judging the alignment observation.
+    compat::ag1::align_pending_member_for_testing.store(early);
+    const auto joined = live_ag1_prepares_after_initial_keys(listener,
+        live_join_binding(first), &first, false, false, false, &continued);
+    REQUIRE_EQ(joined.listener_group_socket, group);
+}
+
+TEST(ag1_r6_measure_native_receipt_to_leaf)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false,
+        false, false, nullptr, R6ReceiptMode::measure);
+}
+
+TEST(ag1_r6_pre_commit_drop_counter_is_exact_size_and_persistent)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false,
+        false, false, nullptr, R6ReceiptMode::counter);
+}
+
+TEST(ag1_r6_promotion_drain_discards_queued_data)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false,
+        false, false, nullptr, R6ReceiptMode::queued);
+}
+
+TEST(ag1_r6_handoff_arrival_keeps_original_stamp)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false,
+        false, false, nullptr, R6ReceiptMode::handoff);
+}
+
+TEST(ag1_r6_fragment_across_commit_needs_fresh_arrivals)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false,
+        false, false, nullptr, R6ReceiptMode::fragments);
+}
+
+TEST(ag1_r6_native_receipt_paused_across_commit)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false,
+        false, false, nullptr, R6ReceiptMode::pause);
+}
+
+TEST(ag1_r6_native_receipt_races_commit_under_load)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, false,
+        false, false, nullptr, R6ReceiptMode::race);
+}
+#endif
+
+TEST(ag1_live_application_caller_connect_reports_member_keys_before_commit)
+{
+    LiveAg1Listener listener;
+    auto connect = [&](SRTSOCKET socket, bool create, const Fa2Binding& binding,
+                       std::optional<std::uint32_t> initial_sequence =
+                           std::nullopt) {
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = create;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context,
+            create ? std::array<std::byte, 16> {} : binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(
+                       socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            socket, selected, create, initial_sequence));
+        REQUIRE(!compat::ag1::configure_live_caller(
+            socket, selected, create, initial_sequence));
+        REQUIRE_EQ(
+            srt_connect(socket,
+                reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                sizeof(listener.sockets.address)),
+            0);
+        REQUIRE_EQ(srt_getsockstate(socket), SRTS_CONNECTED);
+        REQUIRE_EQ(srt_groupof(socket), SRT_INVALID_SOCK);
+
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+                       listener.watch, &member, &snapshot, sizeof(snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const auto release = &robotweax_srt_private_ag1_release_v1;
+        const std::unique_ptr<robotweax_srt_private_ag1_prepared_v1,
+            decltype(release)>
+            prepared(member, release);
+        REQUIRE_EQ(srt_getsockstate(snapshot.member_socket), SRTS_CONNECTING);
+        const auto record = compat::SocketRegistry::instance().find(socket);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            REQUIRE(record->live_ag1_caller_ids);
+            REQUIRE(std::ranges::equal(record->live_ag1_caller_ids->incarnation,
+                std::as_bytes(std::span {snapshot.incarnation})));
+        }
+        if (create) {
+            require_unknown_ag1_group(snapshot.listener_group_socket);
+            REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member),
+                ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+            constexpr std::string_view contribution =
+                "private application contribution";
+            REQUIRE_EQ(srt_sendmsg2(socket, contribution.data(),
+                           contribution.size(), nullptr),
+                static_cast<int>(contribution.size()));
+            const int readable = SRT_EPOLL_IN;
+            REQUIRE_EQ(srt_epoll_add_usock(listener.group_poll,
+                           snapshot.listener_group_socket, &readable),
+                0);
+            SRT_EPOLL_EVENT ready {};
+            REQUIRE_EQ(srt_epoll_uwait(listener.group_poll, &ready, 1, 800), 1);
+            std::array<char, 1500> output {};
+            REQUIRE_EQ(srt_recvmsg2(snapshot.listener_group_socket,
+                           output.data(), output.size(), nullptr),
+                static_cast<int>(contribution.size()));
+            REQUIRE_EQ(std::string_view(output.data(), contribution.size()),
+                contribution);
+        } else {
+            REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member),
+                ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        }
+        return snapshot;
+    };
+    const auto first = connect(listener.sockets.caller, true, {});
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(listener.sockets.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    const auto join = connect(
+        listener.sockets.child, false, live_join_binding(first), first_isn);
+    REQUIRE_EQ(join.listener_group_socket, first.listener_group_socket);
+    require_ag1_rows(first.listener_group_socket, {first.member_socket});
+    REQUIRE_EQ(srt_close(first.listener_group_socket), 0);
+}
+
+TEST(
+    ag1_live_application_caller_waits_for_matching_authenticated_initial_response)
+{
+    PublicPeerCallback callback;
+    LiveAg1Listener listener;
+    const auto listener_record =
+        compat::SocketRegistry::instance().find(listener.sockets.listener);
+    REQUIRE(listener_record);
+    struct WithheldResponse {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::atomic<bool> allow {false};
+        std::atomic<unsigned> withheld {0};
+
+        explicit WithheldResponse(
+            std::shared_ptr<compat::DatagramChannel> source)
+            : channel(std::move(source))
+        {
+            channel->set_send_hook_for_testing(send, this);
+        }
+        ~WithheldResponse()
+        {
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+        }
+
+        static UdpIoResult send(std::span<const std::byte> bytes,
+            IpEndpoint peer, void* opaque) noexcept
+        {
+            auto& test = *static_cast<WithheldResponse*>(opaque);
+            const auto packet = decode_packet(bytes);
+            if (packet && packet.packet.kind == PacketKind::control
+                && packet.packet.control.type == ControlType::user_defined
+                && packet.packet.control.subtype
+                    == authenticated_key_response_subtype
+                && !test.allow.load()) {
+                if (test.withheld.fetch_add(1) == 0) {
+                    std::array<std::byte, 1500> changed {};
+                    std::ranges::copy(bytes, changed.begin());
+                    changed[bytes.size() - 1] ^= std::byte {1};
+                    return test.channel->socket.send_to(
+                        std::span {changed}.first(bytes.size()), peer);
+                }
+                return {.bytes_transferred = bytes.size()};
+            }
+            return test.channel->socket.send_to(bytes, peer);
+        }
+    } held(listener_record->channel);
+
+    const auto socket = listener.sockets.caller;
+    const int key_length = 32, async = 0;
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_RCVSYN, &async, sizeof(async)), 0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID, child_ag1_channel.data(),
+                   child_ag1_channel.size()),
+        0);
+    auto binding = p1_binding();
+    binding.incarnation = {};
+    REQUIRE(compat::ag1::configure_live_caller(socket, binding, true));
+    auto completed = callback.promise.get_future();
+    REQUIRE_EQ(
+        srt_connect_callback(socket, PublicPeerCallback::observe, &callback),
+        0);
+    REQUIRE_EQ(listener.sockets.connect(), 0);
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    REQUIRE(held.withheld.load() != 0);
+    REQUIRE_EQ(srt_getsockstate(socket), SRTS_CONNECTING);
+    REQUIRE(completed.wait_for(std::chrono::milliseconds(0))
+        == std::future_status::timeout);
+    REQUIRE_EQ(srt_sendmsg2(socket, "x", 1, nullptr), SRT_ERROR);
+
+    held.allow.store(true);
+    REQUIRE(completed.wait_for(std::chrono::seconds(1))
+        == std::future_status::ready);
+    const auto result = completed.get();
+    REQUIRE_EQ(result.error, SRT_SUCCESS);
+    REQUIRE(result.authenticated);
+    robotweax_srt_private_ag1_prepared_v1* member = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(
+                   listener.watch, &member, &snapshot, sizeof(snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    require_unknown_ag1_group(snapshot.listener_group_socket);
+    robotweax_srt_private_ag1_release_v1(member);
+}
+
+TEST(ag1_live_denied_create_keeps_reserved_identifiers_private)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(listener, {}, nullptr, true);
+}
+
+TEST(ag1_live_expired_create_keeps_reserved_identifiers_private)
+{
+    LiveAg1Listener listener;
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, {}, nullptr, false, true);
+}
+
+TEST(ag1_live_last_incumbent_close_cancels_held_join)
+{
+    LiveAg1Listener listener;
+    const auto first = live_ag1_prepares_after_initial_keys(listener);
+    (void)live_ag1_prepares_after_initial_keys(
+        listener, live_join_binding(first), &first, true);
+}
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+// Key lifetime of a live AG1 member (compat/ag1_key_lifetime.hpp). The tests
+// lower E, W and M through the fixture seam so the end is reached with a few
+// dozen packets. Each scenario is run unchanged, where its check must hold,
+// and once with a mutant of the library, where the same check must fail.
+namespace {
+using KeyLifetimeMutant = ag1_r6::KeyLifetimeMutant;
+constexpr std::uint64_t test_lifetime_positions = 48;
+constexpr std::uint64_t test_lifetime_window = 8;
+constexpr std::uint64_t test_lifetime_margin_us = 150'000;
+
+struct KeyLifetimeSeam {
+    explicit KeyLifetimeSeam(KeyLifetimeMutant mutant = KeyLifetimeMutant::none,
+        std::uint64_t positions = test_lifetime_positions,
+        std::uint64_t window = test_lifetime_window,
+        std::uint64_t margin_us = test_lifetime_margin_us)
+    {
+        ag1_r6::key_lifetime_test_positions.store(positions);
+        ag1_r6::key_lifetime_test_window.store(window);
+        ag1_r6::key_lifetime_test_drain_margin_us.store(margin_us);
+        ag1_r6::key_lifetime_mutant.store(mutant);
+    }
+    ~KeyLifetimeSeam()
+    {
+        ag1_r6::key_lifetime_test_positions.store(0);
+        ag1_r6::key_lifetime_test_window.store(0);
+        ag1_r6::key_lifetime_test_drain_margin_us.store(0);
+        ag1_r6::key_lifetime_test_sender_overrun.store(false);
+        ag1_r6::key_lifetime_test_release_hold_us.store(0);
+        ag1_r6::key_lifetime_mutant.store(KeyLifetimeMutant::none);
+    }
+};
+
+using PreparedHandle = std::unique_ptr<robotweax_srt_private_ag1_prepared_v1,
+    void (*)(robotweax_srt_private_ag1_prepared_v1*)>;
+
+struct LifetimeMember {
+    SRTSOCKET caller = SRT_INVALID_SOCK;
+    robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+    PreparedHandle prepared {nullptr, &robotweax_srt_private_ag1_release_v1};
+    int32_t commit_result = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+};
+
+// Connects one live member and takes its prepared event. Commits it unless
+// the test wants to race or withhold the commit itself.
+LifetimeMember connect_lifetime_member(LiveAg1Listener& listener,
+    SRTSOCKET socket, bool create, const Fa2Binding& binding,
+    bool commit = true)
+{
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = create;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context,
+        create ? std::array<std::byte, 16> {} : binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_STREAMID, child_ag1_channel.data(),
+                   child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(socket, selected, create));
+    REQUIRE_EQ(srt_connect(socket,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+    REQUIRE_EQ(srt_getsockstate(socket), SRTS_CONNECTED);
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    LifetimeMember member;
+    member.caller = socket;
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                   &handle, &member.snapshot, sizeof(member.snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    member.prepared.reset(handle);
+    if (commit) {
+        member.commit_result =
+            robotweax_srt_private_ag1_commit_v1(member.prepared.get());
+        REQUIRE_EQ(member.commit_result, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    }
+    return member;
+}
+
+int32_t lifetime_socket_reason(SRTSOCKET socket)
+{
+    int32_t reason = -99;
+    REQUIRE_EQ(robotweax_srt_private_ag1_socket_end_reason_v1(socket, &reason),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    return reason;
+}
+
+int32_t lifetime_member_reason(const LifetimeMember& member)
+{
+    int32_t reason = -99;
+    REQUIRE_EQ(robotweax_srt_private_ag1_member_end_reason_v1(
+                   member.prepared.get(), &reason),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    return reason;
+}
+
+std::uint64_t lifetime_remaining(SRTSOCKET socket)
+{
+    std::uint64_t remaining = ~std::uint64_t {0};
+    REQUIRE_EQ(
+        robotweax_srt_private_ag1_remaining_positions_v1(socket, &remaining),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    return remaining;
+}
+
+template <class Predicate>
+bool lifetime_wait(Predicate predicate, std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
+// Every "ended" event that reaches the watch within the limit.
+std::vector<robotweax_srt_private_ag1_ended_v1> lifetime_take_ended(
+    LiveAg1Listener& listener, std::chrono::milliseconds limit,
+    std::size_t stop_after = 1)
+{
+    std::vector<robotweax_srt_private_ag1_ended_v1> events;
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (;;) {
+        robotweax_srt_private_ag1_ended_v1 event {};
+        const auto result = robotweax_srt_private_ag1_take_ended_v1(
+            listener.watch, &event, sizeof(event));
+        if (result == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
+            events.push_back(event);
+            if (events.size() >= stop_after)
+                return events;
+            continue;
+        }
+        REQUIRE_EQ(result, ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return events;
+        pollfd wait {listener.poll_fd, POLLIN, 0};
+        (void)::poll(&wait, 1,
+            static_cast<int>(std::min<std::int64_t>(20,
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now)
+                        .count()
+                    + 1)));
+    }
+}
+
+// Sends one-packet messages until the socket refuses one.
+unsigned lifetime_send(SRTSOCKET socket, unsigned count, unsigned base = 0)
+{
+    unsigned accepted = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        std::array<char, 16> payload {};
+        std::snprintf(payload.data(), payload.size(), "m%05u", base + i);
+        if (srt_sendmsg2(socket, payload.data(), 8, nullptr) != 8)
+            break;
+        ++accepted;
+    }
+    return accepted;
+}
+
+// Reads what the listener group delivers until it stays quiet.
+std::vector<unsigned> lifetime_receive(LiveAg1Listener& listener,
+    SRTSOCKET group, std::chrono::milliseconds quiet,
+    std::chrono::steady_clock::time_point* first_at = nullptr,
+    std::chrono::steady_clock::time_point* last_at = nullptr,
+    std::vector<std::chrono::steady_clock::time_point>* times = nullptr)
+{
+    std::vector<unsigned> delivered;
+    const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+    (void)srt_epoll_add_usock(listener.group_poll, group, &readable);
+    for (;;) {
+        SRT_EPOLL_EVENT ready {};
+        if (srt_epoll_uwait(
+                listener.group_poll, &ready, 1, static_cast<int>(quiet.count()))
+            != 1)
+            break;
+        std::array<char, 1500> output {};
+        const int size =
+            srt_recvmsg2(group, output.data(), output.size(), nullptr);
+        if (size != 8)
+            break;
+        unsigned index = 0;
+        if (std::sscanf(output.data(), "m%05u", &index) == 1) {
+            const auto now = std::chrono::steady_clock::now();
+            if (first_at && delivered.empty())
+                *first_at = now;
+            if (last_at)
+                *last_at = now;
+            if (times)
+                times->push_back(now);
+            delivered.push_back(index);
+        }
+    }
+    (void)srt_epoll_remove_usock(listener.group_poll, group);
+    return delivered;
+}
+
+struct LifetimeLimitRun {
+    int32_t caller_reason = -1;
+    int32_t member_reason = -1;
+    std::vector<robotweax_srt_private_ag1_ended_v1> events;
+    std::vector<unsigned> delivered;
+    unsigned accepted = 0;
+    std::uint64_t caller_remaining = 99;
+    bool caller_ended = false;
+
+    void print(const char* label) const
+    {
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"%s\",\"accepted\":%u,"
+            "\"delivered\":%zu,\"caller_ended\":%d,\"caller_reason\":%d,"
+            "\"member_reason\":%d,\"events\":%zu,\"event_reason\":%d,"
+            "\"event_positions\":%llu,\"caller_remaining\":%llu}\n",
+            label, accepted, delivered.size(), caller_ended ? 1 : 0,
+            caller_reason, member_reason, events.size(),
+            events.empty() ? -1 : events[0].reason,
+            static_cast<unsigned long long>(
+                events.empty() ? 0 : events[0].positions),
+            static_cast<unsigned long long>(caller_remaining));
+    }
+    [[nodiscard]] bool ends_at_the_limit_on_both_sides() const
+    {
+        return caller_ended
+            && caller_reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && member_reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && events[0].positions == test_lifetime_positions
+            && delivered.size() == test_lifetime_positions
+            && caller_remaining == 0;
+    }
+};
+
+// One committed member sends more messages than the key lifetime allows.
+LifetimeLimitRun run_lifetime_limit(KeyLifetimeMutant mutant)
+{
+    const KeyLifetimeSeam seam(mutant);
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    LifetimeLimitRun run;
+    run.accepted = lifetime_send(member.caller, test_lifetime_positions + 16);
+    run.delivered = lifetime_receive(listener,
+        member.snapshot.listener_group_socket, std::chrono::milliseconds(700));
+    run.caller_ended = lifetime_wait(
+        [&] {
+            return lifetime_socket_reason(member.caller)
+                != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        },
+        std::chrono::milliseconds(2000));
+    run.events = lifetime_take_ended(listener, std::chrono::milliseconds(2000));
+    run.caller_reason = lifetime_socket_reason(member.caller);
+    run.member_reason = lifetime_member_reason(member);
+    run.caller_remaining = lifetime_remaining(member.caller);
+    (void)srt_close(member.snapshot.listener_group_socket);
+    return run;
+}
+} // namespace
+
+TEST(ag1_key_lifetime_ends_both_sides_at_the_limit)
+{
+    const auto run = run_lifetime_limit(KeyLifetimeMutant::none);
+    run.print("limit");
+    REQUIRE(run.accepted >= test_lifetime_positions);
+    REQUIRE(run.ends_at_the_limit_on_both_sides());
+    // Exactly positions 1 to E were delivered, in order, nothing beyond.
+    for (unsigned i = 0; i < run.delivered.size(); ++i)
+        REQUIRE_EQ(run.delivered[i], i);
+    // MG-KL-1: a sender that does not end at E fails this check.
+    REQUIRE(!run_lifetime_limit(KeyLifetimeMutant::sender_ignores_limit)
+            .ends_at_the_limit_on_both_sides());
+}
+
+namespace {
+// Drops chosen control packets on one socket's channel.
+struct LifetimeDrop {
+    std::shared_ptr<compat::DatagramChannel> channel;
+    std::atomic<bool> shutdown {false};
+    std::atomic<bool> acknowledgements {false};
+    std::atomic<unsigned> dropped {0};
+
+    explicit LifetimeDrop(SRTSOCKET socket)
+    {
+        const auto record = compat::SocketRegistry::instance().find(socket);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            channel = record->channel;
+        }
+        REQUIRE(channel);
+        channel->set_send_hook_for_testing(send, this);
+    }
+    ~LifetimeDrop()
+    {
+        channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+    static UdpIoResult send(std::span<const std::byte> bytes, IpEndpoint peer,
+        void* opaque) noexcept
+    {
+        auto& test = *static_cast<LifetimeDrop*>(opaque);
+        const auto packet = decode_packet(bytes);
+        if (packet && packet.packet.kind == PacketKind::control) {
+            const auto type = packet.packet.control.type;
+            if ((type == ControlType::shutdown && test.shutdown.load())
+                || (type == ControlType::acknowledgement
+                    && test.acknowledgements.load())) {
+                test.dropped.fetch_add(1);
+                return {.bytes_transferred = bytes.size()};
+            }
+        }
+        return test.channel->socket.send_to(bytes, peer);
+    }
+};
+
+bool lifetime_watch_readable(const LiveAg1Listener& listener)
+{
+    pollfd wait {listener.poll_fd, POLLIN, 0};
+    return ::poll(&wait, 1, 0) == 1 && (wait.revents & POLLIN) != 0;
+}
+} // namespace
+
+TEST(ag1_key_lifetime_reason_survives_a_lost_shutdown)
+{
+    // The receiver must name the key lifetime from its own authenticated
+    // count. The caller's SHUTDOWN never arrives here.
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        LifetimeDrop caller_drop(member.caller);
+        caller_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(700));
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        const bool reported = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && delivered.size() == test_lifetime_positions;
+        const auto dropped = caller_drop.dropped.load();
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return std::pair {reported, dropped};
+    };
+    const auto kept = run(KeyLifetimeMutant::none);
+    REQUIRE(kept.first);
+    // The receiver now ends as soon as its buffer has released the data, and
+    // its own SHUTDOWN can reach the caller before the caller sends one. So
+    // the number of dropped SHUTDOWNs is recorded, not required: either way
+    // no SHUTDOWN from the caller reaches the receiver.
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"lost_shutdown\",\"dropped\":%u}\n",
+        kept.second);
+    REQUIRE(!run(KeyLifetimeMutant::receiver_reason_from_shutdown).first);
+}
+
+TEST(ag1_key_lifetime_early_shutdown_is_ordinary)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        constexpr unsigned early = 10; // Well below E - W.
+        REQUIRE_EQ(lifetime_send(member.caller, early), early);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(500));
+        REQUIRE_EQ(delivered.size(), std::size_t {early});
+        REQUIRE_EQ(srt_close(member.caller), 0);
+        listener.sockets.caller = srt_create_socket();
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        const bool ordinary = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY
+            && events[0].positions == early
+            && lifetime_member_reason(member)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY;
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return ordinary;
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-3: without the window W every end is called "key lifetime".
+    REQUIRE(!run(KeyLifetimeMutant::receiver_ignores_window));
+}
+
+TEST(ag1_key_lifetime_drain_is_bounded_under_loss)
+{
+    // No acknowledgement and no SHUTDOWN reaches the caller, so only its own
+    // deadline D = peer latency + M can end the drain.
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        LifetimeDrop listener_drop(listener.sockets.listener);
+        listener_drop.acknowledgements.store(true);
+        listener_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_remaining(member.caller) == 0;
+            },
+            std::chrono::milliseconds(2000)));
+        const auto reached = std::chrono::steady_clock::now();
+        int latency_ms = 0;
+        int size = sizeof(latency_ms);
+        REQUIRE_EQ(srt_getsockflag(
+                       member.caller, SRTO_PEERLATENCY, &latency_ms, &size),
+            0);
+        const auto bound = std::chrono::milliseconds(latency_ms)
+            + std::chrono::microseconds(test_lifetime_margin_us)
+            + std::chrono::milliseconds(500); // Scheduling slack.
+        const bool ended = lifetime_wait(
+            [&] {
+                return lifetime_socket_reason(member.caller)
+                    != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+            },
+            std::chrono::duration_cast<std::chrono::milliseconds>(bound));
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - reached);
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"drain\",\"mutant\":%d,"
+            "\"peer_latency_ms\":%d,\"margin_ms\":%llu,\"ended\":%d,"
+            "\"drain_ms\":%lld,\"dropped\":%u}\n",
+            static_cast<int>(mutant), latency_ms,
+            static_cast<unsigned long long>(test_lifetime_margin_us / 1000),
+            ended ? 1 : 0, static_cast<long long>(took.count()),
+            listener_drop.dropped.load());
+        const bool bounded = ended
+            && lifetime_socket_reason(member.caller)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return bounded;
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-4: a drain without a deadline is still running at the bound.
+    REQUIRE(!run(KeyLifetimeMutant::drain_without_deadline));
+}
+
+TEST(ag1_key_lifetime_refuses_a_lower_refresh_rate)
+{
+    // With the profile constant E = 2^24 in force.
+    const auto refused = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant, 0, 0, 0);
+        PublicPeerSockets sockets;
+        const int below = 1 << 20;
+        REQUIRE_EQ(srt_setsockflag(sockets.caller, SRTO_KMREFRESHRATE, &below,
+                       sizeof(below)),
+            0);
+        const Fa2Binding binding;
+        const pa::Ag1Binding selected {binding.context,
+            std::array<std::byte, 16> {}, binding.caller_group,
+            binding.listener_group, binding.slot};
+        return !compat::ag1::configure_live_caller(
+            sockets.caller, selected, true);
+    };
+    REQUIRE(refused(KeyLifetimeMutant::none));
+    // MG-KL-6: without the check a member would run past its own setting.
+    REQUIRE(!refused(KeyLifetimeMutant::setup_accepts_low_refresh_rate));
+
+    // The default rate and a higher one are accepted; a rate lowered after
+    // configuration is refused at connect.
+    const KeyLifetimeSeam seam(KeyLifetimeMutant::none, 0, 0, 0);
+    LiveAg1Listener listener;
+    const Fa2Binding binding;
+    const pa::Ag1Binding selected {binding.context,
+        std::array<std::byte, 16> {}, binding.caller_group,
+        binding.listener_group, binding.slot};
+    const int key_length = 32;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.caller, selected, true));
+    const int below = 1 << 20;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_KMREFRESHRATE,
+                   &below, sizeof(below)),
+        0);
+    REQUIRE_EQ(srt_connect(listener.sockets.caller,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        SRT_ERROR);
+    REQUIRE_EQ(listener.selections.load(), 0U);
+
+    // F-1: the listener side is a separate entry point. A child whose
+    // refresh rate is below E is not staged: no prepared member appears.
+    const auto listener_refuses = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam inner(mutant, 0, 0, 0);
+        LiveAg1Listener side;
+        side.child_refresh_rate.store(1 << 20);
+        const Fa2Binding join;
+        const pa::Ag1Binding choice {join.context, std::array<std::byte, 16> {},
+            join.caller_group, join.listener_group, join.slot};
+        const int length = 32;
+        REQUIRE_EQ(srt_setsockflag(side.sockets.caller, SRTO_PBKEYLEN, &length,
+                       sizeof(length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(side.sockets.caller, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            side.sockets.caller, choice, true));
+        const int connected = srt_connect(side.sockets.caller,
+            reinterpret_cast<const sockaddr*>(&side.sockets.address),
+            sizeof(side.sockets.address));
+        pollfd event {side.poll_fd, POLLIN, 0};
+        const bool prepared = ::poll(&event, 1, 300) == 1;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        const auto taken = robotweax_srt_private_ag1_take_prepared_v1(
+            side.watch, &handle, &snapshot, sizeof(snapshot));
+        if (handle)
+            robotweax_srt_private_ag1_release_v1(handle);
+        // The caller may call itself connected: the first key response
+        // leaves before the member is staged and carries no admission
+        // meaning. A refusal is not signalled to it; it sees silence until
+        // its own idle timeout. Recorded, not required.
+        const bool caller_left = connected == SRT_ERROR
+            || srt_getsockstate(side.sockets.caller) != SRTS_CONNECTED;
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"listener_refusal\",\"mutant\":%d,"
+            "\"selections\":%u,\"connect_result\":%d,\"prepared\":%d,"
+            "\"taken\":%d,\"caller_left\":%d}\n",
+            static_cast<int>(mutant), side.selections.load(), connected,
+            prepared ? 1 : 0, taken, caller_left ? 1 : 0);
+        // The admission callback ran, so the refusal is the staging check.
+        return side.selections.load() >= 1U && !prepared
+            && taken == ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY;
+    };
+    REQUIRE(listener_refuses(KeyLifetimeMutant::none));
+    REQUIRE(
+        !listener_refuses(KeyLifetimeMutant::setup_accepts_low_refresh_rate));
+}
+
+TEST(ag1_key_lifetime_ended_event_arrives_exactly_once)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        (void)lifetime_receive(listener, member.snapshot.listener_group_socket,
+            std::chrono::milliseconds(700));
+        auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        REQUIRE_EQ(events.size(), std::size_t {1});
+        // Further terminal transitions of the same member: its socket and
+        // its group are closed.
+        (void)srt_close(member.snapshot.member_socket);
+        (void)srt_close(member.snapshot.listener_group_socket);
+        const auto later =
+            lifetime_take_ended(listener, std::chrono::milliseconds(400));
+        return later.empty();
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-8: an event on every terminal transition arrives twice.
+    REQUIRE(!run(KeyLifetimeMutant::event_on_every_transition));
+}
+
+TEST(ag1_key_lifetime_reason_is_set_once)
+{
+    // The member itself: a second terminal transition with another reason
+    // changes nothing and reports that it changed nothing.
+    const auto kept = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        robotweax_srt_private_ag1_snapshot_v1 snapshot {};
+        snapshot.attempt_id = 1;
+        snapshot.member_generation = 1;
+        const auto member = compat::ag1::PreparedMember::prepare(snapshot,
+            std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        REQUIRE(member);
+        REQUIRE_EQ(member->end_reason(), ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+        REQUIRE(member->end(ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME, 5));
+        const bool changed =
+            member->end(ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY, 6);
+        return !changed
+            && member->end_reason()
+            == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+    };
+    REQUIRE(kept(KeyLifetimeMutant::none));
+    // MG-KL-9: a reason that can be overwritten becomes "ordinary".
+    REQUIRE(!kept(KeyLifetimeMutant::reason_overwritten));
+
+    // End to end: after the key-lifetime end, closing the member's group is
+    // another terminal transition. Both reasons stay as first set.
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+    (void)lifetime_receive(listener, member.snapshot.listener_group_socket,
+        std::chrono::milliseconds(700));
+    REQUIRE(lifetime_wait(
+        [&] {
+            return lifetime_member_reason(member)
+                != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        },
+        std::chrono::milliseconds(2500)));
+    REQUIRE_EQ(lifetime_member_reason(member),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+    REQUIRE_EQ(lifetime_socket_reason(member.snapshot.member_socket),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+    REQUIRE(lifetime_wait(
+        [&] {
+            return lifetime_socket_reason(member.caller)
+                != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        },
+        std::chrono::milliseconds(2500)));
+    (void)srt_close(member.snapshot.listener_group_socket);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE_EQ(lifetime_member_reason(member),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+    REQUIRE_EQ(lifetime_socket_reason(member.caller),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+}
+
+TEST(ag1_key_lifetime_watch_with_only_ended_events_returns_them)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        (void)lifetime_receive(listener, member.snapshot.listener_group_socket,
+            std::chrono::milliseconds(700));
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_member_reason(member)
+                    != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+            },
+            std::chrono::milliseconds(2500)));
+        // Only an "ended" event is waiting. The watch is readable, and it
+        // stays readable while a consumer asks only for prepared members.
+        bool holds = lifetime_wait(
+            [&] {
+                return lifetime_watch_readable(listener);
+            },
+            std::chrono::milliseconds(500));
+        listener.require_empty();
+        holds = holds && lifetime_watch_readable(listener);
+        robotweax_srt_private_ag1_ended_v1 event {};
+        // While readable, take_ended never reports EMPTY.
+        holds = holds
+            && robotweax_srt_private_ag1_take_ended_v1(
+                   listener.watch, &event, sizeof(event))
+                == ROBOTWEAX_SRT_PRIVATE_AG1_OK
+            && event.member_socket == member.snapshot.member_socket;
+        // Drained: EMPTY, and no longer readable.
+        const bool drained = robotweax_srt_private_ag1_take_ended_v1(
+                                 listener.watch, &event, sizeof(event))
+                == ROBOTWEAX_SRT_PRIVATE_AG1_EMPTY
+            && !lifetime_watch_readable(listener);
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return holds && (mutant != KeyLifetimeMutant::none || drained);
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-11: EMPTY while the watch is readable.
+    REQUIRE(!run(KeyLifetimeMutant::ended_take_reports_empty));
+}
+
+TEST(ag1_key_lifetime_refuses_a_position_beyond_the_limit)
+{
+    const auto run = [](KeyLifetimeMutant mutant) {
+        // Both ends start with a large limit, so the sender's key allows the
+        // overrun. Then the profile limit is lowered and the sender is told
+        // to ignore it. The receiver is unchanged library code.
+        const KeyLifetimeSeam seam(KeyLifetimeMutant::none, 1'000);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        ag1_r6::key_lifetime_test_positions.store(test_lifetime_positions);
+        ag1_r6::key_lifetime_test_sender_overrun.store(true);
+        ag1_r6::key_lifetime_mutant.store(mutant);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 12);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(700));
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        const bool nothing_beyond = delivered.size() <= test_lifetime_positions
+            && std::ranges::all_of(delivered, [](unsigned index) {
+                   return index < test_lifetime_positions;
+               });
+        const bool refused = nothing_beyond && events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_LIMIT_EXCEEDED;
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return refused;
+    };
+    REQUIRE(run(KeyLifetimeMutant::none));
+    // MG-KL-10: a receiver that accepts the position delivers it.
+    REQUIRE(!run(KeyLifetimeMutant::receiver_accepts_beyond_limit));
+}
+
+TEST(ag1_key_lifetime_base_isn_is_bound_by_the_transcript)
+{
+    // Positions count from the ISN in the handshake header of M1. That
+    // header is part of the transcript, so a changed ISN ends the proof.
+    CreateExchange control;
+    control.complete();
+
+    CreateExchange exchange;
+    auto changed = exchange.m1;
+    const auto before = decode_handshake_payload(changed);
+    REQUIRE(before);
+    changed[11] ^= std::byte {1}; // Lowest byte of the ISN field.
+    const auto after = decode_handshake_payload(changed);
+    REQUIRE(after);
+    REQUIRE(after.handshake.initial_sequence.value()
+        != before.handshake.initial_sequence.value());
+    // The listener answers the M1 it received, with the changed ISN.
+    pa::Record response;
+    REQUIRE_EQ(
+        exchange.listener.prepare_response(changed, 32, response), Error::none);
+    exchange.m2 = exchange.frame(exchange.listener, response);
+    REQUIRE_EQ(exchange.listener.seal_response(exchange.m2), Error::none);
+    // The caller hashed its own M1: the listener's proof does not verify.
+    pa::Record confirmation;
+    REQUIRE(exchange.caller.prepare_confirmation(exchange.m2, confirmation)
+        != Error::none);
+    REQUIRE(!exchange.caller.ready_for_key_exchange());
+    REQUIRE(!exchange.listener.ready_for_key_exchange());
+}
+
+TEST(ag1_key_lifetime_positions_agree_on_both_ends)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    REQUIRE_EQ(lifetime_remaining(member.caller), test_lifetime_positions);
+    REQUIRE_EQ(lifetime_remaining(member.snapshot.member_socket),
+        test_lifetime_positions);
+    constexpr unsigned sent = 10;
+    REQUIRE_EQ(lifetime_send(member.caller, sent), sent);
+    const auto delivered = lifetime_receive(listener,
+        member.snapshot.listener_group_socket, std::chrono::milliseconds(500));
+    REQUIRE_EQ(delivered.size(), std::size_t {sent});
+    // Both ends count from the ISN that M1 carried.
+    REQUIRE_EQ(
+        lifetime_remaining(member.caller), test_lifetime_positions - sent);
+    REQUIRE_EQ(lifetime_remaining(member.snapshot.member_socket),
+        test_lifetime_positions - sent);
+    REQUIRE_EQ(lifetime_socket_reason(member.caller),
+        ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+    REQUIRE_EQ(
+        lifetime_member_reason(member), ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+    (void)srt_close(member.snapshot.listener_group_socket);
+}
+
+TEST(ag1_key_lifetime_event_follows_commit_and_survives_races)
+{
+    // A member that never commits yields no "ended" event.
+    const auto silent_without_commit = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {}, false);
+        REQUIRE_EQ(robotweax_srt_private_ag1_cancel_v1(member.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(500));
+        return events.empty()
+            && lifetime_member_reason(member)
+            != ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+    };
+    REQUIRE(silent_without_commit(KeyLifetimeMutant::none));
+    // MG-KL-5: an event queued without reading the commit state.
+    REQUIRE(!silent_without_commit(KeyLifetimeMutant::event_ignores_commit));
+
+    // Commit races the member's end, and cancel races commit. Whatever the
+    // order, a commit that succeeded is followed by exactly one event and a
+    // commit that did not succeed by none.
+    const KeyLifetimeSeam seam;
+    unsigned committed = 0, refused = 0;
+    for (unsigned round = 0; round < 24; ++round) {
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {}, false);
+        std::atomic<bool> go {false};
+        int32_t commit_result = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+        std::thread committer([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            // Vary the head start so that both orders occur.
+            std::this_thread::sleep_for(
+                std::chrono::microseconds((round % 4) * 150));
+            commit_result =
+                robotweax_srt_private_ag1_commit_v1(member.prepared.get());
+        });
+        std::thread other([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            std::this_thread::sleep_for(
+                std::chrono::microseconds(((round / 4) % 3) * 150));
+            if (round % 2 == 0) {
+                // The caller leaves: its SHUTDOWN ends the member.
+                (void)srt_close(member.caller);
+            } else {
+                (void)robotweax_srt_private_ag1_cancel_v1(
+                    member.prepared.get());
+            }
+        });
+        go.store(true);
+        committer.join();
+        other.join();
+        if (round % 2 == 0)
+            listener.sockets.caller = srt_create_socket();
+        else
+            (void)srt_close(member.caller), // Now end the member for sure.
+                listener.sockets.caller = srt_create_socket();
+        const bool ok = commit_result == ROBOTWEAX_SRT_PRIVATE_AG1_OK;
+        (ok ? committed : refused) += 1;
+        const auto events = lifetime_take_ended(
+            listener, std::chrono::milliseconds(ok ? 2500 : 300), 2);
+        REQUIRE_EQ(events.size(), std::size_t {ok ? 1U : 0U});
+        if (ok) {
+            REQUIRE_EQ(events[0].member_socket, member.snapshot.member_socket);
+            REQUIRE_EQ(
+                events[0].reason, ROBOTWEAX_SRT_PRIVATE_AG1_END_ORDINARY);
+            (void)srt_close(member.snapshot.listener_group_socket);
+        }
+    }
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"race\",\"rounds\":24,\"committed\":%u,"
+        "\"refused\":%u}\n",
+        committed, refused);
+}
+
+TEST(ag1_key_lifetime_other_member_keeps_delivering)
+{
+    // Members of one group share its sequence space, and each member's
+    // lifetime is counted from its own ISN. The second member therefore
+    // joins at the sequence where the first one ends. Two members that
+    // joined at the same sequence would reach the limit together.
+    struct Result {
+        bool delivered_after_end = false;
+        unsigned first_accepted = 0;
+        std::size_t first_delivered = 0;
+        std::size_t second_delivered = 0;
+        long long gap_ms = -1;
+    };
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        auto first = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::uint32_t first_isn = 0;
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(first.caller);
+            REQUIRE(record);
+            std::lock_guard lock(record->mutex);
+            first_isn = record->connection_initial_sequence;
+        }
+        // The second member: JOIN, with its ISN at the first one's end.
+        listener.sockets.child = srt_create_socket();
+        REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+        PublicPeerSockets::configure(listener.sockets.child, true);
+        const auto binding = live_join_binding(first.snapshot);
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = false;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context, binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                       &key_length, sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            listener.sockets.child, selected, false));
+        const auto second_isn = static_cast<int>(
+            (first_isn + test_lifetime_positions) & 0x7fff'ffffU);
+        REQUIRE_EQ(
+            srt_connect_debug(listener.sockets.child,
+                reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                sizeof(listener.sockets.address), second_isn),
+            0);
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        LifetimeMember second;
+        second.caller = listener.sockets.child;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                       &handle, &second.snapshot, sizeof(second.snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        second.prepared.reset(handle);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(second.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        const auto group = first.snapshot.listener_group_socket;
+        REQUIRE_EQ(second.snapshot.listener_group_socket, group);
+
+        Result result;
+        result.first_accepted =
+            lifetime_send(first.caller, test_lifetime_positions + 8);
+        std::chrono::steady_clock::time_point last_from_first {};
+        const auto from_first = lifetime_receive(listener, group,
+            std::chrono::milliseconds(600), nullptr, &last_from_first);
+        result.first_delivered = from_first.size();
+        // The device notices the end through the reason and switches.
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_socket_reason(first.caller)
+                    != ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+            },
+            std::chrono::milliseconds(2500)));
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+        constexpr unsigned after = 10;
+        const auto second_accepted = lifetime_send(second.caller, after);
+        std::chrono::steady_clock::time_point first_from_second {};
+        const auto from_second = lifetime_receive(listener, group,
+            std::chrono::milliseconds(600), &first_from_second);
+        result.second_delivered = from_second.size();
+        if (!from_first.empty() && !from_second.empty())
+            result.gap_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    first_from_second - last_from_first)
+                    .count();
+        result.delivered_after_end = events.size() == 1
+            && events[0].member_socket == first.snapshot.member_socket
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && second_accepted == after && from_second.size() == after
+            && lifetime_member_reason(second)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        (void)srt_close(group);
+        return result;
+    };
+    const auto kept = run(KeyLifetimeMutant::none);
+    // C-2: the figures of the switch, disclosed. Nothing here is hitless:
+    // messages the first member accepted beyond its limit are not sent, and
+    // the gap is the time from the first member's last delivery to the
+    // second member's first. In this test the device switches only after it
+    // has seen the first member's end, so the gap contains that wait.
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"switch\",\"first_accepted\":%u,"
+        "\"first_delivered\":%zu,\"accepted_but_never_sent\":%zu,"
+        "\"second_delivered\":%zu,\"delivery_gap_ms\":%lld}\n",
+        kept.first_accepted, kept.first_delivered,
+        static_cast<std::size_t>(kept.first_accepted) - kept.first_delivered,
+        kept.second_delivered, kept.gap_ms);
+    REQUIRE_EQ(kept.first_delivered, std::size_t {test_lifetime_positions});
+    REQUIRE(kept.delivered_after_end);
+    // MG-KL-7: ending one member must not close its group.
+    REQUIRE(!run(KeyLifetimeMutant::end_closes_group).delivered_after_end);
+}
+
+TEST(ag1_key_lifetime_replacement_before_the_limit)
+{
+    // Make before break. When the first member's remaining positions fall to
+    // T = E / 8, a fresh member joins at the sequence where the first one
+    // ends and is committed. The first member then runs to E, and the device
+    // continues on the fresh one without waiting for an end reason.
+    struct Result {
+        bool continuous = false;
+        std::size_t delivered = 0;
+        std::size_t lost = 0;
+        long long gap_ms = -1;
+        long long largest_step_ms = -1;
+    };
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        constexpr unsigned threshold = test_lifetime_positions / 8;
+        constexpr unsigned after = 12;
+        LiveAg1Listener listener;
+        auto first = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::uint32_t first_isn = 0;
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(first.caller);
+            REQUIRE(record);
+            std::lock_guard lock(record->mutex);
+            first_isn = record->connection_initial_sequence;
+        }
+        const auto group = first.snapshot.listener_group_socket;
+        const unsigned before = test_lifetime_positions - threshold;
+        REQUIRE_EQ(lifetime_send(first.caller, before), before);
+        REQUIRE(lifetime_wait(
+            [&] {
+                return lifetime_remaining(first.caller) <= threshold;
+            },
+            std::chrono::milliseconds(2000)));
+
+        // The fresh member, while the first one still has positions left.
+        listener.sockets.child = srt_create_socket();
+        REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+        PublicPeerSockets::configure(listener.sockets.child, true);
+        const auto binding = live_join_binding(first.snapshot);
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = false;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context, binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                       &key_length, sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            listener.sockets.child, selected, false));
+        REQUIRE_EQ(
+            srt_connect_debug(listener.sockets.child,
+                reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                sizeof(listener.sockets.address),
+                static_cast<int>(
+                    (first_isn + test_lifetime_positions) & 0x7fff'ffffU)),
+            0);
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        LifetimeMember fresh;
+        fresh.caller = listener.sockets.child;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                       &handle, &fresh.snapshot, sizeof(fresh.snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        fresh.prepared.reset(handle);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(fresh.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        // Only now may the first member reach E.
+        REQUIRE(lifetime_remaining(first.caller) > 0);
+        REQUIRE_EQ(lifetime_send(first.caller, threshold, before), threshold);
+        const auto continued =
+            lifetime_send(fresh.caller, after, test_lifetime_positions);
+
+        std::vector<std::chrono::steady_clock::time_point> times;
+        const auto delivered = lifetime_receive(listener, group,
+            std::chrono::milliseconds(700), nullptr, nullptr, &times);
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+
+        Result result;
+        result.delivered = delivered.size();
+        const std::size_t expected = test_lifetime_positions + after;
+        result.lost =
+            expected > delivered.size() ? expected - delivered.size() : 0;
+        bool ordered = delivered.size() == expected;
+        for (std::size_t i = 0; ordered && i < delivered.size(); ++i)
+            ordered = delivered[i] == i;
+        for (std::size_t i = 1; i < times.size(); ++i) {
+            const auto step = static_cast<long long>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    times[i] - times[i - 1])
+                    .count());
+            result.largest_step_ms = std::max(result.largest_step_ms, step);
+            if (delivered[i] == test_lifetime_positions
+                && delivered[i - 1] == test_lifetime_positions - 1)
+                result.gap_ms = step;
+        }
+        result.continuous = ordered && continued == after && events.size() == 1
+            && events[0].member_socket == first.snapshot.member_socket
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME
+            && lifetime_member_reason(fresh)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE;
+        (void)srt_close(group);
+        return result;
+    };
+    const auto kept = run(KeyLifetimeMutant::none);
+    // Disclosed figures. No hitless claim: this is one loopback run with a
+    // 120 ms latency, and the device here already knows the first member's
+    // limit and does not offer it more than that.
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"replacement\",\"delivered\":%zu,"
+        "\"lost\":%zu,\"gap_at_switch_ms\":%lld,"
+        "\"largest_delivery_step_ms\":%lld}\n",
+        kept.delivered, kept.lost, kept.gap_ms, kept.largest_step_ms);
+    REQUIRE(kept.continuous);
+    // MG-KL-7: a group closed by the first member's end stops the fresh one.
+    REQUIRE(!run(KeyLifetimeMutant::end_closes_group).continuous);
+}
+
+TEST(ag1_key_lifetime_receiver_waits_for_its_own_latency)
+{
+    // The receiver's latency is longer than the sender's. The caller's
+    // SHUTDOWN is lost, so only the receiver itself ends the member. A relay
+    // closes the member socket as soon as it has the "ended" event, so that
+    // event may come only after every position up to E has left the
+    // member's receive buffer.
+    static const int receiver_latency_ms = 900;
+    static const std::uint64_t release_hold_us = 400'000;
+    struct Result {
+        std::size_t delivered = 0;
+        bool ordered = false;
+        bool key_lifetime = false;
+        long long end_after_last_send_ms = -1;
+        long long last_delivery_after_last_send_ms = -1;
+
+        // The frozen criterion of this test.
+        [[nodiscard]] bool holds() const
+        {
+            return ordered && key_lifetime
+                && end_after_last_send_ms >= receiver_latency_ms;
+        }
+        void print(const char* label) const
+        {
+            std::fprintf(stderr,
+                "[KEY_LIFETIME] {\"run\":\"%s\",\"receiver_ms\":%d,"
+                "\"delivered\":%zu,"
+                "\"last_delivery_after_last_send_ms\":%lld,"
+                "\"end_after_last_send_ms\":%lld}\n",
+                label, receiver_latency_ms, delivered,
+                last_delivery_after_last_send_ms, end_after_last_send_ms);
+        }
+    };
+    const auto run = [](KeyLifetimeMutant mutant, std::uint64_t hold_us) {
+        const KeyLifetimeSeam seam(mutant);
+        // Stimulus: the receiving member's delivery clock runs this much
+        // later, so its buffer releases later than arrival plus its delay.
+        ag1_r6::key_lifetime_test_release_hold_us.store(hold_us);
+        LiveAg1Listener listener;
+        // The caller asks its peer to buffer longer than it does itself.
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERLATENCY,
+                       &receiver_latency_ms, sizeof(receiver_latency_ms)),
+            0);
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        LifetimeDrop caller_drop(member.caller);
+        caller_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+        const auto sent = std::chrono::steady_clock::now();
+        std::vector<robotweax_srt_private_ag1_ended_v1> events;
+        std::chrono::steady_clock::time_point ended {};
+        std::thread relay([&] {
+            events =
+                lifetime_take_ended(listener, std::chrono::milliseconds(5000));
+            ended = std::chrono::steady_clock::now();
+            // As the relay does: close the member at once.
+            if (!events.empty())
+                (void)srt_close(member.snapshot.member_socket);
+        });
+        std::chrono::steady_clock::time_point last_delivery {};
+        const auto delivered = lifetime_receive(listener,
+            member.snapshot.listener_group_socket,
+            std::chrono::milliseconds(
+                receiver_latency_ms + static_cast<int>(hold_us / 1000) + 700),
+            nullptr, &last_delivery);
+        relay.join();
+        Result result;
+        result.delivered = delivered.size();
+        result.ordered = delivered.size() == test_lifetime_positions;
+        for (std::size_t i = 0; result.ordered && i < delivered.size(); ++i)
+            result.ordered = delivered[i] == i;
+        result.key_lifetime = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        if (!events.empty())
+            result.end_after_last_send_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ended - sent)
+                    .count();
+        if (!delivered.empty())
+            result.last_delivery_after_last_send_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    last_delivery - sent)
+                    .count();
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return result;
+    };
+    const auto kept = run(KeyLifetimeMutant::none, 0);
+    kept.print("receiver_latency");
+    REQUIRE(kept.holds());
+    // MG-KL-12: a timer on the sender's shorter latency ends the member, and
+    // the relay closes it, while its data is still in the receive buffer.
+    const auto short_timer =
+        run(KeyLifetimeMutant::receiver_waits_peer_latency, 0);
+    short_timer.print("receiver_latency_mg_kl_12");
+    REQUIRE(!short_timer.holds());
+
+    // The buffer releases later than arrival plus the receiver's delay plus
+    // M. The member still ends only after the release.
+    const auto held = run(KeyLifetimeMutant::none, release_hold_us);
+    held.print("receiver_latency_held_release");
+    REQUIRE(held.holds());
+    // MG-KL-13: a timer on the receiver's own latency plus M ends the member
+    // before that release.
+    const auto own_timer =
+        run(KeyLifetimeMutant::receiver_timer_only, release_hold_us);
+    own_timer.print("receiver_latency_mg_kl_13");
+    REQUIRE(!own_timer.holds());
+}
+
+TEST(ag1_key_lifetime_slow_reader_is_capped)
+{
+    // FU-CAP: a reader taking one message every (own delay + M) / 2 keeps
+    // restarting the per-read bound, so without a cap the member stays alive
+    // until all E positions are drained. With the cap at S + 2 * (delay + M),
+    // the member ends within [cap - 50 ms, cap + 250 ms] with KEY_LIFETIME.
+    static constexpr int delay_ms = 250;
+    static constexpr int margin_ms = 150;
+    static constexpr int cap_ms = 2 * (delay_ms + margin_ms);
+    static constexpr int step_ms = (delay_ms + margin_ms) / 2;
+
+    struct Result {
+        bool key_lifetime = false;
+        std::size_t delivered = 0;
+        long long end_after_first_delivery_ms = -1;
+
+        [[nodiscard]] bool holds() const
+        {
+            return key_lifetime && delivered > 0
+                && delivered < test_lifetime_positions
+                && end_after_first_delivery_ms >= cap_ms - 50
+                && end_after_first_delivery_ms <= cap_ms + 250;
+        }
+    };
+
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERLATENCY,
+                       &delay_ms, sizeof(delay_ms)),
+            0);
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        LifetimeDrop caller_drop(member.caller);
+        caller_drop.shutdown.store(true);
+        (void)lifetime_send(member.caller, test_lifetime_positions + 8);
+
+        const auto group = member.snapshot.listener_group_socket;
+        const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+        REQUIRE_EQ(
+            srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+
+        std::vector<robotweax_srt_private_ag1_ended_v1> events;
+        std::chrono::steady_clock::time_point ended {};
+        std::atomic<bool> ended_seen {false};
+        std::thread relay([&] {
+            events = lifetime_take_ended(
+                listener, std::chrono::milliseconds(cap_ms + 900));
+            ended = std::chrono::steady_clock::now();
+            ended_seen.store(true, std::memory_order_release);
+            if (!events.empty())
+                (void)srt_close(member.snapshot.member_socket);
+        });
+
+        std::optional<std::chrono::steady_clock::time_point> first_delivery;
+        std::size_t delivered = 0;
+        const auto stop_at = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(delay_ms + cap_ms + 700);
+        char buffer[128] {};
+        while (!ended_seen.load(std::memory_order_acquire)
+            && std::chrono::steady_clock::now() < stop_at) {
+            SRT_EPOLL_EVENT ready {};
+            const int wait_ms = static_cast<int>(std::min<long long>(50,
+                std::max<long long>(1,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        stop_at - std::chrono::steady_clock::now())
+                        .count())));
+            if (srt_epoll_uwait(listener.group_poll, &ready, 1, wait_ms) != 1)
+                continue;
+            if ((ready.events & SRT_EPOLL_IN) == 0)
+                break;
+            const int n = srt_recvmsg2(group, buffer, sizeof(buffer), nullptr);
+            if (n > 0) {
+                if (!first_delivery)
+                    first_delivery = std::chrono::steady_clock::now();
+                ++delivered;
+                std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
+            } else {
+                break;
+            }
+        }
+        relay.join();
+        Result result;
+        result.delivered = delivered;
+        result.key_lifetime = events.size() == 1
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        if (!events.empty() && first_delivery) {
+            result.end_after_first_delivery_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ended - *first_delivery)
+                    .count();
+        }
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"slow_reader_cap\",\"mutant\":%d,"
+            "\"delay_ms\":%d,\"margin_ms\":%d,\"cap_ms\":%d,"
+            "\"delivered\":%zu,\"end_after_first_delivery_ms\":%lld}\n",
+            static_cast<int>(mutant), delay_ms, margin_ms, cap_ms,
+            result.delivered, result.end_after_first_delivery_ms);
+        (void)srt_close(group);
+        return result;
+    };
+
+    const auto kept = run(KeyLifetimeMutant::none);
+    REQUIRE(kept.holds());
+    // MG-KL-14: without the cap, slow reads keep extending the bound past cap.
+    const auto uncapped = run(KeyLifetimeMutant::receiver_no_cap);
+    REQUIRE(!uncapped.holds());
+}
+
+TEST(ag1_key_lifetime_two_members_end_after_release)
+{
+    // A-3 and KD-AG1-S0: in a two-member redundant Backup group, slot 0
+    // reaches E while slot 1 stays connected. Every position up to E is
+    // delivered once in order, slot 0's ended event arrives promptly after
+    // its buffer releases the last position (within M), and while slot 1
+    // remains connected there is no SRT_EPOLL_ERR on the group handle,
+    // srt_group_data lists slot 1 as connected, and the group keeps delivering.
+    static constexpr int delay_ms = 250;
+    static constexpr int margin_ms = 150;
+    static constexpr unsigned overlap_start = 16;
+    static constexpr unsigned after_limit = 8;
+    static constexpr std::size_t total_expected =
+        test_lifetime_positions + after_limit;
+
+    struct Result {
+        bool ordered = false;
+        bool key_lifetime = false;
+        bool within_bound = false;
+        bool no_group_err = true;
+        bool group_data_ok = false;
+        std::size_t delivered = 0;
+        long long end_after_release_ms = -1;
+
+        [[nodiscard]] bool holds() const
+        {
+            return ordered && key_lifetime && within_bound && no_group_err
+                && group_data_ok;
+        }
+    };
+
+    const auto run = [](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        LiveAg1Listener listener;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERLATENCY,
+                       &delay_ms, sizeof(delay_ms)),
+            0);
+        auto first = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::uint32_t first_isn = 0;
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(first.caller);
+            REQUIRE(record);
+            std::lock_guard lock(record->mutex);
+            first_isn = record->connection_initial_sequence;
+        }
+        const auto group = first.snapshot.listener_group_socket;
+        const int readable = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+        REQUIRE_EQ(
+            srt_epoll_add_usock(listener.group_poll, group, &readable), 0);
+
+        // Join slot 1 at first_isn + overlap_start so both members carry
+        // redundant positions [overlap_start, E) and slot 1 remains live past E.
+        listener.sockets.child = srt_create_socket();
+        REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+        PublicPeerSockets::configure(listener.sockets.child, true);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PEERLATENCY,
+                       &delay_ms, sizeof(delay_ms)),
+            0);
+        const auto binding = live_join_binding(first.snapshot);
+        {
+            std::lock_guard lock(listener.selection_mutex);
+            listener.create = false;
+            listener.binding = binding;
+        }
+        const pa::Ag1Binding selected {binding.context, binding.incarnation,
+            binding.caller_group, binding.listener_group, binding.slot};
+        const int key_length = 32;
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                       &key_length, sizeof(key_length)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                       child_ag1_channel.data(), child_ag1_channel.size()),
+            0);
+        REQUIRE(compat::ag1::configure_live_caller(
+            listener.sockets.child, selected, false));
+        REQUIRE_EQ(
+            srt_connect_debug(listener.sockets.child,
+                reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                sizeof(listener.sockets.address),
+                static_cast<int>((first_isn + overlap_start) & 0x7fff'ffffU)),
+            0);
+        pollfd event {listener.poll_fd, POLLIN, 0};
+        REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+        LifetimeMember second;
+        second.caller = listener.sockets.child;
+        robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+        REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                       &handle, &second.snapshot, sizeof(second.snapshot)),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+        second.prepared.reset(handle);
+        REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(second.prepared.get()),
+            ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+
+        // Send 0..overlap_start-1 on slot 0, then redundant overlap_start..E-1
+        // on both slots, then E..E+after_limit-1 on slot 1 while reading.
+        REQUIRE_EQ(
+            lifetime_send(first.caller, overlap_start, 0), overlap_start);
+        const unsigned overlap_count = test_lifetime_positions - overlap_start;
+        REQUIRE_EQ(lifetime_send(first.caller, overlap_count, overlap_start),
+            overlap_count);
+        REQUIRE_EQ(lifetime_send(second.caller, overlap_count, overlap_start),
+            overlap_count);
+
+        std::vector<robotweax_srt_private_ag1_ended_v1> events;
+        std::chrono::steady_clock::time_point ended {};
+        std::atomic<bool> slot0_ended {false};
+        std::thread relay([&] {
+            events =
+                lifetime_take_ended(listener, std::chrono::milliseconds(2500));
+            ended = std::chrono::steady_clock::now();
+            slot0_ended.store(true, std::memory_order_release);
+        });
+
+        // Continue sending on slot 1 across and after slot 0's end.
+        std::thread slot1_sender([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            for (unsigned i = 0; i < after_limit; ++i) {
+                (void)lifetime_send(
+                    second.caller, 1, test_lifetime_positions + i);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+
+        Result result;
+        std::vector<unsigned> delivered;
+        std::optional<std::chrono::steady_clock::time_point> slot0_last_release;
+        bool slot0_closed = false;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadline
+            && (delivered.size() < total_expected
+                || !slot0_ended.load(std::memory_order_acquire))) {
+            SRT_EPOLL_EVENT ready {};
+            const int got = srt_epoll_uwait(listener.group_poll, &ready, 1, 20);
+            if (got == 1) {
+                if ((ready.events & SRT_EPOLL_ERR) != 0)
+                    result.no_group_err = false;
+                if ((ready.events & SRT_EPOLL_IN) != 0) {
+                    std::array<char, 1500> output {};
+                    const int size = srt_recvmsg2(
+                        group, output.data(), output.size(), nullptr);
+                    if (size == 8) {
+                        unsigned index = 0;
+                        if (std::sscanf(output.data(), "m%05u", &index) == 1) {
+                            delivered.push_back(index);
+                            if (index == test_lifetime_positions - 1)
+                                slot0_last_release =
+                                    std::chrono::steady_clock::now();
+                        }
+                    }
+                }
+            }
+            if (!slot0_closed && slot0_ended.load(std::memory_order_acquire)) {
+                // Poll once before closing slot 0 to catch any member->group
+                // SRT_EPOLL_ERR leak while slot 0 is broken and slot 1 is live.
+                SRT_EPOLL_EVENT check {};
+                if (srt_epoll_uwait(listener.group_poll, &check, 1, 10) == 1
+                    && (check.events & SRT_EPOLL_ERR) != 0)
+                    result.no_group_err = false;
+                (void)srt_close(first.snapshot.member_socket);
+                slot0_closed = true;
+            }
+        }
+        slot1_sender.join();
+        relay.join();
+        if (!slot0_closed)
+            (void)srt_close(first.snapshot.member_socket);
+
+        // Verify srt_group_data lists slot 1 as connected after slot 0 ended.
+        std::array<SRT_SOCKGROUPDATA, 4> rows {};
+        std::size_t row_count = rows.size();
+        if (srt_group_data(group, rows.data(), &row_count) >= 0) {
+            for (std::size_t i = 0; i < row_count; ++i) {
+                if (rows[i].id == second.snapshot.member_socket
+                    && rows[i].sockstate == SRTS_CONNECTED)
+                    result.group_data_ok = true;
+            }
+        }
+        // One more epoll check while slot 1 is still connected.
+        SRT_EPOLL_EVENT after_check {};
+        if (srt_epoll_uwait(listener.group_poll, &after_check, 1, 10) == 1
+            && (after_check.events & SRT_EPOLL_ERR) != 0)
+            result.no_group_err = false;
+
+        result.delivered = delivered.size();
+        result.ordered = delivered.size() == total_expected;
+        for (std::size_t i = 0; result.ordered && i < delivered.size(); ++i)
+            result.ordered = delivered[i] == i;
+        result.key_lifetime = events.size() == 1
+            && events[0].member_socket == first.snapshot.member_socket
+            && events[0].reason == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        if (!events.empty() && slot0_last_release) {
+            result.end_after_release_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ended - *slot0_last_release)
+                    .count();
+            result.within_bound = result.end_after_release_ms <= margin_ms;
+        }
+        std::fprintf(stderr,
+            "[KEY_LIFETIME] {\"run\":\"two_members\",\"mutant\":%d,"
+            "\"delivered\":%zu,\"end_after_release_ms\":%lld,"
+            "\"no_group_err\":%s,\"group_data_ok\":%s}\n",
+            static_cast<int>(mutant), result.delivered,
+            result.end_after_release_ms, result.no_group_err ? "true" : "false",
+            result.group_data_ok ? "true" : "false");
+        (void)srt_close(group);
+        return result;
+    };
+
+    const auto kept = run(KeyLifetimeMutant::none);
+    REQUIRE(kept.holds());
+    // MG-KL-15: slot 0 ignores buffer release and waits past M for the timer.
+    REQUIRE(
+        !run(KeyLifetimeMutant::receiver_two_member_ignores_release).holds());
+    // MG-KL-16: group epoll leaks SRT_EPOLL_ERR from ended slot 0.
+    REQUIRE(!run(KeyLifetimeMutant::group_err_on_single_member_end).holds());
+}
+
+TEST(ag1_key_lifetime_first_data_uses_directional_key)
+{
+    // Both directions of a live AG1 member derive distinct directional
+    // transmit/receive keys under the #458 selector rule (opposite of the
+    // handshake key's receive slot). Neither side can open a packet sealed
+    // by the opposite direction's key, and the first wire DATA carries the
+    // expected #458 selector.
+    struct WireKeyObserver {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::atomic<int> first_data_key {-1};
+
+        explicit WireKeyObserver(SRTSOCKET socket)
+        {
+            const auto record = compat::SocketRegistry::instance().find(socket);
+            REQUIRE(record);
+            {
+                std::lock_guard lock(record->mutex);
+                channel = record->channel;
+            }
+            REQUIRE(channel);
+            channel->set_send_hook_for_testing(send, this);
+        }
+        ~WireKeyObserver()
+        {
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+        }
+        static UdpIoResult send(std::span<const std::byte> bytes,
+            IpEndpoint peer, void* opaque) noexcept
+        {
+            auto& observer = *static_cast<WireKeyObserver*>(opaque);
+            const auto decoded = decode_packet(bytes);
+            if (decoded && decoded.packet.kind == PacketKind::data) {
+                int expected = -1;
+                (void)observer.first_data_key.compare_exchange_strong(expected,
+                    static_cast<int>(decoded.packet.data.encryption_key),
+                    std::memory_order_acq_rel);
+            }
+            return observer.channel->socket.send_to(bytes, peer);
+        }
+    };
+
+    const auto key_name = [](EncryptionKey key) -> const char* {
+        if (key == EncryptionKey::even)
+            return "even";
+        if (key == EncryptionKey::odd)
+            return "odd";
+        return "none";
+    };
+
+    struct Result {
+        bool c2l_ok = false;
+        bool l2c_ok = false;
+        bool cross_open_tx = true;
+        bool cross_open_rx = true;
+        bool delivered_one = false;
+        bool selector_matches = false;
+
+        [[nodiscard]] bool holds() const
+        {
+            return c2l_ok && l2c_ok && !cross_open_tx && !cross_open_rx
+                && delivered_one && selector_matches;
+        }
+    };
+
+    const auto run = [&](KeyLifetimeMutant mutant) {
+        const KeyLifetimeSeam seam(mutant);
+        // At start_peer_authentication(), no receive slot is ready yet; the
+        // #458 rule chooses the opposite of the handshake receive slot.
+        const EncryptionKey handshake_slot = EncryptionKey::none;
+        const EncryptionKey expected_selector =
+            handshake_slot == EncryptionKey::odd ? EncryptionKey::even
+                                                 : EncryptionKey::odd;
+
+        LiveAg1Listener listener;
+        auto member = connect_lifetime_member(
+            listener, listener.sockets.caller, true, {});
+        std::shared_ptr<CryptoSession> caller_crypto;
+        std::shared_ptr<CryptoSession> listener_crypto;
+        {
+            const auto caller_record =
+                compat::SocketRegistry::instance().find(member.caller);
+            const auto listener_record =
+                compat::SocketRegistry::instance().find(
+                    member.snapshot.member_socket);
+            REQUIRE(caller_record);
+            REQUIRE(listener_record);
+            std::lock_guard c_lock(caller_record->mutex);
+            std::lock_guard l_lock(listener_record->mutex);
+            caller_crypto = caller_record->crypto;
+            listener_crypto = listener_record->crypto;
+        }
+        REQUIRE(caller_crypto);
+        REQUIRE(listener_crypto);
+
+        // Verify both directions seal with their own derived transmit key
+        // under the #458 selector rule and that cross-direction opening fails.
+        const auto check_direction = [&](CryptoSession& sender,
+                                         CryptoSession& receiver,
+                                         std::uint32_t seq, bool& cross_open) {
+            DataHeader header {};
+            header.sequence = SequenceNumber {seq};
+            header.message_number = 1U;
+            header.boundary = MessageBoundary::solo;
+            header.timestamp = PacketTimestamp {1'000U};
+            header.destination_socket_id = 42U;
+            header.encryption_key = sender.active_sender_key();
+            const std::array<std::byte, 16> plain {std::byte {0x41},
+                std::byte {0x47}, std::byte {0x31}, std::byte {0x2d},
+                std::byte {0x4b}, std::byte {0x45}, std::byte {0x59},
+                std::byte {0x2d}, std::byte {0x31}, std::byte {0x32},
+                std::byte {0x33}, std::byte {0x34}, std::byte {0x35},
+                std::byte {0x36}, std::byte {0x37}, std::byte {0x38}};
+            std::array<std::byte, 16> cipher {};
+            std::array<std::byte, 16> tag {};
+            std::array<std::byte, 16> opened {};
+            EncryptionKey used = EncryptionKey::none;
+            if (sender.seal(header, plain, cipher, tag, used) != Error::none)
+                return false;
+            if (used != expected_selector
+                || header.encryption_key != expected_selector)
+                return false;
+            // Opposite direction's receive key must reject this ciphertext.
+            std::array<std::byte, 16> wrong {};
+            cross_open = sender.open(header, cipher, tag, wrong) == Error::none;
+            if (receiver.open(header, cipher, tag, opened) != Error::none
+                || !std::ranges::equal(plain, opened))
+                return false;
+            return !cross_open;
+        };
+
+        Result result;
+        result.c2l_ok = check_direction(
+            *caller_crypto, *listener_crypto, 100U, result.cross_open_tx);
+        result.l2c_ok = check_direction(
+            *listener_crypto, *caller_crypto, 200U, result.cross_open_rx);
+
+        WireKeyObserver wire(member.caller);
+        REQUIRE_EQ(lifetime_send(member.caller, 1), 1U);
+        const auto delivered =
+            lifetime_receive(listener, member.snapshot.listener_group_socket,
+                std::chrono::milliseconds(600));
+        const int wire_key =
+            wire.first_data_key.load(std::memory_order_acquire);
+        result.delivered_one = delivered.size() == 1U;
+        result.selector_matches =
+            wire_key == static_cast<int>(expected_selector);
+        if (mutant == KeyLifetimeMutant::none) {
+            std::fprintf(stderr,
+                "[KEY_TEST] {\"selector\":\"%s\",\"handshake_slot\":\"%s\","
+                "\"cross_open_tx\":%s,\"cross_open_rx\":%s}\n",
+                key_name(static_cast<EncryptionKey>(wire_key)),
+                key_name(handshake_slot),
+                result.cross_open_tx ? "true" : "false",
+                result.cross_open_rx ? "true" : "false");
+        }
+        (void)srt_close(member.snapshot.listener_group_socket);
+        return result;
+    };
+
+    REQUIRE(run(KeyLifetimeMutant::none).holds());
+    // MG-KL-17: sealing with the receive key slot instead of transmit must fail.
+    REQUIRE(!run(KeyLifetimeMutant::ag1_seal_uses_receive_key).holds());
+}
+
+TEST(ag1_join_refuses_different_verified_key)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        const auto pin_a = public_key(1);
+        const auto pin_b = public_key(3);
+        std::vector<std::byte> both;
+        both.insert(both.end(), pin_a.begin(), pin_a.end());
+        both.insert(both.end(), pin_b.begin(), pin_b.end());
+        listener.trusted_pins = std::move(both);
+    }
+
+    auto first =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = first.snapshot.listener_group_socket;
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(first.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
+
+    // Attempt JOIN with a second trusted key (key 3 instead of key 1).
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    const auto key_b = scalar(3);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child,
+                   SRTO_ROBOTWEAX_PEERAUTH_KEY, key_b.data(), key_b.size()),
+        0);
+    const auto binding = live_join_binding(first.snapshot);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context, binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.child, selected, false));
+    (void)srt_connect_debug(listener.sockets.child,
+        reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+        sizeof(listener.sockets.address), static_cast<int>(first_isn));
+
+    // Listener must refuse the JOIN before offering a prepared member.
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 250), 0);
+    listener.require_empty();
+
+    // The CREATE member keeps delivering.
+    REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
+    const auto delivered =
+        lifetime_receive(listener, group, std::chrono::milliseconds(600));
+    REQUIRE_EQ(delivered.size(), 3U);
+    (void)srt_close(group);
+}
+
+TEST(ag1_key_lifetime_refuses_writes_beyond_limit_in_burst)
+{
+    // Use a long drain margin (2 s) so ending on ACK of E is clearly
+    // distinguishable from waiting for the drain deadline.
+    const KeyLifetimeSeam seam(KeyLifetimeMutant::none, test_lifetime_positions,
+        test_lifetime_window, 2'000'000);
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = member.snapshot.listener_group_socket;
+
+    // Queue E - 3 packets, then burst across E - 2 .. E + 4 in one tight loop.
+    constexpr unsigned prefix = test_lifetime_positions - 3U;
+    REQUIRE_EQ(lifetime_send(member.caller, prefix, 0U), prefix);
+
+    unsigned accepted_in_burst = 0;
+    unsigned refused_in_burst = 0;
+    for (unsigned i = 0; i < 7U; ++i) {
+        std::array<char, 16> payload {};
+        std::snprintf(payload.data(), payload.size(), "m%05u", prefix + i);
+        if (srt_sendmsg2(member.caller, payload.data(), 8, nullptr) == 8)
+            ++accepted_in_burst;
+        else
+            ++refused_in_burst;
+    }
+    REQUIRE_EQ(accepted_in_burst, 3U);
+    REQUIRE_EQ(refused_in_burst, 4U);
+
+    const auto burst_done = std::chrono::steady_clock::now();
+    REQUIRE(lifetime_wait(
+        [&] {
+            return lifetime_socket_reason(member.caller)
+                == ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME;
+        },
+        std::chrono::milliseconds(1500)));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - burst_done)
+            .count();
+    REQUIRE(elapsed_ms < 1500);
+
+    const auto delivered =
+        lifetime_receive(listener, group, std::chrono::milliseconds(800));
+    REQUIRE_EQ(delivered.size(), test_lifetime_positions);
+    (void)srt_close(group);
+}
+
+TEST(ag1_join_refuses_misaligned_initial_sequence)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto first =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = first.snapshot.listener_group_socket;
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(first.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
+
+    REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
+        3U);
+
+    const auto binding = live_join_binding(first.snapshot);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context, binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+
+    // Misaligned JOIN (+10000 packets ahead of group window) must be refused.
+    const std::uint32_t misaligned_isn = (first_isn + 10'000U) & 0x7fff'ffffU;
+    const SRTSOCKET bad_join = srt_create_socket();
+    REQUIRE(bad_join != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(bad_join, true);
+    REQUIRE_EQ(srt_setsockflag(
+                   bad_join, SRTO_PBKEYLEN, &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(bad_join, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        bad_join, selected, false, misaligned_isn));
+    (void)srt_connect(bad_join,
+        reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+        sizeof(listener.sockets.address));
+
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 250), 0);
+    listener.require_empty();
+    (void)srt_close(bad_join);
+
+    // CREATE member keeps delivering normally.
+    REQUIRE_EQ(lifetime_send(first.caller, 3, 100U), 3U);
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
+        3U);
+
+    // Aligned JOIN using the caller interface succeeds and commits.
+    const std::uint32_t aligned_isn = (first_isn + 6U) & 0x7fff'ffffU;
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.child, selected, false, aligned_isn));
+    REQUIRE_EQ(srt_connect(listener.sockets.child,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 join_snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                   &handle, &join_snapshot, sizeof(join_snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    PreparedHandle join_prepared {
+        handle, &robotweax_srt_private_ag1_release_v1};
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(join_prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    (void)srt_close(group);
+}
+
+TEST(ag1_precommit_shutdown_retires_child_immediately)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener(15'000);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        // Long ticket lifetime so only immediate retirement can remove the
+        // child socket within the short wait below.
+        listener.ticket_lifetime_ns = 15'000'000'000ULL;
+    }
+
+    auto member = connect_lifetime_member(
+        listener, listener.sockets.caller, true, {}, /*commit=*/false);
+    const SRTSOCKET child_sock = member.snapshot.member_socket;
+
+    std::uint32_t child_protocol_id = 0;
+    std::shared_ptr<compat::DatagramChannel> caller_channel;
+    IpEndpoint listener_endpoint {};
+    {
+        const auto child_record =
+            compat::SocketRegistry::instance().find(child_sock);
+        REQUIRE(child_record);
+        std::lock_guard lock(child_record->mutex);
+        child_protocol_id = child_record->protocol_socket_id;
+    }
+    {
+        const auto caller_record =
+            compat::SocketRegistry::instance().find(member.caller);
+        REQUIRE(caller_record);
+        std::lock_guard lock(caller_record->mutex);
+        caller_channel = caller_record->channel;
+        listener_endpoint = caller_record->peer_endpoint;
+    }
+    REQUIRE(caller_channel);
+
+    // Inject a spoofed pre-commit SHUTDOWN targeting the unpublished child.
+    MutablePacketView shutdown_packet {};
+    shutdown_packet.kind = PacketKind::control;
+    shutdown_packet.control.type = ControlType::shutdown;
+    shutdown_packet.control.destination_socket_id = child_protocol_id;
+    std::array<std::byte, 64> encoded {};
+    const auto encoded_result = encode_packet(shutdown_packet, encoded);
+    REQUIRE(encoded_result);
+    REQUIRE(caller_channel->socket.send_to(
+        std::span {encoded}.first(encoded_result.bytes_written),
+        listener_endpoint));
+
+    // The child socket must be retired promptly without waiting for ticket expiry.
+    REQUIRE(lifetime_wait(
+        [&] {
+            return !compat::SocketRegistry::instance().find(child_sock);
+        },
+        std::chrono::milliseconds(1000)));
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member.prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+}
+
+TEST(ag1_precommit_keepalive_prevents_caller_idle_drop)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener(30'000);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        // Maximum 30 s relay ticket deadline.
+        listener.ticket_lifetime_ns = 30'000'000'000ULL;
+    }
+
+    // Caller with a 1500 ms peer idle timeout; listener keeps default 5 s
+    // (1 s keepalive cadence) and withholds commit for 2.2 s.
+    const int caller_idle_ms = 1500;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PEERIDLETIMEO,
+                   &caller_idle_ms, sizeof(caller_idle_ms)),
+        0);
+
+    auto member = connect_lifetime_member(
+        listener, listener.sockets.caller, true, {}, /*commit=*/false);
+    const auto group = member.snapshot.listener_group_socket;
+
+    // Wait well past caller's peer idle timeout while prepared member waits.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+    REQUIRE_EQ(srt_getsockstate(member.caller), SRTS_CONNECTED);
+
+    // Now commit and verify media flows cleanly.
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member.prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(lifetime_send(member.caller, 3), 3U);
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
+        3U);
+    (void)srt_close(group);
+}
+
+TEST(ag1_post_m3_km_wait_is_capped_separately)
+{
+    const KeyLifetimeSeam seam;
+    const int long_timeout_ms = 30'000;
+    // Cap per-IP pending setups to 1 so caller 2 must wait for caller 1's
+    // separate ~3 s post-M3 KM cap to abort caller 1's setup rather than
+    // entering a second parallel slot immediately.
+    LiveAg1Listener listener(long_timeout_ms, 1);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.ticket_lifetime_ns = 30'000'000'000ULL;
+    }
+
+    // Grab caller 1's protocol socket ID so the listener send hook drops only
+    // KM packets destined to caller 1 after M3 succeeds.
+    std::uint32_t stalled_peer_id = 0;
+    {
+        const auto caller_record =
+            compat::SocketRegistry::instance().find(listener.sockets.caller);
+        REQUIRE(caller_record);
+        std::lock_guard lock(caller_record->mutex);
+        stalled_peer_id = caller_record->protocol_socket_id;
+    }
+
+    struct KmDropHook {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::uint32_t target_id = 0;
+        std::atomic<bool> km_seen {false};
+
+        KmDropHook(SRTSOCKET listener_socket, std::uint32_t id)
+            : target_id(id)
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(listener_socket);
+            REQUIRE(record);
+            {
+                std::lock_guard lock(record->mutex);
+                channel = record->channel;
+            }
+            REQUIRE(channel);
+            channel->set_send_hook_for_testing(send, this);
+        }
+        ~KmDropHook()
+        {
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+        }
+        static UdpIoResult send(std::span<const std::byte> bytes,
+            IpEndpoint peer, void* opaque) noexcept
+        {
+            auto& hook = *static_cast<KmDropHook*>(opaque);
+            const auto decoded = decode_packet(bytes);
+            if (decoded && decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.type == ControlType::user_defined
+                && decoded.packet.control.destination_socket_id
+                    == hook.target_id) {
+                hook.km_seen.store(true, std::memory_order_release);
+                return {.bytes_transferred = bytes.size()};
+            }
+            return hook.channel->socket.send_to(bytes, peer);
+        }
+    };
+    KmDropHook hook(listener.sockets.listener, stalled_peer_id);
+
+    // Start caller 1 nonblocking; it completes M1-M3 and then stalls in KM.
+    const int nonblocking = 0;
+    const int key_length = 32;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_SNDSYN,
+                   &nonblocking, sizeof(nonblocking)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_RCVSYN,
+                   &nonblocking, sizeof(nonblocking)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_CONNTIMEO,
+                   &long_timeout_ms, sizeof(long_timeout_ms)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    const Fa2Binding binding {};
+    const pa::Ag1Binding selected {binding.context, {}, binding.caller_group,
+        binding.listener_group, binding.slot};
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.caller, selected, true));
+    REQUIRE_EQ(srt_connect(listener.sockets.caller,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+
+    // Wait for listener to verify M3 and emit its first KM packet.
+    REQUIRE(lifetime_wait(
+        [&] {
+            return hook.km_seen.load(std::memory_order_acquire);
+        },
+        std::chrono::milliseconds(1500)));
+    const auto km_started = std::chrono::steady_clock::now();
+
+    // A second genuine caller must be admitted once the separate ~3 s KM cap
+    // aborts caller 1's setup, long before the 30 s ticket deadline.
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    const int caller2_timeout_ms = 6000;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_CONNTIMEO,
+                   &caller2_timeout_ms, sizeof(caller2_timeout_ms)),
+        0);
+    auto second =
+        connect_lifetime_member(listener, listener.sockets.child, true, {});
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - km_started)
+            .count();
+    REQUIRE(elapsed_ms >= 2500);
+    REQUIRE(elapsed_ms < 6000);
+
+    const auto group = second.snapshot.listener_group_socket;
+    REQUIRE_EQ(lifetime_send(second.caller, 3), 3U);
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
+        3U);
+    (void)srt_close(group);
+}
+
+TEST(ag1_concurrent_listener_setups_admit_in_parallel)
+{
+    const KeyLifetimeSeam seam;
+    const int long_timeout_ms = 30'000;
+    // Default per-IP pending setup limit is 2: a stalled AG1 caller in slot 1
+    // must not delay a second genuine AG1 CREATE caller entering slot 2.
+    LiveAg1Listener listener(long_timeout_ms);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.ticket_lifetime_ns = 30'000'000'000ULL;
+    }
+
+    std::uint32_t stalled_peer_id = 0;
+    {
+        const auto caller_record =
+            compat::SocketRegistry::instance().find(listener.sockets.caller);
+        REQUIRE(caller_record);
+        std::lock_guard lock(caller_record->mutex);
+        stalled_peer_id = caller_record->protocol_socket_id;
+    }
+
+    struct KmDropHook {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::uint32_t target_id = 0;
+        std::atomic<bool> km_seen {false};
+
+        KmDropHook(SRTSOCKET listener_socket, std::uint32_t id)
+            : target_id(id)
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(listener_socket);
+            REQUIRE(record);
+            {
+                std::lock_guard lock(record->mutex);
+                channel = record->channel;
+            }
+            REQUIRE(channel);
+            channel->set_send_hook_for_testing(send, this);
+        }
+        ~KmDropHook()
+        {
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+        }
+        static UdpIoResult send(std::span<const std::byte> bytes,
+            IpEndpoint peer, void* opaque) noexcept
+        {
+            auto& hook = *static_cast<KmDropHook*>(opaque);
+            const auto decoded = decode_packet(bytes);
+            if (decoded && decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.destination_socket_id
+                    == hook.target_id
+                && decoded.packet.control.type == ControlType::user_defined
+                && (decoded.packet.control.subtype == 0x7f03U
+                    || decoded.packet.control.subtype == 0x7f04U)) {
+                hook.km_seen.store(true, std::memory_order_release);
+                return {.bytes_transferred = bytes.size()};
+            }
+            return hook.channel->socket.send_to(bytes, peer);
+        }
+    };
+    KmDropHook hook(listener.sockets.listener, stalled_peer_id);
+
+    const int nonblocking = 0;
+    const int key_length = 32;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_SNDSYN,
+                   &nonblocking, sizeof(nonblocking)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_RCVSYN,
+                   &nonblocking, sizeof(nonblocking)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_CONNTIMEO,
+                   &long_timeout_ms, sizeof(long_timeout_ms)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    const Fa2Binding binding {};
+    const pa::Ag1Binding selected {binding.context, {}, binding.caller_group,
+        binding.listener_group, binding.slot};
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.caller, selected, true));
+    REQUIRE_EQ(srt_connect(listener.sockets.caller,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+
+    REQUIRE(lifetime_wait(
+        [&] {
+            return hook.km_seen.load(std::memory_order_acquire);
+        },
+        std::chrono::milliseconds(1500)));
+    const auto started = std::chrono::steady_clock::now();
+
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    auto second =
+        connect_lifetime_member(listener, listener.sockets.child, true, {});
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count();
+    // Caller 2 enters slot 2 in parallel without waiting for caller 1's ~3 s
+    // post-M3 KM cap.
+    REQUIRE(elapsed_ms < 1500);
+
+    const auto group = second.snapshot.listener_group_socket;
+    REQUIRE_EQ(lifetime_send(second.caller, 3), 3U);
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
+        3U);
+    (void)srt_close(group);
+}
+
+TEST(ag1_domain_separation_rejects_cross_profile_proofs_keys_and_macs)
+{
+    auto& provider = default_crypto_provider();
+
+    // 1. Signing contexts: AG1 and ordinary PEERAUTH must not cross-verify
+    //    even on the exact same key and transcript hash.
+    pa::Digest hash {};
+    for (std::size_t i = 0; i < hash.size(); ++i)
+        hash[i] = std::byte(0x40U + i);
+
+    const auto make_signed = [&](std::string_view context,
+                                 std::array<std::byte, 160>& buffer) {
+        std::fill_n(buffer.begin(), 64, std::byte {0x20});
+        for (std::size_t i = 0; i < context.size(); ++i)
+            buffer[64 + i] = std::byte(static_cast<unsigned char>(context[i]));
+        buffer[64 + context.size()] = std::byte {};
+        std::copy(
+            hash.begin(), hash.end(), buffer.data() + 65 + context.size());
+        return std::span {buffer}.first(65 + context.size() + hash.size());
+    };
+
+    std::unique_ptr<P256Key> identity;
+    REQUIRE_EQ(provider.import_p256_key(scalar(1), identity), Error::none);
+    std::array<std::byte, 64> pub {};
+    REQUIRE_EQ(identity->public_key(pub), Error::none);
+
+    for (const bool caller : {false, true}) {
+        const std::string_view ord_ctx = caller
+            ? "Robotweax SRT peer authentication 1, caller"
+            : "Robotweax SRT peer authentication 1, listener";
+        const std::string_view ag1_ctx = caller
+            ? "Robotweax SRT AG1 peer authentication 1, caller"
+            : "Robotweax SRT AG1 peer authentication 1, listener";
+        std::array<std::byte, 160> ord_msg {}, ag1_msg {};
+        const auto ord_span = make_signed(ord_ctx, ord_msg);
+        const auto ag1_span = make_signed(ag1_ctx, ag1_msg);
+
+        std::array<std::byte, 64> ord_sig {}, ag1_sig {};
+        REQUIRE_EQ(identity->sign_sha256(ord_span, ord_sig), Error::none);
+        REQUIRE_EQ(identity->sign_sha256(ag1_span, ag1_sig), Error::none);
+        REQUIRE_EQ(
+            provider.verify_p256_sha256(pub, ord_span, ord_sig), Error::none);
+        REQUIRE_EQ(
+            provider.verify_p256_sha256(pub, ag1_span, ag1_sig), Error::none);
+        REQUIRE(
+            provider.verify_p256_sha256(pub, ord_span, ag1_sig) != Error::none);
+        REQUIRE(
+            provider.verify_p256_sha256(pub, ag1_span, ord_sig) != Error::none);
+    }
+
+    // 2. KeySchedule (HKDF-Expand + PBKDF2 salt): same inputs must derive
+    //    distinct confirmation tags, session keys, and wrapping keys.
+    pa::Digest shared {}, caller_nonce {}, listener_nonce {}, caller_hash {};
+    for (std::size_t i = 0; i < 32U; ++i) {
+        shared[i] = std::byte(0x10U + i);
+        caller_nonce[i] = std::byte(0x20U + i);
+        listener_nonce[i] = std::byte(0x30U + i);
+        caller_hash[i] = std::byte(0x50U + i);
+    }
+    const auto passphrase = std::as_bytes(std::span {"shared-test-pass", 16});
+    std::array<std::byte, 64> fake_sig {};
+    fake_sig[0] = std::byte {1};
+
+    pa::KeySchedule ord_sched(provider, false);
+    pa::KeySchedule ag1_sched(provider, true);
+    REQUIRE_EQ(ord_sched.start(shared, hash), Error::none);
+    REQUIRE_EQ(ag1_sched.start(shared, hash), Error::none);
+
+    pa::Digest ord_ltag {}, ag1_ltag {};
+    REQUIRE_EQ(
+        ord_sched.listener_confirmation(fake_sig, ord_ltag), Error::none);
+    REQUIRE_EQ(
+        ag1_sched.listener_confirmation(fake_sig, ag1_ltag), Error::none);
+    REQUIRE(!std::ranges::equal(ord_ltag, ag1_ltag));
+
+    REQUIRE_EQ(ord_sched.derive_authenticated_keys(
+                   passphrase, caller_nonce, listener_nonce, caller_hash, 32),
+        Error::none);
+    REQUIRE_EQ(ag1_sched.derive_authenticated_keys(
+                   passphrase, caller_nonce, listener_nonce, caller_hash, 32),
+        Error::none);
+
+    pa::Digest ord_ctag {}, ag1_ctag {};
+    REQUIRE_EQ(ord_sched.caller_confirmation(fake_sig, ord_ctag), Error::none);
+    REQUIRE_EQ(ag1_sched.caller_confirmation(fake_sig, ag1_ctag), Error::none);
+    REQUIRE(!std::ranges::equal(ord_ctag, ag1_ctag));
+    REQUIRE(
+        !std::ranges::equal(ord_sched.session_key(), ag1_sched.session_key()));
+    REQUIRE(!std::ranges::equal(
+        ord_sched.wrapping_key(true), ag1_sched.wrapping_key(true)));
+    REQUIRE(!std::ranges::equal(
+        ord_sched.wrapping_key(false), ag1_sched.wrapping_key(false)));
+
+    // 3. Runtime KM & FEC MAC headers: an AG1 envelope or FEC packet must not
+    //    verify under ordinary PEERAUTH and the reverse.
+    LiveAg1Listener listener;
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    std::shared_ptr<CryptoSession> ag1_crypto;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(member.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        ag1_crypto = record->crypto;
+    }
+    REQUIRE(ag1_crypto && ag1_crypto->session_authentication());
+
+    std::array<std::byte, 16> km_payload {};
+    km_payload[0] = std::byte {0x5a};
+    std::array<std::byte, 128> ag1_km_env {};
+    std::size_t ag1_km_written = 0;
+    REQUIRE_EQ(ag1_crypto->session_authentication()->seal(
+                   true, km_payload, ag1_km_env, ag1_km_written),
+        Error::none);
+
+    PublicPeerSockets ord_sockets;
+    ord_sockets.listen();
+    REQUIRE_EQ(ord_sockets.connect(), 0);
+    ord_sockets.child = srt_accept(ord_sockets.listener, nullptr, nullptr);
+    REQUIRE(ord_sockets.child != SRT_INVALID_SOCK);
+    std::shared_ptr<CryptoSession> ord_listener_crypto;
+    std::shared_ptr<CryptoSession> ord_caller_crypto;
+    {
+        const auto lrec =
+            compat::SocketRegistry::instance().find(ord_sockets.child);
+        REQUIRE(lrec);
+        std::lock_guard lock(lrec->mutex);
+        ord_listener_crypto = lrec->crypto;
+    }
+    {
+        const auto crec =
+            compat::SocketRegistry::instance().find(ord_sockets.caller);
+        REQUIRE(crec);
+        std::lock_guard lock(crec->mutex);
+        ord_caller_crypto = crec->crypto;
+    }
+    REQUIRE(
+        ord_listener_crypto && ord_listener_crypto->session_authentication());
+    REQUIRE(ord_caller_crypto && ord_caller_crypto->session_authentication());
+
+    std::array<std::byte, 128> ord_km_env {};
+    std::size_t ord_km_written = 0;
+    REQUIRE_EQ(ord_caller_crypto->session_authentication()->seal(
+                   true, km_payload, ord_km_env, ord_km_written),
+        Error::none);
+
+    std::span<const std::byte> opened;
+    REQUIRE(!ord_listener_crypto->session_authentication()->open(
+        true, std::span {ag1_km_env}.first(ag1_km_written), opened));
+    REQUIRE(!ag1_crypto->session_authentication()->open(
+        true, std::span {ord_km_env}.first(ord_km_written), opened));
+
+    DataHeader fec_header {};
+    fec_header.sequence = SequenceNumber {100U};
+    fec_header.message_number = 0U;
+    std::array<std::byte, 16> parity {};
+    parity[0] = std::byte {0xa5};
+    std::array<std::byte, 128> ag1_fec {}, ord_fec {};
+    std::size_t ag1_fec_len = 0, ord_fec_len = 0;
+    REQUIRE_EQ(ag1_crypto->session_authentication()->seal_fec(
+                   fec_header, parity, ag1_fec, ag1_fec_len),
+        Error::none);
+    REQUIRE_EQ(ord_caller_crypto->session_authentication()->seal_fec(
+                   fec_header, parity, ord_fec, ord_fec_len),
+        Error::none);
+    REQUIRE(!ord_listener_crypto->session_authentication()->open_fec(
+        fec_header, std::span {ag1_fec}.first(ag1_fec_len), opened));
+    REQUIRE(!ag1_crypto->session_authentication()->open_fec(
+        fec_header, std::span {ord_fec}.first(ord_fec_len), opened));
+
+    (void)srt_close(member.snapshot.listener_group_socket);
+}
+
+TEST(ag1_join_sequence_window_follows_receive_capacity)
+{
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener;
+    auto first =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = first.snapshot.listener_group_socket;
+    std::uint32_t first_isn = 0;
+    {
+        const auto record =
+            compat::SocketRegistry::instance().find(first.caller);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        first_isn = record->connection_initial_sequence;
+    }
+
+    const auto binding = live_join_binding(first.snapshot);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.create = false;
+        listener.binding = binding;
+    }
+    const pa::Ag1Binding selected {binding.context, binding.incarnation,
+        binding.caller_group, binding.listener_group, binding.slot};
+    const int key_length = 32;
+
+    // Default receive buffer capacity is 8192 packets: a JOIN at +9000 lies
+    // outside the capacity bound and must be refused.
+    const std::uint32_t outside_isn = (first_isn + 9000U) & 0x7fff'ffffU;
+    const SRTSOCKET outside_join = srt_create_socket();
+    REQUIRE(outside_join != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(outside_join, true);
+    REQUIRE_EQ(srt_setsockflag(outside_join, SRTO_PBKEYLEN, &key_length,
+                   sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(outside_join, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        outside_join, selected, false, outside_isn));
+    (void)srt_connect(outside_join,
+        reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+        sizeof(listener.sockets.address));
+
+    pollfd event {listener.poll_fd, POLLIN, 0};
+    REQUIRE_EQ(::poll(&event, 1, 250), 0);
+    listener.require_empty();
+    (void)srt_close(outside_join);
+
+    // CREATE member keeps delivering normally.
+    REQUIRE_EQ(lifetime_send(first.caller, 3), 3U);
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
+        3U);
+
+    // A JOIN at +5000 (above the old fixed 4096, but inside the 8192-packet
+    // receive capacity) must be accepted and commit cleanly.
+    const std::uint32_t inside_isn = (first_isn + 5000U) & 0x7fff'ffffU;
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.child, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.child, selected, false, inside_isn));
+    REQUIRE_EQ(srt_connect(listener.sockets.child,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+    REQUIRE_EQ(::poll(&event, 1, 1000), 1);
+    robotweax_srt_private_ag1_prepared_v1* handle = nullptr;
+    robotweax_srt_private_ag1_snapshot_v1 join_snapshot {};
+    REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(listener.watch,
+                   &handle, &join_snapshot, sizeof(join_snapshot)),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    PreparedHandle join_prepared {
+        handle, &robotweax_srt_private_ag1_release_v1};
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(join_prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    (void)srt_close(group);
+}
+#endif
+#endif
+
+TEST(ag1_child_profile_matching_ordinary_channel)
+{
+    g2_ag1_p1_ordinary_byte_identity();
+    Ag1ChildListener fixture;
+    fixture.ordinary_caller(child_ordinary_channel);
+    REQUIRE_EQ(fixture.sockets.connect(), 0);
+    fixture.sockets.child =
+        srt_accept(fixture.sockets.listener, nullptr, nullptr);
+    REQUIRE(fixture.sockets.child != SRT_INVALID_SOCK);
+    REQUIRE_EQ(fixture.chosen.load(), 1U);
+    REQUIRE(fixture.stable_selection.load());
+}
+
+TEST(ag1_child_profile_matching_ag1_channel)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.bind();
+    caller.send(caller.offer);
+    const auto response = caller.response();
+    REQUIRE_EQ(fixture.chosen.load(), 2U);
+    REQUIRE(fixture.stable_selection.load());
+    caller.require_m2_binding(response);
+    caller.confirm(response);
+    fixture.require_private_proof();
+}
+
+TEST(ag1_child_profile_ag1_caller_on_ordinary_channel)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.set_stream(caller.offer, child_ordinary_channel);
+    caller.bind();
+    caller.send(caller.offer);
+    caller.require_refusal();
+    REQUIRE_EQ(fixture.chosen.load(), 1U);
+    fixture.require_no_proof();
+}
+
+TEST(ag1_child_profile_ordinary_caller_on_ag1_channel)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address, false);
+    caller.bind();
+    caller.send(caller.offer);
+    caller.require_refusal();
+    REQUIRE_EQ(fixture.chosen.load(), 2U);
+    fixture.require_no_proof();
+}
+
+TEST(ag1_child_profile_stream_id_changed_in_transit)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.bind();
+    auto changed = caller.offer;
+    caller.set_stream(changed, child_ordinary_channel);
+    caller.send(changed);
+    caller.require_refusal();
+    REQUIRE_EQ(fixture.chosen.load(), 1U);
+    fixture.require_no_proof();
+}
+
+TEST(ag1_child_profile_unknown_stream_id)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.set_stream(caller.offer, child_unknown_channel);
+    caller.bind();
+    caller.send(caller.offer);
+    caller.require_refusal();
+    REQUIRE_EQ(fixture.chosen.load(), 3U);
+    fixture.require_no_proof();
+    std::lock_guard lock(fixture.child->mutex);
+    REQUIRE(!fixture.child->selected_child_profile);
+}
+
+TEST(ag1_child_profile_callback_success_without_profile_refused)
+{
+    Ag1ChildListener fixture(true, true);
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.set_stream(caller.offer, child_unknown_channel);
+    caller.bind();
+    caller.send(caller.offer);
+    caller.require_refusal();
+    REQUIRE_EQ(fixture.chosen.load(), 3U);
+    REQUIRE(fixture.installed_credentials_without_profile.load());
+    fixture.require_no_proof();
+    std::lock_guard lock(fixture.child->mutex);
+    REQUIRE(!fixture.child->selected_child_profile);
+}
+
+TEST(ag1_child_profile_private_listener_without_callback_refused)
+{
+    Ag1ChildListener fixture(false);
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.bind();
+    caller.send(caller.offer);
+    REQUIRE(!caller.udp.wait_readable(500).ready);
+    const int asynchronous = 0;
+    REQUIRE_EQ(srt_setsockflag(fixture.sockets.listener, SRTO_RCVSYN,
+                   &asynchronous, sizeof(asynchronous)),
+        0);
+    fixture.sockets.child =
+        srt_accept(fixture.sockets.listener, nullptr, nullptr);
+    REQUIRE_EQ(fixture.sockets.child, SRT_INVALID_SOCK);
+}
+
+TEST(ag1_child_profile_noncanonical_stream_id)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.bind();
+    auto changed = caller.offer;
+    const auto stream = caller.stream_record(changed);
+    // The last logical word is "f", NUL, NUL, NUL. Change the final pad
+    // byte, which is first on the wire in the reversed four-byte word.
+    stream[stream.size() - 4] = std::byte {'x'};
+    const auto decoded = decode_extension(stream);
+    REQUIRE(decoded);
+    const auto name = decode_extension_text(decoded.extension);
+    REQUIRE(name);
+    REQUIRE_EQ(name.view(), child_ag1_channel);
+    caller.send(changed);
+    caller.require_refusal();
+    REQUIRE_EQ(fixture.chosen.load(), 2U);
+    fixture.require_no_proof(true);
+}
+
+TEST(ag1_child_profile_stream_id_changed_to_other_ag1_channel)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.bind();
+    auto changed = caller.offer;
+    caller.set_stream(changed, child_other_ag1_channel);
+    caller.send(changed);
+    const auto response = caller.response();
+    REQUIRE_EQ(fixture.chosen.load(), 4U);
+    REQUIRE_EQ(response.stream_id.view(), child_other_ag1_channel);
+    REQUIRE_EQ(response.group_membership.group_id, child_other_listener_group);
+    pa::Record unused;
+    REQUIRE_EQ(caller.proof.prepare_confirmation(
+                   response.peer_authentication_payload.view(), unused),
+        Error::invalid_extension);
+    REQUIRE(caller.proof.failed());
+    REQUIRE_EQ(caller.provider.signatures, 0U);
+    fixture.require_no_proof(true);
+}
+
+TEST(ag1_child_profile_later_m1_cannot_replace)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.bind();
+    fixture.continue_callback.store(false);
+    caller.send(caller.offer);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+    while (
+        !fixture.waiting.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(fixture.waiting.load());
+    auto changed = caller.offer;
+    // The last record is PEERAUTH, with nonce at content offset 8.
+    changed[changed.size() - pa::content_size(pa::Message::offer) + 8] ^=
+        std::byte {1};
+    caller.send(changed);
+    fixture.continue_callback.store(true);
+    const auto first = caller.response();
+    caller.require_m2_binding(first);
+    caller.send(changed, first.packet.socket_id);
+    caller.send(caller.offer, first.packet.socket_id);
+    const auto replay = caller.response();
+    REQUIRE(std::ranges::equal(replay.peer_authentication_payload.view(),
+        first.peer_authentication_payload.view()));
+    caller.confirm(first);
+    fixture.require_private_proof(true);
+}
+
+TEST(ag1_child_profile_ag1_record_group_type)
+{
+    Ag1ChildListener fixture;
+    Ag1ChildCaller caller(fixture.sockets.address);
+    caller.bind();
+    auto changed = caller.offer;
+    const auto ag1_content = fa2_prefix(Fa2Phase::offer, {}).size() - 80;
+    changed[ag1_content + 4] = std::byte {1};
+    caller.send(changed);
+    caller.require_refusal();
+    REQUIRE_EQ(fixture.chosen.load(), 2U);
+    fixture.require_no_proof(true);
+}
+#endif // ROBOTWEAX_SRT_PRIVATE_AG1_P1

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compat/ag1_lock_diagnostics.hpp"
+
 #include "compat/retransmission_budget.hpp"
 #include "robotweax/srt/sequence.hpp"
 
@@ -239,7 +241,7 @@ private:
         bool valid = false;
     };
 
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::array<Entry, tally_capacity> entries_ {};
     std::uint64_t next_attempt_ = 0;
     std::atomic<std::uint64_t> multicast_packets_ {0};

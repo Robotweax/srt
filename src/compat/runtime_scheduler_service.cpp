@@ -1,3 +1,4 @@
+#include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/runtime_scheduler_service.hpp"
 #include "compat/process_owned.hpp"
 
@@ -89,7 +90,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
     std::shared_ptr<RuntimeScheduler> scheduler_;
 };
 

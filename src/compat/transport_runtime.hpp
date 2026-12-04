@@ -1,3 +1,5 @@
+#include "compat/ag1_lock_diagnostics.hpp"
+#include "compat/ag1_receive_observations.hpp"
 #pragma once
 
 #include "robotweax/srt/codec.hpp"
@@ -16,6 +18,9 @@
 #include "compat/statistics.hpp"
 #include "compat/submillisecond_pacing_platform.hpp"
 #include "compat/hybrid/hybrid_native.hpp"
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#include "compat/ag1_key_lifetime.hpp"
+#endif
 #ifdef ENABLE_MAXREXMITBW
 #include "compat/retransmission_budget.hpp"
 #endif
@@ -41,6 +46,14 @@ class MemberFilterRuntime;
 namespace robotweax::srt::compat {
 
 class ConnectionRuntime;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+class Ag1ChannelLease;
+#endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+namespace ag1 {
+class PreparedMember;
+}
+#endif
 class DispatchTransmitState;
 class RuntimeWorkExecutor;
 class GroupRuntimeAdmission;
@@ -147,8 +160,8 @@ public:
     void close() noexcept;
 
 private:
-    std::mutex mutex_;
-    std::condition_variable ready_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::vector<HandshakeEnvelope> entries_;
     std::size_t head_ = 0;
     std::size_t size_ = 0;
@@ -176,8 +189,8 @@ public:
     void close() noexcept;
 
 private:
-    std::mutex mutex_;
-    std::condition_variable ready_;
+    ::robotweax::srt::compat::lks::Mutex<> mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::vector<DatagramEnvelope> entries_;
     std::size_t capacity_ = 1U;
     std::size_t head_ = 0;
@@ -271,7 +284,7 @@ public:
     DatagramChannel& operator=(const DatagramChannel&) = delete;
 
     UdpSocket socket;
-    std::mutex receive_mutex;
+    ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
 
     [[nodiscard]] UdpIoResult send_datagram(
         std::span<const std::byte> bytes,
@@ -321,9 +334,37 @@ public:
         const MulticastIngressBinding* expected_binding = nullptr) noexcept;
     [[nodiscard]] bool replay_established_handshake(
         const HandshakeEnvelope& envelope) noexcept;
-    [[nodiscard]] bool register_setup_inbox(std::uint32_t protocol_socket_id,
-        IpEndpoint peer, std::shared_ptr<DatagramInbox> inbox,
-        std::uint32_t peer_socket_id = 0U) noexcept;
+    [[nodiscard]] bool register_setup_inbox(
+        std::uint32_t protocol_socket_id, IpEndpoint peer,
+        std::shared_ptr<DatagramInbox> inbox, std::uint32_t peer_socket_id = 0U
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        ,
+        bool live_ag1 = false
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        ,
+        std::shared_ptr<ag1::ReceiveObservations> ag1_observations = {}
+#endif
+#endif
+        ) noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    // Models an envelope queued while its route was still being resolved:
+    // live setup DATA is queued instead of dropped at the route, so the
+    // promotion drain has to discard and count it.
+    void queue_ag1_setup_data_for_testing() noexcept
+    {
+        ag1_queue_setup_data_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] std::uint64_t
+    ag1_setup_data_queued_for_testing() const noexcept
+    {
+        return ag1_setup_data_queued_.load(std::memory_order_acquire);
+    }
+    // Datagrams that have received their native stamp on this channel.
+    [[nodiscard]] std::uint64_t ag1_stamped_for_testing() const noexcept
+    {
+        return ag1_stamped_.load(std::memory_order_acquire);
+    }
+#endif
     void unregister_setup_inbox(
         std::uint32_t protocol_socket_id,
         const std::shared_ptr<DatagramInbox>& inbox) noexcept;
@@ -467,12 +508,20 @@ private:
     static constexpr int quiet_traffic_intervals = 10;
     bool slice_quiet_ = false;
     std::chrono::steady_clock::time_point last_datagram_time_ {};
-    std::mutex send_mutex_;
-    std::mutex lifecycle_mutex_;
-    std::condition_variable lifecycle_idle_;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    friend class Ag1ChannelLease;
+    friend struct Ag1ChannelTestAccess;
+    // Monotonic for this channel lifetime; start() never revives old AG1 leases.
+    bool ag1_sends_retired_ = false; // protected by send_mutex_
+#endif
+    ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::send>
+        send_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> lifecycle_mutex_;
+    ::robotweax::srt::compat::lks::ConditionVariable lifecycle_idle_;
     SendHook send_hook_ = nullptr;
     void* send_hook_context_ = nullptr;
-    std::mutex routes_mutex_;
+    ::robotweax::srt::compat::lks::Mutex<> routes_mutex_;
     struct ConnectionRoute {
         std::shared_ptr<ConnectionRuntime> runtime;
         PacketIngress provenance = PacketIngress::unicast_session;
@@ -508,7 +557,18 @@ private:
         IpEndpoint peer{};
         std::shared_ptr<DatagramInbox> inbox;
         std::uint32_t peer_socket_id = 0U;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        bool live_ag1 = false;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        std::shared_ptr<ag1::ReceiveObservations> ag1_observations;
+#endif
+#endif
     };
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    std::atomic<bool> ag1_queue_setup_data_ {false};
+    std::atomic<std::uint64_t> ag1_setup_data_queued_ {0};
+    std::atomic<std::uint64_t> ag1_stamped_ {0};
+#endif
     std::unordered_map<std::uint32_t, SetupRoute>
         setup_routes_;
     std::weak_ptr<HandshakeInbox> listener_inbox_;
@@ -536,6 +596,11 @@ private:
     bool send_work_notification_pending_ = false;
     bool receive_release_pending_ = false;
     std::atomic_bool running_ = false;
+#ifdef ROBOTWEAX_SRT_AG1_LOCK_DIAGNOSTICS
+    // Diagnostics only: set by the first start attempt and never cleared.
+    // lks::channel_stop_boundary grants some locks only while it is false.
+    std::atomic_bool ag1_start_attempted_ = false;
+#endif
 };
 
 class ConnectionRuntime {
@@ -560,6 +625,66 @@ public:
     using ReceivePopHook = void (*)(void*) noexcept;
     using CloseRetryHook = void (*)(void*) noexcept;
 
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    struct LiveAg1 {
+        std::shared_ptr<ag1::PreparedMember> member {};
+        KeyMaterialBuffer initial_request {};
+        Clock::time_point km_expiry {};
+        std::shared_ptr<ReadinessSource> receive_readiness {};
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        std::shared_ptr<ag1::ReceiveObservations> observations {};
+#endif
+        // Shared with the socket record; see compat/ag1_key_lifetime.hpp.
+        std::shared_ptr<ag1::LiveEndState> end {};
+    };
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    struct ReceiptProbe {
+        using Before = void (*)(void*) noexcept;
+        using After = void (*)(void*, std::int32_t, std::uint32_t,
+            std::uint32_t, Clock::time_point, Clock::time_point, bool) noexcept;
+        Before before = nullptr;
+        After after = nullptr;
+        std::shared_ptr<void> context;
+    };
+    void set_ag1_receipt_probe(
+        std::shared_ptr<const ReceiptProbe> probe) noexcept
+    {
+        std::lock_guard lock(ag1_receipt_probe_mutex_);
+        ag1_receipt_probe_ = std::move(probe);
+    }
+    [[nodiscard]] std::shared_ptr<const ReceiptProbe>
+    ag1_receipt_probe() const noexcept
+    {
+        std::lock_guard lock(ag1_receipt_probe_mutex_);
+        return ag1_receipt_probe_;
+    }
+    void disable_ag1_resends_for_testing() noexcept
+    {
+        ag1_never_resend_.store(true, std::memory_order_release);
+    }
+    void retain_ag1_data_for_testing() noexcept
+    {
+        ag1_retain_precommit_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool release_ag1_retained_for_testing() noexcept;
+    // Receiver playout deadline this runtime assigns to a DATA timestamp.
+    [[nodiscard]] std::optional<Clock::time_point>
+    ag1_playout_deadline_for_testing(PacketTimestamp timestamp) noexcept;
+    // Receive sequence the runtime was configured with, and the caller's own.
+    struct AppliedReceiveAlignment {
+        std::uint32_t applied = 0;
+        std::uint32_t wire = 0;
+    };
+    [[nodiscard]] AppliedReceiveAlignment
+    ag1_receive_alignment_for_testing() const noexcept
+    {
+        return ag1_receive_alignment_;
+    }
+    // Offers a shared Group transmit schedule to this runtime's own session.
+    [[nodiscard]] Error attach_shared_schedule_for_testing(
+        std::shared_ptr<SharedTransmitKeySchedule> schedule) noexcept;
+#endif
+#endif
     struct Configuration {
         std::weak_ptr<DatagramChannel> channel;
         std::shared_ptr<GroupRecord> group;
@@ -612,6 +737,9 @@ public:
         // Never installed by the public API.
         CloseRetryHook close_retry_hook_for_testing = nullptr;
         void* close_retry_context_for_testing = nullptr;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        std::optional<LiveAg1> live_ag1 {};
+#endif
     };
 
     explicit ConnectionRuntime(Configuration configuration);
@@ -1023,7 +1151,9 @@ private:
     void service_standby_rtt(std::uint64_t now) noexcept;
     void receive_standby_rtt(const PacketView&, std::uint64_t ingress) noexcept;
     [[nodiscard]] bool send_standby_rtt(const StandbyRttMessage&) noexcept;
-    mutable std::mutex mutex_;
+    mutable ::robotweax::srt::compat::lks::Mutex<
+        ::robotweax::srt::compat::lks::Kind::runtime>
+        mutex_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::Conclusions> hybrid_conclusions_;
     std::uint32_t hybrid_local_socket_id_ = 0;
@@ -1038,8 +1168,8 @@ private:
     std::uint64_t hybrid_membership_loss_at_ = 0;
     [[nodiscard]] bool hybrid_observation_current() const noexcept;
 #endif
-    std::condition_variable receive_ready_;
-    std::condition_variable send_ready_;
+    ::robotweax::srt::compat::lks::ConditionVariable receive_ready_;
+    ::robotweax::srt::compat::lks::ConditionVariable send_ready_;
     std::weak_ptr<DatagramChannel> channel_;
     GroupDataEgress group_data_egress_ {};
     // Allocated only on explicit internal external-original binding. Ownership
@@ -1085,6 +1215,58 @@ private:
     HandshakeAction handshake_replay_response_{};
     std::uint32_t handshake_replay_peer_cookie_ = 0;
     Acp1CallerTranscript acp1_caller_transcript_ {};
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    const std::optional<LiveAg1> live_ag1_;
+    // Key lifetime of a live AG1 member (compat/ag1_key_lifetime.hpp). All
+    // but the pending flag are guarded by mutex_.
+    std::uint32_t ag1_send_base_ = 0;
+    std::uint32_t ag1_receive_base_ = 0;
+    std::uint64_t ag1_sent_position_ = 0;
+    std::uint64_t ag1_highest_position_ = 0;
+    bool ag1_send_ended_ = false;
+    bool ag1_limit_exceeded_ = false;
+    std::optional<std::uint64_t> ag1_drain_deadline_microseconds_;
+    // Receiver: set when the member is to end (position E authenticated, or
+    // the peer's SHUTDOWN arrived with data still buffered). The member then
+    // ends once its receive buffer is empty.
+    std::optional<std::uint64_t> ag1_receive_end_since_microseconds_;
+    std::uint64_t ag1_receive_wait_base_microseconds_ = 0;
+    std::uint64_t ag1_receive_cap_base_microseconds_ = 0;
+    std::size_t ag1_receive_last_occupied_ = 0;
+    bool ag1_peer_shutdown_seen_ = false;
+    std::uint64_t ag1_precommit_next_keepalive_us_ = 0;
+    std::atomic<bool> ag1_end_pending_ {false};
+    // Declare one before any lock of an entry function: the member's
+    // "ended" event is then queued after mutex_ is released.
+    struct Ag1EndFlush {
+        ConnectionRuntime& runtime;
+        ~Ag1EndFlush()
+        {
+            runtime.flush_ag1_end();
+        }
+    };
+    // First terminal transition: fixes the end reason, once.
+    // False when the position is beyond the limit; the member is then
+    // broken and the packet must not be delivered.
+    [[nodiscard]] bool note_ag1_authenticated_position_locked(
+        SequenceNumber sequence) noexcept;
+    void note_ag1_terminal_locked(bool by_peer_shutdown) noexcept;
+    void begin_ag1_send_end_locked(std::uint64_t now) noexcept;
+    void begin_ag1_receive_end_locked(std::uint64_t now) noexcept;
+    // True while a receiving member keeps the old timer rule (mutants only).
+    [[nodiscard]] bool ag1_receive_timer_mutant() const noexcept;
+    void service_ag1_key_lifetime_locked(RuntimePollResult& result) noexcept;
+    void flush_ag1_end() noexcept;
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    mutable std::mutex ag1_receipt_probe_mutex_;
+    std::shared_ptr<const ReceiptProbe> ag1_receipt_probe_;
+    AppliedReceiveAlignment ag1_receive_alignment_ {};
+    std::atomic<bool> ag1_never_resend_ {false};
+    std::atomic<bool> ag1_retain_precommit_ {false};
+    // One marked DATA packet is sufficient for the black-box mutant.
+    std::optional<DatagramEnvelope> ag1_retained_for_testing_;
+#endif
+#endif
     std::shared_ptr<CryptoSession> crypto_;
     CryptoState receiver_key_state_ = CryptoState::unsecured;
     // Non-null only during poll(), while mutex_ is held. Counts actual UDP

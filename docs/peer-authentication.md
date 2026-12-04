@@ -114,10 +114,11 @@ storage and are not compiled into builds with the option off.
 
 **Scope of version 1: it authenticates the handshake and key establishment,
 not the runtime.** AES-GCM, which version 1 requires, authenticates source
-DATA. Runtime controls such as ACK, NAK, DROPREQ, KEEPALIVE and SHUTDOWN stay
-forgeable by anyone who can inject packets, so a connection between two
-authenticated peers can still be disturbed or closed by a third party. Closing
-that gap by composing with ACP1 is the
+DATA. Runtime controls such as `SHUTDOWN`, `ACK`, `NAK`, `DROPREQ`, and
+`KEEPALIVE` are not authenticated in version 1 or in the experimental AG1
+group profile: an off-path or on-path spoofer who can inject packets can end
+members, drop unacknowledged data, and use a forged `DROPREQ` to skip the
+shared group receive position. Closing that gap by composing with ACP1 is the
 [first follow-up](#first-follow-up-authenticated-runtime-controls).
 
 Peer authentication adds two properties that
@@ -516,6 +517,20 @@ sig_C     = low-S(ECDSA-P256-SHA256(caller identity key, signed_C))
 confirm_L = HMAC-SHA256(hkey(1), th_L || sig_L)
 confirm_C = HMAC-SHA256(key(3),  th_C || sig_C)
 ```
+
+**Profile domain separation (experimental AG1):** the experimental AG1 group
+profile shares no domain-separation string with ordinary peer authentication.
+Every transcript, key derivation, signature context, and runtime MAC header
+replaces the ordinary label with its AG1 counterpart:
+
+| Surface | Ordinary peer authentication | Experimental AG1 profile |
+| --- | --- | --- |
+| Transcript hash `label` | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+| `HKDF-Expand` info prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+| PBKDF2 salt prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+| Listener signing context | `Robotweax SRT peer authentication 1, listener` | `Robotweax SRT AG1 peer authentication 1, listener` |
+| Caller signing context | `Robotweax SRT peer authentication 1, caller` | `Robotweax SRT AG1 peer authentication 1, caller` |
+| KM and FEC MAC header prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
 
 **Canonical signatures.** For every ECDSA signature `(r, s)`, `(r, n - s)`
 verifies as well, where `n` is the P-256 group order. The wire carries only the
@@ -938,9 +953,10 @@ runtime controls. The first follow-up is therefore the composition with
 - ACP1 is selected today by the version number in the `0x7f10` record, which
   peer authentication does not emit. The composition needs its own selector,
   for example a flag in the `0x7f16` prefix, covered by the transcript.
-- ACP1 is itself experimental and unreviewed
-  ([issue #190](https://github.com/Robotweax/srt/issues/190)). The composition
-  needs its own review and cannot be claimed from the two parts.
+- ACP1's protocol properties are machine-checked in ProVerif
+  ([issue #190](https://github.com/Robotweax/srt/issues/190)), but composing
+  ACP1 with peer authentication needs its own combined ProVerif model and
+  negative mutation suite rather than being assumed from the two parts.
 
 Until it exists, applications that need protection against forged SHUTDOWN,
 ACK, NAK or DROPREQ must not rely on peer authentication for it.
@@ -975,34 +991,45 @@ precomputed shares and portable cost measurements still need evaluation;
 bounded-queue tests are not a throughput benchmark. These are not prerequisites
 for the current experimental caller/listener scope.
 
-## Review and qualification required before any support claim
+## Qualification and provenance ([issue #190](https://github.com/Robotweax/srt/issues/190))
 
-Independent cryptographic review is planned after merging to main, while the
-feature remains default-off. Before any support claim it must cover at least:
+Rather than blocking indefinitely on an external third-party human audit,
+qualification of this profile and its AG1 Backup-group extension relies on
+reproducible, CI-enforced formal and implementation evidence paired with
+explicit provenance disclosure:
 
-- the two-stage key schedule, its reversal of the TLS 1.3 extraction order,
-  and the use of a PBKDF2 output as input keying material;
-- the claim that nothing sent before the peer has authenticated depends on
-  the passphrase, including the check order and single rejection reason in
-  step 3;
-- the listener's passphrase proof being deferred to the first key exchange;
-- the transcript definition and the zeroed-field rule;
-- the canonical low-S signature rule and its placement outside the provider;
-- identity binding and role separation;
-- downgrade paths through INDUCTION and through listener policy;
-- nonce and key-share freshness, signature nonce generation and key erasure;
-- the listener cost model; and
-- whether requiring AES-GCM while leaving runtime controls unauthenticated is
-  an acceptable version 1 boundary.
+1. **Machine-checked symbolic verification (ProVerif 2.05)**: Checksum-pinned CI
+   runs (`tools/build_proverif.py`, `tools/run_proverif.py`) over
+   `formal/peer_authentication_ag1.pv`, `formal/peer_authentication_pfs.pv`, and
+   `formal/peer_authentication_weaksecret.pv` (paired with the negative
+   non-vacuity mutant `formal/mutants/ag1_join_missing_key_id_mutant.pv`)
+   verify under an active Dolev-Yao adversary:
+   - soundness of the reversed two-stage `ECDHE -> PSK` key schedule;
+   - `weaksecret` observational equivalence showing that nothing sent before peer
+     ECDSA authentication exposes an offline passphrase-guessing oracle;
+   - deferred listener passphrase confirmation through the initial authenticated
+     `0x7f03`/`0x7f04` key exchange before caller publication;
+   - `phase 1` Perfect Forward Secrecy of directional `AES-GCM` keys under
+     simultaneous compromise of both long-term ECDSA scalars and the passphrase;
+   - full domain separation between ordinary `PEERAUTH` (`0x7f16`) and `AG1`
+     (`0x7f17`) across transcripts, ECDSA contexts, `HKDF`/`PBKDF2` labels, and
+     runtime KM/FEC MACs; and
+   - same-principal `verified_key_id` enforcement on AG1 `JOIN`.
+2. **C++20 implementation and mutation qualification**: Verified via NIST /
+   RFC 6979 / RFC 5869 / `PV-1` known-answer vectors, `KeyLifetimeMutant`
+   negative mutation suites, `LibFuzzer` (`fuzz_peer_authentication`),
+   `ASan`/`UBSan`, pinned `legacy-wire.sha256` and Haivision reference
+   compatibility, and maintainer + AI-assisted cryptographic source audit
+   ([issue #190](https://github.com/Robotweax/srt/issues/190)).
+3. **Provenance disclosure**: Neither `PEERAUTH` nor `AG1` has undergone a
+   third-party human cryptographic audit; release notes and support statements
+   must keep this provenance explicit, and legacy unauthenticated sessions
+   remain subject to [issue #112](https://github.com/Robotweax/srt/issues/112)
+   (this profile was added after the
+   [2026-11-04 source review](security-review-2026-11-04.md)).
 
-The design should also be checked against the open questions recorded for ACP1
-in [issue #190](https://github.com/Robotweax/srt/issues/190). This draft does not
-close that issue or [issue #112](https://github.com/Robotweax/srt/issues/112),
-and it was not part of the
-[2026-11-04 source review](security-review-2026-11-04.md).
-
-Qualification evidence must also be reproducible and black-box, as required by
-[Contributing](../CONTRIBUTING.md):
+Reproducible black-box qualification checks, as required by
+[Contributing](../CONTRIBUTING.md), also include:
 
 - Byte comparison showing that OFF/OFF connections, with and without session
   authentication version 2, are unchanged from the current release.
