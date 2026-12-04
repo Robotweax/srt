@@ -7141,7 +7141,8 @@ struct LiveAg1Listener {
 
     int group_poll = -1;
 
-    explicit LiveAg1Listener(int listener_connect_timeout_ms = 0)
+    explicit LiveAg1Listener(
+        int listener_connect_timeout_ms = 0, int max_setup_per_ip = 0)
     {
         const int async = 0;
         REQUIRE_EQ(srt_setsockflag(
@@ -7151,6 +7152,12 @@ struct LiveAg1Listener {
             REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_CONNTIMEO,
                            &listener_connect_timeout_ms,
                            sizeof(listener_connect_timeout_ms)),
+                0);
+        }
+        if (max_setup_per_ip > 0) {
+            REQUIRE_EQ(srt_setsockflag(sockets.listener,
+                           SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP,
+                           &max_setup_per_ip, sizeof(max_setup_per_ip)),
                 0);
         }
         REQUIRE_EQ(robotweax_srt_private_ag1_watch_open_v1(
@@ -11595,7 +11602,10 @@ TEST(ag1_post_m3_km_wait_is_capped_separately)
 {
     const KeyLifetimeSeam seam;
     const int long_timeout_ms = 30'000;
-    LiveAg1Listener listener(long_timeout_ms);
+    // Cap per-IP pending setups to 1 so caller 2 must wait for caller 1's
+    // separate ~3 s post-M3 KM cap to abort caller 1's setup rather than
+    // entering a second parallel slot immediately.
+    LiveAg1Listener listener(long_timeout_ms, 1);
     {
         std::lock_guard lock(listener.selection_mutex);
         listener.ticket_lifetime_ns = 30'000'000'000ULL;
@@ -11704,6 +11714,123 @@ TEST(ag1_post_m3_km_wait_is_capped_separately)
             .count();
     REQUIRE(elapsed_ms >= 2500);
     REQUIRE(elapsed_ms < 6000);
+
+    const auto group = second.snapshot.listener_group_socket;
+    REQUIRE_EQ(lifetime_send(second.caller, 3), 3U);
+    REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
+                   .size(),
+        3U);
+    (void)srt_close(group);
+}
+
+TEST(ag1_concurrent_listener_setups_admit_in_parallel)
+{
+    const KeyLifetimeSeam seam;
+    const int long_timeout_ms = 30'000;
+    // Default per-IP pending setup limit is 2: a stalled AG1 caller in slot 1
+    // must not delay a second genuine AG1 CREATE caller entering slot 2.
+    LiveAg1Listener listener(long_timeout_ms);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.ticket_lifetime_ns = 30'000'000'000ULL;
+    }
+
+    std::uint32_t stalled_peer_id = 0;
+    {
+        const auto caller_record =
+            compat::SocketRegistry::instance().find(listener.sockets.caller);
+        REQUIRE(caller_record);
+        std::lock_guard lock(caller_record->mutex);
+        stalled_peer_id = caller_record->protocol_socket_id;
+    }
+
+    struct KmDropHook {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::uint32_t target_id = 0;
+        std::atomic<bool> km_seen {false};
+
+        KmDropHook(SRTSOCKET listener_socket, std::uint32_t id)
+            : target_id(id)
+        {
+            const auto record =
+                compat::SocketRegistry::instance().find(listener_socket);
+            REQUIRE(record);
+            {
+                std::lock_guard lock(record->mutex);
+                channel = record->channel;
+            }
+            REQUIRE(channel);
+            channel->set_send_hook_for_testing(send, this);
+        }
+        ~KmDropHook()
+        {
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+        }
+        static UdpIoResult send(std::span<const std::byte> bytes,
+            IpEndpoint peer, void* opaque) noexcept
+        {
+            auto& hook = *static_cast<KmDropHook*>(opaque);
+            const auto decoded = decode_packet(bytes);
+            if (decoded && decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.destination_socket_id
+                    == hook.target_id
+                && decoded.packet.control.type == ControlType::user_defined
+                && (decoded.packet.control.subtype == 0x7f03U
+                    || decoded.packet.control.subtype == 0x7f04U)) {
+                hook.km_seen.store(true, std::memory_order_release);
+                return {.bytes_transferred = bytes.size()};
+            }
+            return hook.channel->socket.send_to(bytes, peer);
+        }
+    };
+    KmDropHook hook(listener.sockets.listener, stalled_peer_id);
+
+    const int nonblocking = 0;
+    const int key_length = 32;
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_SNDSYN,
+                   &nonblocking, sizeof(nonblocking)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_RCVSYN,
+                   &nonblocking, sizeof(nonblocking)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_CONNTIMEO,
+                   &long_timeout_ms, sizeof(long_timeout_ms)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_PBKEYLEN,
+                   &key_length, sizeof(key_length)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(listener.sockets.caller, SRTO_STREAMID,
+                   child_ag1_channel.data(), child_ag1_channel.size()),
+        0);
+    const Fa2Binding binding {};
+    const pa::Ag1Binding selected {binding.context, {}, binding.caller_group,
+        binding.listener_group, binding.slot};
+    REQUIRE(compat::ag1::configure_live_caller(
+        listener.sockets.caller, selected, true));
+    REQUIRE_EQ(srt_connect(listener.sockets.caller,
+                   reinterpret_cast<const sockaddr*>(&listener.sockets.address),
+                   sizeof(listener.sockets.address)),
+        0);
+
+    REQUIRE(lifetime_wait(
+        [&] {
+            return hook.km_seen.load(std::memory_order_acquire);
+        },
+        std::chrono::milliseconds(1500)));
+    const auto started = std::chrono::steady_clock::now();
+
+    listener.sockets.child = srt_create_socket();
+    REQUIRE(listener.sockets.child != SRT_INVALID_SOCK);
+    PublicPeerSockets::configure(listener.sockets.child, true);
+    auto second =
+        connect_lifetime_member(listener, listener.sockets.child, true, {});
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count();
+    // Caller 2 enters slot 2 in parallel without waiting for caller 1's ~3 s
+    // post-M3 KM cap.
+    REQUIRE(elapsed_ms < 1500);
 
     const auto group = second.snapshot.listener_group_socket;
     REQUIRE_EQ(lifetime_send(second.caller, 3), 3U);

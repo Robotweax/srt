@@ -3268,7 +3268,7 @@ private:
             return fail_connect(*socket_, SRT_ECONNSETUP);
         if (attach_runtime(
                 *socket_, setup_.channel, origin_, peer_arrival_microseconds_,
-                peer_timestamp_, nullptr, 0U, inbox_, {}, {}, true
+                peer_timestamp_, nullptr, 0U, inbox_, {}, {}, true, nullptr
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
                 ,
                 std::move(live_runtime)

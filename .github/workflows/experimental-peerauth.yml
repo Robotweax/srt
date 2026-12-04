@@ -2,7 +2,7 @@ name: Experimental peer authentication
 
 on:
   push:
-    branches: [main, dev/peer-authentication, dev/group-authentication-037]
+    branches: [main, dev/peer-authentication]
     paths:
       - 'src/**'
       - 'include/**'
@@ -193,7 +193,7 @@ jobs:
           sudo apt-get install -y clang libssl-dev pkg-config
       - name: Build instrumented parser and transcript target
         run: |
-          cmake -S . -B fuzz-build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DENABLE_AEAD_API_PREVIEW=ON -DROBOTWEAX_SRT_BUILD_FUZZERS=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF -DROBOTWEAX_SRT_BUILD_TOOLS=OFF -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+          cmake -S . -B fuzz-build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON -DENABLE_AEAD_API_PREVIEW=ON -DROBOTWEAX_SRT_BUILD_FUZZERS=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF -DROBOTWEAX_SRT_BUILD_TOOLS=OFF -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
           cmake --build fuzz-build --target fuzz_peer_authentication --parallel 4
       - name: Exercise valid records, transcripts, opaque extensions and curve inputs
         shell: bash
@@ -241,4 +241,82 @@ jobs:
         with:
           name: peerauth-proverif
           path: evidence/proverif.json
+          if-no-files-found: ignore
+
+  ag1-qualification:
+    name: AG1 qualification (${{ matrix.os }}, ${{ matrix.profile }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            profile: enabled
+          - os: ubuntu-26.04
+            profile: sanitized
+          - os: macos-latest
+            profile: enabled
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OpenSSL
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y libssl-dev pkg-config clang
+          else
+            brew install openssl@3 pkg-config
+            echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          fi
+      - name: Configure AG1 build
+        shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          extra=()
+          if [[ "$PROFILE" == sanitized ]]; then
+            extra+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+              "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+              "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer")
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON \
+            -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON \
+            -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE=ON \
+            -DROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES=ON \
+            -DROBOTWEAX_SRT_BUILD_TESTS=ON \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF \
+            "${extra[@]}"
+      - name: Build AG1 test targets
+        run: |
+          cmake --build build --parallel 4 --target \
+            robotweax_srt_tests \
+            robotweax_srt_ag1_configuration_tests \
+            robotweax_srt_ag1_profile_tests \
+            robotweax_srt_ag1_privacy_tests \
+            robotweax_srt_ag1_missing_id_tests \
+            robotweax_srt_ag1_observer_tests \
+            robotweax_srt_ag1_seam_tests \
+            robotweax_srt_ag1_would_block_tests
+      - name: Run AG1 CTest and live suites
+        shell: bash
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          ctest --test-dir build -L ag1 --output-on-failure 2>&1 | tee evidence/ctest-ag1.log
+          build/robotweax_srt_tests --include ag1_ 2>&1 | tee evidence/ag1-live.log
+          build/robotweax_srt_tests --include parallel_listener_setup 2>&1 | tee evidence/parallel-listener-setup.log
+      - name: Preserve AG1 qualification results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ag1-${{ matrix.os }}-${{ matrix.profile }}
+          path: evidence/
           if-no-files-found: ignore

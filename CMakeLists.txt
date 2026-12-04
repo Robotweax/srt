@@ -65,8 +65,8 @@ option(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH
 option(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1
     "Build the private AG1 proof profile for synthetic verification" OFF)
 if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1 AND
-    (NOT ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH OR NOT ROBOTWEAX_SRT_BUILD_TESTS))
-    message(FATAL_ERROR "Private AG1-P1 requires peer authentication and tests")
+    (NOT ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH OR NOT (ROBOTWEAX_SRT_BUILD_TESTS OR ROBOTWEAX_SRT_BUILD_FUZZERS)))
+    message(FATAL_ERROR "Private AG1-P1 requires peer authentication and tests or fuzzers")
 endif()
 option(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE
     "Build the private live AG1 member work (synthetic verification)" OFF)
@@ -2789,6 +2789,9 @@ if(ROBOTWEAX_SRT_BUILD_FUZZERS)
         add_executable(fuzz_peer_authentication fuzz/fuzz_peer_authentication.cpp)
         target_include_directories(fuzz_peer_authentication PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
         target_link_libraries(fuzz_peer_authentication PRIVATE RobotweaxSRT::srt)
+        if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
+            target_compile_definitions(fuzz_peer_authentication PRIVATE ROBOTWEAX_SRT_PRIVATE_AG1_P1)
+        endif()
         target_compile_options(fuzz_peer_authentication PRIVATE -fsanitize=fuzzer,address,undefined)
         target_link_options(fuzz_peer_authentication PRIVATE -fsanitize=fuzzer,address,undefined)
     endif()
