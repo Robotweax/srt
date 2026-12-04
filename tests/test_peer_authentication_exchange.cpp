@@ -2831,9 +2831,18 @@ struct ProofWaitListener {
         while (!caller.ready(Clock::now())) {
             const auto left = std::chrono::duration_cast<milliseconds>(
                 deadline - Clock::now());
-            if (left.count() <= 0
-                || !udp.wait_readable(static_cast<int>(left.count())).ready)
+            if (left.count() <= 0)
                 return Outcome::unanswered;
+            const auto wait_ms = std::min<long long>(left.count(), 250);
+            if (!udp.wait_readable(static_cast<int>(wait_ms)).ready) {
+                const auto retried = caller.retry(Clock::now());
+                if (retried.failed)
+                    return Outcome::rejected;
+                for (std::size_t i = 0; i < retried.size; ++i)
+                    REQUIRE(
+                        udp.send_to(retried.outgoing[i].view(), destination));
+                continue;
+            }
             const auto received = udp.receive_from(wire);
             REQUIRE(received);
             auto result = caller.receive(
@@ -2881,16 +2890,16 @@ TEST(
     REQUIRE(test.attempt(silent, false, milliseconds {1000})
         == Outcome::proof_withheld);
     const auto held = ProofWaitListener::Clock::now();
-    // The honest caller arrives while that claim holds the setup slot. It is
-    // admitted once the proof wait has passed, well before the connection
-    // timeout of three seconds that the claim used to cost.
+    // The honest caller arrives while that claim holds a pending setup entry.
+    // With the bounded parallel pending-setup table (#476), it enters a second
+    // slot and completes immediately without waiting for the silent claim's
+    // proof wait to expire.
     REQUIRE(
         test.attempt(honest, true, milliseconds {6000}) == Outcome::completed);
     const auto waited = ProofWaitListener::since(held);
     REQUIRE(waited < ProofWaitListener::bound);
     REQUIRE(ProofWaitListener::bound < ProofWaitListener::connection_timeout);
-    // It did wait for the silent claim; the slot is still serial.
-    REQUIRE(waited >= ProofWaitListener::wait - milliseconds {300});
+    REQUIRE(waited < milliseconds {800});
     test.accept_one();
 }
 
@@ -2900,13 +2909,16 @@ TEST(
     ProofWaitListener test;
     using Outcome = ProofWaitListener::Outcome;
     using std::chrono::milliseconds;
-    // One source repeats the silent claim; every time an honest caller that
-    // arrives behind it is admitted within the same bound.
-    UdpSocket silent;
-    REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+    // One source repeats silent claims; each time an honest caller arriving
+    // behind it is admitted within the proof-wait bound, even when the
+    // per-source cap of two pending setups is reached.
     for (unsigned round = 0; round < 3; ++round) {
-        REQUIRE(test.attempt(silent, false, milliseconds {3000})
-            == Outcome::proof_withheld);
+        UdpSocket silent;
+        REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto silent_outcome =
+            test.attempt(silent, false, milliseconds {3000});
+        REQUIRE(silent_outcome == Outcome::proof_withheld
+            || silent_outcome == Outcome::unanswered);
         const auto held = ProofWaitListener::Clock::now();
         UdpSocket honest;
         REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
@@ -2947,6 +2959,56 @@ TEST(
         test.attempt(late, true, milliseconds {6000}) == Outcome::completed);
     REQUIRE(ProofWaitListener::since(again) < milliseconds {1000});
     test.accept_one();
+}
+
+TEST(parallel_listener_setup_honest_caller_not_delayed_by_silent_claims)
+{
+    ProofWaitListener test;
+    using Outcome = ProofWaitListener::Outcome;
+    using std::chrono::milliseconds;
+    // A silent cookie-valid claim holds one pending entry for the 1.5 s proof
+    // wait, while an honest caller arriving right behind it enters a parallel
+    // slot and completes well below the proof wait.
+    UdpSocket silent;
+    REQUIRE_EQ(silent.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE(test.attempt(silent, false, milliseconds {3000})
+        == Outcome::proof_withheld);
+    const auto started = ProofWaitListener::Clock::now();
+    UdpSocket honest;
+    REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE(
+        test.attempt(honest, true, milliseconds {3000}) == Outcome::completed);
+    REQUIRE(ProofWaitListener::since(started) < milliseconds {800});
+    test.accept_one();
+}
+
+TEST(parallel_listener_setup_per_source_cap_and_terminal_cleanup)
+{
+    ProofWaitListener test;
+    using Outcome = ProofWaitListener::Outcome;
+    using std::chrono::milliseconds;
+    // Two silent cookie-valid claims from the same source fill the per-source
+    // cap of 2 concurrent pending setups.
+    UdpSocket silent1, silent2;
+    REQUIRE_EQ(silent1.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE_EQ(silent2.bind(IpEndpoint::loopback(0)), Error::none);
+    REQUIRE(test.attempt(silent1, false, milliseconds {3000})
+        == Outcome::proof_withheld);
+    REQUIRE(test.attempt(silent2, false, milliseconds {3000})
+        == Outcome::proof_withheld);
+
+    // A third claim from the same source is dropped while both per-source
+    // slots are occupied, so it cannot consume a third table slot.
+    UdpSocket third;
+    REQUIRE_EQ(third.bind(IpEndpoint::loopback(0)), Error::none);
+    const auto third_outcome = test.attempt(third, false, milliseconds {400});
+    REQUIRE(third_outcome == Outcome::unanswered
+        || third_outcome == Outcome::rejected);
+
+    // Closing the listener with active pending setups retires every entry
+    // cleanly through the single terminal cleanup path.
+    REQUIRE_EQ(srt_close(test.listener), 0);
+    test.listener = SRT_INVALID_SOCK;
 }
 
 TEST(peer_auth_public_listener_rejects_wrong_password_and_untrusted_identity)

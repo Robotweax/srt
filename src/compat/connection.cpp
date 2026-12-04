@@ -5330,6 +5330,8 @@ struct ListenerRuntime::SetupContext {
     std::shared_ptr<ListenerSetupOperation> operation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     std::shared_ptr<PeerAuthenticationHandshake> peer_authentication;
+    IpEndpoint normalized_source {};
+    bool peer_auth_concurrent = false;
 #endif
     std::unique_ptr<SetupRouteGuard> setup_route;
     ListenerGroupAdmission group_admission;
@@ -6168,14 +6170,70 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     setup_context->operation = setup_operation;
 
     bool listener_closed = false;
+    bool setup_refused = false;
     std::shared_ptr<ResultContext> result_context;
     {
         std::lock_guard lock(mutex_);
-        listener_closed = closed_ || setup_context_ != nullptr;
+        listener_closed = closed_;
         if (!listener_closed) {
-            setup_actor_ = setup_actor;
-            setup_context_ = setup_context;
-            result_context = result_context_;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            const bool parallel = setup_context->peer_authentication != nullptr;
+            if (parallel) {
+                IpEndpoint normalized = initial.peer;
+                normalized.port = 0;
+                if (normalized.is_ipv4_mapped_ipv6()) {
+                    IpEndpoint v4;
+                    std::copy_n(
+                        normalized.address.begin() + 12, 4, v4.address.begin());
+                    normalized = v4;
+                }
+                setup_context->normalized_source = normalized;
+                setup_context->peer_auth_concurrent = true;
+
+                bool has_serial = false;
+                bool duplicate_key = false;
+                std::size_t source_count = 0U;
+                for (const auto& active : active_setups_) {
+                    const auto& entry = active.context;
+                    if (entry == nullptr)
+                        continue;
+                    if (!entry->peer_auth_concurrent) {
+                        has_serial = true;
+                        break;
+                    }
+                    if (entry->initial.peer == initial.peer
+                        && entry->caller_socket_id == caller_socket_id) {
+                        duplicate_key = true;
+                        break;
+                    }
+                    if (entry->normalized_source == normalized)
+                        ++source_count;
+                }
+                if (has_serial || duplicate_key
+                    || active_setups_.size()
+                        >= maximum_concurrent_peer_auth_setups
+                    || source_count
+                        >= maximum_concurrent_peer_auth_setups_per_source) {
+                    setup_refused = true;
+                } else {
+                    active_setups_.push_back(
+                        {.context = setup_context, .actor = setup_actor});
+                    admission_paused_ = active_setups_.size()
+                        >= maximum_concurrent_peer_auth_setups;
+                    result_context = result_context_;
+                }
+            } else
+#endif
+            {
+                if (!active_setups_.empty()) {
+                    listener_closed = true;
+                } else {
+                    active_setups_.push_back(
+                        {.context = setup_context, .actor = setup_actor});
+                    admission_paused_ = true;
+                    result_context = result_context_;
+                }
+            }
         }
     }
     {
@@ -6199,21 +6257,27 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         }
         {
             std::lock_guard lock(mutex_);
-            if (setup_actor_ == setup_actor) {
-                setup_actor_.reset();
+            const auto found = std::ranges::find_if(
+                active_setups_, [&](const ActiveSetup& entry) {
+                    return entry.context == setup_context;
+                });
+            if (found != active_setups_.end()) {
+                active_setups_.erase(found);
             }
-            if (setup_context_ == setup_context) {
-                setup_context_.reset();
+            if (active_setups_.empty()) {
+                admission_paused_ = false;
             }
         }
         setup_context->setup_route.reset();
         return close_with_error(error, system_error);
     };
 
-    if (listener_closed || result_context == nullptr
+    if (setup_refused || listener_closed || result_context == nullptr
         || !setup_actor->set_result_ready_handler(
             result_ready, std::move(result_context))) {
-        return abandon_start(listener_closed ? SRT_ESCLOSED : SRT_ETHREAD);
+        return abandon_start(setup_refused
+                ? SRT_ENOBUF
+                : (listener_closed ? SRT_ESCLOSED : SRT_ETHREAD));
     }
 
     const ListenerConnectionSetupDispatchStatus started = setup_actor->start(
@@ -6418,7 +6482,6 @@ void ListenerRuntime::request_result_work() noexcept
     std::shared_ptr<RuntimeWorkExecutor> executor;
     std::shared_ptr<ResultContext> context;
     std::shared_ptr<ListenerHandshakeActor> actor;
-    std::shared_ptr<SetupContext> setup_context;
     {
         std::lock_guard lock(mutex_);
         if (closed_) {
@@ -6444,21 +6507,22 @@ void ListenerRuntime::request_result_work() noexcept
         return;
     }
 
+    std::vector<ActiveSetup> abandoned_setups;
     {
         std::lock_guard lock(mutex_);
         result_work_scheduled_ = false;
         result_work_pending_ = false;
         closed_ = true;
-        setup_context = std::move(setup_context_);
-        if (setup_context != nullptr && setup_actor_ == setup_context->actor) {
-            setup_actor_.reset();
-        }
+        admission_paused_ = false;
+        abandoned_setups = std::move(active_setups_);
     }
     if (actor != nullptr) {
         actor->clear_result_ready_handler();
         actor->close();
     }
-    abandon_setup_context(setup_context);
+    for (const auto& abandoned : abandoned_setups) {
+        abandon_setup_context(abandoned.context);
+    }
     const auto listener = listener_.lock();
     accepts_.close(listener != nullptr ? &listener->pending_accepts : nullptr);
     result_idle_.notify_all();
@@ -6490,20 +6554,30 @@ void ListenerRuntime::drain_results() noexcept
         while (keep_running && actor->try_pop(result)) {
             keep_running = process_result(result);
         }
-        std::shared_ptr<ListenerConnectionSetupActor> setup_actor;
-        std::shared_ptr<SetupContext> setup_context;
+        std::vector<ActiveSetup> setups;
         {
             std::lock_guard lock(mutex_);
-            setup_actor = setup_actor_;
-            setup_context = setup_context_;
+            setups = active_setups_;
         }
-        ListenerConnectionSetupActorResult setup_result;
-        while (keep_running && setup_actor != nullptr
-            && setup_context != nullptr && setup_actor->try_pop(setup_result)) {
-            keep_running = process_setup_result(setup_context, setup_result);
-            std::lock_guard lock(mutex_);
-            if (setup_context_ != setup_context) {
+        for (const auto& entry : setups) {
+            if (!keep_running) {
                 break;
+            }
+            if (entry.context == nullptr || entry.actor == nullptr) {
+                continue;
+            }
+            ListenerConnectionSetupActorResult setup_result;
+            while (keep_running && entry.actor->try_pop(setup_result)) {
+                keep_running =
+                    process_setup_result(entry.context, setup_result);
+                std::lock_guard lock(mutex_);
+                const auto still_active = std::ranges::any_of(
+                    active_setups_, [&](const ActiveSetup& active) {
+                        return active.context == entry.context;
+                    });
+                if (!still_active) {
+                    break;
+                }
             }
         }
         if (!keep_running) {
@@ -6583,7 +6657,22 @@ bool ListenerRuntime::process_result(
         const SRTSOCKET accepted = start_admitted_socket(
             listener, result.step.admission, Clock::now());
         if (accepted != SRT_INVALID_SOCK) {
-            return true;
+            bool resume_intake = false;
+            std::shared_ptr<ListenerHandshakeActor> actor;
+            {
+                std::lock_guard lock(mutex_);
+                if (!admission_paused_) {
+                    resume_intake = true;
+                    actor = handshake_actor_;
+                }
+            }
+            if (!resume_intake) {
+                return true;
+            }
+            const bool resumed =
+                actor != nullptr && actor->complete_admission();
+            std::lock_guard lock(listener->mutex);
+            return resumed && listener->state == SRTS_LISTENING;
         }
     }
     std::shared_ptr<ListenerHandshakeActor> actor;
@@ -6889,17 +6978,35 @@ bool ListenerRuntime::finish_setup_context(
     }
     std::shared_ptr<ListenerHandshakeActor> handshake_actor;
     bool listener_closed = false;
+    bool resume_intake = false;
     {
         std::lock_guard lock(mutex_);
-        if (setup_context_ != context) {
+        const auto found =
+            std::ranges::find_if(active_setups_, [&](const ActiveSetup& entry) {
+                return entry.context == context;
+            });
+        if (found == active_setups_.end()) {
             return false;
         }
-        setup_context_.reset();
-        if (setup_actor_ == context->actor) {
-            setup_actor_.reset();
-        }
+        active_setups_.erase(found);
         handshake_actor = handshake_actor_;
         listener_closed = closed_;
+        if (admission_paused_ && !closed_) {
+            const bool can_resume = active_setups_.empty()
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                || (active_setups_.size() < maximum_concurrent_peer_auth_setups
+                    && std::ranges::all_of(active_setups_,
+                        [](const ActiveSetup& entry) {
+                            return entry.context != nullptr
+                                && entry.context->peer_auth_concurrent;
+                        }))
+#endif
+                ;
+            if (can_resume) {
+                admission_paused_ = false;
+                resume_intake = true;
+            }
+        }
     }
     context->setup_route.reset();
     if (connected) {
@@ -6910,7 +7017,7 @@ bool ListenerRuntime::finish_setup_context(
     }
 
     const bool resumed = !listener_closed && handshake_actor != nullptr
-        && handshake_actor->complete_admission();
+        && (!resume_intake || handshake_actor->complete_admission());
     const bool listener_open =
         context->listener != nullptr && listener_is_open(*context->listener);
     if (!resumed || !listener_open) {
@@ -6988,20 +7095,20 @@ void ListenerRuntime::abandon_setup_context(
 void ListenerRuntime::finish_result_consumer() noexcept
 {
     std::shared_ptr<ListenerHandshakeActor> actor;
-    std::shared_ptr<SetupContext> setup_context;
+    std::vector<ActiveSetup> abandoned_setups;
     {
         std::lock_guard lock(mutex_);
         closed_ = true;
+        admission_paused_ = false;
         actor = handshake_actor_;
-        setup_context = std::move(setup_context_);
-        if (setup_context != nullptr && setup_actor_ == setup_context->actor) {
-            setup_actor_.reset();
-        }
+        abandoned_setups = std::move(active_setups_);
     }
     if (actor != nullptr) {
         actor->clear_result_ready_handler();
     }
-    abandon_setup_context(setup_context);
+    for (const auto& abandoned : abandoned_setups) {
+        abandon_setup_context(abandoned.context);
+    }
     const auto listener = listener_.lock();
     accepts_.close(listener != nullptr ? &listener->pending_accepts : nullptr);
     ReadinessSignal::notify();
@@ -7010,21 +7117,22 @@ void ListenerRuntime::finish_result_consumer() noexcept
 void ListenerRuntime::close() noexcept
 {
     std::shared_ptr<ListenerHandshakeActor> actor;
-    std::shared_ptr<ListenerConnectionSetupActor> setup_actor;
-    std::shared_ptr<SetupContext> setup_context;
+    std::vector<ActiveSetup> closing_setups;
     {
         std::lock_guard lock(mutex_);
         closed_ = true;
+        admission_paused_ = false;
         actor = handshake_actor_;
-        setup_actor = setup_actor_;
-        setup_context = setup_context_;
+        closing_setups = active_setups_;
     }
     if (actor != nullptr) {
         actor->clear_result_ready_handler();
         actor->close();
     }
-    if (setup_actor != nullptr) {
-        setup_actor->close();
+    for (const auto& setup : closing_setups) {
+        if (setup.actor != nullptr) {
+            setup.actor->close();
+        }
     }
     const auto listener = listener_.lock();
     accepts_.close(listener != nullptr ? &listener->pending_accepts : nullptr);
@@ -7040,24 +7148,24 @@ void ListenerRuntime::close() noexcept
     if (actor != nullptr) {
         actor->stop();
     }
-    if (setup_actor != nullptr) {
-        setup_actor->stop();
-    }
+    std::vector<ActiveSetup> abandoned_setups;
     {
         std::lock_guard lock(mutex_);
         if (handshake_actor_ == actor) {
             handshake_actor_.reset();
         }
-        if (setup_actor_ == setup_actor) {
-            setup_actor_.reset();
-        }
-        if (setup_context_ == setup_context) {
-            setup_context_.reset();
-        }
+        abandoned_setups = std::move(active_setups_);
         work_executor_.reset();
         result_context_.reset();
     }
-    abandon_setup_context(setup_context);
+    for (const auto& setup : closing_setups) {
+        if (setup.actor != nullptr) {
+            setup.actor->stop();
+        }
+    }
+    for (const auto& abandoned : abandoned_setups) {
+        abandon_setup_context(abandoned.context);
+    }
 
     ListenerAcceptedConnection abandoned;
     while (accepts_.pop(false, abandoned,

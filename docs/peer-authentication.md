@@ -770,23 +770,30 @@ The response record is 96 bytes larger than the offer record, and M2 is sent
 only to an address that returned a cookie, so the exchange adds no useful
 amplification.
 
-*Limit and mitigation:* a listener completes one setup at a time, and a pending
-peer-authentication child holds that slot until its third message arrives or
-its wait ends. A caller that passes the cookie exchange, names a pinned key
-identifier, which is public, and then stays silent therefore delays every other
-admission on that listener, INDUCTION included. Established connections are not
-affected. The serial setup slot predates peer authentication. In 0.3.4 to 0.3.6
-the wait was the whole connection deadline (`SRTO_CONNTIMEO`, 3 seconds by
-default). This is [issue #406](https://github.com/Robotweax/srt/issues/406),
-and its first option is implemented:
+*Limit and mitigation:* peer-authentication listeners use a bounded parallel
+pending-setup table ([issue #476](https://github.com/Robotweax/srt/issues/476))
+rather than a single serial setup slot, while ordinary (non-peer-authentication)
+setups and builds without the option remain unchanged:
 
-- **Proof wait.** After it has sent M2, the listener waits for M3 for half the
-  connection timeout, but at least 1 second and at most 3 seconds, and never
-  beyond the connection deadline: 1.5 seconds with the default
-  `SRTO_CONNTIMEO`. The wait is checked on the 250 millisecond retry tick, so a
-  silent claim ends up to a quarter of a second later. After a verified M3 the
-  connection deadline applies again, so the key exchange that follows is not
-  shortened.
+- **Concurrent pending table.** A listener admits up to **16** concurrent
+  pending peer-authentication setups at a time, keyed by `(peer endpoint,
+  caller socket ID)`, and resumes listener inbox intake as soon as each child's
+  route and deadline are installed (pausing intake only while all 16 slots are
+  occupied). Each pending entry runs its own handshake state, timer, and
+  terminal cleanup path across success, rejection, timeout, cancellation, and
+  listener close.
+- **Per-source cap.** At most **2** concurrent pending peer-authentication
+  setups are permitted per normalized source address (IPv4/IPv6 address,
+  ignoring port and normalizing IPv4-mapped IPv6). Excess claims from a source
+  at its cap are dropped without sending a terminal rejection so one source
+  cannot fill the table while honest retries from that source succeed once an
+  earlier setup completes.
+- **Proof wait.** After it has sent M2, each pending setup waits for M3 for
+  half the connection timeout, at least 1 second and at most 3 seconds, and
+  never beyond the connection deadline (1.5 seconds with the default
+  `SRTO_CONNTIMEO`), checked on its 250 millisecond retry tick. After a
+  verified M3 the connection deadline applies again, so the key exchange that
+  follows is not shortened.
 - **Why half the timeout.** A complete exchange needs about three round trips
   before the connection deadline, and M3 needs one of them after M2. Half the
   timeout therefore admits every round trip the connection deadline itself
