@@ -46,7 +46,8 @@ Error Admission::configure(
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
-    if (deadline <= now || options.passphrase().size() > passphrase_.size()) {
+    if (deadline <= now || options.passphrase().empty()
+        || options.passphrase().size() > passphrase_.size()) {
         abort();
         return Error::invalid_state;
     }

@@ -1927,6 +1927,8 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     , peer_flow_window_ceiling_(effective_peer_flow_window(configuration))
     , flow_window_packets_(peer_flow_window_ceiling_)
 {
+    if (crypto_ != nullptr)
+        options_.forget_passphrase();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     hybrid_local_socket_id_ = configuration.local_socket_id;
 #endif

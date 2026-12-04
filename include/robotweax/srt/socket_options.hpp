@@ -187,6 +187,7 @@ public:
 #endif
     [[nodiscard]] Error set_passphrase(
         std::string_view passphrase) noexcept;
+    void forget_passphrase() noexcept;
     [[nodiscard]] Error set_packet_filter(
         std::string_view configuration) noexcept;
     [[nodiscard]] Error set_congestion_controller(
@@ -213,7 +214,7 @@ public:
     [[nodiscard]] CryptoConfiguration crypto_configuration() const noexcept;
     [[nodiscard]] bool encryption_enabled() const noexcept
     {
-        return passphrase_size_ != 0U;
+        return passphrase_size_ != 0U || passphrase_forgotten_;
     }
     [[nodiscard]] bool requires_authenticated_data() const noexcept
     {
@@ -429,6 +430,7 @@ private:
     std::uint64_t reorder_tolerance_revision_ = 0;
     std::array<char, maximum_passphrase_size> passphrase_{};
     std::size_t passphrase_size_ = 0;
+    bool passphrase_forgotten_ = false;
     std::size_t encryption_key_length_ = 0;
     std::uint32_t key_refresh_rate_packets_ = 0;
     std::uint32_t key_preannouncement_packets_ = 0;
