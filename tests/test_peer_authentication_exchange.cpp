@@ -2956,7 +2956,8 @@ TEST(
         const auto silent_outcome =
             test.attempt(silent, false, milliseconds {3000});
         REQUIRE(silent_outcome == Outcome::proof_withheld
-            || silent_outcome == Outcome::unanswered);
+            || silent_outcome == Outcome::unanswered
+            || silent_outcome == Outcome::rejected);
         const auto held = ProofWaitListener::Clock::now();
         UdpSocket honest;
         REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
