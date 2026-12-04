@@ -940,7 +940,6 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             compat_runtime_keeps_live_data_flowing_while_a_key_response_is_late
             stale_drop_coverage stale_nak standby_rtt_native_runtime_ compat_group_connect_joins_with_unread_messages_across_rollover
             tsbpd_rtt multicast_dispatch hybrid_ hybrid_network_ hybrid_key_network_ hybrid_load_network_ hybrid_soak_network_ hybrid_harness_network_ compat_idle_readiness_ arq_transport_ npd_
-            peer_auth_ g1_ g2_ ag1_
             compat_group_ platform_timing_report)
     # Reports sleep and timed-wait granularity of the host. Its own gate so a
     # workflow can print it with `ctest -V -R` without repeating other cases.
@@ -1116,31 +1115,6 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             COMMAND robotweax_srt_tests --include acp1_groups)
         set_tests_properties(robotweax_srt_acp1_groups_tests
             PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;acp1")
-    endif()
-    if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
-        # Peer-authentication and AG1 live/key-lifetime scenarios include
-        # deliberate loss, rotation and idle-timeout waits; keep them in
-        # dedicated bounded partitions outside the 30s unit-test budget.
-        add_test(NAME robotweax_srt_peer_authentication_tests
-            COMMAND robotweax_srt_tests --include peer_auth_)
-        set_tests_properties(robotweax_srt_peer_authentication_tests
-            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
-        add_test(NAME robotweax_srt_ag1_unit_tests
-            COMMAND robotweax_srt_tests --include g1_ g2_)
-        set_tests_properties(robotweax_srt_ag1_unit_tests
-            PROPERTIES TIMEOUT 30 LABELS "encryption;experimental;ag1")
-        if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1 OR ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
-            add_test(NAME robotweax_srt_ag1_live_tests
-                COMMAND robotweax_srt_tests --include ag1_ --exclude ag1_key_lifetime_)
-            set_tests_properties(robotweax_srt_ag1_live_tests
-                PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;ag1")
-            if(ROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES)
-                add_test(NAME robotweax_srt_ag1_key_lifetime_tests
-                    COMMAND robotweax_srt_tests --include ag1_key_lifetime_)
-                set_tests_properties(robotweax_srt_ag1_key_lifetime_tests
-                    PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;ag1")
-            endif()
-        endif()
     endif()
     # Native standby profiles each retain their own bounded 7s measurement
     # window; do not charge all profiles to the existing 30s unit partition.

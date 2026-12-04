@@ -2,7 +2,7 @@ name: Experimental peer authentication
 
 on:
   push:
-    branches: [main, dev/peer-authentication]
+    branches: [main, dev/peer-authentication, dev/group-authentication-037]
     paths:
       - 'src/**'
       - 'include/**'
