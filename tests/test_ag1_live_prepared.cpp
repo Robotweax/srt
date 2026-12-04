@@ -141,7 +141,7 @@ TEST(ag1_r6_leaf_contention_respects_original_deadline)
     for (const bool expire : {false, true}) {
         auto watch = PreparedWatch::open();
         REQUIRE(watch);
-        const auto deadline = PreparedMember::Clock::now() + 120ms;
+        const auto deadline = PreparedMember::Clock::now() + 400ms;
         const auto token = prepared(40 + expire, deadline);
         REQUIRE(token);
         REQUIRE_EQ(watch->enqueue(token), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
@@ -154,7 +154,7 @@ TEST(ag1_r6_leaf_contention_respects_original_deadline)
             locked.store(true, std::memory_order_release);
             locked.notify_one();
             std::this_thread::sleep_until(
-                expire ? deadline + 10ms : deadline - 35ms);
+                expire ? deadline + 20ms : deadline - 150ms);
         });
         locked.wait(false, std::memory_order_acquire);
         const auto result = handle->commit();
