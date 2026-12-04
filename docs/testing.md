@@ -173,6 +173,30 @@ current response releases DATA; exact payload checks span the selector switch.
 This checks response matching and bounded duplicate handling, not authentication
 of the runtime control exchange.
 
+Live-UDP long-horizon `KMREQ`/`KMRSP` replay regressions qualify the runtime
+compatibility boundary over real loopback UDP sockets (`SRTO_KMREFRESHRATE = 8`,
+`SRTO_KMPREANNOUNCE = 2`, `>= 36` rotations):
+
+- `robotweax_srt_kmreq_long_horizon_tests` (`tests/test_kmreq_long_horizon_replay.cpp`)
+  runs in default and sanitizer CI builds. It verifies that `SRTO_ROBOTWEAX_SESSIONAUTH`
+  (`AES-CTR` and `AES-GCM`) rejects replayed rotation-1 `0x7f03`/`0x7f04` controls
+  after `>= 40` rotations without disturbing active receive keys or exact `DATA`
+  delivery, preserves idempotent current-epoch retries and response matching
+  across dropped/duplicated controls, handles 31-bit packet sequence wrap
+  (`0x7ffffff0 -> 0x00000010`) with strict fail-closed negotiation, and checks the
+  legacy Haivision-compatible baseline (`SRTO_ROBOTWEAX_SESSIONAUTH = 0`) for
+  short-horizon rejection and post-eviction recovery.
+- `robotweax_srt_acp1_kmreq_long_horizon_tests` (enabled with
+  `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON`) qualifies long-horizon `0x7f05`
+  replay rejection across Caller/Listener (`v3`, plus stale inner `0x7f03`
+  re-wrapped in a fresh outer `0x7f05`), Rendezvous (`v4`), Broadcast/Backup
+  Groups (`v5`, including per-member isolation and cross-member replay rejection),
+  and Group Rendezvous (`v6`).
+- `peer_auth_kmreq_long_horizon_replay_preserves_key_and_data`
+  (`tests/test_peer_authentication_exchange.cpp`, enabled with
+  `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`) qualifies long-horizon
+  `0x7f03`/`0x7f04` replay rejection in `SRTO_ROBOTWEAX_PEERAUTH` (`AES-GCM`).
+
 macOS CI limits compilation to three concurrent jobs. Its full static suites
 run timing-sensitive tests serially, then run the process-isolated crypto setup
 fault probes with two concurrent CTest slots. The batching helper discovers the

@@ -61,8 +61,11 @@ The extension binds initial key material and subsequent KMREQ/KMRSP messages
 to fresh nonces from both peers, both socket identities and their roles. The
 listener does not publish an accepted connection until it has verified the
 caller's final proof. Captured messages from a different session cannot install
-keys in a new protected session. Direction-separated counters reject older
-runtime key controls while permitting identical loss-recovery retries.
+keys in a new protected session. Direction-separated monotonic `uint64` counters
+provide unbounded long-horizon replay rejection across selector reuse and 31-bit
+packet sequence wrap while permitting identical loss-recovery retries and
+response matching; this is the supported opt-in mitigation for the legacy
+passphrase boundary documented in [encryption.md](encryption.md#long-horizon-kmreq-replay-compatibility-boundary).
 Version 2 also authenticates FEC parity headers and payloads before decoder
 admission, with an independent replay window in each direction.
 

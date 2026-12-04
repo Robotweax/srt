@@ -759,6 +759,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         tests/test_compat_key_negotiation.cpp
         tests/test_profile_admission.cpp
         tests/test_session_authentication_admission.cpp
+        tests/test_kmreq_long_horizon_replay.cpp
         tests/test_socket_options.cpp
         tests/test_simulation.cpp
         tests/test_statistics.cpp
@@ -940,6 +941,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             compat_runtime_keeps_live_data_flowing_while_a_key_response_is_late
             stale_drop_coverage stale_nak standby_rtt_native_runtime_ compat_group_connect_joins_with_unread_messages_across_rollover
             tsbpd_rtt multicast_dispatch hybrid_ hybrid_network_ hybrid_key_network_ hybrid_load_network_ hybrid_soak_network_ hybrid_harness_network_ compat_idle_readiness_ arq_transport_ npd_
+            kmreq_long_horizon_
             compat_group_ platform_timing_report)
     # Reports sleep and timed-wait granularity of the host. Its own gate so a
     # workflow can print it with `ctest -V -R` without repeating other cases.
@@ -1094,11 +1096,17 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         COMMAND robotweax_srt_tests --include srt_compat_session_auth_admission_)
     set_tests_properties(robotweax_srt_session_auth_admission_tests PROPERTIES
         TIMEOUT 30 LABELS "encryption;integration;admission")
+    add_test(NAME robotweax_srt_kmreq_long_horizon_tests
+        COMMAND robotweax_srt_tests --include kmreq_long_horizon_
+            --exclude acp1_ peer_auth_)
+    set_tests_properties(robotweax_srt_kmreq_long_horizon_tests PROPERTIES
+        TIMEOUT 90 LABELS "encryption;integration;key-management")
     # ACP1's socket and group scenario matrices have independent wall-clock
     # costs. Keep each mode bounded rather than charging them to one timeout.
     add_test(NAME robotweax_srt_acp1_tests
         COMMAND robotweax_srt_tests --include acp1
-            --exclude acp1_rendezvous acp1_groups acp1_group_rendezvous)
+            --exclude acp1_rendezvous acp1_groups acp1_group_rendezvous
+            acp1_kmreq_long_horizon_)
     set_tests_properties(robotweax_srt_acp1_tests
         PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;acp1")
     # This partition also covers the Group Rendezvous gate in default builds.
@@ -1115,6 +1123,10 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             COMMAND robotweax_srt_tests --include acp1_groups)
         set_tests_properties(robotweax_srt_acp1_groups_tests
             PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;acp1")
+        add_test(NAME robotweax_srt_acp1_kmreq_long_horizon_tests
+            COMMAND robotweax_srt_tests --include acp1_kmreq_long_horizon_)
+        set_tests_properties(robotweax_srt_acp1_kmreq_long_horizon_tests
+            PROPERTIES TIMEOUT 120 LABELS "encryption;experimental;acp1;key-management")
     endif()
     # Native standby profiles each retain their own bounded 7s measurement
     # window; do not charge all profiles to the existing 30s unit partition.
