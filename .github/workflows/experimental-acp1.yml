@@ -134,11 +134,27 @@ jobs:
         with:
           persist-credentials: false
       - name: Install OCaml compiler
+        id: ocaml
         run: |
           sudo apt-get update
           sudo apt-get install -y ocaml
+          echo "version=$(ocamlc -version)" >> "$GITHUB_OUTPUT"
+      - name: Restore ProVerif 2.05 cache
+        id: proverif_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: proverif-tool
+          key: ${{ runner.os }}-proverif-2.05-4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4-${{ steps.ocaml.outputs.version }}-${{ hashFiles('tools/build_proverif.py') }}
       - name: Build checksum-pinned ProVerif 2.05
         run: python3 tools/build_proverif.py --output proverif-tool
+      - name: Save ProVerif 2.05 cache
+        if: steps.proverif_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: proverif-tool
+          key: ${{ runner.os }}-proverif-2.05-4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4-${{ steps.ocaml.outputs.version }}-${{ hashFiles('tools/build_proverif.py') }}
       - name: Verify ACP1 protocol model and CRYPTO-01 non-vacuity mutant
         run: |
           python3 tools/run_proverif.py \
