@@ -66,10 +66,8 @@ bool SocketOptions::supports_aes_gcm_transport_bundle(
 
 SocketOptions::~SocketOptions()
 {
-    volatile char* output = passphrase_.data();
-    for (std::size_t index = 0; index < passphrase_.size(); ++index) {
-        output[index] = 0;
-    }
+    default_crypto_provider().secure_erase(
+        std::as_writable_bytes(std::span {passphrase_}));
 }
 
 Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
@@ -607,14 +605,22 @@ Error SocketOptions::set_passphrase(
             || passphrase.size() > maximum_passphrase_size)) {
         return Error::invalid_state;
     }
-    volatile char* old = passphrase_.data();
-    for (std::size_t index = 0; index < passphrase_.size(); ++index) {
-        old[index] = 0;
-    }
+    default_crypto_provider().secure_erase(
+        std::as_writable_bytes(std::span {passphrase_}));
     std::copy(passphrase.begin(), passphrase.end(),
         passphrase_.begin());
     passphrase_size_ = passphrase.size();
+    passphrase_forgotten_ = false;
     return Error::none;
+}
+
+void SocketOptions::forget_passphrase() noexcept
+{
+    if (passphrase_size_ != 0U)
+        passphrase_forgotten_ = true;
+    default_crypto_provider().secure_erase(
+        std::as_writable_bytes(std::span {passphrase_}));
+    passphrase_size_ = 0U;
 }
 
 Error SocketOptions::set_packet_filter(

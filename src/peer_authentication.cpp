@@ -426,6 +426,9 @@ bool same(
     unsigned difference = 0;
     for (std::size_t i = 0; i < left.size(); ++i)
         difference |= std::to_integer<unsigned>(left[i] ^ right[i]);
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(difference));
+#endif
     return difference == 0;
 }
 bool same_record(const Record& left, const Record& right) noexcept
@@ -898,15 +901,18 @@ void PeerAuthenticationCredentials::forget_identity() noexcept
 bool PeerAuthenticationCredentials::trusts(
     std::span<const std::byte, 32> identifier) const noexcept
 {
-    bool found = false;
+    unsigned matched = 0;
     for (std::size_t i = 0; i < trusted_size_ / 64; ++i) {
         unsigned difference = 0;
         for (std::size_t j = 0; j < identifier.size(); ++j)
             difference |= std::to_integer<unsigned>(
                 identifier[j] ^ trusted_identifiers_[i][j]);
-        found = found || difference == 0;
+#if defined(__GNUC__) || defined(__clang__)
+        asm volatile("" : "+r"(difference));
+#endif
+        matched |= static_cast<unsigned>(difference == 0);
     }
-    return found;
+    return matched != 0;
 }
 Error PeerAuthenticationCredentials::set_identity(
     std::span<const std::byte> key) noexcept

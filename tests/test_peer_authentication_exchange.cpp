@@ -4491,3 +4491,25 @@ TEST(peer_auth_public_npd_bidirectional_round_trip)
         }
     }
 }
+
+TEST(peer_auth_public_connected_sockets_erase_passphrase_in_options)
+{
+    PublicPeerSockets sockets;
+    sockets.listen();
+    REQUIRE_EQ(sockets.connect(), 0);
+    sockets.child = srt_accept(sockets.listener, nullptr, nullptr);
+    REQUIRE(sockets.child != SRT_INVALID_SOCK);
+    for (const auto sock : {sockets.caller, sockets.child}) {
+        const auto rec = compat::SocketRegistry::instance().find(sock);
+        REQUIRE(rec != nullptr);
+        {
+            std::lock_guard lock(rec->mutex);
+            REQUIRE(rec->native_options.passphrase().empty());
+            REQUIRE(rec->native_options.encryption_enabled());
+        }
+        const int drop_delay = 50;
+        REQUIRE_EQ(srt_setsockflag(sock, SRTO_SNDDROPDELAY, &drop_delay,
+                       sizeof(drop_delay)),
+            0);
+    }
+}

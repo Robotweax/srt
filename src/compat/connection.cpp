@@ -3161,8 +3161,11 @@ private:
                 return fail(SRT_ESCLOSED);
             socket_->crypto = std::move(crypto);
             socket_->receiver_key_state = CryptoState::secured;
-            // A connected socket never signs again.
+            // A connected socket never signs or derives from passphrase again.
             socket_->native_options.forget_peer_authentication_key();
+            socket_->native_options.forget_passphrase();
+            setup_.options.forget_peer_authentication_key();
+            setup_.options.forget_passphrase();
             socket_->authenticated_peer = authenticated_peer;
             socket_->has_authenticated_peer = true;
             socket_->peer_connection_initial_sequence =
@@ -6145,9 +6148,12 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             return close_with_error(SRT_ENOBUF);
         }
         // The adapter owns the only copy admission needs. The child never
-        // signs again, so do not keep the long-term scalar for its lifetime.
+        // signs or derives from passphrase again, so drop both secrets now.
+        native_options.forget_peer_authentication_key();
+        native_options.forget_passphrase();
         std::lock_guard lock(accepted->mutex);
         accepted->native_options.forget_peer_authentication_key();
+        accepted->native_options.forget_passphrase();
     }
 #endif
     const auto setup_inbox = create_setup_inbox();
