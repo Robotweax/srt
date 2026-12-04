@@ -679,7 +679,7 @@ TEST(acp1_group_rendezvous_cookie_context_and_sequence_binding)
     }
 }
 
-TEST(acp1_and_rendezvous_rejected_across_all_multicast_dispatch_modes)
+TEST(acp1_and_rendezvous_rejected_across_all_mcast_modes)
 {
     Sockets sockets;
     const int enabled = 1;
