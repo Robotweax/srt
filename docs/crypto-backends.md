@@ -134,3 +134,25 @@ build-crypto-comparison/compare_mbedtls --benchmark > provider.csv
 
 Fixtures use synthetic data and keys. Packet IVs are fresh within each timed
 measurement; do not supply production secrets to qualification programs.
+
+## Asymmetric and post-quantum profile support
+
+| Capability | `openssl` (default) | `mbedtls` (`3.6.x`) | `bcrypt` (Windows x64 opt-in) |
+| --- | --- | --- | --- |
+| Stock SRT `AES-128/192/256-CTR` & `PBKDF2-HMAC-SHA1` | Supported (`>= 3.0`) | Qualified on Linux/macOS (`3.6.7+`, until Mar 2027) | Supported opt-in on Windows x64 (Win32/ARM64 experimental) |
+| Optional `AES-GCM` (`ENABLE_AEAD_API_PREVIEW=ON`) | Supported (`>= 3.0`) | Qualified on Linux/macOS (`3.6.7+`) | Supported opt-in on Windows x64 (Win32/ARM64 experimental) |
+| `SRTO_ROBOTWEAX_SESSIONAUTH` & experimental `ACP1` | Supported (`>= 3.0`) | Supported (`3.6.7+`) | Supported opt-in on Windows x64 (Win32/ARM64 experimental) |
+| Experimental peer authentication (`P-256`, `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`) | Experimental (`>= 3.0` with EC P-256) | Unsupported (CMake warning; `SRT_EINVOP` at runtime) | Unsupported (CMake warning; `SRT_EINVOP` at runtime) |
+| Post-quantum peer authentication (`ML-KEM` / `ML-DSA`, planned) | Planned (will require `>= 3.5`) | Not planned (symmetric-only backend) | Not planned (symmetric-only backend) |
+
+Asymmetric (`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH`) and planned
+post-quantum peer authentication are scoped exclusively to the `openssl`
+backend. Current builds accept `OpenSSL >= 3.0` for distribution compatibility
+(`P-256` support is verified at configure time when
+`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`); future post-quantum peer
+authentication will require `OpenSSL >= 3.5` for `ML-KEM` and `ML-DSA` support.
+
+`Mbed TLS 3.6 LTS` reaches upstream end-of-life in March 2027 and remains
+restricted to symmetric profiles. Before March 2027, the `mbedtls` backend will
+either transition to a zero-allocation `TF-PSA-Crypto` symmetric implementation
+or be retired; no EOL `3.6.x` dependency will be carried past upstream support.
