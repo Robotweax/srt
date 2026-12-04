@@ -5785,19 +5785,18 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         {
             std::lock_guard lock(accepted->mutex);
             accepted->listen_callback_active = true;
-            if (!private_profile_callback) {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-                peer_authentication::Record offered;
-                accepted->has_incoming_peer_authentication =
-                    conclusion.has_peer_authentication
-                    && peer_authentication::decode_record(
-                           conclusion.peer_authentication.view(), offered)
-                        == Error::none
-                    && offered.message == peer_authentication::Message::offer;
-                if (accepted->has_incoming_peer_authentication)
-                    accepted->incoming_peer_authentication =
-                        offered.key_identifier;
+            peer_authentication::Record offered;
+            accepted->has_incoming_peer_authentication =
+                conclusion.has_peer_authentication
+                && peer_authentication::decode_record(
+                       conclusion.peer_authentication.view(), offered)
+                    == Error::none
+                && offered.message == peer_authentication::Message::offer;
+            if (accepted->has_incoming_peer_authentication)
+                accepted->incoming_peer_authentication = offered.key_identifier;
 #endif
+            if (!private_profile_callback) {
                 accepted->incoming_peer_handshake = {};
                 accepted->incoming_peer_identity =
                     conclusion.implementation_identity;

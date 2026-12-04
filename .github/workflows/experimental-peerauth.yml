@@ -8,7 +8,10 @@ on:
       - 'include/**'
       - 'tests/**'
       - 'fuzz/**'
+      - 'formal/**'
       - 'interop/run_peer_authentication_compat.py'
+      - 'tools/build_proverif.py'
+      - 'tools/run_proverif.py'
       - 'CMakeLists.txt'
       - '.github/workflows/experimental-peerauth.yml'
   pull_request:
@@ -17,7 +20,10 @@ on:
       - 'include/**'
       - 'tests/**'
       - 'fuzz/**'
+      - 'formal/**'
       - 'interop/run_peer_authentication_compat.py'
+      - 'tools/build_proverif.py'
+      - 'tools/run_proverif.py'
       - 'CMakeLists.txt'
       - '.github/workflows/experimental-peerauth.yml'
   workflow_dispatch:
@@ -204,4 +210,35 @@ jobs:
         with:
           name: peerauth-fuzz
           path: evidence/
+          if-no-files-found: ignore
+
+  formal:
+    name: Peer authentication and AG1 ProVerif models
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OCaml compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ocaml
+      - name: Build checksum-pinned ProVerif 2.05
+        run: python3 tools/build_proverif.py --output proverif-tool
+      - name: Verify PEERAUTH and AG1 models and CRYPTO-03 non-vacuity mutant
+        run: |
+          python3 tools/run_proverif.py \
+            --proverif proverif-tool/bin/proverif \
+            --model formal/peer_authentication_ag1.pv \
+            --model formal/peer_authentication_pfs.pv \
+            --model formal/peer_authentication_weaksecret.pv \
+            --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
+            --output evidence/proverif.json
+      - name: Preserve formal verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: peerauth-proverif
+          path: evidence/proverif.json
           if-no-files-found: ignore

@@ -64,11 +64,31 @@ bind the group fields; shared-passphrase holders are not distinct principals.
 For synthetic testing on macOS and Linux, the private AG1 profile binds a
 CREATE or JOIN request to a group and member. The listener verifies the peer
 proof and initial key exchange before reporting a prepared member to the
-application. The application must commit that member before its media can be
-delivered. JOIN requires the committed group's incarnation and an available
-slot. A caller's successful key exchange does not confirm listener admission.
+application. `SRTO_ROBOTWEAX_PEERAUTH_OFFERED` is readable inside the listener
+callback so a relay can select and pin a caller's public key before proof
+verification. The application must commit that member before its media can be
+delivered; while the prepared member is held before `commit_v1`, its listener
+runtime emits periodic `KEEPALIVE` controls on schedule (without `ACK`, `NAK`,
+or media delivery) so a waiting caller stays connected past `SRTO_PEERIDLETIMEO`
+up to the relay ticket deadline. JOIN requires the committed group's
+incarnation, an available slot, and the same verified peer key identifier
+(`verified_key_id`) that created the group. A caller's successful key exchange
+does not confirm listener admission.
 
-This profile has not been independently reviewed; see Robotweax/srt#190.
+**Qualification and provenance ([issue #190](https://github.com/Robotweax/srt/issues/190)):**
+Symbolic protocol properties—mutual authentication, `phase 1` forward secrecy
+under simultaneous ECDSA and passphrase compromise, `weaksecret` resistance to
+offline passphrase guessing, domain separation from ordinary `PEERAUTH`, and
+same-principal `verified_key_id` enforcement on `JOIN` (paired with the
+non-vacuity mutant `formal/mutants/ag1_join_missing_key_id_mutant.pv`)—are
+machine-checked in CI with checksum-pinned ProVerif 2.05
+(`formal/peer_authentication_ag1.pv`, `formal/peer_authentication_pfs.pv`,
+`formal/peer_authentication_weaksecret.pv`). C++20 implementation properties are
+qualified via `KeyLifetimeMutant` negative mutation suites, `LibFuzzer`
+(`fuzz_peer_authentication` covering `0x7f16` and `0x7f17`), `ASan`/`UBSan`, and
+maintainer + AI-assisted cryptographic source audit. **Provenance disclosure:**
+this profile has **not** undergone an external third-party human cryptographic
+audit.
 
 **Unauthenticated runtime controls:** `SHUTDOWN`, `ACK`, `NAK`, `DROPREQ`,
 and `KEEPALIVE` are not authenticated in AG1. A spoofer who can inject packets
