@@ -775,19 +775,23 @@ pending-setup table ([issue #476](https://github.com/Robotweax/srt/issues/476))
 rather than a single serial setup slot, while ordinary (non-peer-authentication)
 setups and builds without the option remain unchanged:
 
-- **Concurrent pending table.** A listener admits up to **16** concurrent
+- **Concurrent pending table.** A listener admits up to **64** concurrent
   pending peer-authentication setups at a time, keyed by `(peer endpoint,
   caller socket ID)`, and resumes listener inbox intake as soon as each child's
-  route and deadline are installed (pausing intake only while all 16 slots are
-  occupied). Each pending entry runs its own handshake state, timer, and
+  route and deadline are installed (pausing intake only while all 64 slots are
+  occupied). Setup inbox and early-data buffers allocate lazily so 64 pending
+  setups stay within a 16 MiB RSS budget. Each pending entry pins its validated
+  cookie, tracks its unauthenticated amplification budget (`<= 3x` received
+  bytes before proof completion), and runs its own handshake state, timer, and
   terminal cleanup path across success, rejection, timeout, cancellation, and
   listener close.
-- **Per-source cap.** At most **2** concurrent pending peer-authentication
-  setups are permitted per normalized source address (IPv4/IPv6 address,
-  ignoring port and normalizing IPv4-mapped IPv6). Excess claims from a source
-  at its cap are dropped without sending a terminal rejection so one source
-  cannot fill the table while honest retries from that source succeed once an
-  earlier setup completes.
+- **Configurable per-source cap.** `SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP`
+  (PRE `int32_t`, default **2**, range **1..64**) caps concurrent pending
+  peer-authentication setups per normalized source address (`/32` IPv4, `/64`
+  IPv6, normalizing IPv4-mapped IPv6 and ignoring port). When a source reaches
+  its cap, an incomplete entry from that source with at least 1 second without
+  progress is evicted through the terminal cleanup path; otherwise excess
+  claims are dropped without sending a terminal rejection.
 - **Proof wait.** After it has sent M2, each pending setup waits for M3 for
   half the connection timeout, at least 1 second and at most 3 seconds, and
   never beyond the connection deadline (1.5 seconds with the default

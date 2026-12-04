@@ -137,6 +137,7 @@ template <typename Value>
         || option == SRTO_ROBOTWEAX_PEERAUTH_POLICY
         || option == SRTO_ROBOTWEAX_PEERAUTH_KEY
         || option == SRTO_ROBOTWEAX_PEERAUTH_TRUSTED
+        || option == SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP
 #endif
         || option == SRTO_ROBOTWEAX_ACP1_REQUIRED
         || option == SRTO_ROBOTWEAX_MCAST_GROUP
@@ -640,6 +641,13 @@ int get_socket_option(
             return write_value(value, value_size, socket.authenticated_peer);
 #endif
         return unsupported_option();
+    case SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP:
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        return write_value(
+            value, value_size, options.peer_auth_max_setup_per_ip);
+#else
+        return unsupported_option();
+#endif
     case SRTO_ROBOTWEAX_PEERAUTH_KEY:
         return unsupported_option();
     case SRTO_ROBOTWEAX_ACP1_REQUIRED:
@@ -1726,6 +1734,22 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
     case SRTO_ROBOTWEAX_PEERAUTH_OFFERED:
     case SRTO_ROBOTWEAX_PEERAUTH_PEER:
         return unsupported_option();
+    case SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP: {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (socket.state == SRTS_CLOSING || socket.state == SRTS_CLOSED) {
+            return unsupported_option();
+        }
+        std::int32_t parsed = 0;
+        if (!read_value(value, value_size, parsed) || parsed < 1
+            || parsed > 64) {
+            return invalid_parameter();
+        }
+        options.peer_auth_max_setup_per_ip = parsed;
+        return 0;
+#else
+        return unsupported_option();
+#endif
+    }
     case SRTO_ROBOTWEAX_ACP1_REQUIRED: {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
         bool parsed = false;

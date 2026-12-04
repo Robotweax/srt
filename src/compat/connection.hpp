@@ -76,9 +76,10 @@ private:
     ListenerAdmissionBudget group_overflow_budget_;
     std::condition_variable result_idle_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    static constexpr std::size_t maximum_concurrent_peer_auth_setups = 16U;
+    static constexpr std::size_t maximum_concurrent_peer_auth_setups = 64U;
     static constexpr std::size_t
         maximum_concurrent_peer_auth_setups_per_source = 2U;
+    static constexpr std::chrono::seconds peer_auth_stale_eviction_age {1};
 #endif
     bool closed_ = false;
     bool admission_paused_ = false;

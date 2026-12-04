@@ -296,6 +296,11 @@ typedef enum SRT_SOCKOPT {
     /** Read-only on a connected socket: the 64-byte public key the peer
      * authenticated with. */
     SRTO_ROBOTWEAX_PEERAUTH_PEER = 0x01000021,
+    /** PRE int32_t, 1..64 (default 2). Maximum concurrent pending peer-auth
+     * listener setups per source IP (/32 IPv4, /64 IPv6). Available only when
+     * built with ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH; returns
+     * SRT_EINVOP otherwise. */
+    SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP = 0x01000023,
     /** PRE int32_t, 0 (default) or 1. With 1 an encrypted caller/listener
      * connection uses the handshake key in both directions, as reference
      * libsrt does, and announces no separate transmit key. Use it for peers

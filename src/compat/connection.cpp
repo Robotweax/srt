@@ -1,5 +1,7 @@
 #include "compat/connection.hpp"
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+#include "compat/handshake_flight_assembler.hpp"
+#include "compat/peer_credentials.hpp"
 #include "peer_authentication.hpp"
 #endif
 #include "compat/hybrid/hybrid_setup.hpp"
@@ -5330,8 +5332,21 @@ struct ListenerRuntime::SetupContext {
     std::shared_ptr<ListenerSetupOperation> operation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     std::shared_ptr<PeerAuthenticationHandshake> peer_authentication;
+    std::shared_ptr<const PeerCredentials> peer_credentials;
+    std::shared_ptr<InitialKeyResponseGate> initial_key_response_gate;
     IpEndpoint normalized_source {};
+    std::uint32_t validated_cookie = 0U;
+    Clock::time_point last_progress {};
+    std::size_t unauthenticated_bytes_received = 0U;
+    std::size_t unauthenticated_bytes_sent = 0U;
     bool peer_auth_concurrent = false;
+
+    [[nodiscard]] bool can_send_unauthenticated(
+        std::size_t bytes) const noexcept
+    {
+        return unauthenticated_bytes_sent + bytes
+            <= 3U * unauthenticated_bytes_received;
+    }
 #endif
     std::unique_ptr<SetupRouteGuard> setup_route;
     ListenerGroupAdmission group_admission;
@@ -5410,6 +5425,14 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         return fail_accept(SRT_ECONNSETUP);
     }
     const std::uint32_t caller_socket_id = initial.message.packet.socket_id;
+    // Zero-allocation pre-SetupContext admission gate: reject invalid or
+    // colliding caller socket IDs before allocating any per-setup state.
+    // Future multi-slice suites inspect slice 0 (key IDs, outbound caller
+    // nonce anti-loopback set, mode flags) and drop orphaned slice_idx > 0
+    // packets here at zero heap allocation and zero asymmetric ops.
+    if (caller_socket_id == 0U || caller_socket_id == listener_socket_id) {
+        return fail_accept(SRT_ECONNSETUP);
+    }
     const std::uint32_t connection_sequence =
         initial.message.packet.initial_sequence.value();
     const Clock::time_point origin = Clock::now();
@@ -5477,6 +5500,11 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         registry.close(accepted_handle);
         return fail_accept(SRT_ESYSOBJ);
     }
+    if (accepted->protocol_socket_id == caller_socket_id
+        || accepted->protocol_socket_id == listener_socket_id) {
+        registry.close(accepted_handle);
+        return fail_accept(SRT_ECONNSETUP);
+    }
     const auto close_with_error = [&](SRT_ERRNO error,
                                       int system_error = 0) -> SRTSOCKET {
         registry.close(accepted_handle);
@@ -5504,6 +5532,15 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     setup_context->accepted_handle = accepted_handle;
     setup_context->caller_socket_id = caller_socket_id;
     setup_context->selected_protocol = selected_protocol;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    setup_context->validated_cookie = admission.validated_cookie;
+    setup_context->last_progress = origin;
+    setup_context->unauthenticated_bytes_received = packet_header_size
+        + handshake_size
+        + (admission.conclusion.message.has_peer_authentication
+                ? admission.conclusion.message.peer_authentication.size
+                : 0U);
+#endif
     ListenerGroupAdmission& group_admission = setup_context->group_admission;
     group_admission.accept_reservation = std::move(accept_reservation);
     group_admission.listener = static_cast<SRTSOCKET>(listener_socket_id);
@@ -6172,6 +6209,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     bool listener_closed = false;
     bool setup_refused = false;
     std::shared_ptr<ResultContext> result_context;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    std::shared_ptr<SetupContext> evicted_setup;
+#endif
     {
         std::lock_guard lock(mutex_);
         listener_closed = closed_;
@@ -6186,15 +6226,27 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                     std::copy_n(
                         normalized.address.begin() + 12, 4, v4.address.begin());
                     normalized = v4;
+                } else if (normalized.is_ipv6()) {
+                    std::fill(normalized.address.begin() + 8,
+                        normalized.address.end(), std::uint8_t {0});
                 }
                 setup_context->normalized_source = normalized;
                 setup_context->peer_auth_concurrent = true;
 
+                const std::size_t per_source_limit =
+                    static_cast<std::size_t>(std::clamp<std::int32_t>(
+                        public_options.peer_auth_max_setup_per_ip, 1,
+                        static_cast<std::int32_t>(
+                            maximum_concurrent_peer_auth_setups)));
+
                 bool has_serial = false;
                 bool duplicate_key = false;
                 std::size_t source_count = 0U;
-                for (const auto& active : active_setups_) {
-                    const auto& entry = active.context;
+                std::size_t oldest_stale_index = active_setups_.size();
+                Clock::time_point oldest_stale_time {};
+                for (std::size_t index = 0U; index < active_setups_.size();
+                    ++index) {
+                    const auto& entry = active_setups_[index].context;
                     if (entry == nullptr)
                         continue;
                     if (!entry->peer_auth_concurrent) {
@@ -6206,14 +6258,30 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                         duplicate_key = true;
                         break;
                     }
-                    if (entry->normalized_source == normalized)
+                    if (entry->normalized_source == normalized) {
                         ++source_count;
+                        if (origin >= entry->last_progress
+                            && origin - entry->last_progress
+                                >= peer_auth_stale_eviction_age
+                            && (oldest_stale_index == active_setups_.size()
+                                || entry->last_progress < oldest_stale_time)) {
+                            oldest_stale_index = index;
+                            oldest_stale_time = entry->last_progress;
+                        }
+                    }
+                }
+                if (!has_serial && !duplicate_key
+                    && source_count >= per_source_limit
+                    && oldest_stale_index < active_setups_.size()) {
+                    evicted_setup = active_setups_[oldest_stale_index].context;
+                    active_setups_.erase(active_setups_.begin()
+                        + static_cast<std::ptrdiff_t>(oldest_stale_index));
+                    --source_count;
                 }
                 if (has_serial || duplicate_key
                     || active_setups_.size()
                         >= maximum_concurrent_peer_auth_setups
-                    || source_count
-                        >= maximum_concurrent_peer_auth_setups_per_source) {
+                    || source_count >= per_source_limit) {
                     setup_refused = true;
                 } else {
                     active_setups_.push_back(
@@ -6236,6 +6304,11 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             }
         }
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (evicted_setup != nullptr) {
+        abandon_setup_context(evicted_setup);
+    }
+#endif
     {
         std::lock_guard lock(accepted->mutex);
         if (accepted->state == SRTS_CLOSING || accepted->state == SRTS_CLOSED) {
@@ -6506,6 +6579,11 @@ void ListenerRuntime::request_result_work() noexcept
     if (submitted == RuntimeWorkExecutor::SubmitStatus::accepted) {
         return;
     }
+    if (submitted == RuntimeWorkExecutor::SubmitStatus::full) {
+        std::lock_guard lock(mutex_);
+        result_work_scheduled_ = false;
+        return;
+    }
 
     std::vector<ActiveSetup> abandoned_setups;
     {
@@ -6554,7 +6632,7 @@ void ListenerRuntime::drain_results() noexcept
         while (keep_running && actor->try_pop(result)) {
             keep_running = process_result(result);
         }
-        std::array<ActiveSetup, 16> setups {};
+        std::array<ActiveSetup, 64> setups {};
         std::size_t setup_count = 0U;
         {
             std::lock_guard lock(mutex_);
@@ -6718,9 +6796,12 @@ bool ListenerRuntime::process_setup_result(
     }
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    context->last_progress = Clock::now();
     for (std::size_t i = 0; i < result.peer_datagram_count; ++i) {
-        const auto sent = context->channel->send_datagram(
-            result.peer_datagrams[i].view(), context->initial.peer);
+        const auto view = result.peer_datagrams[i].view();
+        context->unauthenticated_bytes_sent += view.size();
+        const auto sent =
+            context->channel->send_datagram(view, context->initial.peer);
         if (!sent)
             return finish_setup_context(
                 context, false, SRT_ESOCKFAIL, sent.system_error);
@@ -7123,7 +7204,7 @@ void ListenerRuntime::finish_result_consumer() noexcept
 void ListenerRuntime::close() noexcept
 {
     std::shared_ptr<ListenerHandshakeActor> actor;
-    std::array<ActiveSetup, 16> closing_setups {};
+    std::array<ActiveSetup, 64> closing_setups {};
     std::size_t closing_count = 0U;
     {
         std::lock_guard lock(mutex_);
