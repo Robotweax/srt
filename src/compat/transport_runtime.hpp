@@ -627,7 +627,7 @@ public:
 
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     struct LiveAg1 {
-        std::shared_ptr<ag1::PreparedMember> member;
+        std::shared_ptr<ag1::PreparedMember> member {};
         KeyMaterialBuffer initial_request {};
         Clock::time_point km_expiry {};
         std::shared_ptr<ReadinessSource> receive_readiness {};
@@ -649,8 +649,14 @@ public:
     void set_ag1_receipt_probe(
         std::shared_ptr<const ReceiptProbe> probe) noexcept
     {
-        std::atomic_store_explicit(
-            &ag1_receipt_probe_, std::move(probe), std::memory_order_release);
+        std::lock_guard lock(ag1_receipt_probe_mutex_);
+        ag1_receipt_probe_ = std::move(probe);
+    }
+    [[nodiscard]] std::shared_ptr<const ReceiptProbe>
+    ag1_receipt_probe() const noexcept
+    {
+        std::lock_guard lock(ag1_receipt_probe_mutex_);
+        return ag1_receipt_probe_;
     }
     void disable_ag1_resends_for_testing() noexcept
     {
@@ -1252,6 +1258,7 @@ private:
     void service_ag1_key_lifetime_locked(RuntimePollResult& result) noexcept;
     void flush_ag1_end() noexcept;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    mutable std::mutex ag1_receipt_probe_mutex_;
     std::shared_ptr<const ReceiptProbe> ag1_receipt_probe_;
     AppliedReceiveAlignment ag1_receive_alignment_ {};
     std::atomic<bool> ag1_never_resend_ {false};

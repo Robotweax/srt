@@ -5387,8 +5387,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                     member.reservation().member_socket))
             return;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-        const auto probe = std::atomic_load_explicit(
-            &ag1_receipt_probe_, std::memory_order_acquire);
+        const auto probe = ag1_receipt_probe();
         if (probe && probe->before)
             probe->before(probe->context.get());
         Clock::time_point checked {};

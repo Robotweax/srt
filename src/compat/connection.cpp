@@ -3231,12 +3231,15 @@ private:
                 return fail_connect(
                     *socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
             live_ids = proof->ids;
-            live_runtime.emplace();
-            live_runtime->initial_request = proof->initial_request;
-            live_runtime->km_expiry = proof->expiry;
-            live_runtime->end = ag1::make_live_end_state();
-            if (!live_runtime->end)
+            auto end_state = ag1::make_live_end_state();
+            if (!end_state)
                 return fail_connect(*socket_, SRT_ENOBUF);
+            live_runtime.emplace(ConnectionRuntime::LiveAg1 {
+                .member = {},
+                .initial_request = proof->initial_request,
+                .km_expiry = proof->expiry,
+                .end = std::move(end_state),
+            });
         }
 #endif
         auto crypto = peer_handshake_->release_crypto(now);
