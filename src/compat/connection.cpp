@@ -873,6 +873,17 @@ void publish_group_member_state(SocketRecord& socket) noexcept
     if (record == nullptr || runtime == nullptr) {
         return fail(SRT_ECONNSETUP);
     }
+    {
+        std::lock_guard lock(record->mutex);
+        if (record->closed || record->dispatch == nullptr) {
+            return fail(SRT_ESCLOSED);
+        }
+        const auto existing_owner = record->dispatch->owner_runtime.lock();
+        if (record->dispatch->sender
+            || (existing_owner != nullptr && existing_owner != runtime)) {
+            return fail(SRT_ECONNSETUP);
+        }
+    }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::StartupOptions> startup;
     std::shared_ptr<DatagramChannel> staged_control;
@@ -887,22 +898,32 @@ void publish_group_member_state(SocketRecord& socket) noexcept
                 dispatch.group_id, runtime, PacketIngress::unicast_session))
             return fail(SRT_ECONNSETUP);
         bool retained = false;
+        bool occupied = false;
         {
             std::lock_guard lock(record->mutex);
-            if (!record->closed && record->dispatch) {
-                record->dispatch->control_channel = staged_control;
-                record->dispatch->ingress_group_id = dispatch.group_id;
-                record->dispatch->multicast_group = dispatch.multicast_group;
-                record->dispatch->multicast_interface =
-                    startup->membership.interface;
-                record->dispatch->joined = false;
-                retained = true;
+            if (!record->closed && record->dispatch
+                && !record->dispatch->sender) {
+                const auto existing_owner =
+                    record->dispatch->owner_runtime.lock();
+                if (existing_owner != nullptr && existing_owner != runtime) {
+                    occupied = true;
+                } else {
+                    record->dispatch->control_channel = staged_control;
+                    record->dispatch->owner_runtime = runtime;
+                    record->dispatch->ingress_group_id = dispatch.group_id;
+                    record->dispatch->multicast_group =
+                        dispatch.multicast_group;
+                    record->dispatch->multicast_interface =
+                        startup->membership.interface;
+                    record->dispatch->joined = false;
+                    retained = true;
+                }
             }
         }
         if (!retained) {
             staged_control->unregister_connection(
                 dispatch.group_id, runtime.get());
-            return fail(SRT_ESCLOSED);
+            return fail(occupied ? SRT_ECONNSETUP : SRT_ESCLOSED);
         }
         return 0;
     }
@@ -970,31 +991,39 @@ void publish_group_member_state(SocketRecord& socket) noexcept
     }
     if (!channel->register_ingress_route(dispatch.group_id, runtime,
             PacketIngress::multicast_data, multicast_source)) {
-        control->unregister_connection(dispatch.group_id);
+        control->unregister_connection(dispatch.group_id, runtime.get());
         return fail(SRT_ECONNSETUP);
     }
     if (!channel->start()) {
-        channel->unregister_connection(dispatch.group_id);
-        control->unregister_connection(dispatch.group_id);
+        channel->unregister_connection(dispatch.group_id, runtime.get());
+        control->unregister_connection(dispatch.group_id, runtime.get());
         return fail(SRT_ETHREAD);
     }
     bool attached = false;
+    bool occupied = false;
     {
         std::lock_guard lock(record->mutex);
-        if (!record->closed && record->dispatch != nullptr) {
-            record->dispatch->receive_channel = channel;
-            record->dispatch->control_channel = control;
-            record->dispatch->ingress_group_id = dispatch.group_id;
-            record->dispatch->multicast_group = dispatch.multicast_group;
-            record->dispatch->multicast_interface = interface;
-            record->dispatch->joined = true;
-            attached = true;
+        if (!record->closed && record->dispatch != nullptr
+            && !record->dispatch->sender) {
+            const auto existing_owner = record->dispatch->owner_runtime.lock();
+            if (existing_owner != nullptr && existing_owner != runtime) {
+                occupied = true;
+            } else {
+                record->dispatch->receive_channel = channel;
+                record->dispatch->control_channel = control;
+                record->dispatch->owner_runtime = runtime;
+                record->dispatch->ingress_group_id = dispatch.group_id;
+                record->dispatch->multicast_group = dispatch.multicast_group;
+                record->dispatch->multicast_interface = interface;
+                record->dispatch->joined = true;
+                attached = true;
+            }
         }
     }
     if (!attached) {
-        channel->unregister_connection(dispatch.group_id);
-        control->unregister_connection(dispatch.group_id);
-        return fail(SRT_ESCLOSED);
+        channel->unregister_connection(dispatch.group_id, runtime.get());
+        control->unregister_connection(dispatch.group_id, runtime.get());
+        return fail(occupied ? SRT_ECONNSETUP : SRT_ESCLOSED);
     }
     return 0;
 }
@@ -2451,10 +2480,12 @@ public:
                 record != nullptr) {
                 std::lock_guard lock(record->mutex);
                 if (!record->closed && record->dispatch != nullptr
-                    && !record->dispatch->sender) {
+                    && !record->dispatch->sender
+                    && record->dispatch->owner_runtime.lock() == runtime) {
                     receive_channel.swap(record->dispatch->receive_channel);
                     control_channel = record->dispatch->control_channel.lock();
                     record->dispatch->control_channel.reset();
+                    record->dispatch->owner_runtime.reset();
                     ingress_group_id = record->dispatch->ingress_group_id;
                     record->dispatch->ingress_group_id = 0U;
                     record->dispatch->joined = false;

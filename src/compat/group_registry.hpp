@@ -136,6 +136,7 @@ struct DispatchGroupState {
     // Caller side only: the control link's channel, which also routes the
     // dispatch group ID so unicast retransmissions reach the member.
     std::weak_ptr<DatagramChannel> control_channel;
+    std::weak_ptr<ConnectionRuntime> owner_runtime;
     std::uint32_t ingress_group_id = 0;
     bool joined = false;
     // Listener side only, when the listener encrypts: the one traffic-key

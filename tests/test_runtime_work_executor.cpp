@@ -280,14 +280,16 @@ TEST(runtime_work_executor_coalesced_nodes_drain_under_saturation_and_cancel)
         RuntimeWorkExecutor::SubmitStatus::accepted);
 
     const auto saturated = executor->snapshot();
-    REQUIRE_EQ(saturated.queued, 1U);
+    REQUIRE_EQ(saturated.queued, 3U);
     REQUIRE_EQ(saturated.coalesced_queued, 2U);
     REQUIRE_EQ(cancelled_counter.use_count(), 2L);
 
     REQUIRE(executor->cancel_coalesced(cancelled_node));
     REQUIRE(!executor->cancel_coalesced(cancelled_node));
     REQUIRE_EQ(cancelled_counter.use_count(), 1L);
-    REQUIRE_EQ(executor->snapshot().coalesced_queued, 1U);
+    const auto after_cancel = executor->snapshot();
+    REQUIRE_EQ(after_cancel.queued, 2U);
+    REQUIRE_EQ(after_cancel.coalesced_queued, 1U);
 
     release_work_gate(gate);
     executor->stop();

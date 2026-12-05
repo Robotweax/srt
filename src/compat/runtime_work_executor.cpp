@@ -273,7 +273,7 @@ RuntimeWorkExecutor::Snapshot RuntimeWorkExecutor::snapshot() const noexcept
     return {
         .worker_count = state->configuration.worker_count,
         .queue_capacity = state->configuration.queue_capacity,
-        .queued = state->size,
+        .queued = state->size + state->coalesced_size,
         .executing = state->executing,
         .accepted = state->accepted,
         .completed = state->completed,
