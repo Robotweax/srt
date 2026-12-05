@@ -139,6 +139,9 @@ struct ListenerConnectionSetupActorResult {
     PeerSetupObservation peer_observation {};
     std::array<PeerAuthenticationHandshake::Datagram, 2> peer_datagrams {};
     std::size_t peer_datagram_count = 0;
+    std::size_t unauthenticated_credit_bytes = 0;
+    bool peer_progress = false;
+    bool peer_proof_verified = false;
     std::vector<DatagramEnvelope> early_data {};
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     std::optional<PeerAuthenticationHandshake::PreparedProof>
@@ -217,8 +220,8 @@ private:
     void initialize() noexcept;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     void handle_peer_result(PeerAuthenticationHandshake::Result result,
-        bool acknowledge_inbox,
-        const ControlHeader* control = nullptr) noexcept;
+        bool acknowledge_inbox, const ControlHeader* control = nullptr,
+        std::size_t inbound_wire_bytes = 0) noexcept;
 #endif
     void drain_source() noexcept;
     void process_inbox() noexcept;

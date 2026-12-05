@@ -63,6 +63,9 @@ public:
         std::array<Datagram, 2> outgoing {};
         std::size_t size = 0;
         bool ready = false;
+        bool peer_progress = false;
+        bool peer_proof_verified = false;
+        bool duplicate_offer_accepted = false;
         bool private_m3_verified = false;
         bool private_changed_m1_refused = false;
         bool failed = false;
