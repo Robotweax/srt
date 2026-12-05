@@ -1,6 +1,6 @@
 # Public SRT API compatibility
 
-Robotweax SRT 0.3.5 provides a compatible public C boundary for the selected
+Robotweax SRT 0.3.7 provides a compatible public C boundary for the selected
 Haivision SRT v1.5.7 API profile. It is an independent implementation, not a
 source fork and not a claim of complete compatibility with every historical or
 future `libsrt` behavior.
@@ -14,17 +14,17 @@ selected function, public type, socket option, constant group, ABI check, and
 its exact implemented or partial scope. When this overview and the manifest
 differ, the manifest is authoritative.
 
-See the [0.3.5 release notes](release-notes-0.3.5.md) for changes and migration.
-Applications linked to ABI line 0.2 must rebuild for 0.3. Existing 0.3.4 C
+See the [0.3.7 release notes](release-notes-0.3.7.md) for changes and migration.
+Applications linked to ABI line 0.2 must rebuild for 0.3. Existing 0.3 C
 exports and layouts are preserved; source-tree C++ consumers must rebuild.
 
 ## Version axes
 
 These values are intentionally independent:
 
-| Axis | Robotweax SRT 0.3.5 |
+| Axis | Robotweax SRT 0.3.7 |
 | --- | --- |
-| Project release | `0.3.5` |
+| Project release | `0.3.7` |
 | Shared-library ABI line | `0.3` |
 | Default compatible public API | Haivision SRT `1.5.7` |
 | `srt_getversion()` | `1.5.7` |
@@ -83,7 +83,9 @@ The CMake target is `RobotweaxSRT::srt`; POSIX installations also provide
 `ROBOTWEAX_SRT_INSTALL_LAYOUT=legacy` build option selects the conventional
 `srt` library name and include paths. The released 0.2.7/0.2.8 packages export an exact, versioned 80-symbol C ABI.
 Release 0.2.9 adds optional group-path, RTT-history, standby-RTT and
-Backup-sender observation entry points (84 exported symbols in total),
+Backup-sender observation entry points, and 0.3.x adds
+`robotweax_srt_connect_group_acquire` and `robotweax_srt_epoll_wake`
+(86 exported symbols in total),
 with the existing structures and entry points unchanged. See
 [optional group path identifiers](group-path-identifiers.md) for its fixed v1
 layout and provider-availability rules.
@@ -386,10 +388,10 @@ the manifest as the contract.
 
 ## Compatibility limits
 
-Robotweax SRT 0.3.5 is not yet a link-compatible replacement for arbitrary
+Robotweax SRT 0.3.7 is not yet a link-compatible replacement for arbitrary
 `libsrt` applications. In particular:
 
-- HSv4 positive connection establishment is not supported in 0.2;
+- HSv4 positive connection establishment is not supported in 0.3;
 - APIs introduced outside the selected v1.5.7 surface are excluded unless a
   Robotweax extension explicitly documents them;
 - platform-, topology-, or mode-specific behavior not named in the manifest
@@ -540,7 +542,11 @@ See [group admission](connection-groups.md) for the complete domain contract.
 ## Experimental ACP1 prototype
 
 A separate default-off [experimental ACP1 build](experimental-acp1.md) adds
-strict session-authentication version 3 for Caller/Listener or version 4 for
-Rendezvous, with authenticated runtime controls. It is experimental and outside the supported
-security and Haivision interoperability boundary. SESSIONAUTH alone continues
-to use version 2; ordinary connections retain their existing behavior.
+strict session-authentication version 3 for Caller/Listener, version 4 for
+Rendezvous, version 5 for Broadcast/Backup Caller/Listener group members, or
+version 6 for Group Rendezvous members, with authenticated runtime controls;
+`AES-GCM` (`SRTO_CRYPTOMODE=2`) becomes mandatory starting in `0.4.0` (unreleased;
+`0.3.7` and earlier experimental ACP1 builds still permitted `AES-CTR`). It is
+experimental and outside the supported security and Haivision interoperability
+boundary. SESSIONAUTH alone continues to use version 2; ordinary connections
+retain their existing behavior.

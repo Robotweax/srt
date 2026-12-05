@@ -112,10 +112,12 @@ do not require all OBS desktop builds.
 
 ## Automated qualification
 
-`Package managers` runs when recipes, the consumer fixtures or its workflow
-change, on matching main pushes, on version tags and on manual dispatch. It
-builds the pinned release archive, **not the current protocol source checkout**.
-The normal source CI remains responsible for changes to the protocol itself.
+`Packaging` (`.github/workflows/packaging.yml`) runs on pull requests when Linux,
+Homebrew, or vcpkg recipes, consumer fixtures, or `packaging.yml` change, on
+`v*` version tags, and on manual dispatch. It builds the pinned release archive
+recorded in `packaging/source-*.json`, **not the current protocol source
+checkout**. The normal source CI remains responsible for changes to the protocol
+itself.
 
 Homebrew runs a source installation, formula test and strict audit on macOS,
 then C/C++ consumers first without and then with Haivision installed. The vcpkg matrix uses a pinned

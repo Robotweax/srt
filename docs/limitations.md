@@ -1,13 +1,13 @@
 # Known limitations
 
-Robotweax SRT 0.3.5 is a pre-1.0 release, with an explicit
+Robotweax SRT 0.3.7 is a pre-1.0 release, with an explicit
 support boundary. This document summarizes limits that application developers
 and integrators should account for. Unsupported operations are intended to fail
 with defined errors rather than being silently approximated.
 
 ## Version and ABI boundaries
 
-- The project version is 0.3.5 and the shared-library ABI line is 0.3.
+- The project version is 0.3.7 and the shared-library ABI line is 0.3.
 - Binary compatibility with the 0.1 or 0.2 ABI is not promised. Rebuild applications
   and dependencies against the 0.3 package.
 - The default compatible API target and `srt_getversion()` value are 1.5.7;
@@ -42,7 +42,7 @@ never as evidence for missing transport data.
 
 ## HSv5-only connection establishment
 
-Robotweax SRT 0.2 supports positive connection establishment through HSv5.
+Robotweax SRT 0.3 supports positive connection establishment through HSv5.
 Positive HSv4 establishment is not supported and there is no automatic
 downgrade. An integrated HSv5 peer must identify coherently as SRT 1.3.0 or
 newer.
@@ -140,7 +140,7 @@ on every target operating system.
 
 The compatible group API supports Broadcast and Backup policies for documented
 Live Caller/Listener use cases. The following are not supported compatibility
-profiles in 0.2:
+profiles in 0.3:
 
 - balancing group policies;
 - multicast dispatch groups with packet-filter FEC, Rendezvous, File/Stream
@@ -270,7 +270,11 @@ before declaring a deployment supported.
 ## Experimental ACP1 prototype
 
 A separate default-off [experimental ACP1 build](experimental-acp1.md) adds
-strict session-authentication version 3 for Caller/Listener or version 4 for
-Rendezvous, with authenticated runtime controls. It is experimental and outside the supported
-security and Haivision interoperability boundary. SESSIONAUTH alone continues
-to use version 2; ordinary connections retain their existing behavior.
+strict session-authentication version 3 for Caller/Listener, version 4 for
+Rendezvous, version 5 for Broadcast/Backup Caller/Listener group members, or
+version 6 for Group Rendezvous members, with authenticated runtime controls;
+`AES-GCM` (`SRTO_CRYPTOMODE=2`) becomes mandatory starting in `0.4.0` (unreleased;
+`0.3.7` and earlier experimental ACP1 builds still permitted `AES-CTR`). It is
+experimental and outside the supported security and Haivision interoperability
+boundary. SESSIONAUTH alone continues to use version 2; ordinary connections
+retain their existing behavior.

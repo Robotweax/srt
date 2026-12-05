@@ -24,6 +24,10 @@ FORMAT_TOOLING_FILES = {
     "tools/clang_format.py",
     "interop/tests/test_clang_format_tool.py",
 }
+PROVERIF_TOOLING_FILES = {
+    "tools/build_proverif.py",
+    "tools/run_proverif.py",
+}
 PYTHON_TOOLING_FILES = {
     "tools/mobile_configure.py",
     "interop/tests/test_mobile_configure.py",
@@ -34,6 +38,18 @@ PYTHON_TOOLING_FILES = {
     "interop/tests/test_ci_gate.py",
     "interop/tests/test_ci_artifact_license.py",
     "interop/tests/test_ci_build_scope.py",
+    "tools/build_proverif.py",
+    "tools/run_proverif.py",
+    "tools/verify_release_tag.py",
+    "interop/tests/test_build_proverif.py",
+    "interop/tests/test_macos_ci_batches.py",
+    "interop/tests/test_release_tag.py",
+    "tools/tests/test_action_pins.py",
+}
+# The macOS batch driver is only executed by the macOS Release and Debug test
+# steps. Its unit tests mock ctest, so a change must also run those jobs.
+MACOS_TEST_DRIVER_FILES = {
+    "tools/run_macos_ci_tests.py",
 }
 MBEDTLS_TOOLING_FILES = {
     "tools/build_mbedtls.py",
@@ -41,10 +57,32 @@ MBEDTLS_TOOLING_FILES = {
     "interop/run_mbedtls_peers.py",
     "tests/test_mbedtls_configuration.py",
 }
+MULTICAST_TOOLING_FILES = {
+    "tools/qualify_multicast.py",
+    "interop/tests/test_multicast_qualification.py",
+}
+HYBRID_TOOLING_FILES = {
+    "tools/qualify_hybrid_soak.py",
+    "tools/tests/test_qualify_hybrid_soak.py",
+}
+PEERAUTH_COMPAT_FILES = {
+    "interop/run_peer_authentication_compat.py",
+    "interop/tests/test_peer_authentication_compat.py",
+}
+GOSRT_TOOLING_FILES = {
+    "interop/run_gosrt_interop.py",
+    "interop/tests/test_gosrt_interop.py",
+}
 DOCUMENTATION_TOOLING_FILES = {
     "tests/package_consumer/check_documentation.py",
 }
-# Only known package inputs bypass the full build-system fallback. New files
+STANDALONE_WORKFLOW_FILES = {
+    ".github/workflows/packaging.yml",
+    ".github/workflows/release-integrations.yml",
+    ".github/workflows/timing-diagnostics.yml",
+    ".github/workflows/windows-sdk.yml",
+}
+# Only known package inputs bypass the broad build-system fallback. New files
 # and the top-level CMakeLists remain conservative until classified explicitly.
 PACKAGE_FILES = {
     "cmake/RobotweaxSRTConfig.cmake.in",
@@ -58,10 +96,9 @@ PACKAGE_FILES = {
     "tests/package_consumer/cpp_consumer.cpp",
     "tests/package_consumer/pkgconfig_consumer.cpp",
     "tests/package_consumer/ffmpeg_configure_probe.c",
-} | {
-    f"cmake/abi/robotweax-srt-{version}.txt"
-    for version in ("0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5")
 }
+# Every ABI baseline, including ones added by future releases.
+ABI_BASELINE_PREFIX = "cmake/abi/robotweax-srt-"
 AEAD_CONTRACT_FILES = {
     "compat/robotweax-0.2-aead-fixtures.json",
     "compat/robotweax-0.2-aead.json",
@@ -82,14 +119,78 @@ THREAD_TOKENS = {
     "udp",
 }
 FUZZ_TOKENS = {
+    "acp1",
+    "ag1",
     "codec",
     "crypto",
     "extension",
     "fec",
     "handshake",
     "key_material",
+    "npd",
     "packet",
+    "peer_authentication",
+    "peerauth",
+    "session_authentication",
 }
+CRYPTO_TOKENS = (
+    "crypto",
+    "encrypt",
+    "key_material",
+    "bcrypt",
+    "mbedtls",
+    "openssl",
+    "aead",
+    "aes",
+    "gcm",
+    "ctr",
+    "authentication",
+    "passphrase",
+    "acp1",
+    "peerauth",
+)
+UDP_BATCHING_TOKENS = (
+    "udp",
+    "socket",
+    "channel",
+    "transport_runtime",
+    "multicast",
+    "epoll",
+)
+MULTICAST_TOKENS = (
+    "multicast",
+    "group",
+    "udp",
+    "channel",
+    "transport_runtime",
+    "crypto",
+)
+GOSRT_TOKENS = (
+    "handshake",
+    "crypto",
+    "encrypt",
+    "key_material",
+    "session",
+    "connection",
+    "packet",
+    "codec",
+    "srt_api",
+    "socket_options",
+)
+ACP1_TOKENS = (
+    "acp1",
+    "session_authentication",
+)
+PEERAUTH_TOKENS = (
+    "peer_authentication",
+    "peerauth",
+    "ag1",
+)
+HYBRID_TOKENS = (
+    "hybrid",
+    "platform_timer",
+    "runtime_scheduler",
+)
 BROAD_INTEROP_TOKENS = {
     "connection",
     "handshake",
@@ -133,6 +234,44 @@ REFERENCE_PROFILE_FIELDS = (
     ("scalability", "benchmark"),
 )
 
+REFERENCE_SHARD_GROUPS = (
+    ("handshake-rendezvous", ("handshake", "rendezvous")),
+    ("encrypted", ("encrypted",)),
+    (
+        "aead",
+        (
+            "aead",
+            "aead-ipv6",
+            "aead-file",
+            "aead-file-ipv6",
+            "aead-fec",
+            "aead-group",
+            "aead-timing",
+        ),
+    ),
+    (
+        "file-encrypted",
+        (
+            "file-encrypted-base",
+            "file-encrypted-rendezvous",
+            "file-encrypted-faults",
+            "file-encrypted-rollover",
+        ),
+    ),
+    (
+        "file-fec-scalability",
+        (
+            "file-base",
+            "file-peer-error",
+            "file-rollover",
+            "file-resilience",
+            "file-rendezvous",
+            "fec",
+            "scalability",
+        ),
+    ),
+)
+
 
 @dataclass
 class ChangeSet:
@@ -144,6 +283,7 @@ class ChangeSet:
     package: bool = False
     mbedtls: bool = False
     mbedtls_macos: bool = False
+    bcrypt: bool = False
     python: bool = False
     examples: bool = False
     format: bool = False
@@ -152,15 +292,23 @@ class ChangeSet:
     shared: bool = False
     ffmpeg: bool = False
     live_transmit: bool = False
+    live_transmit_macos_windows: bool = False
     gstreamer: bool = False
     vlc: bool = False
     obs: bool = False
     obs_platforms: bool = False
     aead_platform: bool = False
+    udp_batching: bool = False
     multicast: bool = False
     sanitizers: bool = False
     thread_sanitizer: bool = False
     fuzz: bool = False
+    formal: bool = False
+    experimental: bool = False
+    experimental_macos: bool = False
+    experimental_windows: bool = False
+    experimental_interop: bool = False
+    gosrt: bool = False
     benchmark: bool = False
     timing: bool = False
     interop: bool = False
@@ -189,6 +337,45 @@ class ChangeSet:
         for field in fields(self):
             if field.name not in {"docs_only", "obs_platforms"}:
                 setattr(self, field.name, True)
+
+    def enable_broad_validation(self, *, include_formal: bool = False) -> None:
+        """Enable all Tier 1 + Tier 2 build/package/interop gates on broad PR edits
+        without forcing Tier 3 schedule/release-only matrices (debug, mbedtls_macos,
+        experimental_macos/windows, full).
+        """
+        self.docs_only = False
+        self.documentation = True
+        self.code = True
+        self.cpp = True
+        self.core_tests = True
+        self.package = True
+        self.mbedtls = True
+        self.bcrypt = True
+        self.python = True
+        self.examples = True
+        self.format = True
+        self.portable = True
+        self.shared = True
+        self.ffmpeg = True
+        self.live_transmit = True
+        self.live_transmit_macos_windows = True
+        self.gstreamer = True
+        self.vlc = True
+        self.obs = True
+        self.aead_platform = True
+        self.udp_batching = True
+        self.multicast = True
+        self.sanitizers = True
+        self.thread_sanitizer = True
+        self.fuzz = True
+        self.experimental = True
+        self.experimental_interop = True
+        self.gosrt = True
+        self.benchmark = True
+        self.timing = True
+        if include_formal:
+            self.formal = True
+        self.enable_all_interop()
 
     def enable_all_interop(self) -> None:
         self.interop = True
@@ -220,6 +407,17 @@ class ChangeSet:
         self.file_encrypted_faults_interop = True
         self.file_encrypted_rollover_interop = True
 
+    def reference_shards(self) -> tuple[dict[str, str], ...]:
+        active = set(self.reference_profiles())
+        return tuple(
+            {
+                "shard": shard_name,
+                "profiles": " ".join(p for p in group_profiles if p in active),
+            }
+            for shard_name, group_profiles in REFERENCE_SHARD_GROUPS
+            if any(p in active for p in group_profiles)
+        )
+
     def output_lines(self) -> list[str]:
         lines = [
             f"{field.name}="
@@ -230,11 +428,8 @@ class ChangeSet:
             "reference_matrix="
             + json.dumps(
                 {
-                    "include": [
-                        {"profile": profile}
-                        for profile in self.reference_profiles()
-                    ]
-                    or [{"profile": "none"}]
+                    "include": list(self.reference_shards())
+                    or [{"shard": "none", "profiles": ""}]
                 },
                 separators=(",", ":"),
             )
@@ -246,6 +441,24 @@ class ChangeSet:
                 if self.mbedtls_macos else ["ubuntu-26.04"],
                 separators=(",", ":"),
             )
+        )
+        lines.append(
+            "live_transmit_platforms="
+            + json.dumps(
+                ["ubuntu-26.04", "macos-latest", "windows-latest"]
+                if (self.live_transmit_macos_windows or self.obs_platforms)
+                else ["ubuntu-26.04"],
+                separators=(",", ":"),
+            )
+        )
+        experimental_os = ["ubuntu-26.04"]
+        if self.experimental_macos:
+            experimental_os.append("macos-latest")
+        if self.experimental_windows:
+            experimental_os.append("windows-latest")
+        lines.append(
+            "experimental_platforms="
+            + json.dumps(experimental_os, separators=(",", ":"))
         )
         return lines
 
@@ -276,35 +489,55 @@ def is_documentation(path: str) -> bool:
     )
 
 
-def is_full_validation_path(path: str) -> bool:
+def is_schedule_validation_path(path: str) -> bool:
+    return path in {
+        "interop/ci_schedule.py",
+        "interop/tests/test_ci_schedule.py",
+    }
+
+
+def is_broad_build_or_ci_path(path: str) -> bool:
     return (
         path == "CMakeLists.txt"
         or path.startswith("cmake/")
         or path.startswith("tests/package_consumer/")
         or path.startswith(".github/workflows/")
+        or path.startswith(".github/actions/")
         or path in {
             "interop/ci_changes.py",
             "interop/tests/test_ci_changes.py",
-            "interop/ci_schedule.py",
-            "interop/tests/test_ci_schedule.py",
+            "tools/check_action_pins.rb",
         }
     )
 
 
 def enable_mbedtls(change_set: ChangeSet, path: str) -> None:
-    change_set.mbedtls = True
-    # Keep Linux backend coverage for all C++ changes. Only known test/demo
-    # roots may omit the second platform; production and unknown roots retain
-    # both, as do crypto/backend fixtures within otherwise narrow roots.
-    test_or_demo = path.startswith(
-        ("tests/", "experimental/", "fuzz/", "benchmarks/", "examples/", "interop/")
+    normalized = path.lower()
+    known_root = path.startswith(
+        (
+            "src/",
+            "include/",
+            "tests/",
+            "experimental/",
+            "fuzz/",
+            "benchmarks/",
+            "examples/",
+            "interop/",
+            "tools/",
+        )
     )
-    if not test_or_demo or any(
-        token in path.lower() for token in
-        ("crypto", "encrypt", "key_material", "mbedtls", "openssl",
-         "aead", "aes", "gcm", "ctr", "authentication", "passphrase")
-    ):
+    if not known_root:
+        change_set.mbedtls = True
         change_set.mbedtls_macos = True
+        change_set.bcrypt = True
+    elif any(token in normalized for token in CRYPTO_TOKENS):
+        if "mbedtls" in normalized and "bcrypt" not in normalized:
+            change_set.mbedtls = True
+        elif "bcrypt" in normalized and "mbedtls" not in normalized:
+            change_set.bcrypt = True
+        else:
+            change_set.mbedtls = True
+            change_set.bcrypt = True
 
 
 def enable_cpp(change_set: ChangeSet, path: str) -> None:
@@ -315,29 +548,36 @@ def enable_cpp(change_set: ChangeSet, path: str) -> None:
     change_set.format = True
     change_set.portable = True
     change_set.sanitizers = True
+    normalized = path.lower()
+
     if path.startswith(("src/", "include/")):
         change_set.ffmpeg = True
         change_set.gstreamer = True
         change_set.vlc = True
         change_set.obs = True
+    if path.startswith("include/"):
         change_set.examples = True
-        # Preserve the former examples-triggered ABI matrix for production
-        # changes. Only isolated demo changes lose that implicit dependency.
+        change_set.shared = True
         change_set.aead_platform = True
-    normalized = path.lower()
+        change_set.live_transmit_macos_windows = True
+
     if any(token in normalized for token in THREAD_TOKENS):
         change_set.thread_sanitizer = True
     if path.startswith("fuzz/") or any(
         token in normalized for token in FUZZ_TOKENS
     ):
         change_set.fuzz = True
-    if path.startswith("include/") or path.startswith("src/compat/"):
+    if path.startswith("src/compat/"):
         change_set.shared = True
 
-    if path.startswith("include/") or any(
+    if any(
         token in normalized
         for token in (
             "crypto",
+            "aead",
+            "gcm",
+            "ctr",
+            "key_material",
             "socket_options",
             "srt_api",
             "transport_runtime",
@@ -345,10 +585,32 @@ def enable_cpp(change_set: ChangeSet, path: str) -> None:
     ):
         change_set.aead_platform = True
 
+    if any(token in normalized for token in UDP_BATCHING_TOKENS):
+        change_set.udp_batching = True
+
+    if any(token in normalized for token in MULTICAST_TOKENS):
+        change_set.multicast = True
+
+    if any(
+        token in normalized
+        for token in ACP1_TOKENS + PEERAUTH_TOKENS + HYBRID_TOKENS
+    ):
+        change_set.experimental = True
+    if any(token in normalized for token in ACP1_TOKENS + PEERAUTH_TOKENS):
+        change_set.experimental_interop = True
+    if any(token in normalized for token in ("platform_timer", "runtime_scheduler")):
+        change_set.experimental_windows = True
+
     production = path.startswith(("src/", "include/"))
     change_set.live_transmit |= production
     if not production:
         return
+
+    if path.startswith("include/") or any(
+        token in normalized for token in GOSRT_TOKENS
+    ):
+        change_set.gosrt = True
+
     if normalized.startswith(
         (
             "src/compat/caller_handshake_events.",
@@ -464,6 +726,8 @@ def enable_interop_profiles(change_set: ChangeSet, path: str) -> None:
         for token in ("interop_common", "api_peer", "handshake_trace")
     ):
         change_set.enable_all_interop()
+        if any(token in normalized for token in ("interop_common", "api_peer")):
+            change_set.gosrt = True
         return
     if any(token in normalized for token in ("ipv6_mtu", "statistics")):
         change_set.interop = True
@@ -560,13 +824,25 @@ def classify(
             change_set.documentation = True
             change_set.code = True
             change_set.live_transmit = True
+            change_set.live_transmit_macos_windows = True
             change_set.python = True
             change_set.format |= PurePosixPath(path).suffix.lower() in CPP_SUFFIXES
+            continue
+        if path.startswith(".github/reviews/hybrid-multicast/"):
+            change_set.docs_only = False
+            change_set.code = True
+            change_set.experimental = True
+            if is_documentation(path):
+                change_set.documentation = True
             continue
         if is_documentation(path):
             change_set.documentation = True
             continue
         change_set.docs_only = False
+        if path.startswith("formal/"):
+            change_set.code = True
+            change_set.formal = True
+            continue
         if path in API_CONTRACT_FILES:
             # The installed public API inventory is both documentation and a
             # machine-readable contract. Validate its JSON layout and its
@@ -584,7 +860,7 @@ def classify(
             change_set.code = True
             change_set.python = True
             change_set.mbedtls = True
-            change_set.mbedtls_macos = True
+            change_set.bcrypt = True
             change_set.interop = True
             change_set.aead_interop = True
             change_set.aead_fec_interop = True
@@ -601,34 +877,74 @@ def classify(
         if path in PYTHON_TOOLING_FILES:
             change_set.code = True
             change_set.python = True
+            if path in PROVERIF_TOOLING_FILES:
+                change_set.formal = True
+            continue
+        if path in MACOS_TEST_DRIVER_FILES:
+            change_set.code = True
+            change_set.python = True
+            change_set.core_tests = True
+            change_set.portable = True
+            change_set.debug = True
             continue
         if path in MBEDTLS_TOOLING_FILES:
             change_set.code = True
             change_set.python = True
             change_set.mbedtls = True
             change_set.mbedtls_macos = True
+            if path == "interop/run_mbedtls_peers.py":
+                change_set.experimental = True
+                change_set.experimental_interop = True
+            continue
+        if path in MULTICAST_TOOLING_FILES:
+            change_set.code = True
+            change_set.python = True
+            change_set.multicast = True
+            continue
+        if path in HYBRID_TOOLING_FILES:
+            change_set.code = True
+            change_set.python = True
+            change_set.experimental = True
+            continue
+        if path in PEERAUTH_COMPAT_FILES:
+            change_set.code = True
+            change_set.python = True
+            change_set.experimental = True
+            change_set.experimental_interop = True
+            continue
+        if path.startswith("tests/peer_authentication_peer/"):
+            suffix = PurePosixPath(path).suffix.lower()
+            change_set.code = True
+            change_set.experimental = True
+            change_set.experimental_interop = True
+            change_set.format |= suffix in CPP_SUFFIXES
+            continue
+        if path.startswith("interop/gosrt/") or path in GOSRT_TOOLING_FILES:
+            change_set.code = True
+            change_set.gosrt = True
+            if path.endswith(".py"):
+                change_set.python = True
             continue
         if path in DOCUMENTATION_TOOLING_FILES:
             change_set.code = True
             change_set.python = True
             change_set.documentation = True
             continue
-        if (path.startswith("packaging/")
-                or path in {
-                    ".github/workflows/package-managers.yml",
-                    ".github/workflows/linux-packages.yml",
-                }):
-            # Immutable release recipes are exercised by Package managers CI.
-            # They do not change the protocol or require application builds.
+        if path.startswith("packaging/") or path in STANDALONE_WORKFLOW_FILES:
+            # Standalone workflows and immutable release recipes run their own
+            # path-scoped workflows plus Python workflow/action-pin contracts.
             change_set.code = True
             change_set.python = True
             continue
-        if path in PACKAGE_FILES:
+        if path in PACKAGE_FILES or (
+            path.startswith(ABI_BASELINE_PREFIX) and path.endswith(".txt")
+        ):
             change_set.live_transmit = True
+            change_set.live_transmit_macos_windows = True
             change_set.code = True
             change_set.package = True
             change_set.mbedtls = True
-            change_set.mbedtls_macos = True
+            change_set.bcrypt = True
             change_set.portable = True
             change_set.shared = True
             change_set.aead_platform = True
@@ -640,8 +956,18 @@ def classify(
             change_set.python = True
             change_set.format |= PurePosixPath(path).suffix.lower() in CPP_SUFFIXES
             continue
-        if is_full_validation_path(path):
+        if is_schedule_validation_path(path):
             change_set.enable_all()
+            continue
+        if is_broad_build_or_ci_path(path):
+            include_formal = path in {
+                ".github/workflows/ci.yml",
+                "interop/ci_changes.py",
+                "interop/tests/test_ci_changes.py",
+            }
+            change_set.enable_broad_validation(include_formal=include_formal)
+            if path == "cmake/FindMbedTLS.cmake":
+                change_set.mbedtls_macos = True
             continue
         if path.startswith("tests/ffmpeg/"):
             change_set.code = True
@@ -694,12 +1020,14 @@ def classify(
                 if "scalability_peer" in path.lower():
                     change_set.thread_sanitizer = True
             else:
-                change_set.enable_all()
+                change_set.enable_broad_validation()
             continue
         if path.startswith("examples/"):
             change_set.code = True
             change_set.examples = True
             change_set.portable = True
+            if "multicast" in path.lower():
+                change_set.multicast = True
             if suffix in CPP_SUFFIXES:
                 change_set.cpp = True
                 enable_mbedtls(change_set, path)
@@ -707,21 +1035,17 @@ def classify(
             elif suffix == ".py":
                 change_set.python = True
             else:
-                change_set.enable_all()
+                change_set.enable_broad_validation()
             continue
         if suffix in CPP_SUFFIXES or path.startswith(
             ("src/", "include/", "tests/", "tools/", "fuzz/")
         ):
             enable_cpp(change_set, path)
             continue
-        # Unknown non-documentation paths are deliberately broad. Missing a
-        # relevant test is more expensive than an occasional full PR run.
-        change_set.enable_all()
+        # Unknown non-documentation paths are deliberately broad.
+        change_set.enable_broad_validation(include_formal=True)
+        change_set.mbedtls_macos = True
 
-    change_set.multicast = change_set.multicast or change_set.cpp or change_set.examples
-    if any(path in {"tools/qualify_multicast.py", "interop/tests/test_multicast_qualification.py"}
-           for path in normalized_paths):
-        change_set.multicast = True
     return change_set
 
 
@@ -763,6 +1087,8 @@ def main() -> int:
         result.obs_platforms = False
     if arguments.without_live_transmit:
         result.live_transmit = False
+        result.live_transmit_macos_windows = False
+        result.gosrt = False
     print("\n".join(result.output_lines()))
     return 0
 

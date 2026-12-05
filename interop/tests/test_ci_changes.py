@@ -21,8 +21,12 @@ class CiChangeClassifierTests(unittest.TestCase):
         output = dict(line.split("=", 1) for line in result.output_lines())
         return json.loads(output["mbedtls_platforms"])
 
-    def test_mbedtls_test_only_changes_keep_linux_backend_coverage(self) -> None:
+    def test_mbedtls_unrelated_cpp_changes_skip_backend(self) -> None:
         for path in (
+            "src/fec.cpp",
+            "src/receive_buffer.cpp",
+            "src/compat/epoll.cpp",
+            "src/file.cpp",
             "tests/test_receive_buffer.cpp",
             "experimental/packet_filters/test_socket_filter.cpp",
             "experimental/packet_filters/member_filter.hpp",
@@ -34,31 +38,49 @@ class CiChangeClassifierTests(unittest.TestCase):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
                 self.assertTrue(result.cpp)
-                self.assertTrue(result.mbedtls)
+                self.assertFalse(result.mbedtls)
                 self.assertFalse(result.mbedtls_macos)
                 self.assertEqual(self.mbedtls_platforms(result), ["ubuntu-26.04"])
 
-    def test_mbedtls_production_crypto_and_package_changes_keep_both(self) -> None:
+    def test_mbedtls_crypto_and_package_changes_select_linux_while_tooling_and_full_keep_macos(self) -> None:
         for path in (
-            "src/receive_buffer.cpp", "src/compat/transport_runtime.cpp",
-            "include/srt/srt.h", "src/crypto_mbedtls.cpp",
-            "tests/test_crypto.cpp", "tests/test_aead.cpp", "tests/test_gcm.cpp",
-            "tests/test_ctr.cpp", "tests/test_authentication.cpp",
+            "src/crypto.cpp",
+            "src/crypto_mbedtls.cpp",
+            "src/session_authentication.cpp",
+            "include/robotweax/srt/crypto.hpp",
+            "tests/test_crypto.cpp",
+            "tests/test_aead.cpp",
+            "tests/test_gcm.cpp",
+            "tests/test_ctr.cpp",
+            "tests/test_authentication.cpp",
             "tests/mbedtls_provider_failures.cpp",
             "compat/robotweax-0.2-aead.json",
             "tests/mbedtls_qualification/main.cpp",
             "experimental/new_crypto/provider.cpp",
             "tests/package_consumer/c_consumer.c",
-            "cmake/RobotweaxSRTConfig.cmake.in", "cmake/FindMbedTLS.cmake",
-            "CMakeLists.txt", ".github/workflows/ci.yml",
-            "new_cpp_root/provider.cpp", "unknown-future-input",
+            "cmake/RobotweaxSRTConfig.cmake.in",
+            "CMakeLists.txt",
+            ".github/workflows/ci.yml",
+        ):
+            with self.subTest(path=path):
+                result = ci_changes.classify([path])
+                self.assertTrue(result.mbedtls)
+                self.assertFalse(result.mbedtls_macos)
+                self.assertEqual(self.mbedtls_platforms(result), ["ubuntu-26.04"])
+
+        for path in (
+            "cmake/FindMbedTLS.cmake",
+            "new_cpp_root/provider.cpp",
+            "unknown-future-input",
         ):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
                 self.assertTrue(result.mbedtls)
                 self.assertTrue(result.mbedtls_macos)
-                self.assertEqual(self.mbedtls_platforms(result),
-                                 ["ubuntu-26.04", "macos-latest"])
+                self.assertEqual(
+                    self.mbedtls_platforms(result),
+                    ["ubuntu-26.04", "macos-latest"],
+                )
 
     def test_mbedtls_python_runners_select_their_backend_jobs(self) -> None:
         for path in ci_changes.MBEDTLS_TOOLING_FILES:
@@ -87,14 +109,16 @@ class CiChangeClassifierTests(unittest.TestCase):
 
     def test_mbedtls_mixed_changes_cannot_narrow_crypto_coverage(self) -> None:
         narrow = "experimental/packet_filters/test_socket_filter.cpp"
-        for broad in ("src/crypto_mbedtls.cpp", "src/receive_buffer.cpp",
-                      "tools/qualify_mbedtls_reference.py", "unknown-future-input"):
+        for broad, expected_platforms in (
+            ("src/crypto_mbedtls.cpp", ["ubuntu-26.04"]),
+            ("tools/qualify_mbedtls_reference.py", ["ubuntu-26.04", "macos-latest"]),
+            ("unknown-future-input", ["ubuntu-26.04", "macos-latest"]),
+        ):
             for paths in ([narrow, broad], [broad, narrow]):
                 with self.subTest(paths=paths):
                     result = ci_changes.classify(paths)
                     self.assertTrue(result.mbedtls)
-                    self.assertEqual(self.mbedtls_platforms(result),
-                                     ["ubuntu-26.04", "macos-latest"])
+                    self.assertEqual(self.mbedtls_platforms(result), expected_platforms)
 
     def test_mbedtls_workflow_consumes_selected_platforms(self) -> None:
         workflow = (INTEROP_DIRECTORY.parent / ".github/workflows/ci.yml").read_text()
@@ -111,7 +135,7 @@ class CiChangeClassifierTests(unittest.TestCase):
         for path in ("packaging/homebrew/robotweax-srt.rb",
                      "packaging/vcpkg/ports/robotweax-srt/portfile.cmake",
                      "packaging/tests/CMakeLists.txt",
-                     ".github/workflows/package-managers.yml"):
+                     ".github/workflows/packaging.yml"):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
                 self.assertFalse(result.docs_only)
@@ -177,6 +201,12 @@ class CiChangeClassifierTests(unittest.TestCase):
             "interop/tests/test_ci_gate.py",
             "interop/tests/test_ci_artifact_license.py",
             "interop/tests/test_ci_build_scope.py",
+            "tools/build_proverif.py",
+            "tools/run_proverif.py",
+            "tools/verify_release_tag.py",
+            "interop/tests/test_build_proverif.py",
+            "interop/tests/test_macos_ci_batches.py",
+            "interop/tests/test_release_tag.py",
         ):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
@@ -188,6 +218,39 @@ class CiChangeClassifierTests(unittest.TestCase):
                 self.assertFalse(result.interop)
                 self.assertFalse(result.full)
                 self.assertEqual(result.reference_profiles(), ())
+
+    def test_macos_batch_driver_selects_the_jobs_that_execute_it(self) -> None:
+        result = ci_changes.classify(["tools/run_macos_ci_tests.py"])
+        self.assertTrue(result.code)
+        self.assertTrue(result.python)
+        self.assertTrue(result.core_tests)
+        self.assertTrue(result.portable)
+        self.assertTrue(result.debug)
+        self.assertFalse(result.cpp)
+        self.assertFalse(result.sanitizers)
+        self.assertFalse(result.interop)
+        self.assertFalse(result.full)
+        self.assertEqual(result.reference_profiles(), ())
+
+    def test_null_packet_deletion_sources_select_fuzz(self) -> None:
+        for path in (
+            "src/null_packet_deletion.cpp",
+            "tests/test_null_packet_deletion.cpp",
+            "tests/test_npd_transport.cpp",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(ci_changes.classify([path]).fuzz)
+
+    def test_abi_baselines_select_package_validation_only(self) -> None:
+        for version in ("0.3.7", "0.4.0", "development"):
+            with self.subTest(version=version):
+                result = ci_changes.classify(
+                    [f"cmake/abi/robotweax-srt-{version}.txt"]
+                )
+                self.assertTrue(result.package)
+                self.assertTrue(result.shared)
+                self.assertFalse(result.full)
+                self.assertFalse(result.interop)
 
     def test_documentation_checker_selects_its_actual_execution(self) -> None:
         result = ci_changes.classify(
@@ -275,9 +338,10 @@ class CiChangeClassifierTests(unittest.TestCase):
         self.assertTrue(result.cpp)
         self.assertTrue(result.format)
         self.assertTrue(result.ffmpeg)
-        self.assertTrue(result.examples)
+        self.assertFalse(result.examples)
         self.assertTrue(result.gstreamer)
         self.assertTrue(result.vlc)
+        self.assertTrue(ci_changes.classify(["include/srt/srt.h"]).examples)
 
     def test_public_example_changes_select_release_smoke_tests(self) -> None:
         source = ci_changes.classify(["examples/srt_message_demo.cpp"])
@@ -960,7 +1024,7 @@ class CiChangeClassifierTests(unittest.TestCase):
         self.assertTrue(result.file_interop)
         self.assertTrue(result.rendezvous_interop)
 
-    def test_workflow_and_classifier_changes_require_full_validation(
+    def test_workflow_and_classifier_changes_select_broad_tier1_and_tier2_without_tier3(
         self,
     ) -> None:
         for path in (
@@ -973,11 +1037,15 @@ class CiChangeClassifierTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
-                self.assertTrue(result.full)
+                self.assertFalse(result.full)
+                self.assertFalse(result.debug)
                 self.assertTrue(result.format)
-                self.assertTrue(result.debug)
                 self.assertTrue(result.shared)
                 self.assertTrue(result.aead_platform)
+                self.assertTrue(result.udp_batching)
+                self.assertTrue(result.multicast)
+                self.assertTrue(result.experimental)
+                self.assertTrue(result.gosrt)
                 self.assertTrue(result.interop)
 
     def test_known_package_inputs_select_all_package_variants_not_protocols(self) -> None:
@@ -1013,13 +1081,83 @@ class CiChangeClassifierTests(unittest.TestCase):
         self.assertTrue(timing.timing)
         self.assertFalse(timing.core_tests)
 
-    def test_production_retains_previously_implicit_aead_abi_coverage(self) -> None:
+    def test_narrow_internal_sources_skip_redundant_platform_matrices(self) -> None:
         for path in ("src/statistics.cpp", "src/fec.cpp", "src/compat/error_state.cpp"):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
                 self.assertTrue(result.core_tests)
-                self.assertTrue(result.examples)
-                self.assertTrue(result.aead_platform)
+                self.assertFalse(result.examples)
+                self.assertFalse(result.aead_platform)
+                self.assertFalse(result.mbedtls)
+                self.assertFalse(result.bcrypt)
+                self.assertFalse(result.multicast)
+                self.assertFalse(result.udp_batching)
+                self.assertFalse(result.experimental)
+                self.assertFalse(result.formal)
+        for path in ("include/srt/srt.h", "src/crypto.cpp", "src/compat/socket_options.cpp",
+                     "src/compat/transport_runtime.cpp"):
+            with self.subTest(path=path):
+                self.assertTrue(ci_changes.classify([path]).aead_platform)
+
+    def test_formal_experimental_and_gosrt_gates_are_strictly_path_scoped(self) -> None:
+        formal = ci_changes.classify(["formal/acp1_session_auth.pv"])
+        self.assertTrue(formal.formal)
+        self.assertFalse(formal.cpp)
+        self.assertFalse(formal.portable)
+        self.assertFalse(formal.sanitizers)
+
+        for path in ("tools/build_proverif.py", "tools/run_proverif.py"):
+            proverif_tool = ci_changes.classify([path])
+            self.assertTrue(proverif_tool.formal)
+            self.assertTrue(proverif_tool.python)
+            self.assertFalse(proverif_tool.cpp)
+
+        for path in (
+            "src/session_authentication.cpp",
+            "src/peer_authentication.cpp",
+            "src/compat/hybrid/hybrid_coordinator.cpp",
+            "tools/qualify_hybrid_soak.py",
+            "interop/run_peer_authentication_compat.py",
+        ):
+            with self.subTest(path=path):
+                exp = ci_changes.classify([path])
+                self.assertTrue(exp.experimental)
+                output = dict(line.split("=", 1) for line in exp.output_lines())
+                self.assertEqual(json.loads(output["experimental_platforms"]), ["ubuntu-26.04"])
+
+        win_timer = ci_changes.classify(["src/compat/runtime_scheduler.cpp"])
+        self.assertTrue(win_timer.experimental)
+        win_output = dict(line.split("=", 1) for line in win_timer.output_lines())
+        self.assertEqual(
+            json.loads(win_output["experimental_platforms"]),
+            ["ubuntu-26.04", "windows-latest"],
+        )
+
+        full_output = dict(
+            line.split("=", 1)
+            for line in ci_changes.classify([], force_full=True).output_lines()
+        )
+        self.assertEqual(
+            json.loads(full_output["experimental_platforms"]),
+            ["ubuntu-26.04", "macos-latest", "windows-latest"],
+        )
+
+        gosrt = ci_changes.classify(["interop/gosrt/main.go"])
+        self.assertTrue(gosrt.gosrt)
+        self.assertFalse(gosrt.cpp)
+        self.assertFalse(gosrt.interop)
+
+        bcrypt_only = ci_changes.classify(["src/crypto_bcrypt.cpp"])
+        self.assertTrue(bcrypt_only.bcrypt)
+        self.assertFalse(bcrypt_only.mbedtls)
+
+        mbedtls_only = ci_changes.classify(["src/crypto_mbedtls.cpp"])
+        self.assertTrue(mbedtls_only.mbedtls)
+        self.assertFalse(mbedtls_only.bcrypt)
+
+        shared_crypto = ci_changes.classify(["src/crypto.cpp"])
+        self.assertTrue(shared_crypto.bcrypt)
+        self.assertTrue(shared_crypto.mbedtls)
 
     def test_obs_platforms_require_explicit_full_selection(self) -> None:
         for paths in (["tests/obs/run_macos_desktop_smoke.py"],
@@ -1124,7 +1262,7 @@ class CiChangeClassifierTests(unittest.TestCase):
                 self.assertNotIn("ubuntu:24.04", content)
                 self.assertNotIn("ubuntu-latest", content)
                 self.assertNotIn("ubuntu:26.10", content)
-        packages = (root / ".github/workflows/linux-packages.yml").read_text()
+        packages = (root / ".github/workflows/packaging.yml").read_text()
         self.assertIn("image: 'ubuntu:26.04'", packages)
         changelog = (root / "packaging/debian/changelog").read_text()
         self.assertRegex(changelog, r"^robotweax-srt \([0-9]+\.[0-9]+\.[0-9]+-[0-9]+\) resolute;")
@@ -1165,7 +1303,7 @@ class CiChangeClassifierTests(unittest.TestCase):
 
         self.assertEqual(
             json.loads(output["reference_matrix"]),
-            {"include": [{"profile": "none"}]},
+            {"include": [{"shard": "none", "profiles": ""}]},
         )
 
     def test_reference_matrix_contains_only_selected_profiles(self) -> None:
@@ -1194,14 +1332,26 @@ class CiChangeClassifierTests(unittest.TestCase):
             json.loads(output["reference_matrix"]),
             {
                 "include": [
-                    {"profile": "aead-fec"},
-                    {"profile": "file-encrypted-base"},
-                    {"profile": "file-encrypted-rendezvous"},
-                    {"profile": "file-encrypted-faults"},
-                    {"profile": "file-encrypted-rollover"},
-                    {"profile": "fec"},
+                    {"shard": "aead", "profiles": "aead-fec"},
+                    {
+                        "shard": "file-encrypted",
+                        "profiles": (
+                            "file-encrypted-base "
+                            "file-encrypted-rendezvous "
+                            "file-encrypted-faults "
+                            "file-encrypted-rollover"
+                        ),
+                    },
+                    {"shard": "file-fec-scalability", "profiles": "fec"},
                 ]
             },
+        )
+        full_shards = ci_changes.classify([], force_full=True).reference_shards()
+        self.assertLessEqual(len(full_shards), 5)
+        packed_profiles = [p for s in full_shards for p in s["profiles"].split()]
+        self.assertCountEqual(
+            packed_profiles,
+            ci_changes.classify([], force_full=True).reference_profiles(),
         )
 
     def test_unassigned_reference_change_fails_closed(self) -> None:
@@ -1266,7 +1416,7 @@ class CiChangeClassifierTests(unittest.TestCase):
         ):
             with self.subTest(profile=profile):
                 self.assertIn(
-                    f"matrix.profile == '{profile}'",
+                    f"contains(format(' {{0}} ', matrix.profiles), ' {profile} ')",
                     workflow,
                 )
         for profile in ("base", "rendezvous", "faults", "rollover"):
@@ -1305,13 +1455,16 @@ class CiChangeClassifierTests(unittest.TestCase):
             INTEROP_DIRECTORY.parent / ".github/workflows/ci.yml"
         ).read_text(encoding="utf-8")
 
-        # Both macOS OBS jobs upload text diagnostics only; fuzz smoke also
-        # preserves generated failure inputs.
-        self.assertEqual(workflow.count("uses: actions/upload-artifact@"), 14)
+        # Both macOS OBS jobs upload text diagnostics only; fuzz smoke,
+        # ProVerif, and experimental qualification preserve JSON/text logs only.
+        self.assertEqual(workflow.count("uses: actions/upload-artifact@"), 16)
         timing_evidence = workflow.split(
             "      - name: Preserve AES-GCM timing failure diagnostics\n", 1
         )[1].split("      - name:", 1)[0]
-        self.assertIn("failure() && matrix.profile == 'aead-timing'", timing_evidence)
+        self.assertIn(
+            "failure() && contains(format(' {0} ', matrix.profiles), ' aead-timing ')",
+            timing_evidence,
+        )
         self.assertIn("steps.aead_timing.outcome == 'failure'", timing_evidence)
         self.assertIn("retention-days: 3", timing_evidence)
         evidence_paths = timing_evidence.split("          path: |\n", 1)[1].split(

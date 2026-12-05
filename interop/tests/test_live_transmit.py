@@ -64,7 +64,7 @@ class LiveTransmitSourceTests(unittest.TestCase):
     def test_ci_retains_only_summary_json_not_app_or_sources(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         job = workflow.split('  live_transmit_integration:\n', 1)[1].split('  ffmpeg_integration:\n', 1)[0]
-        self.assertIn('os: [ubuntu-26.04, macos-latest, windows-latest]', job)
+        self.assertIn('os: ${{ fromJSON(needs.changes.outputs.live_transmit_platforms) }}', job)
         upload = job.split('          path: |\n', 1)[1].split('          if-no-files-found:', 1)[0]
         self.assertEqual([line.strip() for line in upload.splitlines()], [
             '${{ runner.temp }}/live-transmit/evidence/build-identity.json',
@@ -76,16 +76,29 @@ class LiveTransmitSourceTests(unittest.TestCase):
         import sys
         sys.path.insert(0, str(ROOT / 'interop'))
         import ci_changes
+
+        def platforms(result):
+            output = dict(line.split('=', 1) for line in result.output_lines())
+            return json.loads(output['live_transmit_platforms'])
+
         for path in ('tests/live_transmit/CMakeLists.txt', 'tests/live_transmit/prepare_source.py',
                      'tests/live_transmit/overlays/robotweax_app.hpp'):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
                 self.assertTrue(result.live_transmit)
+                self.assertEqual(platforms(result), ['ubuntu-26.04', 'macos-latest', 'windows-latest'])
                 self.assertTrue(result.python)
                 self.assertFalse(result.core_tests)
                 self.assertFalse(result.portable)
-        self.assertTrue(ci_changes.classify(['src/compat/socket_options.cpp']).live_transmit)
-        self.assertTrue(ci_changes.classify(['cmake/RobotweaxSRTConfig.cmake.in']).live_transmit)
+        internal = ci_changes.classify(['src/compat/socket_options.cpp'])
+        self.assertTrue(internal.live_transmit)
+        self.assertEqual(platforms(internal), ['ubuntu-26.04'])
+        header = ci_changes.classify(['include/srt/srt.h'])
+        self.assertTrue(header.live_transmit)
+        self.assertEqual(platforms(header), ['ubuntu-26.04', 'macos-latest', 'windows-latest'])
+        pkg = ci_changes.classify(['cmake/RobotweaxSRTConfig.cmake.in'])
+        self.assertTrue(pkg.live_transmit)
+        self.assertEqual(platforms(pkg), ['ubuntu-26.04', 'macos-latest', 'windows-latest'])
 
 
 if __name__ == '__main__':

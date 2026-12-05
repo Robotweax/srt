@@ -157,6 +157,8 @@ public:
         std::span<const std::byte>& parity) noexcept;
 
 private:
+    // Defined only by the tests and fuzzers; the library ships no definition.
+    friend struct SessionAuthenticationTestAccess;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     friend class CryptoSession;
     [[nodiscard]] Error import_peer_key(bool caller,

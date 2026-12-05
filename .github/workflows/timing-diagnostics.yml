@@ -17,6 +17,9 @@ on:
           - throughput-baseline
           - throughput-cpu
           - throughput-scheduler
+          - macos-identity-50x
+          - windows-bcrypt-qualification
+          - windows-npd
         default: timing
   pull_request:
     paths:
@@ -175,6 +178,52 @@ jobs:
           path: |
             timing-diagnostic-results/
             diagnostic-metadata/
+          retention-days: 14
+          if-no-files-found: warn
+
+  macos_identity:
+    if: github.event_name == 'workflow_dispatch' && inputs.investigation == 'macos-identity-50x'
+    name: macOS 50x identity timeout investigation
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record environment and configure Debug peer
+        run: |
+          python3 --version
+          sw_vers
+          brew install openssl@3 pkg-config
+          cmake -S . -B build-identity -DCMAKE_BUILD_TYPE=Debug -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+          cmake --build build-identity --parallel 3 --target robotweax_srt_interop_peer
+      - name: Repeat complete original sequence, stopping on first failure
+        timeout-minutes: 20
+        run: |
+          python3 -u - <<'PYCODE'
+          import subprocess
+          import sys
+          from pathlib import Path
+          root = Path('identity-evidence')
+          root.mkdir()
+          peer = Path('build-identity/robotweax_srt_interop_peer').resolve()
+          for index in range(50):
+              print(f'Starting full identity sequence {index + 1}/50', flush=True)
+              subprocess.run([
+                  sys.executable, '-u', 'interop/run_identity_interop.py',
+                  '--robotweax-peer', str(peer),
+                  '--output', str(root / f'sequence-{index:03}'),
+              ], check=True)
+          PYCODE
+      - name: Preserve identity investigation evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-identity-timeout-evidence
+          path: |
+            identity-evidence/**/*.log
+            identity-evidence/**/results.json
+            build-identity/CMakeCache.txt
           retention-days: 14
           if-no-files-found: warn
 
@@ -360,4 +409,140 @@ jobs:
         with:
           name: fec-nak-evidence-${{ github.run_id }}
           path: fec-nak-evidence/
+          retention-days: 14
+
+  windows_arm64_bcrypt:
+    if: github.event_name == 'workflow_dispatch' && inputs.investigation == 'windows-bcrypt-qualification'
+    name: Windows ARM64 BCrypt runtime
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Native ARM64 Release and Debug execution
+        shell: pwsh
+        run: |
+          function Run([string]$Program, [string[]]$Arguments) {
+            & $Program @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Program failed" }
+          }
+          New-Item -ItemType Directory evidence | Out-Null
+          "runner=$env:RUNNER_ARCH; process=$([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture); sha=$env:GITHUB_SHA" | Set-Content evidence/architecture.txt
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Native ARM64 runner required' }
+          Run cmake @('-S','.', '-B','arm-build','-A','ARM64','-DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt','-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON','-DENABLE_AEAD_API_PREVIEW=ON')
+          Run cmake @('-S','tests/crypto_provider_comparison','-B','failures','-A','ARM64','-DCOMPARE_OPENSSL=OFF','-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON')
+          foreach ($config in 'Release','Debug') {
+            Run cmake @('--build','arm-build','--config',$config,'--parallel','2','--target','robotweax_srt_tests')
+            Run "./arm-build/$config/robotweax_srt_tests.exe" @('provider')
+            Run "./arm-build/$config/robotweax_srt_tests.exe" @('crypto')
+            Run "./arm-build/$config/robotweax_srt_tests.exe" @('session_authentication')
+            Run cmake @('--build','failures','--config',$config,'--parallel','2')
+            Run ctest @('--test-dir','failures','-C',$config,'--output-on-failure')
+            Copy-Item failures/Testing/Temporary/LastTest.log "evidence/failures-$config.log"
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: native-arm64-crypto-evidence
+          path: evidence/
+          retention-days: 7
+
+  windows_crypto_performance:
+    if: github.event_name == 'workflow_dispatch' && inputs.investigation == 'windows-bcrypt-qualification'
+    name: Windows crypto serial performance (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: x64
+            environment: amd64
+          - runner: windows-11-arm
+            platform: Arm64
+            environment: amd64_arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openssl/openssl
+          ref: aae016bfd52fcad2bc9657c2c782cfdf73b1ed5f
+          path: openssl-source
+          persist-credentials: false
+      - name: Build pinned assembler-enabled OpenSSL and run serial measurements
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $script = Join-Path $PWD 'packaging/windows/measure-crypto.ps1'
+          $pwsh = Join-Path $PSHOME 'pwsh.exe'
+          if ('${{ matrix.platform }}' -eq 'Arm64' -and $env:RUNNER_ARCH -ne 'ARM64') { throw 'Native ARM64 runner required' }
+          & cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" ${{ matrix.environment }} && `"$pwsh`" -NoProfile -File `"$script`" -Platform ${{ matrix.platform }}"
+          if ($LASTEXITCODE -ne 0) { throw 'Qualification failed' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-crypto-performance-evidence-${{ matrix.platform }}
+          path: evidence/
+          retention-days: 7
+
+  windows_npd:
+    if: github.event_name == 'workflow_dispatch' && inputs.investigation == 'windows-npd'
+    name: Windows NPD (${{ matrix.arch }}, ${{ matrix.backend }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            backend: bcrypt
+          - runner: windows-latest
+            arch: x64
+            backend: openssl
+          - runner: windows-11-arm
+            arch: ARM64
+            backend: bcrypt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and qualify NPD
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CRYPTO_BACKEND: ${{ matrix.backend }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([string]$Program, [string[]]$Arguments) {
+            & $Program @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Program failed: $LASTEXITCODE" }
+          }
+          New-Item -ItemType Directory evidence | Out-Null
+          "runner=$env:RUNNER_ARCH; process=$([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture); sha=$env:GITHUB_SHA; backend=$env:CRYPTO_BACKEND" | Set-Content evidence/architecture.txt
+          if ($env:RUNNER_ARCH -ine $env:TARGET_ARCH) { throw 'Native target runner required' }
+          $options = @('-S','.', '-B','build-npd','-A',$env:TARGET_ARCH,
+            "-DROBOTWEAX_SRT_CRYPTO_BACKEND=$env:CRYPTO_BACKEND",
+            '-DENABLE_AEAD_API_PREVIEW=ON','-DROBOTWEAX_SRT_BUILD_TOOLS=ON',
+            '-DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF')
+          if ($env:CRYPTO_BACKEND -eq 'bcrypt') { $options += '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON' }
+          Run cmake $options
+          Run cmake @('--build','build-npd','--config','Release','--parallel','2',
+            '--target','robotweax_srt_tests','robotweax_srt_interop_peer')
+          Run ctest @('--test-dir','build-npd','-C','Release','--output-on-failure',
+            '--no-tests=error','-R','^robotweax_srt_(npd_tests|rotation_(ctr|gcm|transition|blackout)_tests|transport_runtime_tests)$')
+          Run python @('interop/run_npd_interop.py','--robotweax-peer',
+            'build-npd/Release/robotweax_srt_interop_peer.exe','--output','evidence/wire')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: npd-windows-${{ matrix.arch }}-${{ matrix.backend }}
+          path: |
+            evidence/
+            build-npd/CMakeCache.txt
+            build-npd/Testing/Temporary/
           retention-days: 14

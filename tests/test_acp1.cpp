@@ -5,6 +5,7 @@
 #include "robotweax/srt/codec.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
 #include "robotweax/srt/session_authentication.hpp"
+#include "session_authentication_test_access.hpp"
 #include "srt/srt.h"
 
 #include <algorithm>
@@ -1293,5 +1294,31 @@ TEST(acp1_caller_tolerates_forged_conclusion_responses_and_bounds_allowance)
         REQUIRE_EQ(srt_getrejectreason(caller), SRT_REJ_BADSECRET);
         REQUIRE(!flag(caller, SRTO_ROBOTWEAX_ACP1_ACTIVE));
     }
+}
+
+TEST(acp1_control_replay_reset_restores_initial_counters)
+{
+    Provider provider;
+    SessionAuthentication caller {provider}, listener {provider};
+    establish(caller, listener);
+
+    const auto first = seal(caller, control());
+    REQUIRE(open(listener, first));
+    REQUIRE(!open(listener, first));
+
+    SessionAuthenticationTestAccess::reset_control_replay(caller);
+    SessionAuthenticationTestAccess::reset_control_replay(listener);
+
+    // After resetting both sides, the earlier counter-1 envelope is accepted
+    // once again and a freshly sealed envelope produces identical counter-1
+    // wire bytes while retaining the cached derived keys.
+    REQUIRE(open(listener, first));
+    REQUIRE(!open(listener, first));
+
+    SessionAuthenticationTestAccess::reset_control_replay(listener);
+    const auto second = seal(caller, control());
+    REQUIRE_EQ(second.size(), first.size());
+    REQUIRE(std::equal(second.begin(), second.end(), first.begin()));
+    REQUIRE(open(listener, second));
 }
 #endif

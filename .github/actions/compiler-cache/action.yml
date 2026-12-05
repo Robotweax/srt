@@ -1,0 +1,43 @@
+name: Configure compiler cache
+description: Restore and configure ccache on Linux and macOS runners
+inputs:
+  key-suffix:
+    description: Build-profile cache key suffix
+    required: false
+    default: default
+runs:
+  using: composite
+  steps:
+    - name: Restore and save ccache directory
+      if: runner.os == 'Linux' || runner.os == 'macOS'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ runner.os }}-${{ inputs.key-suffix }}-${{ github.sha }}
+        restore-keys: |
+          ccache-${{ runner.os }}-${{ inputs.key-suffix }}-
+    - name: Install and configure ccache
+      if: runner.os == 'Linux' || runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends ccache \
+              || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache)
+          fi
+        elif [[ "$RUNNER_OS" == macOS ]]; then
+          if ! command -v ccache >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ccache
+          fi
+        fi
+        mkdir -p "$RUNNER_TEMP/ccache"
+        {
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache"
+          echo "CCACHE_MAXSIZE=400M"
+          echo "CCACHE_COMPRESS=1"
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+        } >> "$GITHUB_ENV"
+        CCACHE_DIR="$RUNNER_TEMP/ccache" ccache --zero-stats || true
