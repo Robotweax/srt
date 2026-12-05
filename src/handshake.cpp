@@ -392,16 +392,17 @@ bool HandshakeMachine::ignores_setup_message(
         // more than the caller's address and socket ID to reach this child,
         // so it must not undo what the caller already proved.
         if (state_ == HandshakeState::awaiting_authentication_confirmation) {
-            // A caller may still refuse the challenge; that packet carries
-            // the identity the CONCLUSION established.
-            return rejection
-                && (packet.socket_id != peer_socket_id_
-                    || packet.syn_cookie != cookie_);
+            // Every remaining flight belongs to the confirmed caller.
+            return packet.socket_id != peer_socket_id_
+                || packet.syn_cookie != cookie_
+                || (!rejection && packet.request != HandshakeRequest::conclusion
+                    && packet.request != HandshakeRequest::agreement);
         }
         if (state_ == HandshakeState::connected) {
             // Only a repeated CONCLUSION is answered. The connection itself
             // ends through the runtime, as with a reference listener.
-            return rejection || packet.request != HandshakeRequest::conclusion
+            return packet.request != HandshakeRequest::conclusion
+                || packet.socket_id != peer_socket_id_
                 || packet.syn_cookie != cookie_;
         }
         return false;

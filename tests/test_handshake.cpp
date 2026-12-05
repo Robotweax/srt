@@ -1604,6 +1604,16 @@ TEST(listener_child_ignores_setup_packets_that_would_undo_its_state)
         REQUIRE_EQ(listener.state(),
             HandshakeState::awaiting_authentication_confirmation);
 
+        for (const auto request :
+            {HandshakeRequest::conclusion, HandshakeRequest::agreement}) {
+            auto unrelated = message_from(conclusion.values[0]);
+            unrelated.packet.request = request;
+            unrelated.packet.syn_cookie ^= 1U;
+            REQUIRE(listener.ignores_setup_message(unrelated));
+            unrelated.packet.syn_cookie ^= 1U;
+            unrelated.packet.socket_id ^= 1U;
+            REQUIRE(listener.ignores_setup_message(unrelated));
+        }
         // A rejection that lacks the confirmed cookie or socket ID is
         // ignored while the listener waits for the caller's proof.
         auto rejection = message_from(conclusion.values[0]);
