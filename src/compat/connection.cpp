@@ -5596,7 +5596,7 @@ struct ListenerRuntime::SetupContext {
     std::size_t unauthenticated_bytes_sent = 0U;
     std::size_t unauthenticated_offer_credits = 0U;
     bool peer_auth_concurrent = false;
-    bool peer_proof_verified = false;
+    std::atomic<bool> peer_proof_verified {false};
 
     [[nodiscard]] bool can_send_unauthenticated(
         std::size_t bytes) const noexcept
@@ -6649,7 +6649,8 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                 Clock::time_point oldest_stale_time {};
                 for (std::size_t index = 0U; index < active_setups_.size();
                     ++index) {
-                    const auto& entry = active_setups_[index].context;
+                    const auto& active = active_setups_[index];
+                    const auto& entry = active.context;
                     if (entry == nullptr)
                         continue;
                     if (!entry->peer_auth_concurrent) {
@@ -6663,8 +6664,12 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                     }
                     if (entry->normalized_source == normalized) {
                         ++source_count;
-                        if (!entry->peer_proof_verified
-                            && origin >= entry->last_progress
+                        const bool proof_verified =
+                            entry->peer_proof_verified.load(
+                                std::memory_order_acquire)
+                            || (active.actor != nullptr
+                                && active.actor->peer_proof_verified());
+                        if (!proof_verified && origin >= entry->last_progress
                             && origin - entry->last_progress
                                 >= peer_auth_stale_eviction_age
                             && (oldest_stale_index == active_setups_.size()
@@ -7101,10 +7106,6 @@ void ListenerRuntime::drain_results() noexcept
         }
 
         bool keep_running = actor != nullptr;
-        ListenerHandshakeActorResult result;
-        while (keep_running && actor->try_pop(result)) {
-            keep_running = process_result(result);
-        }
         std::array<ActiveSetup, 64> setups {};
         std::size_t setup_count = 0U;
         {
@@ -7136,6 +7137,10 @@ void ListenerRuntime::drain_results() noexcept
                     break;
                 }
             }
+        }
+        ListenerHandshakeActorResult result;
+        while (keep_running && actor->try_pop(result)) {
+            keep_running = process_result(result);
         }
         if (!keep_running) {
             finish_result_consumer();
@@ -7275,8 +7280,9 @@ bool ListenerRuntime::process_setup_result(
         if (result.peer_progress) {
             context->last_progress = Clock::now();
         }
-        if (result.peer_proof_verified) {
-            context->peer_proof_verified = true;
+        if (result.peer_proof_verified
+            || context->actor->peer_proof_verified()) {
+            context->peer_proof_verified.store(true, std::memory_order_release);
         } else if (result.unauthenticated_credit_bytes > 0U
             && context->unauthenticated_offer_credits
                 < SetupContext::maximum_unauthenticated_offer_credits) {
@@ -7284,7 +7290,8 @@ bool ListenerRuntime::process_setup_result(
                 result.unauthenticated_credit_bytes;
             ++context->unauthenticated_offer_credits;
         }
-        proof_verified = context->peer_proof_verified;
+        proof_verified =
+            context->peer_proof_verified.load(std::memory_order_acquire);
     }
     {
         std::lock_guard lock(context->accepted->mutex);
