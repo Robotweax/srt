@@ -1066,6 +1066,11 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 } else {
                     peer_drop_remainder_->sequences.first =
                         packet.data.sequence.next();
+                    if (packet.data.message_number
+                            != peer_drop_remainder_->message_number
+                        || packet.data.boundary == MessageBoundary::last
+                        || packet.data.boundary == MessageBoundary::solo)
+                        peer_drop_remainder_->message_number = 0U;
                 }
             }
         }
@@ -1726,7 +1731,10 @@ ReliabilityProcessResult ReliabilitySession::receive(
             && remainder->first.distance_from(
                    receive_buffer_.first_stored_sequence())
                 < maximum_peer_drop_remainder_horizon()) {
-            remember_peer_drop_remainder(*remainder, deadline);
+            // The message number names the request's first sequence. Once
+            // the observed part has been applied it has served its purpose.
+            remember_peer_drop_remainder(*remainder, deadline,
+                effective.has_value() ? 0U : decoded.request.message_number);
         }
         update_loss_timer(now_microseconds);
         if (packet_filter_policy_.sensor_profile()) {
@@ -1977,6 +1985,7 @@ Error ReliabilitySession::discard_received_before(
                        next_sequence)
             < 0) {
             peer_drop_remainder_->sequences.first = next_sequence;
+            peer_drop_remainder_->message_number = 0U;
         }
     }
     receive_loss_list_.remove_through(last);
@@ -2055,7 +2064,8 @@ Error ReliabilitySession::apply_peer_drop_range(SequenceRange range,
     }
     if (defer_drop && now_microseconds < deadline && inside_window) {
         if (!existing) {
-            if (!pending_peer_drops_.insert(range, deadline))
+            if (!pending_peer_drops_.insert_pending(
+                    {range, deadline, message_number}))
                 return Error::would_block;
         }
         if (receive_buffer_.acknowledge_peer_drop_range(range)) {
@@ -2063,18 +2073,16 @@ Error ReliabilitySession::apply_peer_drop_range(SequenceRange range,
         }
     } else {
         std::size_t newly_dropped = 0U;
-        const Error error = message_api_
-            ? receive_buffer_.drop_peer_requested_range(
-                  range, message_number, &newly_dropped)
-            : receive_buffer_.drop_peer_requested_stream_range(
-                  range, message_number, &newly_dropped);
+        const Error error = receive_buffer_.drop_range_impl(range,
+            message_number, &newly_dropped,
+            message_api_ ? ReceiveBuffer::DropPreservation::complete_messages
+                         : ReceiveBuffer::DropPreservation::received_packets);
         if (error != Error::none) {
             return error;
         }
         result.receiver_drop_packets += newly_dropped;
     }
-    // Only the dropped range stops being requested. Earlier losses the
-    // peer did not drop must keep their periodic NAK.
+    // Retire losses in the applied range, including any identified prefix.
     if (!receive_loss_list_.remove_range(range)
         || !filter_loss_list_.remove_range(range)) {
         return Error::buffer_too_small;
@@ -2100,8 +2108,8 @@ ReliabilitySession::maximum_peer_drop_remainder_horizon() const noexcept
         static_cast<std::size_t>(maximum_peer_drop_distance)));
 }
 
-void ReliabilitySession::remember_peer_drop_remainder(
-    SequenceRange remainder, std::uint64_t deadline) noexcept
+void ReliabilitySession::remember_peer_drop_remainder(SequenceRange remainder,
+    std::uint64_t deadline, std::uint32_t message_number) noexcept
 {
     if (peer_drop_remainder_.has_value()) {
         auto& pending = peer_drop_remainder_->sequences;
@@ -2111,6 +2119,10 @@ void ReliabilitySession::remember_peer_drop_remainder(
         if (overlaps_or_adjacent) {
             if (remainder.first.distance_from(pending.first) < 0) {
                 pending.first = remainder.first;
+                peer_drop_remainder_->message_number = message_number;
+            } else if (remainder.first == pending.first
+                && message_number != 0U) {
+                peer_drop_remainder_->message_number = message_number;
             }
             if (remainder.last.distance_from(pending.last) > 0) {
                 pending.last = remainder.last;
@@ -2122,7 +2134,8 @@ void ReliabilitySession::remember_peer_drop_remainder(
     // Unrelated ranges: the newest request describes the peer's current
     // send position. An older, disjoint remainder is recovered through the
     // ordinary NAK -> DROPREQ exchange instead.
-    peer_drop_remainder_ = PendingPeerDrop {remainder, deadline};
+    peer_drop_remainder_ =
+        PendingPeerDrop {remainder, deadline, message_number};
 }
 
 Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
@@ -2143,8 +2156,9 @@ Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
     };
     const bool defer_drop = live_options_.receive_tsbpd
         && live_options_.too_late_packet_drop && tsbpd_clock_.has_value();
-    const Error error = apply_peer_drop_range(
-        effective, 0U, defer_drop, deadline, now_microseconds, result);
+    const Error error =
+        apply_peer_drop_range(effective, peer_drop_remainder_->message_number,
+            defer_drop, deadline, now_microseconds, result);
     if (error != Error::none) {
         return error;
     }
@@ -2152,6 +2166,7 @@ Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
     // leave the complete remainder available for a later DATA retry.
     if (pending.last.distance_from(effective.last) > 0) {
         peer_drop_remainder_->sequences.first = effective.last.next();
+        peer_drop_remainder_->message_number = 0U;
     } else {
         peer_drop_remainder_.reset();
     }
@@ -2195,7 +2210,7 @@ ReliabilityProcessResult ReliabilitySession::drop_too_late_receiver_impl(
                 >= 0)
                 continue;
         }
-        const auto pending = pending_peer_drops_.at(index);
+        auto pending = pending_peer_drops_.at(index);
         if (pending.sequences.last.distance_from(
                 receive_buffer_.first_stored_sequence())
             < 0) {
@@ -2203,11 +2218,10 @@ ReliabilityProcessResult ReliabilitySession::drop_too_late_receiver_impl(
             continue;
         }
         std::size_t newly_dropped = 0U;
-        const Error error = message_api_
-            ? receive_buffer_.drop_peer_requested_range(
-                  pending.sequences, 0U, &newly_dropped)
-            : receive_buffer_.drop_peer_requested_stream_range(
-                  pending.sequences, 0U, &newly_dropped);
+        const Error error = receive_buffer_.drop_range_impl(pending.sequences,
+            pending.message_number, &newly_dropped,
+            message_api_ ? ReceiveBuffer::DropPreservation::complete_messages
+                         : ReceiveBuffer::DropPreservation::received_packets);
         if (error != Error::none) {
             result.error = error;
             break;
