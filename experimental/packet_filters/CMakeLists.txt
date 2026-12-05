@@ -3,10 +3,16 @@ target_compile_features(robotweax_srt_filter_contract PUBLIC cxx_std_20)
 target_include_directories(robotweax_srt_filter_contract PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
 if(MSVC)
-    target_compile_options(robotweax_srt_filter_contract PRIVATE /W4 /WX)
+    target_compile_options(robotweax_srt_filter_contract PRIVATE /W4)
+    if(ROBOTWEAX_SRT_WARNINGS_AS_ERRORS)
+        target_compile_options(robotweax_srt_filter_contract PRIVATE /WX)
+    endif()
 else()
     target_compile_options(robotweax_srt_filter_contract PRIVATE
-        -Wall -Wextra -Wpedantic -Werror)
+        -Wall -Wextra -Wpedantic)
+    if(ROBOTWEAX_SRT_WARNINGS_AS_ERRORS)
+        target_compile_options(robotweax_srt_filter_contract PRIVATE -Werror)
+    endif()
 endif()
 if(ROBOTWEAX_SRT_BUILD_TESTS)
     add_executable(robotweax_srt_filter_contract_tests

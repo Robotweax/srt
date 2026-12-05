@@ -15,9 +15,16 @@ files.
 
 ## OpenSSL
 
-The library links to OpenSSL 3 for cryptographic primitives. OpenSSL is a build
-and runtime dependency and is not vendored in this repository. Its own license
-applies to OpenSSL.
+The library links to OpenSSL 3 by default for cryptographic primitives. OpenSSL
+is a build and runtime dependency and is not vendored in this repository. Its
+own Apache-2.0 license applies to OpenSSL.
+
+## Mbed TLS
+
+When configured with `-DROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls`, the library links
+to external Mbed TLS 3.6.7+ (`mbedcrypto`), distributed under the Apache License
+2.0 or GPL-2.0-or-later at the recipient's option (see upstream Mbed TLS
+licensing). Mbed TLS source is not vendored in this repository.
 
 ## Haivision SRT
 
