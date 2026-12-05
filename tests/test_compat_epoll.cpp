@@ -1265,16 +1265,15 @@ TEST(compat_epoll_reports_a_closed_socket_once_and_then_removes_it)
     std::array<SRTSOCKET, 2> writable {};
     int read_count = 2;
     int write_count = 2;
-    REQUIRE(srt_epoll_wait(poll, readable.data(), &read_count,
-                writable.data(), &write_count, 0, nullptr, nullptr, nullptr,
-                nullptr)
+    REQUIRE(srt_epoll_wait(poll, readable.data(), &read_count, writable.data(),
+                &write_count, 0, nullptr, nullptr, nullptr, nullptr)
         > 0);
     REQUIRE_EQ(read_count, 1);
     REQUIRE_EQ(readable[0], legacy_socket);
     read_count = write_count = 2;
-    REQUIRE_EQ(srt_epoll_wait(poll, readable.data(), &read_count,
-                   writable.data(), &write_count, 0, nullptr, nullptr, nullptr,
-                   nullptr),
+    REQUIRE_EQ(
+        srt_epoll_wait(poll, readable.data(), &read_count, writable.data(),
+            &write_count, 0, nullptr, nullptr, nullptr, nullptr),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
 }
