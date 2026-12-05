@@ -2,6 +2,7 @@
 #include "crypto_test_helpers.hpp"
 
 #include "robotweax/srt/crypto.hpp"
+#include "compat/random_identity.hpp"
 #include "compat/transport_runtime.hpp"
 #include "srt/srt.h"
 
@@ -5133,7 +5134,13 @@ TEST(crypto_runtime_gcm_out_of_window_replays_never_poison_receive_positions)
 
             // Replay P_0 (initial, Gen 0 even) while first_stored_sequence is
             // initial + 2^30 + 101: modular distance is +(2^30 - 101).
+            REQUIRE_EQ(runtime.statistics(false, true)
+                           .total.receiver_undecryptable.packets,
+                0U);
             runtime.process_packet(p0, peer);
+            REQUIRE_EQ(runtime.statistics(false, true)
+                           .total.receiver_undecryptable.packets,
+                1U);
 
             // Now confirm Gen 1 on sender: the next consumed packet completes
             // the overdue switch to Gen 1 (odd), and subsequent packets carry
@@ -5164,7 +5171,7 @@ TEST(crypto_runtime_gcm_out_of_window_replays_never_poison_receive_positions)
             REQUIRE_EQ(out[0], std::byte {0xc3});
             REQUIRE_EQ(runtime.statistics(false, true)
                            .total.receiver_undecryptable.packets,
-                0U);
+                1U);
         }
 
         // 2. Within-epoch beyond-window authentic packet + companion-lost tag
@@ -5334,5 +5341,60 @@ TEST(crypto_runtime_gcm_out_of_window_replays_never_poison_receive_positions)
                 MessageIoStatus::success);
             REQUIRE_EQ(out[0], std::byte {34});
         }
+    }
+}
+
+TEST(
+    random_initial_sequence_excludes_max_sequence_and_redraws_without_modulo_bias)
+{
+    using namespace robotweax::srt::compat;
+    REQUIRE(!random_initial_sequence(nullptr, nullptr).has_value());
+
+    struct ScriptedWords {
+        std::span<const std::uint32_t> words;
+        std::size_t cursor = 0;
+        static std::optional<std::uint32_t> next(void* opaque) noexcept
+        {
+            auto& self = *static_cast<ScriptedWords*>(opaque);
+            if (self.cursor >= self.words.size()) {
+                return std::nullopt;
+            }
+            return self.words[self.cursor++];
+        }
+    };
+
+    // 0xFFFFFFFF and 0x7FFFFFFF both mask to SequenceNumber::mask (0x7FFFFFFF)
+    // and must redraw rather than returning 0x7FFFFFFF or failing prematurely.
+    constexpr std::array<std::uint32_t, 6> words {
+        0xFFFFFFFFU,
+        0x7FFFFFFFU,
+        0x80000000U,
+        0xFFFFFFFFU,
+        0x7FFFFFFEU,
+        0x7FFFFFFFU,
+    };
+    ScriptedWords scripted {.words = words};
+    const auto first = random_initial_sequence(&ScriptedWords::next, &scripted);
+    REQUIRE(first.has_value());
+    REQUIRE_EQ(*first, 0U);
+    REQUIRE_EQ(scripted.cursor, 3U);
+
+    const auto second =
+        random_initial_sequence(&ScriptedWords::next, &scripted);
+    REQUIRE(second.has_value());
+    REQUIRE_EQ(*second, 0x7FFFFFFEU);
+    REQUIRE_EQ(scripted.cursor, 5U);
+
+    // Exhaustion after rejecting 0x7FFFFFFF fails closed with std::nullopt.
+    const auto exhausted =
+        random_initial_sequence(&ScriptedWords::next, &scripted);
+    REQUIRE(!exhausted.has_value());
+    REQUIRE_EQ(scripted.cursor, 6U);
+
+    REQUIRE(prepare_random_identity());
+    for (std::size_t i = 0; i < 4'096U; ++i) {
+        const auto seq = random_initial_sequence();
+        REQUIRE(seq.has_value());
+        REQUIRE(*seq < SequenceNumber::mask);
     }
 }

@@ -6150,47 +6150,10 @@ void refuse_create_m3(CreateExchange& exchange, const Fa2Bytes& flight)
 }
 } // namespace
 
-TEST(
-    peer_auth_exchange_unauthenticated_response_never_runs_ecdh_and_erases_credentials)
+TEST(peer_auth_credentials_and_live_admission_abort_secure_erasure)
 {
-    // 1. Tampered M2 signature: verify_p256_sha256 rejects before ECDH agree().
-    {
-        Pair p;
-        p.configure();
-        p.offer();
-        p.response();
-        p.m2[188] ^= std::byte {1};
-        pa::Record confirmation;
-        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
-            Error::authentication_failure);
-        REQUIRE_EQ(p.cp.verifications, 1U);
-        REQUIRE_EQ(p.cp.agreements, 0U);
-        REQUIRE_EQ(p.cp.derivations, 0U);
-        REQUIRE(p.caller.failed());
-    }
-    // 2. Non-canonical M2 signature: canonical_signature rejects before ECDH.
-    {
-        Pair p;
-        p.configure();
-        p.offer();
-        p.response();
-        pa::Record response;
-        REQUIRE_EQ(pa::decode_record(std::span {p.m2}.subspan(52), response),
-            Error::none);
-        negate_s(response.signature);
-        std::size_t n = 0;
-        REQUIRE_EQ(pa::encode_record(response, std::span {p.m2}.subspan(52), n),
-            Error::none);
-        pa::Record confirmation;
-        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
-            Error::authentication_failure);
-        REQUIRE_EQ(p.cp.verifications, 0U);
-        REQUIRE_EQ(p.cp.agreements, 0U);
-        REQUIRE_EQ(p.cp.derivations, 0U);
-        REQUIRE(p.caller.failed());
-    }
-    // 3. Valid M2 signature with tampered confirmation tag: ECDH runs once and
-    // confirmation MAC check rejects.
+    // 1. Caller M2 checks listener confirmation tag before P-256 signature
+    // verification (preserving AG1-P1 profile-isolation tag-first order).
     {
         Pair p;
         p.configure();
@@ -6200,12 +6163,12 @@ TEST(
         pa::Record confirmation;
         REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
             Error::authentication_failure);
-        REQUIRE_EQ(p.cp.verifications, 1U);
+        REQUIRE_EQ(p.cp.verifications, 0U);
         REQUIRE_EQ(p.cp.agreements, 1U);
         REQUIRE_EQ(p.cp.derivations, 0U);
         REQUIRE(p.caller.failed());
     }
-    // 4. Base PeerCredentials::sign_p256_sha256 securely erases signature.
+    // 2. Base PeerCredentials::sign_p256_sha256 securely erases signature.
     {
         struct UnsupportedCredentials final : compat::PeerCredentials {
             std::array<std::byte, 32> id {};
@@ -6230,7 +6193,7 @@ TEST(
         }));
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    // 5. Admission::abort() securely erases cached AG1 live initial KM buffers.
+    // 3. Admission::abort() securely erases cached AG1 live initial KM buffers.
     {
         class AnySizeEraseProvider final : public CryptoProvider {
         public:

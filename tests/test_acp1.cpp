@@ -1362,11 +1362,22 @@ struct InMemoryRendezvousBridge {
         (void)channel.run_once_for_testing(receive);
     }
 
+    void record_pump_failure(std::string_view reason)
+    {
+        std::lock_guard lock(mutex);
+        if (pump_failure.empty()) {
+            pump_failure = std::string(reason);
+        }
+    }
+
     void inject_forgeries(
         unsigned dst, IpEndpoint sender, std::span<const std::byte> genuine)
     {
         const auto decoded = decode_handshake_datagram(genuine);
-        REQUIRE(decoded);
+        if (!decoded) {
+            record_pump_failure("decode_handshake_datagram failed on genuine");
+            return;
+        }
         CryptoSession wrong_crypto {{
             .passphrase = "wrong-on-path-observer-secret",
             .mode = CryptoMode::aes_gcm,
@@ -1374,7 +1385,10 @@ struct InMemoryRendezvousBridge {
             .enable_aes_gcm = true,
             .key_length = 16,
         }};
-        REQUIRE_EQ(wrong_crypto.start_initiator(), Error::none);
+        if (wrong_crypto.start_initiator() != Error::none) {
+            record_pump_failure("wrong_crypto.start_initiator failed");
+            return;
+        }
         CryptoSession wrong_len_crypto {{
             .passphrase = "acp1-rendezvous-responder-spoof-secret",
             .mode = CryptoMode::aes_gcm,
@@ -1382,7 +1396,10 @@ struct InMemoryRendezvousBridge {
             .enable_aes_gcm = true,
             .key_length = 32,
         }};
-        REQUIRE_EQ(wrong_len_crypto.start_initiator(), Error::none);
+        if (wrong_len_crypto.start_initiator() != Error::none) {
+            record_pump_failure("wrong_len_crypto.start_initiator failed");
+            return;
+        }
 
         for (unsigned k = 0; k < forged_conclusions; ++k) {
             HandshakeAction forged_action {};
@@ -1431,7 +1448,10 @@ struct InMemoryRendezvousBridge {
             const auto encoded = encode_handshake_datagram(forged_action,
                 decoded.control.timestamp,
                 decoded.control.destination_socket_id, encoded_bytes);
-            REQUIRE(encoded);
+            if (!encoded) {
+                record_pump_failure("encode_handshake_datagram failed");
+                return;
+            }
             deliver_one(*channels[dst], sender,
                 std::span {encoded_bytes}.first(encoded.bytes_written));
             ++injected;
@@ -1490,8 +1510,9 @@ struct InMemoryRendezvousBridge {
                 }
             }
         } catch (const std::exception& error) {
-            std::lock_guard lock(mutex);
-            pump_failure = error.what();
+            record_pump_failure(error.what());
+        } catch (...) {
+            record_pump_failure("unknown exception in run_pump");
         }
     }
 

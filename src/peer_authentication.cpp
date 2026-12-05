@@ -1055,17 +1055,8 @@ Error Exchange::prepare_confirmation(
     Digest hash {}, tag {};
     if (error == Error::none)
         error = hash_flights(input, false, hash);
-    if (error != Error::none)
-        return fail(error);
-    if (!canonical_signature(response_.signature))
-        return fail(Error::authentication_failure);
-    std::array<std::byte, 160> message {};
-    error = provider_.verify_p256_sha256(peer_,
-        signed_message(false, ag1_.has_value(), hash, message),
-        response_.signature);
-    if (error != Error::none)
-        return fail(error);
-    error = establish(response_, hash);
+    if (error == Error::none)
+        error = establish(response_, hash);
     if (error == Error::none)
         error = schedule_.listener_confirmation(response_.signature, tag);
     if (error != Error::none)
@@ -1074,6 +1065,14 @@ Error Exchange::prepare_confirmation(
     provider_.secure_erase(tag);
     if (!response_confirmed)
         return fail(Error::authentication_failure);
+    if (!canonical_signature(response_.signature))
+        return fail(Error::authentication_failure);
+    std::array<std::byte, 160> message {};
+    error = provider_.verify_p256_sha256(peer_,
+        signed_message(false, ag1_.has_value(), hash, message),
+        response_.signature);
+    if (error != Error::none)
+        return fail(error);
     flights_[1].assign(input);
     confirmation_.message = Message::confirmation;
     confirmation_.key_length = response_.key_length;

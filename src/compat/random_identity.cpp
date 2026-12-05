@@ -223,14 +223,35 @@ SRTSOCKET next_registry_handle(HandleSpace space, std::uint32_t& index) noexcept
     return SRT_INVALID_SOCK;
 }
 
-std::optional<std::uint32_t> random_initial_sequence() noexcept
+std::optional<std::uint32_t> random_initial_sequence(
+    std::optional<std::uint32_t> (*draw_word)(void*) noexcept,
+    void* context) noexcept
 {
-    const auto word = IdentityGenerator::instance().next_word();
-    if (!word) {
+    if (draw_word == nullptr) {
         return std::nullopt;
     }
-    // Uniform 31-bit SRT sequence number without modulo bias.
-    return *word & SequenceNumber::mask;
+    // The reference implementation treats an ISN of 0x7FFFFFFF as invalid
+    // and rejects the handshake as rogue; never generate it. Rejection
+    // sampling over 31-bit masked words keeps [0, 0x7FFFFFFF) uniform.
+    for (;;) {
+        const auto word = draw_word(context);
+        if (!word) {
+            return std::nullopt;
+        }
+        const std::uint32_t candidate = *word & SequenceNumber::mask;
+        if (candidate != SequenceNumber::mask) {
+            return candidate;
+        }
+    }
+}
+
+std::optional<std::uint32_t> random_initial_sequence() noexcept
+{
+    return random_initial_sequence(
+        [](void*) noexcept {
+            return IdentityGenerator::instance().next_word();
+        },
+        nullptr);
 }
 
 } // namespace robotweax::srt::compat
