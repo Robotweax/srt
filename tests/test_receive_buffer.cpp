@@ -1507,7 +1507,8 @@ TEST(
         detail::ReceiveBufferTestAccess::armed_gap_deadlines(buffer), 0U);
 
     // Start discarding a multi-packet rejected message so discarding_message_
-    // is active, then drop or discard across the tail and ensure it resets.
+    // is active. Dropping a middle fragment must keep discarding_message_
+    // armed so a trailing fragment cannot land as an orphan at the head.
     const auto base = buffer.first_stored_sequence();
     REQUIRE(
         buffer.insert(data_packet(base, 77, MessageBoundary::first, payload)));
@@ -1515,6 +1516,34 @@ TEST(
     REQUIRE_EQ(detail::ReceiveBufferTestAccess::discarding_message(buffer),
         std::optional<std::uint32_t> {77U});
     REQUIRE_EQ(buffer.drop_range({base.next(), base.next()}), Error::none);
+    REQUIRE_EQ(detail::ReceiveBufferTestAccess::discarding_message(buffer),
+        std::optional<std::uint32_t> {77U});
+    REQUIRE(buffer.insert(
+        data_packet(base.advanced(2), 77, MessageBoundary::last, payload)));
+    REQUIRE_EQ(buffer.occupied(), 0U);
+    REQUIRE_EQ(buffer.first_stored_sequence(), base.advanced(3));
+    REQUIRE(!detail::ReceiveBufferTestAccess::discarding_message(buffer)
+            .has_value());
+    REQUIRE(buffer.insert(
+        data_packet(base.advanced(3), 78, MessageBoundary::solo, payload)));
+    std::array<std::byte, 4> delivered {};
+    const auto msg78 = buffer.pop_message(delivered);
+    REQUIRE(msg78);
+    REQUIRE_EQ(msg78.message_number, 78U);
+
+    // Partial discard_before also keeps discarding_message_ armed for any
+    // in-window trailing fragment, while full-window discard_before and new
+    // solo/first message starts clear stale discarding_message_ state.
+    const auto partial_base = buffer.first_stored_sequence();
+    REQUIRE(buffer.insert(
+        data_packet(partial_base, 85, MessageBoundary::first, payload)));
+    buffer.discard_message_payload(partial_base);
+    REQUIRE_EQ(buffer.discard_before(partial_base.advanced(2)), Error::none);
+    REQUIRE_EQ(detail::ReceiveBufferTestAccess::discarding_message(buffer),
+        std::optional<std::uint32_t> {85U});
+    REQUIRE(buffer.insert(data_packet(
+        partial_base.advanced(2), 85, MessageBoundary::last, payload)));
+    REQUIRE_EQ(buffer.occupied(), 0U);
     REQUIRE(!detail::ReceiveBufferTestAccess::discarding_message(buffer)
             .has_value());
 
@@ -1524,7 +1553,21 @@ TEST(
     buffer.discard_message_payload(next_base);
     REQUIRE_EQ(detail::ReceiveBufferTestAccess::discarding_message(buffer),
         std::optional<std::uint32_t> {88U});
-    REQUIRE_EQ(buffer.discard_before(next_base.advanced(4)), Error::none);
+    REQUIRE_EQ(buffer.discard_before(
+                   buffer.first_stored_sequence().advanced(buffer.capacity())),
+        Error::none);
     REQUIRE(!detail::ReceiveBufferTestAccess::discarding_message(buffer)
             .has_value());
+
+    const auto wrap_msg_base = buffer.first_stored_sequence();
+    REQUIRE(buffer.insert(
+        data_packet(wrap_msg_base, 99, MessageBoundary::first, payload)));
+    buffer.discard_message_payload(wrap_msg_base);
+    REQUIRE_EQ(buffer.drop_range({wrap_msg_base.next(), wrap_msg_base.next()}),
+        Error::none);
+    REQUIRE(buffer.insert(data_packet(
+        wrap_msg_base.advanced(2), 99, MessageBoundary::solo, payload)));
+    const auto msg99 = buffer.pop_message(delivered);
+    REQUIRE(msg99);
+    REQUIRE_EQ(msg99.message_number, 99U);
 }

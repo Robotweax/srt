@@ -4,6 +4,7 @@
 #include "robotweax/srt/connection_group.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <stdexcept>
 #include <limits>
@@ -349,12 +350,10 @@ void SendBuffer::refresh_first_buffered_enqueue_time() noexcept
         last_buffered_enqueue_microseconds_ = 0U;
         return;
     }
-    for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
-        if (slot.occupied) {
-            first_buffered_enqueue_microseconds_ = slot.enqueue_microseconds;
-            return;
-        }
+    const std::size_t offset = first_occupied_offset();
+    if (offset < sequence_span_) {
+        first_buffered_enqueue_microseconds_ =
+            slots_[(head_ + offset) % capacity()].enqueue_microseconds;
     }
 }
 
@@ -873,6 +872,42 @@ std::size_t SendBuffer::dropped_prefix(std::size_t end) const noexcept
     return result;
 }
 
+std::size_t SendBuffer::first_occupied_offset() const noexcept
+{
+    if (occupied_count_ == 0U || sequence_span_ == 0U) {
+        return sequence_span_;
+    }
+    if (slots_[head_].occupied) {
+        return 0U;
+    }
+    auto first_non_dropped_from =
+        [this](std::size_t start) noexcept -> std::size_t {
+        const std::size_t target_non_dropped = start - dropped_prefix(start);
+        std::size_t index = 0U;
+        std::size_t non_dropped = 0U;
+        for (std::size_t step = std::bit_floor(capacity()); step != 0U;
+            step >>= 1U) {
+            const std::size_t next = index + step;
+            if (next <= capacity()) {
+                const std::size_t span_non_dropped =
+                    step - static_cast<std::size_t>(dropped_counts_[next]);
+                if (non_dropped + span_non_dropped <= target_non_dropped) {
+                    index = next;
+                    non_dropped += span_non_dropped;
+                }
+            }
+        }
+        return index;
+    };
+    std::size_t physical = first_non_dropped_from(head_);
+    if (physical == capacity()) {
+        physical = first_non_dropped_from(0U);
+    }
+    const std::size_t offset = (physical + capacity() - head_) % capacity();
+    assert(offset < sequence_span_ && slots_[physical].occupied);
+    return offset;
+}
+
 Error SendBuffer::validate_retransmission_range(
     SequenceRange range) const noexcept
 {
@@ -985,16 +1020,13 @@ SendBuffer::oldest_outstanding_microseconds() const noexcept
         return std::nullopt;
     // Originals are sent in sequence order, so the first live slot is the
     // oldest. Skip leading expired-TTL tombstones, which hold no payload.
-    for (std::size_t offset = 0U; offset < sequence_span_; ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
-        if (!slot.occupied) {
-            continue;
-        }
-        const bool sent =
-            slot.sent && !(slot.external_original && !slot.submitted);
-        return sent ? slot.first_send_microseconds : slot.enqueue_microseconds;
+    const std::size_t offset = first_occupied_offset();
+    if (offset >= sequence_span_) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto& slot = slots_[(head_ + offset) % capacity()];
+    const bool sent = slot.sent && !(slot.external_original && !slot.submitted);
+    return sent ? slot.first_send_microseconds : slot.enqueue_microseconds;
 }
 
 bool SendBuffer::request_retransmission_of_last_sent() noexcept
@@ -1109,10 +1141,7 @@ std::size_t SendBuffer::queue_retained_drop_requests() noexcept
 
 std::optional<SequenceRange> SendBuffer::retired_prefix() const noexcept
 {
-    std::size_t count = 0U;
-    while (
-        count < sequence_span_ && slots_[(head_ + count) % capacity()].dropped)
-        ++count;
+    const std::size_t count = first_occupied_offset();
     if (count == 0U)
         return std::nullopt;
     return SequenceRange {first_sequence_,
@@ -1162,11 +1191,7 @@ SendDropResult SendBuffer::drop_messages_older_than(
     // first-send times grow along the buffer and unsent packets follow the
     // sent prefix. Skip leading expired-TTL tombstones when inspecting the
     // oldest retained live message.
-    std::size_t first_live_offset = 0U;
-    while (first_live_offset < sequence_span_
-        && !slots_[(head_ + first_live_offset) % capacity()].occupied) {
-        ++first_live_offset;
-    }
+    const std::size_t first_live_offset = first_occupied_offset();
     if (first_live_offset >= sequence_span_) {
         return result;
     }

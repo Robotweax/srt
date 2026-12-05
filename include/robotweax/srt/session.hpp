@@ -183,6 +183,7 @@ struct ReliabilityProcessResult {
     // of anything it held itself.
     bool receiver_member_copy_behind_group = false;
     bool receiver_filter_control_packet = false;
+    bool unrecoverable_peer_drop = false;
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept
     {
@@ -723,13 +724,14 @@ private:
         std::uint64_t now_microseconds, std::size_t* ranges_inspected,
         std::size_t* timestamp_slots_inspected) noexcept;
     using PendingPeerDrop = detail::PendingPeerDrop;
+    [[nodiscard]] std::int32_t
+    maximum_peer_drop_remainder_horizon() const noexcept;
     [[nodiscard]] Error apply_peer_drop_range(SequenceRange range,
         std::uint32_t message_number, bool defer_drop, std::uint64_t deadline,
         std::uint64_t now_microseconds,
         ReliabilityProcessResult& result) noexcept;
-    void remember_peer_drop_remainder(SequenceRange remainder,
-        std::uint64_t deadline, std::uint64_t expires_at) noexcept;
-    void expire_peer_drop_remainder(std::uint64_t now_microseconds) noexcept;
+    void remember_peer_drop_remainder(
+        SequenceRange remainder, std::uint64_t deadline) noexcept;
     [[nodiscard]] Error apply_peer_drop_remainder(SequenceNumber observed,
         std::uint64_t now_microseconds,
         ReliabilityProcessResult& result) noexcept;
@@ -746,12 +748,12 @@ private:
     }
     [[nodiscard]] bool should_retry_window_reopen() const noexcept
     {
-        return unconfirmed_zero_window_
+        return !last_advertised_window_explicit_ && unconfirmed_zero_window_
             && current_advertised_receive_window() > 0U;
     }
     void record_full_acknowledgement_window(
         std::uint32_t acknowledgement_number, std::uint32_t advertised_window,
-        std::uint64_t now_microseconds) noexcept;
+        bool explicit_window, std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] SequenceNumber limit_member_ack(
         SequenceNumber next) const noexcept;
     [[nodiscard]] ReliabilityAction make_acknowledgement(
@@ -799,7 +801,6 @@ private:
     // Part of a peer DROPREQ beyond the highest observed DATA sequence; it
     // is applied once later DATA proves the peer advanced that far.
     std::optional<PendingPeerDrop> peer_drop_remainder_;
-    std::uint64_t peer_drop_remainder_expires_at_ = 0;
     ReceiveLossList receive_loss_list_;
     ReceiveLossList filter_loss_list_;
     // Scratch space for receive-window clipping and deduplication of physical
@@ -812,6 +813,7 @@ private:
     std::uint32_t last_advertised_receive_window_packets_ = 0;
     std::uint64_t zero_window_generation_ = 0;
     bool unconfirmed_zero_window_ = false;
+    bool last_advertised_window_explicit_ = false;
     RttEstimator rtt_;
     ControlTimerScheduler timer_scheduler_;
     SenderRetransmissionTimer sender_retransmission_timer_;

@@ -1686,4 +1686,59 @@ TEST(
     REQUIRE_EQ(tombstones_only.size(), 0U);
     REQUIRE(!tombstones_only.oldest_outstanding_microseconds().has_value());
     REQUIRE(!tombstones_only.drop_messages_older_than(1'000U, 2'000U));
+
+    // Multi-thousand leading tombstones wrapping the circular ring resolve via
+    // Fenwick lookup for oldest_outstanding_microseconds, retired_prefix, and
+    // drop_messages_older_than.
+    constexpr std::size_t ring_capacity = 4'096U;
+    constexpr std::size_t prime_prefix = 3'500U;
+    constexpr std::size_t expired_prefix = 2'500U;
+    const SequenceNumber wrap_initial {10'000};
+    SendBuffer large_ring {wrap_initial, ring_capacity, 2};
+    for (std::uint32_t i = 0; i < prime_prefix; ++i) {
+        REQUIRE_EQ(large_ring.enqueue_message(
+                       solo, i + 1U, PacketTimestamp {i}, 9, true, 1U, 0U),
+            Error::none);
+        REQUIRE(large_ring.next_packet(false, true, 2U).has_value());
+    }
+    REQUIRE_EQ(
+        large_ring.acknowledge_before(wrap_initial.advanced(prime_prefix)),
+        Error::none);
+
+    const SequenceNumber base_seq = large_ring.first_sequence();
+    for (std::uint32_t i = 0; i < expired_prefix; ++i) {
+        REQUIRE_EQ(large_ring.enqueue_message(
+                       solo, i + 1U, PacketTimestamp {i}, 9, true, 10U, 50U),
+            Error::none);
+        REQUIRE(large_ring.next_packet(false, true, 20U + i).has_value());
+    }
+    REQUIRE_EQ(large_ring.enqueue_message(
+                   solo, 9'001U, PacketTimestamp {9'001}, 9, true, 5'000U, 0U),
+        Error::none);
+    REQUIRE_EQ(large_ring.enqueue_message(
+                   solo, 9'002U, PacketTimestamp {9'002}, 9, true, 6'000U, 0U),
+        Error::none);
+    REQUIRE(large_ring.next_packet(false, true, 7'777U).has_value());
+    REQUIRE(large_ring.next_packet(false, true, 9'999U).has_value());
+
+    for (std::size_t i = 0; i < expired_prefix; ++i) {
+        REQUIRE_EQ(large_ring.drop_expired_message(100U).packets, 1U);
+    }
+    REQUIRE_EQ(large_ring.oldest_outstanding_microseconds(),
+        std::optional<std::uint64_t> {7'777U});
+    const auto retired = large_ring.retired_prefix();
+    REQUIRE(retired.has_value());
+    REQUIRE_EQ(retired->first, base_seq);
+    REQUIRE_EQ(retired->last, base_seq.advanced(expired_prefix - 1U));
+
+    const auto wrapped_drop =
+        large_ring.drop_messages_older_than(8'000U, 12'000U);
+    REQUIRE(wrapped_drop);
+    REQUIRE_EQ(wrapped_drop.packets, 1U);
+    REQUIRE_EQ(wrapped_drop.sequences.first, base_seq);
+    REQUIRE_EQ(wrapped_drop.sequences.last, base_seq.advanced(expired_prefix));
+    REQUIRE_EQ(
+        large_ring.first_sequence(), base_seq.advanced(expired_prefix + 1U));
+    REQUIRE_EQ(large_ring.oldest_outstanding_microseconds(),
+        std::optional<std::uint64_t> {9'999U});
 }

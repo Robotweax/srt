@@ -874,9 +874,10 @@ SequenceNumber ReliabilitySession::limit_member_ack(
 
 void ReliabilitySession::record_full_acknowledgement_window(
     std::uint32_t acknowledgement_number, std::uint32_t advertised_window,
-    std::uint64_t now_microseconds) noexcept
+    bool explicit_window, std::uint64_t now_microseconds) noexcept
 {
     last_advertised_receive_window_packets_ = advertised_window;
+    last_advertised_window_explicit_ = explicit_window;
     if (advertised_window == 0U) {
         unconfirmed_zero_window_ = true;
         ++zero_window_generation_;
@@ -911,7 +912,8 @@ ReliabilityAction ReliabilitySession::make_acknowledgement(
             acknowledgement_numbers_.take();
         record_full_acknowledgement_window(
             acknowledgement.acknowledgement_number,
-            acknowledgement.available_receive_buffer_packets, now_microseconds);
+            acknowledgement.available_receive_buffer_packets,
+            explicit_available_packets.has_value(), now_microseconds);
     }
     return {
         .kind = ReliabilityActionKind::acknowledgement,
@@ -1005,27 +1007,18 @@ ReliabilityProcessResult ReliabilitySession::receive(
         // that far: apply the remainder first so the window and the loss
         // bookkeeping skip the abandoned sequences instead of reporting them.
         if (!context.filter_supplied && peer_drop_remainder_.has_value()) {
-            expire_peer_drop_remainder(now_microseconds);
-        }
-        if (!context.filter_supplied && peer_drop_remainder_.has_value()) {
             const auto pending = peer_drop_remainder_->sequences;
             const bool inside_remainder =
                 packet.data.sequence.distance_from(pending.first) >= 0
                 && packet.data.sequence.distance_from(pending.last) <= 0;
-            const auto maximum_inflight_horizon =
-                static_cast<std::int32_t>(std::min<std::size_t>(
-                    std::max<std::size_t>(receive_buffer_.capacity() * 4U, 64U),
-                    static_cast<std::size_t>(maximum_peer_drop_distance)));
             if (inside_remainder
-                && (packet.data.retransmitted
-                    || pending.last.distance_from(
-                           receive_buffer_.first_stored_sequence())
-                        >= maximum_inflight_horizon)) {
-                // A sender never retransmits a sequence it dropped, and an
-                // overtaken in-flight original cannot belong to an unbounded
-                // skip far beyond the receive window.
+                && pending.last.distance_from(
+                       receive_buffer_.first_stored_sequence())
+                    >= maximum_peer_drop_remainder_horizon()) {
+                // Wire DATA inside a wide unverified remainder refutes an
+                // unbounded skip far beyond the receive window, whereas a
+                // narrow remainder keeps trimming around overtaken packets.
                 peer_drop_remainder_.reset();
-                peer_drop_remainder_expires_at_ = 0U;
             }
         }
         if (!context.filter_supplied && peer_drop_remainder_.has_value()) {
@@ -1042,7 +1035,6 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 if (peer_drop_remainder_->sequences.last
                     == packet.data.sequence) {
                     peer_drop_remainder_.reset();
-                    peer_drop_remainder_expires_at_ = 0U;
                 } else {
                     peer_drop_remainder_->sequences.first =
                         packet.data.sequence.next();
@@ -1573,9 +1565,6 @@ ReliabilityProcessResult ReliabilitySession::receive(
         return result;
     }
     case ControlType::drop_request: {
-        if (reliability_mode_ == ReliabilityMode::file && !message_api_) {
-            return {.error = Error::invalid_control_payload};
-        }
         const auto decoded = decode_drop_request(packet);
         if (!decoded) {
             return {.error = decoded.error};
@@ -1601,6 +1590,37 @@ ReliabilityProcessResult ReliabilitySession::receive(
             || last_distance < -maximum_peer_drop_distance
             || last_distance > maximum_peer_drop_distance) {
             return {.error = Error::invalid_control_payload};
+        }
+        if (reliability_mode_ == ReliabilityMode::file && !message_api_) {
+            // Lossless File byte streams have no message boundaries: dropping
+            // unreceived in-window bytes would either silently corrupt the
+            // stream or stall reads forever in NAK retries, whereas stale,
+            // out-of-window, or already-received ranges are harmless.
+            const SequenceNumber floor =
+                receive_buffer_.first_stored_sequence();
+            const auto window =
+                static_cast<std::int32_t>(receive_buffer_.capacity());
+            const std::int32_t first_offset =
+                decoded.request.sequences.first.distance_from(floor);
+            const std::int32_t last_offset =
+                decoded.request.sequences.last.distance_from(floor);
+            if (last_offset < 0 || first_offset >= window) {
+                return result;
+            }
+            const auto begin_offset = static_cast<std::uint32_t>(
+                std::max<std::int32_t>(first_offset, 0));
+            const auto end_offset = static_cast<std::uint32_t>(
+                std::min<std::int32_t>(last_offset, window - 1));
+            for (std::uint32_t offset = begin_offset; offset <= end_offset;
+                ++offset) {
+                if (!receive_buffer_.contains_data(floor.advanced(offset))) {
+                    return {
+                        .error = Error::invalid_control_payload,
+                        .unrecoverable_peer_drop = true,
+                    };
+                }
+            }
+            return result;
         }
         // DROPREQ can overtake an original datagram. Keep that datagram's
         // receive window open until the control packet's TSBPD deadline, but
@@ -1654,18 +1674,11 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 return {.error = error};
             }
         }
-        expire_peer_drop_remainder(now_microseconds);
-        if (remainder.has_value()) {
-            constexpr std::uint64_t minimum_remainder_lifetime_microseconds =
-                1'000'000U;
-            const std::uint64_t remainder_lifetime = std::max<std::uint64_t>(
-                maximum_grace * 2ULL, minimum_remainder_lifetime_microseconds);
-            const std::uint64_t expires_at =
-                now_microseconds > std::numeric_limits<std::uint64_t>::max()
-                        - remainder_lifetime
-                ? std::numeric_limits<std::uint64_t>::max()
-                : now_microseconds + remainder_lifetime;
-            remember_peer_drop_remainder(*remainder, deadline, expires_at);
+        if (remainder.has_value()
+            && remainder->first.distance_from(
+                   receive_buffer_.first_stored_sequence())
+                < maximum_peer_drop_remainder_horizon()) {
+            remember_peer_drop_remainder(*remainder, deadline);
         }
         update_loss_timer(now_microseconds);
         if (packet_filter_policy_.sensor_profile()) {
@@ -1911,7 +1924,6 @@ Error ReliabilitySession::discard_received_before(
         if (peer_drop_remainder_->sequences.last.distance_from(next_sequence)
             < 0) {
             peer_drop_remainder_.reset();
-            peer_drop_remainder_expires_at_ = 0U;
         } else if (peer_drop_remainder_->sequences.first.distance_from(
                        next_sequence)
             < 0) {
@@ -2031,8 +2043,16 @@ Error ReliabilitySession::apply_peer_drop_range(SequenceRange range,
     return Error::none;
 }
 
-void ReliabilitySession::remember_peer_drop_remainder(SequenceRange remainder,
-    std::uint64_t deadline, std::uint64_t expires_at) noexcept
+std::int32_t
+ReliabilitySession::maximum_peer_drop_remainder_horizon() const noexcept
+{
+    return static_cast<std::int32_t>(std::min<std::size_t>(
+        std::max<std::size_t>(receive_buffer_.capacity() * 4U, 64U),
+        static_cast<std::size_t>(maximum_peer_drop_distance)));
+}
+
+void ReliabilitySession::remember_peer_drop_remainder(
+    SequenceRange remainder, std::uint64_t deadline) noexcept
 {
     if (peer_drop_remainder_.has_value()) {
         auto& pending = peer_drop_remainder_->sequences;
@@ -2047,7 +2067,6 @@ void ReliabilitySession::remember_peer_drop_remainder(SequenceRange remainder,
                 pending.last = remainder.last;
             }
             peer_drop_remainder_->deadline_microseconds = deadline;
-            peer_drop_remainder_expires_at_ = expires_at;
             return;
         }
     }
@@ -2055,17 +2074,6 @@ void ReliabilitySession::remember_peer_drop_remainder(SequenceRange remainder,
     // send position. An older, disjoint remainder is recovered through the
     // ordinary NAK -> DROPREQ exchange instead.
     peer_drop_remainder_ = PendingPeerDrop {remainder, deadline};
-    peer_drop_remainder_expires_at_ = expires_at;
-}
-
-void ReliabilitySession::expire_peer_drop_remainder(
-    std::uint64_t now_microseconds) noexcept
-{
-    if (peer_drop_remainder_.has_value()
-        && now_microseconds > peer_drop_remainder_expires_at_) {
-        peer_drop_remainder_.reset();
-        peer_drop_remainder_expires_at_ = 0U;
-    }
 }
 
 Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
@@ -2097,7 +2105,6 @@ Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
         peer_drop_remainder_->sequences.first = effective.last.next();
     } else {
         peer_drop_remainder_.reset();
-        peer_drop_remainder_expires_at_ = 0U;
     }
     return Error::none;
 }
@@ -2112,7 +2119,6 @@ ReliabilityProcessResult ReliabilitySession::drop_too_late_receiver_impl(
     std::uint64_t now_microseconds, std::size_t* ranges_inspected,
     std::size_t* timestamp_slots_inspected) noexcept
 {
-    expire_peer_drop_remainder(now_microseconds);
     ReliabilityProcessResult result;
     if (!tsbpd_clock_.has_value() || !live_options_.receive_tsbpd
         || !live_options_.too_late_packet_drop) {
@@ -2408,7 +2414,6 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
 ReliabilityActions ReliabilitySession::poll_timers(
     std::uint64_t now_microseconds) noexcept
 {
-    expire_peer_drop_remainder(now_microseconds);
     ReliabilityActions actions;
     if (packet_filter_policy_.sensor_profile()
         && (send_buffer_.has_retained_drop()
