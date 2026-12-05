@@ -301,6 +301,8 @@ public:
 #endif
     void set_send_hook_for_testing(
         SendHook hook, void* context) noexcept;
+    void inject_setup_datagram_for_testing(
+        std::span<const std::byte> datagram, IpEndpoint peer) noexcept;
     [[nodiscard]] bool register_connection(
         std::uint32_t protocol_socket_id,
         std::shared_ptr<ConnectionRuntime> runtime) noexcept;

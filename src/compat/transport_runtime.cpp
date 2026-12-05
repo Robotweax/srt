@@ -646,6 +646,112 @@ void DatagramChannel::set_send_hook_for_testing(
     send_hook_context_ = context;
 }
 
+void DatagramChannel::inject_setup_datagram_for_testing(
+    std::span<const std::byte> datagram, IpEndpoint peer) noexcept
+{
+    const auto decoded_packet = decode_packet(datagram);
+    if (!decoded_packet) {
+        return;
+    }
+    const PacketView& packet = decoded_packet.packet;
+    if (packet.kind == PacketKind::control
+        && packet.control.type == ControlType::handshake) {
+        const auto decoded = decode_handshake_datagram(datagram);
+        if (!decoded) {
+            return;
+        }
+        std::shared_ptr<ConnectionRuntime> replay_runtime;
+        std::shared_ptr<DatagramInbox> setup_inbox;
+        std::shared_ptr<HandshakeInbox> inbox;
+        {
+            std::lock_guard lock(routes_mutex_);
+            const auto replay = handshake_routes_.find({
+                .peer = peer,
+                .peer_socket_id = decoded.message.packet.socket_id,
+            });
+            if (replay != handshake_routes_.end()) {
+                replay_runtime = replay->second;
+            }
+            const std::uint32_t destination_socket_id =
+                packet.control.destination_socket_id;
+            if (destination_socket_id != 0U) {
+                const auto setup = setup_routes_.find(destination_socket_id);
+                if (setup != setup_routes_.end() && setup->second.peer == peer
+                    && (setup->second.peer_socket_id == 0U
+                        || setup->second.peer_socket_id
+                            == decoded.message.packet.socket_id)) {
+                    setup_inbox = setup->second.inbox;
+                }
+            }
+            const auto select = [&](std::uint32_t peer_id, bool& ambiguous) {
+                const auto found = setup_index_.find({peer, peer_id});
+                if (found == setup_index_.end())
+                    return;
+                ambiguous = found->second.count != 1U;
+                if (!ambiguous)
+                    setup_inbox =
+                        setup_routes_.at(found->second.socket_xor).inbox;
+            };
+            bool exact_setup_ambiguous = false;
+            if (setup_inbox == nullptr
+                && decoded.message.packet.socket_id != 0U)
+                select(decoded.message.packet.socket_id, exact_setup_ambiguous);
+            if (setup_inbox == nullptr && !exact_setup_ambiguous
+                && destination_socket_id == 0U) {
+                const auto matching_socket =
+                    setup_routes_.find(decoded.message.packet.socket_id);
+                if (matching_socket != setup_routes_.end()
+                    && matching_socket->second.peer == peer) {
+                    setup_inbox = matching_socket->second.inbox;
+                } else {
+                    bool ambiguous = false;
+                    select(0, ambiguous);
+                }
+            }
+            inbox = listener_inbox_.lock();
+        }
+        if (replay_runtime != nullptr
+            && replay_runtime->process_handshake(decoded.message, peer)) {
+            return;
+        }
+        if (setup_inbox != nullptr) {
+            (void)setup_inbox->push(datagram, peer);
+            return;
+        }
+        if (inbox != nullptr) {
+            HandshakeEnvelope envelope {
+                .message = decoded.message,
+                .control = decoded.control,
+                .peer = peer,
+            };
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+            if (datagram.size() <= envelope.raw_datagram.size()) {
+                std::copy(datagram.begin(), datagram.end(),
+                    envelope.raw_datagram.begin());
+                envelope.raw_size = datagram.size();
+            }
+#endif
+            (void)inbox->push(envelope);
+        }
+        return;
+    }
+
+    const std::uint32_t destination_socket_id = packet.kind == PacketKind::data
+        ? packet.data.destination_socket_id
+        : packet.control.destination_socket_id;
+    std::shared_ptr<DatagramInbox> setup_inbox;
+    {
+        std::lock_guard lock(routes_mutex_);
+        const auto setup = setup_routes_.find(destination_socket_id);
+        if (setup != setup_routes_.end() && setup->second.peer == peer) {
+            setup_inbox = setup->second.inbox;
+        }
+    }
+    if (setup_inbox != nullptr) {
+        (void)setup_inbox->push(datagram, peer);
+    }
+}
+
 bool DatagramChannel::register_connection(
     std::uint32_t protocol_socket_id,
     std::shared_ptr<ConnectionRuntime> runtime) noexcept

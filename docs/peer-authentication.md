@@ -826,20 +826,11 @@ setups and builds without the option remain unchanged:
   rejection as any failed exchange (`SRT_REJ_UNSECURE`), so its connect fails
   at once instead of running into its own timeout. The listener keeps nothing
   from the attempt; the caller's next connect is handled like a first one.
-
-This bounds the delay per silent claim and does not remove it:
-
-- Each silent claim that reaches the setup slot still costs the listener one
-  proof wait. An honest caller queued behind it is admitted when that wait
-  ends: after about 1.5 seconds by default, where it was 3.
-- Claims can be queued one behind the other, and each costs another wait: an
-  honest caller behind two of them waits about 3 seconds, which is its own
-  default connect timeout. The admission budget allows far more claims than
-  that, so a sender can still keep the slot occupied. Nothing here pauses or
-  ranks sources.
-
-*Open,* the fix for the cause: several concurrent pending children in a bounded
-table, the second option of issue #406.
+- **Mixed and policy-rejected admissions.** Policy-rejected attempts and
+  callback-selected non-peer-authentication connections on mixed listeners run
+  alongside existing pending peer-authentication entries by pausing new
+  listener inbox admissions only until that single serial setup or rejection
+  completes, then resuming parallel intake while slots remain below **64**.
 
 *Open:* whether public-key admissions should draw from their own budget
 instance or cost more than one token. At 64 admissions per second the work is
