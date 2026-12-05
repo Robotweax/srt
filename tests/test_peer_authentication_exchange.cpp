@@ -6150,6 +6150,255 @@ void refuse_create_m3(CreateExchange& exchange, const Fa2Bytes& flight)
 }
 } // namespace
 
+TEST(
+    peer_auth_exchange_unauthenticated_response_never_runs_ecdh_and_erases_credentials)
+{
+    // 1. Tampered M2 signature: verify_p256_sha256 rejects before ECDH agree().
+    {
+        Pair p;
+        p.configure();
+        p.offer();
+        p.response();
+        p.m2[188] ^= std::byte {1};
+        pa::Record confirmation;
+        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.cp.verifications, 1U);
+        REQUIRE_EQ(p.cp.agreements, 0U);
+        REQUIRE_EQ(p.cp.derivations, 0U);
+        REQUIRE(p.caller.failed());
+    }
+    // 2. Non-canonical M2 signature: canonical_signature rejects before ECDH.
+    {
+        Pair p;
+        p.configure();
+        p.offer();
+        p.response();
+        pa::Record response;
+        REQUIRE_EQ(pa::decode_record(std::span {p.m2}.subspan(52), response),
+            Error::none);
+        negate_s(response.signature);
+        std::size_t n = 0;
+        REQUIRE_EQ(pa::encode_record(response, std::span {p.m2}.subspan(52), n),
+            Error::none);
+        pa::Record confirmation;
+        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.cp.verifications, 0U);
+        REQUIRE_EQ(p.cp.agreements, 0U);
+        REQUIRE_EQ(p.cp.derivations, 0U);
+        REQUIRE(p.caller.failed());
+    }
+    // 3. Valid M2 signature with tampered confirmation tag: ECDH runs once and
+    // confirmation MAC check rejects.
+    {
+        Pair p;
+        p.configure();
+        p.offer();
+        p.response();
+        p.m2[252] ^= std::byte {1};
+        pa::Record confirmation;
+        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.cp.verifications, 1U);
+        REQUIRE_EQ(p.cp.agreements, 1U);
+        REQUIRE_EQ(p.cp.derivations, 0U);
+        REQUIRE(p.caller.failed());
+    }
+    // 4. Base PeerCredentials::sign_p256_sha256 securely erases signature.
+    {
+        struct UnsupportedCredentials final : compat::PeerCredentials {
+            std::array<std::byte, 32> id {};
+            std::array<std::byte, 64> pk {};
+            std::span<const std::byte> key_identifier() const noexcept override
+            {
+                return id;
+            }
+            std::span<const std::byte> public_key() const noexcept override
+            {
+                return pk;
+            }
+        };
+        UnsupportedCredentials credentials;
+        std::array<std::byte, 64> signature;
+        signature.fill(std::byte {0xa5});
+        const std::array<std::byte, 4> message {std::byte {1}};
+        REQUIRE_EQ(credentials.sign_p256_sha256(message, signature),
+            Error::unsupported);
+        REQUIRE(std::ranges::all_of(signature, [](std::byte b) {
+            return b == std::byte {0};
+        }));
+    }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    // 5. Admission::abort() securely erases cached AG1 live initial KM buffers.
+    {
+        class AnySizeEraseProvider final : public CryptoProvider {
+        public:
+            CryptoProvider& real = default_crypto_provider();
+            std::vector<std::vector<std::byte>> erased_buffers;
+            Error generate_p256_key(
+                std::unique_ptr<P256Key>& output) noexcept override
+            {
+                return real.generate_p256_key(output);
+            }
+            Error import_p256_key(std::span<const std::byte, 32> value,
+                std::unique_ptr<P256Key>& output) noexcept override
+            {
+                return real.import_p256_key(value, output);
+            }
+            Error validate_p256_public_key(
+                std::span<const std::byte, 64> key) noexcept override
+            {
+                return real.validate_p256_public_key(key);
+            }
+            Error verify_p256_sha256(std::span<const std::byte, 64> key,
+                std::span<const std::byte> m,
+                std::span<const std::byte, 64> s) noexcept override
+            {
+                return real.verify_p256_sha256(key, m, s);
+            }
+            Error random_bytes(std::span<std::byte> out) noexcept override
+            {
+                return real.random_bytes(out);
+            }
+            Error sha256(std::span<const std::byte> in,
+                std::span<std::byte, 32> out) noexcept override
+            {
+                return real.sha256(in, out);
+            }
+            Error hmac_sha256(std::span<const std::byte> key,
+                std::span<const std::byte> in,
+                std::span<std::byte, 32> out) noexcept override
+            {
+                return real.hmac_sha256(key, in, out);
+            }
+            Error pbkdf2_hmac_sha1(std::span<const std::byte> p,
+                std::span<const std::byte> s, std::uint32_t n,
+                std::span<std::byte> out) noexcept override
+            {
+                return real.pbkdf2_hmac_sha1(p, s, n, out);
+            }
+            Error wrap_key(std::span<const std::byte> k,
+                std::span<const std::byte> in, std::span<std::byte> out,
+                std::size_t& n) noexcept override
+            {
+                return real.wrap_key(k, in, out, n);
+            }
+            Error unwrap_key(std::span<const std::byte> k,
+                std::span<const std::byte> in, std::span<std::byte> out,
+                std::size_t& n) noexcept override
+            {
+                return real.unwrap_key(k, in, out, n);
+            }
+            Error make_aes_ctr_cipher(std::span<const std::byte> k,
+                std::unique_ptr<PayloadCipher>& out) noexcept override
+            {
+                return real.make_aes_ctr_cipher(k, out);
+            }
+            bool supports_aes_gcm() const noexcept override
+            {
+                return real.supports_aes_gcm();
+            }
+            Error make_aes_gcm_cipher(std::span<const std::byte> k,
+                std::unique_ptr<AuthenticatedPayloadCipher>& out) noexcept
+                override
+            {
+                return real.make_aes_gcm_cipher(k, out);
+            }
+            void secure_erase(std::span<std::byte> out) noexcept override
+            {
+                erased_buffers.emplace_back(out.begin(), out.end());
+                real.secure_erase(out);
+            }
+            [[nodiscard]] bool erased_exact(
+                std::span<const std::byte> expected) const
+            {
+                return std::ranges::any_of(
+                    erased_buffers, [&](const auto& buf) {
+                        return std::ranges::equal(buf, expected);
+                    });
+            }
+        };
+        AnySizeEraseProvider cp, lp;
+        pa::Admission caller {cp, true}, listener {lp, false};
+        const pa::Admission::Time now {};
+        const pa::Admission::Time deadline = now + std::chrono::seconds {2};
+        Fa2Binding binding;
+        const pa::Ag1Binding ag1 {binding.context, {}, binding.caller_group,
+            binding.listener_group, 0};
+        for (const bool calling : {true, false}) {
+            SocketOptions options;
+            REQUIRE_EQ(options.set_passphrase("ag1-live-abort-erasure-secret"),
+                Error::none);
+            REQUIRE_EQ(options.set(SocketOption::crypto_mode, 2), Error::none);
+            REQUIRE_EQ(options.set(SocketOption::encryption_key_length, 32),
+                Error::none);
+            REQUIRE_EQ(options.set(SocketOption::session_authentication, 1),
+                Error::none);
+            REQUIRE_EQ(
+                options.set_peer_authentication_key(scalar(calling ? 11 : 12)),
+                Error::none);
+            REQUIRE_EQ(options.set_peer_authentication_trusted(
+                           public_key(calling ? 12 : 11)),
+                Error::none);
+            REQUIRE_EQ(options.set(SocketOption::peer_authentication_policy, 1),
+                Error::none);
+            REQUIRE_EQ((calling ? caller : listener)
+                           .configure(options, deadline, now, &ag1,
+                               pa::Admission::Ag1Mode::live_create),
+                Error::none);
+        }
+        pa::Record r1, r2, r3;
+        REQUIRE_EQ(caller.prepare_offer(32, r1, now), Error::none);
+        auto f1 = fa2_frame(r1, binding);
+        REQUIRE_EQ(caller.encode_live_binding(pa::Message::offer,
+                       std::span<std::byte, extension_header_size + 80>(
+                           f1.data() + p1_extension_offset(f1, create_ag1_type),
+                           extension_header_size + 80)),
+            Error::none);
+        REQUIRE_EQ(caller.bind_offer(f1, now), Error::none);
+        REQUIRE_EQ(listener.prepare_response(f1, 32, r2, now), Error::none);
+        auto f2 = fa2_frame(r2, binding);
+        REQUIRE_EQ(listener.encode_live_binding(pa::Message::response,
+                       std::span<std::byte, extension_header_size + 80>(
+                           f2.data() + p1_extension_offset(f2, create_ag1_type),
+                           extension_header_size + 80)),
+            Error::none);
+        REQUIRE_EQ(listener.seal_response(f2, now), Error::none);
+        REQUIRE_EQ(caller.prepare_confirmation(f2, r3, now), Error::none);
+        auto f3 = fa2_frame(r3, binding);
+        REQUIRE_EQ(caller.encode_live_binding(pa::Message::confirmation,
+                       std::span<std::byte, extension_header_size + 80>(
+                           f3.data() + p1_extension_offset(f3, create_ag1_type),
+                           extension_header_size + 80)),
+            Error::none);
+        REQUIRE_EQ(caller.seal_confirmation(f3, now), Error::none);
+        REQUIRE_EQ(listener.accept_confirmation(f3, now), Error::none);
+
+        std::array<std::byte, 256> km_req {}, km_rsp {};
+        std::size_t req_len = 0, rsp_len = 0, unused_len = 0;
+        REQUIRE_EQ(caller.key_request(km_req, req_len, now), Error::none);
+        REQUIRE_EQ(listener.accept_key_control(false,
+                       std::span {km_req}.first(req_len), km_rsp, rsp_len, now),
+            Error::none);
+        REQUIRE_EQ(
+            caller.accept_key_control(true, std::span {km_rsp}.first(rsp_len),
+                km_req, unused_len, now),
+            Error::none);
+        const std::vector<std::byte> cached_req_storage {
+            listener.initial_live_request().bytes.begin(),
+            listener.initial_live_request().bytes.end()};
+        REQUIRE(!listener.initial_live_request().view().empty());
+        cp.erased_buffers.clear();
+        lp.erased_buffers.clear();
+        caller.abort();
+        listener.abort();
+        REQUIRE(lp.erased_exact(cached_req_storage));
+        REQUIRE(cp.erased_exact(cached_req_storage));
+    }
+#endif
+}
+
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 TEST(ag1_live_create_m2_binding_preserves_frozen_shape)
 {

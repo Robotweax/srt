@@ -3781,6 +3781,13 @@ public:
                     ? 0U
                     : key_length_for_encryption_field(advertised);
                 if (advertised != 0U && peer_key_length == 0U) {
+                    if (setup_.options.experimental_acp1()) {
+                        const int status =
+                            ignore_or_fail_authentication(SRT_REJ_BADSECRET);
+                        return status == SRT_ERROR
+                            ? std::optional<int> {SRT_ERROR}
+                            : std::nullopt;
+                    }
                     return fail_connect(
                         *socket_, SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
                 }
@@ -3833,8 +3840,11 @@ public:
                 prepare_authentication(decoded.message, event_role);
             if (auth_status == SRT_ERROR)
                 return SRT_ERROR;
-            if (auth_status > 0)
+            if (auth_status > 0) {
+                if (machine_.role() == RendezvousRole::unresolved)
+                    role_prepared_ = false;
                 return std::nullopt;
+            }
         }
         peer_maximum_segment_size_ =
             decoded.message.packet.maximum_transmission_unit;
@@ -4051,11 +4061,12 @@ private:
         }
         if (!request && !response && !agreement) {
             return message.has_session_authentication
-                ? fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE)
+                ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
                 : 0;
         }
-        const bool proof_bearing =
-            (role == RendezvousRole::initiator && response)
+        const bool allow_transient_drop =
+            (role == RendezvousRole::responder && request)
+            || (role == RendezvousRole::initiator && response)
             || (role == RendezvousRole::responder && agreement);
         if (setup_.crypto == nullptr
             || setup_.crypto->session_authentication() == nullptr)
@@ -4068,14 +4079,14 @@ private:
             || (((request || response)
                     && message.packet.request != HandshakeRequest::conclusion)
                 || (agreement && message.has_handshake_extension))) {
-            return proof_bearing
+            return allow_transient_drop
                 ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
                 : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
         }
         std::array<std::byte, acp1_group_rendezvous_context_size>
             candidate_group_context {};
         const int group_status = prepare_group_authentication(message, role,
-            request, response, candidate_group_context, proof_bearing);
+            request, response, candidate_group_context, allow_transient_drop);
         if (group_status != 0)
             return group_status;
         const auto group_context = setup_.configuration.has_group_membership
@@ -4084,14 +4095,17 @@ private:
         auto* authentication = setup_.crypto->session_authentication();
         if (role == RendezvousRole::responder && request) {
             if (!message.session_authentication.is_offer()
+                || message.packet.socket_id == 0U
+                || message.packet.syn_cookie == 0U
+                || message.packet.syn_cookie
+                    == setup_.configuration.local_cookie
                 || !message.has_key_material_extension
                 || message.key_material_extension_type
                     != HandshakeExtensionType::key_material_request
                 || message.key_material.size == 0
                 || message.key_material.size
                     > message.key_material.bytes.size())
-                return fail_connect(
-                    *socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+                return ignore_or_fail_authentication(SRT_REJ_UNSECURE);
             const auto& local_cfg = machine_.configuration();
             PacketFilterConfiguration negotiated_filter {};
             if (message.has_packet_filter_extension) {
@@ -4116,6 +4130,29 @@ private:
                 local_cfg.extension_parameters, message.extension_parameters,
                 local_cfg.congestion_controller, false, negotiated_filter);
             if (!authentication->ready()) {
+                // Unwrap and validate KMREQ before latching session
+                // authentication so a forged CONCLUSION from an on-path
+                // WAVEAHAND observer can neither pin a fake caller nonce nor
+                // abort the Responder handshake on the first spoofed packet.
+                const auto material =
+                    decode_key_material(message.key_material.view());
+                const bool invalid_material = !material
+                    || material.key_material.key_length
+                        != setup_.crypto_key_length;
+                const Error accepted = invalid_material
+                    ? Error::invalid_key_material
+                    : setup_.crypto->accept_key_material(
+                          message.key_material.view(), true);
+                if (accepted != Error::none) {
+                    const int rejection = invalid_material
+                        ? SRT_REJ_BADSECRET
+                        : crypto_rejection_reason(
+                              *setup_.crypto, SRT_REJ_BADSECRET);
+                    const int status = ignore_or_fail_authentication(rejection);
+                    if (status > 0)
+                        setup_.crypto->retract_unsecured_receiver_failure();
+                    return status;
+                }
                 if (setup_.crypto->establish_session_authentication(
                         message.session_authentication,
                         setup_.configuration.local_socket_id,
