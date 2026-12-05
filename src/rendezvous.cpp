@@ -538,6 +538,19 @@ Error RendezvousHandshakeMachine::set_session_authentication(
     return Error::none;
 }
 
+void RendezvousHandshakeMachine::reset_uncommitted_security(
+    std::uint16_t encryption_field, std::uint32_t extension_flags) noexcept
+{
+    if (role_ != RendezvousRole::unresolved) {
+        return;
+    }
+    configuration_.key_material_request = {};
+    configuration_.encryption_field = encryption_field;
+    configuration_.extension_parameters.flags = extension_flags;
+    configuration_.session_authentication = {};
+    configuration_.session_authentication_confirmation = {};
+}
+
 HandshakeActions RendezvousHandshakeMachine::receive(
     const Handshake& packet) noexcept
 {

@@ -3811,6 +3811,13 @@ public:
               + std::chrono::milliseconds {setup_.timeout_milliseconds})
         , retry_deadline_(Clock::now()
               + std::chrono::milliseconds {retry_interval_milliseconds})
+        , initial_crypto_(setup_.crypto)
+        , configured_crypto_key_length_(setup_.crypto_key_length)
+        , configured_option_key_length_(
+              setup_.options.get(SocketOption::encryption_key_length).value)
+        , configured_encryption_field_(setup_.configuration.encryption_field)
+        , configured_extension_flags_(
+              setup_.configuration.extension_parameters.flags)
     {
     }
 
@@ -3931,7 +3938,7 @@ public:
                     resolved == RendezvousRole::initiator
                         && peer_key_length != 0U
                     ? peer_key_length
-                    : setup_.crypto_key_length;
+                    : configured_crypto_key_length_;
                 if (install_crypto(selected_key_length,
                         resolved == RendezvousRole::initiator)
                     == SRT_ERROR) {
@@ -3977,8 +3984,7 @@ public:
             if (auth_status == SRT_ERROR)
                 return SRT_ERROR;
             if (auth_status > 0) {
-                if (machine_.role() == RendezvousRole::unresolved)
-                    role_prepared_ = false;
+                rollback_unprepared_role();
                 return std::nullopt;
             }
         }
@@ -4201,7 +4207,8 @@ private:
                 : 0;
         }
         const bool allow_transient_drop =
-            (role == RendezvousRole::responder && request)
+            machine_.role() == RendezvousRole::unresolved
+            || (role == RendezvousRole::responder && request)
             || (role == RendezvousRole::initiator && response)
             || (role == RendezvousRole::responder && agreement);
         if (setup_.crypto == nullptr
@@ -4248,12 +4255,14 @@ private:
                 const auto filter = negotiate_packet_filter_configuration(
                     local_cfg.packet_filter_configuration,
                     message.packet_filter_configuration, true);
-                if (!filter
+                if (local_cfg.congestion_controller
+                        == CongestionController::control
+                    || !filter
                     || (local_cfg.receive_capacity_packets != 0U
                         && !fec_geometry_fits_receive_capacity(
                             filter.configuration,
                             local_cfg.receive_capacity_packets))) {
-                    return 0;
+                    return ignore_or_fail_authentication(SRT_REJ_FILTER);
                 }
                 negotiated_filter = filter.configuration;
             }
@@ -4404,7 +4413,33 @@ private:
             peer_authenticated_ = true;
             return 0;
         }
-        return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+        return allow_transient_drop
+            ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
+            : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+    }
+
+    void rollback_unprepared_role() noexcept
+    {
+        if (machine_.role() != RendezvousRole::unresolved) {
+            return;
+        }
+        role_prepared_ = false;
+        setup_.crypto = initial_crypto_;
+        setup_.crypto_key_length = configured_crypto_key_length_;
+        (void)setup_.options.set(
+            SocketOption::encryption_key_length, configured_option_key_length_);
+        default_crypto_provider().secure_erase(
+            authentication_initial_material_.bytes);
+        authentication_initial_material_ = {};
+        machine_.reset_uncommitted_security(
+            configured_encryption_field_, configured_extension_flags_);
+        {
+            std::lock_guard lock(socket_->mutex);
+            socket_->crypto = setup_.crypto;
+            (void)socket_->native_options.set(
+                SocketOption::encryption_key_length,
+                configured_option_key_length_);
+        }
     }
 
     [[nodiscard]] int install_crypto(
@@ -4587,6 +4622,11 @@ private:
     Clock::time_point origin_ {};
     Clock::time_point overall_deadline_ {};
     Clock::time_point retry_deadline_ {};
+    std::shared_ptr<CryptoSession> initial_crypto_;
+    std::size_t configured_crypto_key_length_ = 0;
+    std::int64_t configured_option_key_length_ = 0;
+    std::uint16_t configured_encryption_field_ = 0;
+    std::uint32_t configured_extension_flags_ = 0;
     std::uint32_t peer_socket_id_ = 0;
     std::uint32_t peer_maximum_segment_size_ = default_maximum_segment_size;
     bool role_prepared_ = false, peer_authenticated_ = false;
