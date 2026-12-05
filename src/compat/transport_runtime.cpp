@@ -646,6 +646,17 @@ void DatagramChannel::set_send_hook_for_testing(
     send_hook_context_ = context;
 }
 
+void DatagramChannel::inject_setup_datagram_for_testing(
+    std::span<const std::byte> datagram, IpEndpoint peer) noexcept
+{
+    const auto decoded_packet = decode_packet(datagram);
+    if (!decoded_packet) {
+        return;
+    }
+    dispatch(decoded_packet.packet, datagram, peer,
+        std::chrono::steady_clock::now(), true);
+}
+
 bool DatagramChannel::register_connection(
     std::uint32_t protocol_socket_id,
     std::shared_ptr<ConnectionRuntime> runtime) noexcept
@@ -1520,7 +1531,7 @@ void DatagramChannel::run_scheduled(const ScheduledWorkContext* context,
 
 void DatagramChannel::dispatch(const PacketView& packet,
     std::span<const std::byte> datagram, IpEndpoint peer,
-    std::chrono::steady_clock::time_point ingress) noexcept
+    std::chrono::steady_clock::time_point ingress, bool setup_only) noexcept
 {
     if (packet.kind == PacketKind::control
         && packet.control.type == ControlType::handshake) {
@@ -1646,6 +1657,9 @@ void DatagramChannel::dispatch(const PacketView& packet,
         }
     }
     if (runtime != nullptr) {
+        if (setup_only) {
+            return;
+        }
         routed_datagrams_.fetch_add(1U, std::memory_order_relaxed);
         bool recheck = false;
         runtime->process_packet(packet, peer, ingress, provenance,

@@ -1027,7 +1027,8 @@ void ListenerConnectionSetupActor::process_inbox() noexcept
             true,
             packet && packet.packet.kind == PacketKind::control
                 ? &packet.packet.control
-                : nullptr);
+                : nullptr,
+            envelope.size);
         return;
     }
 #endif
@@ -1070,7 +1071,7 @@ void ListenerConnectionSetupActor::process_inbox() noexcept
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 void ListenerConnectionSetupActor::handle_peer_result(
     PeerAuthenticationHandshake::Result result, bool acknowledge_inbox,
-    const ControlHeader* control) noexcept
+    const ControlHeader* control, std::size_t inbound_wire_bytes) noexcept
 {
     ListenerConnectionSetupActorResult output;
     output.kind = ListenerConnectionSetupActorResultKind::setup;
@@ -1090,6 +1091,13 @@ void ListenerConnectionSetupActor::handle_peer_result(
         result.private_changed_m1_refused;
     output.peer_datagrams = std::move(result.outgoing);
     output.peer_datagram_count = result.size;
+    output.peer_progress = result.peer_progress;
+    output.peer_proof_verified = result.peer_proof_verified;
+    if (result.peer_proof_verified) {
+        peer_proof_verified_.store(true, std::memory_order_release);
+    }
+    output.unauthenticated_credit_bytes =
+        result.duplicate_offer_accepted ? inbound_wire_bytes : 0U;
     output.peer_handshake = admission_.conclusion.message;
     output.has_peer_handshake = true;
     output.peer_control = control ? *control : admission_.conclusion.control;
@@ -1164,7 +1172,7 @@ void ListenerConnectionSetupActor::handle_peer_result(
         return;
     }
     output.setup.outcome = ListenerConnectionSetupOutcome::running;
-    if (result.size != 0 || !acknowledge_inbox) {
+    if (result.size != 0 || result.peer_progress || !acknowledge_inbox) {
         publish_running(std::move(output), acknowledge_inbox,
             std::chrono::milliseconds {peer_retry_milliseconds_});
     } else {

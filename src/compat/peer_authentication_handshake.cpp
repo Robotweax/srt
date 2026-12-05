@@ -66,6 +66,9 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::finish(
     Result result) noexcept
 {
     result.ready = state_ == State::ready;
+    result.peer_proof_verified = !caller_
+        && (state_ == State::keys || state_ == State::ready
+            || state_ == State::released);
     result.private_changed_m1_refused = changed_m1_refused_;
     result.failed = state_ == State::failed;
     return result;
@@ -389,6 +392,8 @@ PeerAuthenticationHandshake::start_admitted_listener(
     }
     result =
         receive(std::span {datagram.bytes}.first(encoded.bytes_written), now);
+    result.peer_progress = false;
+    result.duplicate_offer_accepted = false;
     if (!result.failed && state_ != State::proofs)
         fail(result, Error::invalid_state);
     return finish(result);
@@ -421,6 +426,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             result.error = Error::invalid_state;
             return finish(result);
         }
+        const bool recv_secured_before = admission_.receiver_key_secured();
+        const bool send_ready_before = admission_.sender_key_ready();
         std::array<std::byte,
             maximum_key_material_size + authenticated_key_overhead>
             response {};
@@ -433,6 +440,11 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             return finish(result);
         }
         if (result.error == Error::none) {
+            if (!caller_) {
+                result.peer_progress =
+                    admission_.receiver_key_secured() != recv_secured_before
+                    || admission_.sender_key_ready() != send_ready_before;
+            }
             emit_key(true, std::span {response}.first(written), result, now);
             if (state_ != State::failed && admission_.ready_to_publish(now))
                 state_ = State::ready;
@@ -628,6 +640,7 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         if (ag1_ && ag1_mode_ == pa::Admission::Ag1Mode::proof_only_join
             && result.error == Error::none) {
             state_ = State::released;
+            result.peer_progress = true;
             result.private_m3_verified = true;
             return finish(result);
         }
@@ -638,6 +651,7 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         if (result.error == Error::none) {
             if (state_ != State::keys && state_ != State::ready) {
                 state_ = State::keys;
+                result.peer_progress = true;
                 km_deadline_ = std::min(deadline_,
                     now
                         + listener_km_wait(std::chrono::duration_cast<
@@ -655,6 +669,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             result.error = Error::authentication_failure;
             return finish(result);
         }
+        if (!caller_ && state_ == State::proofs)
+            result.duplicate_offer_accepted = true;
         emit_cached(caller_ ? pa::Message::confirmation : pa::Message::response,
             result, now);
         if (state_ == State::keys)

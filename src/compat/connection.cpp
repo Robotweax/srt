@@ -643,12 +643,29 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
     return result;
 }
 
-[[nodiscard]] ActionResult send_action(
+enum class SendActionStatus : std::uint8_t {
+    sent,
+    suppressed,
+    failed,
+    io_error,
+};
+
+struct SendActionResult {
+    SendActionStatus status = SendActionStatus::sent;
+    int system_error = 0;
+};
+
+[[nodiscard]] SendActionResult send_action(
     DatagramChannel& channel, IpEndpoint peer, const HandshakeAction& action,
     std::uint32_t destination_socket_id, Clock::time_point origin
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     ,
     hybrid::ConclusionCapture* conclusions = nullptr
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    ,
+    bool (*allow_send)(std::size_t, void*) noexcept = nullptr,
+    void* allow_send_context = nullptr
 #endif
     ) noexcept
 {
@@ -660,13 +677,23 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
         wire_action, timestamp_since(origin),
         destination_socket_id, datagram);
     if (!encoded) {
-        return {.outcome = ActionOutcome::failed};
+        return {.status = SendActionStatus::failed};
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (allow_send != nullptr
+        && !allow_send(encoded.bytes_written, allow_send_context)) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+        if (conclusions)
+            conclusions->invalidate();
+#endif
+        return {.status = SendActionStatus::suppressed};
+    }
+#endif
     const auto sent = channel.send_datagram(
         std::span{datagram}.first(encoded.bytes_written), peer);
     if (!sent) {
         return {
-            .outcome = ActionOutcome::io_error,
+            .status = SendActionStatus::io_error,
             .system_error = sent.system_error,
         };
     }
@@ -679,7 +706,7 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
             conclusions->invalidate();
     }
 #endif
-    return {};
+    return {.status = SendActionStatus::sent};
 }
 
 // A listener that answered CONCLUSION has already admitted this caller. When
@@ -718,23 +745,26 @@ struct CallerHandshakeSendContext {
     if (context.channel == nullptr) {
         return {.status = CallerHandshakeSendStatus::failed};
     }
-    const ActionResult sent = send_action(*context.channel, context.peer,
+    const SendActionResult sent = send_action(*context.channel, context.peer,
         action, destination_socket_id, context.origin
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         ,
         context.conclusions
 #endif
     );
-    if (sent.outcome == ActionOutcome::io_error) {
+    switch (sent.status) {
+    case SendActionStatus::sent:
+        return {};
+    case SendActionStatus::io_error:
         return {
             .status = CallerHandshakeSendStatus::io_error,
             .system_error = sent.system_error,
         };
-    }
-    if (sent.outcome != ActionOutcome::running) {
+    case SendActionStatus::suppressed:
+    case SendActionStatus::failed:
         return {.status = CallerHandshakeSendStatus::failed};
     }
-    return {};
+    return {.status = CallerHandshakeSendStatus::failed};
 }
 
 [[nodiscard]] ActionResult apply_actions(
@@ -745,6 +775,11 @@ struct CallerHandshakeSendContext {
     ,
     hybrid::ConclusionCapture* conclusions = nullptr
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    ,
+    bool (*allow_send)(std::size_t, void*) noexcept = nullptr,
+    void* allow_send_context = nullptr
+#endif
     ) noexcept
 {
     ActionResult result;
@@ -752,20 +787,34 @@ struct CallerHandshakeSendContext {
         const HandshakeAction& action = actions.values[index];
         switch (action.kind) {
         case HandshakeActionKind::send: {
-            const ActionResult sent =
+            const SendActionResult sent =
                 send_action(channel, peer, action, destination_socket_id, origin
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
                     ,
                     conclusions
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                    ,
+                    allow_send, allow_send_context
+#endif
                 );
-            if (sent.outcome != ActionOutcome::running) {
-                return sent;
+            switch (sent.status) {
+            case SendActionStatus::sent:
+                result.last_sent = action;
+                result.last_sent.packet.peer_address =
+                    handshake_peer_address(peer);
+                result.has_last_sent = true;
+                break;
+            case SendActionStatus::suppressed:
+                break;
+            case SendActionStatus::io_error:
+                return {
+                    .outcome = ActionOutcome::io_error,
+                    .system_error = sent.system_error,
+                };
+            case SendActionStatus::failed:
+                return {.outcome = ActionOutcome::failed};
             }
-            result.last_sent = action;
-            result.last_sent.packet.peer_address =
-                handshake_peer_address(peer);
-            result.has_last_sent = true;
             break;
         }
         case HandshakeActionKind::connected:
@@ -5564,6 +5613,11 @@ struct ListenerRuntime::SetupContext {
     std::shared_ptr<ListenerConnectionSetupActor> actor;
     std::shared_ptr<ListenerSetupOperation> operation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    static constexpr std::size_t maximum_unauthenticated_offer_credits = 3U;
+    static constexpr std::size_t terminal_rejection_reserve_bytes =
+        packet_header_size + handshake_size;
+    static_assert(terminal_rejection_reserve_bytes == 64U);
+
     std::shared_ptr<PeerAuthenticationHandshake> peer_authentication;
     std::shared_ptr<const PeerCredentials> peer_credentials;
     std::shared_ptr<InitialKeyResponseGate> initial_key_response_gate;
@@ -5572,13 +5626,22 @@ struct ListenerRuntime::SetupContext {
     Clock::time_point last_progress {};
     std::size_t unauthenticated_bytes_received = 0U;
     std::size_t unauthenticated_bytes_sent = 0U;
+    std::size_t unauthenticated_offer_credits = 0U;
     bool peer_auth_concurrent = false;
+    std::atomic<bool> peer_proof_verified {false};
 
-    [[nodiscard]] bool can_send_unauthenticated(
-        std::size_t bytes) const noexcept
+    [[nodiscard]] bool can_send_unauthenticated(std::size_t bytes,
+        bool reserve_terminal_rejection = false) const noexcept
     {
-        return unauthenticated_bytes_sent + bytes
+        const std::size_t reserve =
+            reserve_terminal_rejection ? terminal_rejection_reserve_bytes : 0U;
+        return unauthenticated_bytes_sent + bytes + reserve
             <= 3U * unauthenticated_bytes_received;
+    }
+
+    void note_unauthenticated_sent(std::size_t bytes) noexcept
+    {
+        unauthenticated_bytes_sent += bytes;
     }
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -5603,6 +5666,17 @@ struct ListenerRuntime::SetupContext {
     bool capture_conclusions = false;
 #endif
 };
+
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+void ListenerRuntime::set_front_unauthenticated_bytes_sent_for_testing(
+    std::size_t bytes) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (!active_setups_.empty() && active_setups_.front().context != nullptr) {
+        active_setups_.front().context->unauthenticated_bytes_sent = bytes;
+    }
+}
+#endif
 
 SRTSOCKET ListenerRuntime::start_admitted_socket(
     std::shared_ptr<SocketRecord> listener,
@@ -5792,11 +5866,18 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     setup_context->validated_cookie = admission.validated_cookie;
     setup_context->last_progress = origin;
-    setup_context->unauthenticated_bytes_received = packet_header_size
-        + handshake_size
-        + (admission.conclusion.message.has_peer_authentication
-                ? admission.conclusion.message.peer_authentication.size
-                : 0U);
+    const std::size_t conclusion_wire_bytes =
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+        admission.conclusion.raw_size > 0U
+        ? admission.conclusion.raw_size
+        :
+#endif
+        (admission.conclusion.message.has_peer_authentication
+                ? packet_header_size
+                    + admission.conclusion.message.peer_authentication_payload
+                        .size
+                : packet_header_size + handshake_size);
+    setup_context->unauthenticated_bytes_received = conclusion_wire_bytes;
 #endif
     ListenerGroupAdmission& group_admission = setup_context->group_admission;
     group_admission.accept_reservation = std::move(accept_reservation);
@@ -6613,7 +6694,8 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                 Clock::time_point oldest_stale_time {};
                 for (std::size_t index = 0U; index < active_setups_.size();
                     ++index) {
-                    const auto& entry = active_setups_[index].context;
+                    const auto& active = active_setups_[index];
+                    const auto& entry = active.context;
                     if (entry == nullptr)
                         continue;
                     if (!entry->peer_auth_concurrent) {
@@ -6627,7 +6709,12 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                     }
                     if (entry->normalized_source == normalized) {
                         ++source_count;
-                        if (origin >= entry->last_progress
+                        const bool proof_verified =
+                            entry->peer_proof_verified.load(
+                                std::memory_order_acquire)
+                            || (active.actor != nullptr
+                                && active.actor->peer_proof_verified());
+                        if (!proof_verified && origin >= entry->last_progress
                             && origin - entry->last_progress
                                 >= peer_auth_stale_eviction_age
                             && (oldest_stale_index == active_setups_.size()
@@ -6657,8 +6744,37 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                         >= maximum_concurrent_peer_auth_setups;
                     result_context = result_context_;
                 }
-            } else
-#endif
+            } else {
+                bool has_serial = false;
+                bool duplicate_key = false;
+                for (const auto& active : active_setups_) {
+                    const auto& entry = active.context;
+                    if (entry == nullptr)
+                        continue;
+                    if (!entry->peer_auth_concurrent) {
+                        has_serial = true;
+                        break;
+                    }
+                    if (entry->initial.peer == initial.peer
+                        && entry->caller_socket_id == caller_socket_id) {
+                        duplicate_key = true;
+                        break;
+                    }
+                }
+                if (has_serial) {
+                    listener_closed = true;
+                } else if (duplicate_key
+                    || active_setups_.size()
+                        >= maximum_concurrent_peer_auth_setups) {
+                    setup_refused = true;
+                } else {
+                    active_setups_.push_back(
+                        {.context = setup_context, .actor = setup_actor});
+                    admission_paused_ = true;
+                    result_context = result_context_;
+                }
+            }
+#else
             {
                 if (!active_setups_.empty()) {
                     listener_closed = true;
@@ -6669,6 +6785,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                     result_context = result_context_;
                 }
             }
+#endif
         }
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
@@ -6703,9 +6820,20 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                 });
             if (found != active_setups_.end()) {
                 active_setups_.erase(found);
-            }
-            if (active_setups_.empty()) {
-                admission_paused_ = false;
+                const bool can_resume = active_setups_.empty()
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                    || (active_setups_.size()
+                            < maximum_concurrent_peer_auth_setups
+                        && std::ranges::all_of(active_setups_,
+                            [](const ActiveSetup& entry) {
+                                return entry.context != nullptr
+                                    && entry.context->peer_auth_concurrent;
+                            }))
+#endif
+                    ;
+                if (can_resume) {
+                    admission_paused_ = false;
+                }
             }
         }
         setup_context->setup_route.reset();
@@ -7023,10 +7151,6 @@ void ListenerRuntime::drain_results() noexcept
         }
 
         bool keep_running = actor != nullptr;
-        ListenerHandshakeActorResult result;
-        while (keep_running && actor->try_pop(result)) {
-            keep_running = process_result(result);
-        }
         std::array<ActiveSetup, 64> setups {};
         std::size_t setup_count = 0U;
         {
@@ -7058,6 +7182,10 @@ void ListenerRuntime::drain_results() noexcept
                     break;
                 }
             }
+        }
+        ListenerHandshakeActorResult result;
+        while (keep_running && actor->try_pop(result)) {
+            keep_running = process_result(result);
         }
         if (!keep_running) {
             finish_result_consumer();
@@ -7191,7 +7319,25 @@ bool ListenerRuntime::process_setup_result(
     }
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    context->last_progress = Clock::now();
+    bool proof_verified = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (result.peer_progress) {
+            context->last_progress = Clock::now();
+        }
+        if (result.peer_proof_verified
+            || context->actor->peer_proof_verified()) {
+            context->peer_proof_verified.store(true, std::memory_order_release);
+        } else if (result.unauthenticated_credit_bytes > 0U
+            && context->unauthenticated_offer_credits
+                < SetupContext::maximum_unauthenticated_offer_credits) {
+            context->unauthenticated_bytes_received +=
+                result.unauthenticated_credit_bytes;
+            ++context->unauthenticated_offer_credits;
+        }
+        proof_verified =
+            context->peer_proof_verified.load(std::memory_order_acquire);
+    }
     {
         std::lock_guard lock(context->accepted->mutex);
         if (context->accepted->peer_setup_fixture
@@ -7200,7 +7346,15 @@ bool ListenerRuntime::process_setup_result(
     }
     for (std::size_t i = 0; i < result.peer_datagram_count; ++i) {
         const auto view = result.peer_datagrams[i].view();
-        context->unauthenticated_bytes_sent += view.size();
+        if (!proof_verified) {
+            const bool reserve_rejection =
+                context->unauthenticated_bytes_sent > 0U;
+            if (!context->can_send_unauthenticated(
+                    view.size(), reserve_rejection)) {
+                continue;
+            }
+            context->note_unauthenticated_sent(view.size());
+        }
         const auto sent =
             context->channel->send_datagram(view, context->initial.peer);
         if (!sent)
@@ -7507,12 +7661,31 @@ bool ListenerRuntime::process_setup_result(
         return finish_setup_context(context, true);
     }
 
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    const bool gate_action_budget =
+        (context->peer_authentication != nullptr || context->policy_rejected)
+        && !proof_verified;
+    const auto allow_action_send =
+        +[](std::size_t bytes, void* opaque) noexcept -> bool {
+        auto* setup = static_cast<SetupContext*>(opaque);
+        if (!setup->can_send_unauthenticated(bytes)) {
+            return false;
+        }
+        setup->note_unauthenticated_sent(bytes);
+        return true;
+    };
+#endif
     const ActionResult actions = apply_actions(
         *context->channel, context->initial.peer, context->caller_socket_id,
         result.setup.hsv5_actions, context->origin, ignored_retry_deadline
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         ,
         &context->conclusions
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        ,
+        gate_action_budget ? allow_action_send : nullptr,
+        gate_action_budget ? context.get() : nullptr
 #endif
     );
     if (actions.outcome == ActionOutcome::io_error) {
