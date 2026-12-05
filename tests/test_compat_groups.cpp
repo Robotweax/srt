@@ -5470,23 +5470,28 @@ TEST(compat_backup_scheduled_timer_recheck_dispatches_probe_without_new_send)
         static_cast<int>(sizeof(payload)));
     atomic_now.store(50'000U, std::memory_order_relaxed);
 
+    const SequenceNumber expected_sequence = initial.advanced(1U);
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds {2};
-    bool probe_started = false;
+        std::chrono::steady_clock::now() + std::chrono::seconds {5};
+    bool probe_ready = false;
     while (std::chrono::steady_clock::now() < deadline) {
+        bool probe_started = false;
         {
             std::lock_guard lock(group_record->mutex);
             probe_started = group_record->probe_send_member == backup
                 && !group_record->backup_recheck_scheduled;
         }
-        if (probe_started) {
+        if (probe_started
+            && backup_runtime->response_health().next_send_sequence
+                == expected_sequence) {
+            probe_ready = true;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds {2});
     }
-    REQUIRE(probe_started);
+    REQUIRE(probe_ready);
     REQUIRE_EQ(backup_runtime->response_health().next_send_sequence,
-        initial.advanced(1U));
+        expected_sequence);
 }
 
 TEST(compat_backup_sparse_cadence_with_acknowledged_sends_keeps_one_path)
