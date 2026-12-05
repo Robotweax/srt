@@ -344,6 +344,7 @@ void ReceiveBuffer::trim_dropped_prefix() noexcept
         auto& slot = slots_[head_];
         if (slot.dropped) {
             slot.dropped = false;
+            discarding_message_.reset();
         } else {
             if (!slot.occupied) {
                 return;
@@ -396,9 +397,12 @@ void ReceiveBuffer::discard_message_payload(SequenceNumber sequence) noexcept
 
 ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
 {
-    if (packet.kind != PacketKind::data
-        || packet.payload.size() > maximum_data_payload_size) {
+    if (packet.kind != PacketKind::data) {
         return {.error = Error::invalid_packet_type};
+    }
+    if (packet.payload.empty()
+        || packet.payload.size() > maximum_data_payload_size) {
+        return {.error = Error::invalid_payload_size};
     }
     const auto sequence = packet.data.sequence;
     const std::int32_t signed_offset = sequence.distance_from(first_stored_sequence_);
@@ -1118,6 +1122,7 @@ Error ReceiveBuffer::discard_before(
     }
 
     invalidate_delivery_queries();
+    discarding_message_.reset();
     const auto count = static_cast<std::uint32_t>(distance);
     const std::size_t inspected = std::min<std::size_t>(
         count, slots_.size());
@@ -1132,6 +1137,7 @@ Error ReceiveBuffer::discard_before(
         }
         index_occupied((head_ + index) % capacity(), false);
         remove_rejected_message(slot);
+        clear_gap_deadline(slot);
         slot = {};
     }
     if (count >= slots_.size()) {
@@ -1140,6 +1146,7 @@ Error ReceiveBuffer::discard_before(
         }
         occupied_ = 0U;
         buffered_payload_bytes_ = 0U;
+        armed_gap_deadlines_ = 0U;
     }
     advance_frontier(count);
     if (next_ack_sequence_.distance_from(next_sequence) < 0) {

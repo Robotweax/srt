@@ -2060,6 +2060,13 @@ TEST(session_coalesces_open_window_releases_without_more_data)
     REQUIRE_EQ(later.values[0].acknowledgement.kind, AcknowledgementKind::full);
     REQUIRE_EQ(
         later.values[0].acknowledgement.available_receive_buffer_packets, 3U);
+    std::array<std::byte, 64> storage {};
+    const ReliabilityAction ackack {
+        .kind = ReliabilityActionKind::acknowledgement_of_ack,
+        .acknowledgement_number =
+            later.values[0].acknowledgement.acknowledgement_number,
+    };
+    REQUIRE(receiver.receive(encode_and_decode(ackack, storage), 25'000));
     REQUIRE_EQ(receiver.poll_timers(30'001).size, 0U);
 }
 
@@ -7556,4 +7563,318 @@ TEST(investigation_hybrid_blackout_needs_a_new_data_horizon)
     const auto result = receiver.receive(view_of(*later), 1000002);
     REQUIRE(result);
     REQUIRE_EQ(result.receiver_loss_packets, 6U);
+}
+
+TEST(session_rejects_empty_wire_data_without_advancing_horizon_or_remainder)
+{
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+    }};
+    receiver.configure_live({}, 0, PacketTimestamp {0});
+
+    std::array<std::byte, 64> storage {};
+    const auto drop = encode_and_decode(
+        {.kind = ReliabilityActionKind::drop_request,
+            .drop = {1, {SequenceNumber {10}, SequenceNumber {12}}}},
+        storage);
+    REQUIRE(receiver.receive(drop, 1'000));
+
+    // A 0-byte DATA packet past the remainder must fail before advancing
+    // peer_send_horizon_ or consuming peer_drop_remainder_.
+    PacketView empty_data;
+    empty_data.kind = PacketKind::data;
+    empty_data.data.sequence = SequenceNumber {13};
+    empty_data.data.message_number = 2;
+    empty_data.data.boundary = MessageBoundary::solo;
+    const auto rejected = receiver.receive(empty_data, 1'010);
+    REQUIRE_EQ(rejected.error, Error::invalid_payload_size);
+    REQUIRE_EQ(
+        receiver.receive_buffer().first_stored_sequence(), SequenceNumber {10});
+    REQUIRE_EQ(
+        receiver.receive_buffer().next_ack_sequence(), SequenceNumber {10});
+
+    const std::array<std::byte, 1> payload {std::byte {'v'}};
+    PacketView valid = empty_data;
+    valid.payload = payload;
+    const auto accepted = receiver.receive(valid, 1'020);
+    REQUIRE(accepted);
+    REQUIRE_EQ(accepted.receiver_drop_packets, 3U);
+    REQUIRE_EQ(
+        receiver.receive_buffer().next_ack_sequence(), SequenceNumber {14});
+}
+
+TEST(session_retries_reopened_zero_window_full_ack_until_ackack_confirms_it)
+{
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {100},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 4,
+        .receive_capacity_packets = 2,
+    }};
+    receiver.configure_live({}, 0, PacketTimestamp {0});
+    const std::array<std::byte, 1> payload {std::byte {'d'}};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.payload = payload;
+
+    // Emit an open-window Full ACK first so we can verify its delayed ACKACK
+    // cannot clear a later zero-window generation.
+    packet.data.sequence = SequenceNumber {10};
+    packet.data.message_number = 1;
+    REQUIRE(receiver.receive(packet, 100));
+    const auto pre_zero_ack = receiver.poll_timers(10'000);
+    REQUIRE_EQ(pre_zero_ack.size, 1U);
+    REQUIRE_EQ(
+        pre_zero_ack.values[0].acknowledgement.available_receive_buffer_packets,
+        1U);
+    const std::uint32_t stale_ack_number =
+        pre_zero_ack.values[0].acknowledgement.acknowledgement_number;
+
+    // Fill the second slot so the next Full ACK advertises zero window.
+    packet.data.sequence = SequenceNumber {11};
+    packet.data.message_number = 2;
+    REQUIRE(receiver.receive(packet, 10'100));
+    const auto zero_ack = receiver.poll_timers(20'000);
+    REQUIRE_EQ(zero_ack.size, 1U);
+    REQUIRE_EQ(
+        zero_ack.values[0].acknowledgement.available_receive_buffer_packets,
+        0U);
+
+    // While the window remains zero, do not spam duplicate zero-window ACKs.
+    REQUIRE_EQ(receiver.poll_timers(30'000).size, 0U);
+
+    // Drain one message: the first reopen Full ACK is expedited immediately.
+    std::array<std::byte, 1> output {};
+    REQUIRE(receiver.pop_message(output));
+    receiver.note_receive_buffer_released(30'500);
+    REQUIRE(receiver.next_control_deadline(30'500) <= 30'500U);
+    const auto reopen_first = receiver.poll_timers(30'500);
+    REQUIRE_EQ(reopen_first.size, 1U);
+    REQUIRE_EQ(
+        reopen_first.values[0].acknowledgement.available_receive_buffer_packets,
+        1U);
+
+    // A delayed ACKACK from before the zero window must not stop retries.
+    std::array<std::byte, 64> storage {};
+    REQUIRE(receiver.receive(
+        encode_and_decode(
+            {.kind = ReliabilityActionKind::acknowledgement_of_ack,
+                .acknowledgement_number = stale_ack_number},
+            storage),
+        31'000));
+
+    // If reopen_first was lost, the 10 ms control cadence keeps retrying.
+    REQUIRE_EQ(receiver.next_control_deadline(31'000), 40'500U);
+    const auto reopen_retry_1 = receiver.poll_timers(40'500);
+    REQUIRE_EQ(reopen_retry_1.size, 1U);
+    REQUIRE_EQ(reopen_retry_1.values[0]
+                   .acknowledgement.available_receive_buffer_packets,
+        1U);
+    const auto reopen_retry_2 = receiver.poll_timers(50'500);
+    REQUIRE_EQ(reopen_retry_2.size, 1U);
+    const std::uint32_t confirmed_number =
+        reopen_retry_2.values[0].acknowledgement.acknowledgement_number;
+
+    // Once ACKACK confirms a post-zero non-zero Full ACK, retries stop.
+    REQUIRE(receiver.receive(
+        encode_and_decode(
+            {.kind = ReliabilityActionKind::acknowledgement_of_ack,
+                .acknowledgement_number = confirmed_number},
+            storage),
+        52'000));
+    REQUIRE_EQ(receiver.poll_timers(60'500).size, 0U);
+}
+
+TEST(session_file_pacing_preserves_peer_flow_window_and_grows_slow_start)
+{
+    const std::array<std::byte, 16> payload {};
+    std::array<std::byte, 64> storage {};
+
+    // Smaller peer flow window (4) is never overwritten by FileCC cwnd (16).
+    ReliabilitySession clamped {{
+        .local_initial_sequence = SequenceNumber {100},
+        .peer_initial_sequence = SequenceNumber {1},
+        .send_capacity_packets = 32,
+        .receive_capacity_packets = 32,
+        .maximum_payload_size = 16,
+    }};
+    clamped.configure_file(false);
+    for (unsigned i = 0; i < 8; ++i) {
+        REQUIRE(clamped.queue_stream(payload, PacketTimestamp {i}, i));
+    }
+    PacketPacer narrow_pacer {1'000'000'000ULL, 4U};
+    for (unsigned i = 0; i < 4; ++i) {
+        REQUIRE(clamped.next_paced_data_packet(narrow_pacer, i * 1'000U)
+                .has_value());
+    }
+    REQUIRE_EQ(narrow_pacer.flow_window(), 4U);
+    REQUIRE(
+        !clamped.next_paced_data_packet(narrow_pacer, 100'000U).has_value());
+
+    // Larger peer flow window (64) allows FileCC Slow Start cwnd to grow > 16.
+    ReliabilitySession growing {{
+        .local_initial_sequence = SequenceNumber {200},
+        .peer_initial_sequence = SequenceNumber {1},
+        .send_capacity_packets = 64,
+        .receive_capacity_packets = 64,
+        .maximum_payload_size = 16,
+    }};
+    growing.configure_file(false);
+    for (unsigned i = 0; i < 40; ++i) {
+        REQUIRE(growing.queue_stream(payload, PacketTimestamp {i}, i));
+    }
+    PacketPacer wide_pacer {1'000'000'000ULL, 64U};
+    for (unsigned i = 0; i < 16; ++i) {
+        REQUIRE(
+            growing.next_paced_data_packet(wide_pacer, i * 100U).has_value());
+    }
+    REQUIRE(!growing.next_paced_data_packet(wide_pacer, 10'000U).has_value());
+
+    const ReliabilityAction full_ack {
+        .kind = ReliabilityActionKind::acknowledgement,
+        .acknowledgement =
+            {
+                .kind = AcknowledgementKind::full,
+                .acknowledgement_number = 1,
+                .next_sequence = SequenceNumber {216},
+                .round_trip_time_microseconds = 10'000,
+                .round_trip_time_variance_microseconds = 2'000,
+                .available_receive_buffer_packets = 64,
+            },
+    };
+    REQUIRE(growing.receive(encode_and_decode(full_ack, storage), 12'000U));
+    REQUIRE_EQ(wide_pacer.flow_window(), 64U);
+    REQUIRE(growing.file_congestion_window_packets() > 16U);
+
+    std::size_t second_flight = 0;
+    for (unsigned i = 0; i < 24; ++i) {
+        if (!growing.next_paced_data_packet(wide_pacer, 20'000U + i * 100U)
+                .has_value()) {
+            break;
+        }
+        ++second_flight;
+    }
+    REQUIRE(second_flight > 16U);
+}
+
+TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
+{
+    std::array<std::byte, 64> storage {};
+    const std::array<std::byte, 1> payload {std::byte {'f'}};
+
+    // 1. File stream mode rejects DROPREQ; File message mode still accepts it.
+    for (const bool message_api : {false, true}) {
+        ReliabilitySession file_receiver {{
+            .local_initial_sequence = SequenceNumber {1},
+            .peer_initial_sequence = SequenceNumber {50},
+            .send_capacity_packets = 8,
+            .receive_capacity_packets = 8,
+        }};
+        file_receiver.configure_file(message_api);
+        observe_peer_horizon(file_receiver, SequenceNumber {52}, 100);
+        const auto drop = encode_and_decode(
+            {.kind = ReliabilityActionKind::drop_request,
+                .drop = {1, {SequenceNumber {50}, SequenceNumber {50}}}},
+            storage);
+        const auto processed = file_receiver.receive(drop, 200);
+        if (!message_api) {
+            REQUIRE_EQ(processed.error, Error::invalid_control_payload);
+            REQUIRE_EQ(file_receiver.receive_buffer().next_ack_sequence(),
+                SequenceNumber {50});
+        } else {
+            REQUIRE(processed);
+            REQUIRE_EQ(file_receiver.receive_buffer().next_ack_sequence(),
+                SequenceNumber {51});
+        }
+    }
+
+    // 2. Wide forged DROPREQ (~2^29) cannot suppress ARQ when genuine DATA
+    // arrives inside the forged remainder after a real packet loss.
+    const SequenceNumber initial {1'000};
+    ReliabilitySession live_receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = initial,
+        .send_capacity_packets = 16,
+        .receive_capacity_packets = 16,
+    }};
+    live_receiver.configure_live({}, 0, PacketTimestamp {0});
+    const auto forged_last =
+        initial.advanced(SequenceNumber::half_range / 2U - 2U);
+    const auto forged =
+        encode_and_decode({.kind = ReliabilityActionKind::drop_request,
+                              .drop = {1, {initial, forged_last}}},
+            storage);
+    REQUIRE(live_receiver.receive(forged, 1'000));
+
+    // Sequence `initial` is genuinely lost; `initial.next()` arrives.
+    PacketView data;
+    data.kind = PacketKind::data;
+    data.data.sequence = initial.next();
+    data.data.message_number = 2;
+    data.data.boundary = MessageBoundary::solo;
+    data.payload = payload;
+    const auto gap_detected = live_receiver.receive(data, 1'010);
+    REQUIRE(gap_detected);
+    REQUIRE_EQ(gap_detected.receiver_drop_packets, 0U);
+    REQUIRE_EQ(gap_detected.receiver_loss_packets, 1U);
+    REQUIRE_EQ(live_receiver.receive_buffer().next_ack_sequence(), initial);
+
+    // 3. Small unobserved remainder expires after bounded lifetime so later
+    // losses are reported normally.
+    ReliabilitySession expiring_receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {500},
+        .send_capacity_packets = 16,
+        .receive_capacity_packets = 16,
+    }};
+    expiring_receiver.configure_live({}, 0, PacketTimestamp {0});
+    const auto small_drop = encode_and_decode(
+        {.kind = ReliabilityActionKind::drop_request,
+            .drop = {1, {SequenceNumber {500}, SequenceNumber {501}}}},
+        storage);
+    REQUIRE(expiring_receiver.receive(small_drop, 1'000));
+    data.data.sequence = SequenceNumber {502};
+    const auto after_expiry = expiring_receiver.receive(data, 2'000'001U);
+    REQUIRE(after_expiry);
+    REQUIRE_EQ(after_expiry.receiver_drop_packets, 0U);
+    REQUIRE_EQ(after_expiry.receiver_loss_packets, 2U);
+
+    // 4. discard_received_before prunes pending_peer_drops_ and remainder
+    // cleanly across multi-epoch sequence wrap.
+    const SequenceNumber wrap_start {SequenceNumber::mask - 3U};
+    ReliabilitySession standby {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = wrap_start,
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 16,
+    }};
+    standby.configure_live({.receive_tsbpd = true,
+                               .too_late_packet_drop = true,
+                               .receive_delay_milliseconds = 100},
+        1'000, PacketTimestamp {0});
+    observe_peer_horizon(standby, wrap_start.advanced(4), 1'001);
+    auto deferred_drop = encode_and_decode(
+        {.kind = ReliabilityActionKind::drop_request,
+            .drop = {1, {wrap_start, wrap_start.advanced(6)}}},
+        storage);
+    deferred_drop.control.timestamp = PacketTimestamp {50};
+    REQUIRE(standby.receive(deferred_drop, 1'010));
+    REQUIRE(standby.next_receive_delivery_time().has_value());
+
+    // Partial discard trims both pending_peer_drops_ and peer_drop_remainder_.
+    REQUIRE_EQ(standby.discard_received_before(wrap_start.advanced(5), 1'020),
+        Error::none);
+    // Multi-epoch discards retire everything without leaving stale wrap state.
+    for (unsigned step = 0; step < 3; ++step) {
+        const auto target =
+            standby.receive_buffer().first_stored_sequence().advanced(
+                SequenceNumber::half_range - 8U);
+        REQUIRE_EQ(
+            standby.discard_received_before(target, 2'000 + step), Error::none);
+    }
+    REQUIRE(!standby.next_receive_delivery_time().has_value());
 }

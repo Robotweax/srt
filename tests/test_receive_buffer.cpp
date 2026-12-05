@@ -135,18 +135,22 @@ TEST(receive_buffer_empty_readiness_after_discard_and_partial_stream_drain)
     REQUIRE(!buffer.has_stream_data());
 }
 
-TEST(receive_buffer_empty_payload_is_not_an_empty_buffer)
+TEST(receive_buffer_rejects_empty_data_payload_without_advancing_window)
 {
     ReceiveBuffer buffer {SequenceNumber {10}, 1};
-    REQUIRE(buffer.insert(
-        data_packet(SequenceNumber {10}, 1, MessageBoundary::solo, {})));
+    const auto rejected = buffer.insert(
+        data_packet(SequenceNumber {10}, 1, MessageBoundary::solo, {}));
+    REQUIRE_EQ(rejected.error, Error::invalid_payload_size);
     REQUIRE_EQ(buffer.buffered_payload_bytes(), 0U);
-    REQUIRE_EQ(buffer.occupied(), 1U);
-    REQUIRE(buffer.first_complete_message());
-    REQUIRE(buffer.has_complete_message());
-    REQUIRE(buffer.pop_message({}));
     REQUIRE_EQ(buffer.occupied(), 0U);
+    REQUIRE_EQ(buffer.first_stored_sequence(), SequenceNumber {10});
+    REQUIRE_EQ(buffer.next_ack_sequence(), SequenceNumber {10});
     REQUIRE(!buffer.first_complete_message());
+    REQUIRE(!buffer.has_complete_message());
+    REQUIRE(!buffer.has_stream_data());
+    std::array<std::byte, 4> output {};
+    REQUIRE_EQ(buffer.pop_message(output).error, Error::would_block);
+    REQUIRE_EQ(buffer.pop_stream(output).error, Error::would_block);
 }
 
 TEST(receive_buffer_reports_gap_then_advances_ack_when_filled)
@@ -768,9 +772,9 @@ TEST(receive_buffer_payload_releases_all_discard_and_drop_paths)
             Error::none);
         REQUIRE_EQ(buffer.occupied(), 0U);
         first = buffer.first_stored_sequence();
-        REQUIRE(
-            buffer.insert(data_packet(first, 1, MessageBoundary::solo, {})));
-        REQUIRE_EQ(buffer.pop_message(output).bytes_written, 0U);
+        REQUIRE(buffer.insert(data_packet(
+            first, 1, MessageBoundary::solo, std::span {payload}.first(1))));
+        REQUIRE_EQ(buffer.pop_message(output).bytes_written, 1U);
         REQUIRE_EQ(buffer.occupied(), 0U);
     }
 }
@@ -1347,10 +1351,12 @@ TEST(receive_buffer_expired_gap_scan_resumes_at_budget_and_ring_boundaries)
 {
     const SequenceNumber initial {SequenceNumber::mask - 5U};
     ReceiveBuffer buffer {initial, 7};
+    const std::array<std::byte, 1> payload {std::byte {'x'}};
+    std::array<std::byte, 1> output {};
     for (std::uint32_t i = 0; i < 3; ++i) {
-        REQUIRE(buffer.insert(
-            data_packet(initial.advanced(i), 1, MessageBoundary::solo, {})));
-        REQUIRE(buffer.pop_message({}));
+        REQUIRE(buffer.insert(data_packet(
+            initial.advanced(i), 1, MessageBoundary::solo, payload)));
+        REQUIRE(buffer.pop_message(output));
     }
     // Offset 3 crosses sequence zero. Offset 4 wraps the physical ring.
     const auto first = buffer.first_stored_sequence();
@@ -1394,10 +1400,11 @@ TEST(receive_buffer_expired_gap_scan_resumes_at_budget_and_ring_boundaries)
 TEST(receive_buffer_rejected_solo_cycle_has_no_stale_message_state)
 {
     ReceiveBuffer buffer {SequenceNumber {SequenceNumber::mask - 100U}, 8192};
+    const std::array<std::byte, 1> payload {std::byte {'r'}};
     for (std::uint32_t i = 0; i < 16384; ++i) {
         const auto sequence = buffer.first_stored_sequence();
-        REQUIRE(
-            buffer.insert(data_packet(sequence, i, MessageBoundary::solo, {})));
+        REQUIRE(buffer.insert(
+            data_packet(sequence, i, MessageBoundary::solo, payload)));
         buffer.discard_message_payload(sequence);
         REQUIRE_EQ(buffer.occupied(), 0U);
         REQUIRE_EQ(buffer.first_stored_sequence(), sequence.next());
@@ -1408,12 +1415,13 @@ TEST(receive_buffer_rejected_solo_cycle_has_no_stale_message_state)
 TEST(receive_buffer_rejected_message_index_is_bounded_and_recycles_across_gaps)
 {
     ReceiveBuffer buffer {SequenceNumber {100}, 1024};
+    const std::array<std::byte, 1> payload {std::byte {'r'}};
     // Every other slot has a different rejected message. Distinct keys also
     // exercise long common prefixes, both trie branches, and duplicate counts.
     for (std::uint32_t i = 1; i < 1024; ++i) {
         const auto message = (i / 2U) * 2654435761U;
-        REQUIRE(buffer.insert(data_packet(
-            SequenceNumber {100U + i}, message, MessageBoundary::solo, {})));
+        REQUIRE(buffer.insert(data_packet(SequenceNumber {100U + i}, message,
+            MessageBoundary::solo, payload)));
         buffer.discard_message_payload(SequenceNumber {100U + i});
     }
     for (std::uint32_t i = 0; i < 1024; ++i) {
@@ -1430,13 +1438,13 @@ TEST(receive_buffer_rejected_message_index_is_bounded_and_recycles_across_gaps)
     REQUIRE(!detail::ReceiveBufferTestAccess::rejections_empty(copy));
     for (std::uint32_t i = 0; i < 2048; ++i) {
         const auto sequence = buffer.first_stored_sequence();
-        REQUIRE(
-            buffer.insert(data_packet(sequence, i, MessageBoundary::solo, {})));
+        REQUIRE(buffer.insert(
+            data_packet(sequence, i, MessageBoundary::solo, payload)));
         buffer.discard_message_payload(sequence);
         REQUIRE(detail::ReceiveBufferTestAccess::rejections_empty(buffer));
     }
     REQUIRE(copy.insert(data_packet(
-        SequenceNumber {100}, 9000000U, MessageBoundary::solo, {})));
+        SequenceNumber {100}, 9000000U, MessageBoundary::solo, payload)));
     std::array<std::byte, 1> output {};
     REQUIRE(copy.pop_message(output));
     REQUIRE_EQ(copy.occupied(), 0U);
@@ -1446,11 +1454,12 @@ TEST(receive_buffer_rejected_message_index_is_bounded_and_recycles_across_gaps)
 TEST(receive_buffer_rejection_timestamp_refresh_skips_sparse_ring_gaps)
 {
     ReceiveBuffer buffer {SequenceNumber {100}, 8192};
+    const std::array<std::byte, 1> payload {std::byte {'r'}};
     REQUIRE(buffer.insert(
-        data_packet(SequenceNumber {8291}, 2, MessageBoundary::solo, {})));
+        data_packet(SequenceNumber {8291}, 2, MessageBoundary::solo, payload)));
     for (std::uint32_t i = 0; i < 8191; ++i) {
         REQUIRE(buffer.insert(data_packet(
-            SequenceNumber {100 + i}, 1, MessageBoundary::solo, {})));
+            SequenceNumber {100 + i}, 1, MessageBoundary::solo, payload)));
         buffer.discard_message_payload(SequenceNumber {100 + i});
         std::size_t inspected = 0;
         detail::ReceiveBufferTestAccess::timestamp_bounds(buffer, inspected);
@@ -1458,4 +1467,64 @@ TEST(receive_buffer_rejection_timestamp_refresh_skips_sparse_ring_gaps)
     }
     REQUIRE_EQ(buffer.occupied(), 1U);
     REQUIRE(buffer.has_complete_message());
+}
+
+TEST(
+    receive_buffer_discard_before_clears_gap_deadlines_and_stale_discarding_message)
+{
+    ReceiveBuffer buffer {SequenceNumber {100}, 8};
+    const std::array<std::byte, 1> payload {std::byte {'m'}};
+
+    // Arm gap deadlines and verify both partial and full-window discard_before
+    // clear armed_gap_deadlines_ so future wraps still expire sensor gaps.
+    buffer.mark_gap({SequenceNumber {100}, SequenceNumber {103}}, 500U);
+    REQUIRE_EQ(
+        detail::ReceiveBufferTestAccess::armed_gap_deadlines(buffer), 4U);
+    REQUIRE_EQ(buffer.discard_before(SequenceNumber {102}), Error::none);
+    REQUIRE_EQ(
+        detail::ReceiveBufferTestAccess::armed_gap_deadlines(buffer), 2U);
+    REQUIRE_EQ(buffer.next_gap_deadline(), std::optional<std::uint64_t> {500U});
+
+    REQUIRE_EQ(buffer.discard_before(SequenceNumber {120}), Error::none);
+    REQUIRE_EQ(
+        detail::ReceiveBufferTestAccess::armed_gap_deadlines(buffer), 0U);
+    REQUIRE(!buffer.next_gap_deadline().has_value());
+
+    // Advance across more than half the sequence space via bounded steps and
+    // confirm a newly marked gap is not masked by stale armed_gap_end_ state.
+    for (unsigned step = 0; step < 3; ++step) {
+        const auto next = buffer.first_stored_sequence().advanced(
+            SequenceNumber::half_range - 10U);
+        REQUIRE_EQ(buffer.discard_before(next), Error::none);
+    }
+    const auto wrapped_head = buffer.first_stored_sequence();
+    buffer.mark_gap({wrapped_head, wrapped_head}, 900U);
+    REQUIRE_EQ(buffer.next_gap_deadline(), std::optional<std::uint64_t> {900U});
+    REQUIRE_EQ(buffer.next_expired_gap(900U),
+        std::optional<SequenceNumber> {wrapped_head});
+    REQUIRE_EQ(buffer.discard_before(wrapped_head.next()), Error::none);
+    REQUIRE_EQ(
+        detail::ReceiveBufferTestAccess::armed_gap_deadlines(buffer), 0U);
+
+    // Start discarding a multi-packet rejected message so discarding_message_
+    // is active, then drop or discard across the tail and ensure it resets.
+    const auto base = buffer.first_stored_sequence();
+    REQUIRE(
+        buffer.insert(data_packet(base, 77, MessageBoundary::first, payload)));
+    buffer.discard_message_payload(base);
+    REQUIRE_EQ(detail::ReceiveBufferTestAccess::discarding_message(buffer),
+        std::optional<std::uint32_t> {77U});
+    REQUIRE_EQ(buffer.drop_range({base.next(), base.next()}), Error::none);
+    REQUIRE(!detail::ReceiveBufferTestAccess::discarding_message(buffer)
+            .has_value());
+
+    const auto next_base = buffer.first_stored_sequence();
+    REQUIRE(buffer.insert(
+        data_packet(next_base, 88, MessageBoundary::first, payload)));
+    buffer.discard_message_payload(next_base);
+    REQUIRE_EQ(detail::ReceiveBufferTestAccess::discarding_message(buffer),
+        std::optional<std::uint32_t> {88U});
+    REQUIRE_EQ(buffer.discard_before(next_base.advanced(4)), Error::none);
+    REQUIRE(!detail::ReceiveBufferTestAccess::discarding_message(buffer)
+            .has_value());
 }

@@ -427,16 +427,19 @@ std::optional<OutboundPacket> ReliabilitySession::next_paced_data_packet(
         if (poll_experimental_controller(now_microseconds) != Error::none)
             return std::nullopt;
         pacer.set_rate(experimental_rate_);
-        pacer.set_flow_window(experimental_window_);
+        pacer.set_congestion_window(experimental_window_);
     } else
 #endif
         if (live_rate_controller_.has_value()) {
         pacer.set_rate(live_rate_controller_->pacing_rate_bytes_per_second());
+        pacer.clear_congestion_window();
     } else if (file_rate_controller_.has_value()) {
         pacer.set_rate(file_rate_controller_
                 ->pacing_rate_bytes_per_second());
-        pacer.set_flow_window(file_rate_controller_
-                ->congestion_window_packets());
+        pacer.set_congestion_window(
+            file_rate_controller_->congestion_window_packets());
+    } else {
+        pacer.clear_congestion_window();
     }
     const bool retransmission =
         allow_retransmission && send_buffer_.has_pending_retransmission();
@@ -869,8 +872,22 @@ SequenceNumber ReliabilitySession::limit_member_ack(
     return next;
 }
 
+void ReliabilitySession::record_full_acknowledgement_window(
+    std::uint32_t acknowledgement_number, std::uint32_t advertised_window,
+    std::uint64_t now_microseconds) noexcept
+{
+    last_advertised_receive_window_packets_ = advertised_window;
+    if (advertised_window == 0U) {
+        unconfirmed_zero_window_ = true;
+        ++zero_window_generation_;
+    }
+    acknowledgement_tracker_.record(acknowledgement_number, now_microseconds,
+        advertised_window, zero_window_generation_);
+}
+
 ReliabilityAction ReliabilitySession::make_acknowledgement(
-    std::uint64_t now_microseconds, AcknowledgementKind kind) noexcept
+    std::uint64_t now_microseconds, AcknowledgementKind kind,
+    std::optional<std::uint32_t> explicit_available_packets) noexcept
 {
     Acknowledgement acknowledgement;
     acknowledgement.kind = kind;
@@ -879,13 +896,8 @@ ReliabilityAction ReliabilitySession::make_acknowledgement(
     acknowledgement.round_trip_time_microseconds = rtt_.smoothed_microseconds();
     acknowledgement.round_trip_time_variance_microseconds = rtt_.variation_microseconds();
     acknowledgement.available_receive_buffer_packets =
-        static_cast<std::uint32_t>(packet_filter_policy_.sensor_profile()
-                ? receive_buffer_.window_available()
-                : receive_buffer_.available());
-    if (kind == AcknowledgementKind::full) {
-        last_advertised_receive_window_packets_ =
-            acknowledgement.available_receive_buffer_packets;
-    }
+        explicit_available_packets.value_or(
+            current_advertised_receive_window());
     const auto rates = arrival_rate_estimator_.rates();
     if (rates.valid) {
         acknowledgement.receive_rate_packets_per_second = rates.packets_per_second;
@@ -897,8 +909,9 @@ ReliabilityAction ReliabilitySession::make_acknowledgement(
     if (kind == AcknowledgementKind::full) {
         acknowledgement.acknowledgement_number =
             acknowledgement_numbers_.take();
-        acknowledgement_tracker_.record(
-            acknowledgement.acknowledgement_number, now_microseconds);
+        record_full_acknowledgement_window(
+            acknowledgement.acknowledgement_number,
+            acknowledgement.available_receive_buffer_packets, now_microseconds);
     }
     return {
         .kind = ReliabilityActionKind::acknowledgement,
@@ -912,19 +925,17 @@ ReliabilitySession::make_staged_receive_acknowledgement(
     std::size_t available_receive_buffer_packets,
     std::uint64_t now_microseconds) noexcept
 {
-    auto action = make_acknowledgement(now_microseconds);
+    const auto advertised = static_cast<std::uint32_t>(
+        std::min<std::size_t>(available_receive_buffer_packets,
+            std::numeric_limits<std::uint32_t>::max()));
+    auto action = make_acknowledgement(
+        now_microseconds, AcknowledgementKind::full, advertised);
     // Staging is an explicit receipt proof from the owning transport.
     if (member_receive_horizon_.has_value()
         && next_sequence.distance_from(member_receive_horizon_->next()) > 0) {
         member_receive_horizon_ = next_sequence.advanced(SequenceNumber::mask);
     }
     action.acknowledgement.next_sequence = next_sequence;
-    action.acknowledgement.available_receive_buffer_packets =
-        static_cast<std::uint32_t>(std::min<std::size_t>(
-            available_receive_buffer_packets,
-            std::numeric_limits<std::uint32_t>::max()));
-    last_advertised_receive_window_packets_ =
-        action.acknowledgement.available_receive_buffer_packets;
     return action;
 }
 
@@ -939,17 +950,6 @@ ReliabilityProcessResult ReliabilitySession::receive(
 #endif
     ReliabilityProcessResult result;
     if (packet.kind == PacketKind::data) {
-        if (packet_filter_policy_.sensor_profile()) {
-            const auto expired = expire_sensor_receive_gaps(now_microseconds);
-            if (!expired) {
-                return expired;
-            }
-            result.receiver_drop_packets = expired.receiver_drop_packets;
-            for (std::size_t index = 0U; index < expired.actions.size;
-                ++index) {
-                result.actions.push(expired.actions.values[index]);
-            }
-        }
         const auto filter_disposition =
             packet_filter_policy_.inspect(packet);
         if (filter_disposition
@@ -962,8 +962,35 @@ ReliabilityProcessResult ReliabilitySession::receive(
         if (filter_disposition
             == PacketFilterReceiveDisposition::
                 consume_filter_control) {
+            if (packet_filter_policy_.sensor_profile()) {
+                const auto expired =
+                    expire_sensor_receive_gaps(now_microseconds);
+                if (!expired) {
+                    return expired;
+                }
+                result.receiver_drop_packets = expired.receiver_drop_packets;
+                for (std::size_t index = 0U; index < expired.actions.size;
+                    ++index) {
+                    result.actions.push(expired.actions.values[index]);
+                }
+            }
             result.receiver_filter_control_packet = true;
             return result;
+        }
+        if (packet.payload.empty()
+            || packet.payload.size() > maximum_data_payload_size) {
+            return {.error = Error::invalid_payload_size};
+        }
+        if (packet_filter_policy_.sensor_profile()) {
+            const auto expired = expire_sensor_receive_gaps(now_microseconds);
+            if (!expired) {
+                return expired;
+            }
+            result.receiver_drop_packets = expired.receiver_drop_packets;
+            for (std::size_t index = 0U; index < expired.actions.size;
+                ++index) {
+                result.actions.push(expired.actions.values[index]);
+            }
         }
         if (packet_filter_policy_.sensor_profile()
             && (packet.data.boundary != MessageBoundary::solo
@@ -978,6 +1005,30 @@ ReliabilityProcessResult ReliabilitySession::receive(
         // that far: apply the remainder first so the window and the loss
         // bookkeeping skip the abandoned sequences instead of reporting them.
         if (!context.filter_supplied && peer_drop_remainder_.has_value()) {
+            expire_peer_drop_remainder(now_microseconds);
+        }
+        if (!context.filter_supplied && peer_drop_remainder_.has_value()) {
+            const auto pending = peer_drop_remainder_->sequences;
+            const bool inside_remainder =
+                packet.data.sequence.distance_from(pending.first) >= 0
+                && packet.data.sequence.distance_from(pending.last) <= 0;
+            const auto maximum_inflight_horizon =
+                static_cast<std::int32_t>(std::min<std::size_t>(
+                    std::max<std::size_t>(receive_buffer_.capacity() * 4U, 64U),
+                    static_cast<std::size_t>(maximum_peer_drop_distance)));
+            if (inside_remainder
+                && (packet.data.retransmitted
+                    || pending.last.distance_from(
+                           receive_buffer_.first_stored_sequence())
+                        >= maximum_inflight_horizon)) {
+                // A sender never retransmits a sequence it dropped, and an
+                // overtaken in-flight original cannot belong to an unbounded
+                // skip far beyond the receive window.
+                peer_drop_remainder_.reset();
+                peer_drop_remainder_expires_at_ = 0U;
+            }
+        }
+        if (!context.filter_supplied && peer_drop_remainder_.has_value()) {
             if (const Error skip_error = apply_peer_drop_remainder(
                     packet.data.sequence.advanced(SequenceNumber::mask),
                     now_microseconds, result);
@@ -991,6 +1042,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 if (peer_drop_remainder_->sequences.last
                     == packet.data.sequence) {
                     peer_drop_remainder_.reset();
+                    peer_drop_remainder_expires_at_ = 0U;
                 } else {
                     peer_drop_remainder_->sequences.first =
                         packet.data.sequence.next();
@@ -1503,6 +1555,13 @@ ReliabilityProcessResult ReliabilitySession::receive(
         }
         const std::uint32_t acknowledgement_number =
             decode_ackack_number(packet);
+        const auto confirmed = acknowledgement_tracker_.peek_confirmed(
+            acknowledgement_number, now_microseconds);
+        if (confirmed.has_value() && unconfirmed_zero_window_
+            && confirmed->zero_window_generation == zero_window_generation_
+            && confirmed->advertised_receive_window_packets > 0U) {
+            unconfirmed_zero_window_ = false;
+        }
         // Number 0 is never emitted here, so the tracker yields no sample;
         // a peer echoing it is still a well-formed ACKACK.
         const auto sample = acknowledgement_tracker_.acknowledge(
@@ -1514,6 +1573,9 @@ ReliabilityProcessResult ReliabilitySession::receive(
         return result;
     }
     case ControlType::drop_request: {
+        if (reliability_mode_ == ReliabilityMode::file && !message_api_) {
+            return {.error = Error::invalid_control_payload};
+        }
         const auto decoded = decode_drop_request(packet);
         if (!decoded) {
             return {.error = decoded.error};
@@ -1592,8 +1654,18 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 return {.error = error};
             }
         }
+        expire_peer_drop_remainder(now_microseconds);
         if (remainder.has_value()) {
-            remember_peer_drop_remainder(*remainder, deadline);
+            constexpr std::uint64_t minimum_remainder_lifetime_microseconds =
+                1'000'000U;
+            const std::uint64_t remainder_lifetime = std::max<std::uint64_t>(
+                maximum_grace * 2ULL, minimum_remainder_lifetime_microseconds);
+            const std::uint64_t expires_at =
+                now_microseconds > std::numeric_limits<std::uint64_t>::max()
+                        - remainder_lifetime
+                ? std::numeric_limits<std::uint64_t>::max()
+                : now_microseconds + remainder_lifetime;
+            remember_peer_drop_remainder(*remainder, deadline, expires_at);
         }
         update_loss_timer(now_microseconds);
         if (packet_filter_policy_.sensor_profile()) {
@@ -1834,6 +1906,18 @@ Error ReliabilitySession::discard_received_before(
     }
     const SequenceNumber last = next_sequence.advanced(
         SequenceNumber::mask);
+    pending_peer_drops_.prune_before(next_sequence);
+    if (peer_drop_remainder_.has_value()) {
+        if (peer_drop_remainder_->sequences.last.distance_from(next_sequence)
+            < 0) {
+            peer_drop_remainder_.reset();
+            peer_drop_remainder_expires_at_ = 0U;
+        } else if (peer_drop_remainder_->sequences.first.distance_from(
+                       next_sequence)
+            < 0) {
+            peer_drop_remainder_->sequences.first = next_sequence;
+        }
+    }
     receive_loss_list_.remove_through(last);
     filter_loss_list_.remove_through(last);
     if (last.distance_from(highest_received_sequence_) > 0) {
@@ -1947,8 +2031,8 @@ Error ReliabilitySession::apply_peer_drop_range(SequenceRange range,
     return Error::none;
 }
 
-void ReliabilitySession::remember_peer_drop_remainder(
-    SequenceRange remainder, std::uint64_t deadline) noexcept
+void ReliabilitySession::remember_peer_drop_remainder(SequenceRange remainder,
+    std::uint64_t deadline, std::uint64_t expires_at) noexcept
 {
     if (peer_drop_remainder_.has_value()) {
         auto& pending = peer_drop_remainder_->sequences;
@@ -1963,6 +2047,7 @@ void ReliabilitySession::remember_peer_drop_remainder(
                 pending.last = remainder.last;
             }
             peer_drop_remainder_->deadline_microseconds = deadline;
+            peer_drop_remainder_expires_at_ = expires_at;
             return;
         }
     }
@@ -1970,6 +2055,17 @@ void ReliabilitySession::remember_peer_drop_remainder(
     // send position. An older, disjoint remainder is recovered through the
     // ordinary NAK -> DROPREQ exchange instead.
     peer_drop_remainder_ = PendingPeerDrop {remainder, deadline};
+    peer_drop_remainder_expires_at_ = expires_at;
+}
+
+void ReliabilitySession::expire_peer_drop_remainder(
+    std::uint64_t now_microseconds) noexcept
+{
+    if (peer_drop_remainder_.has_value()
+        && now_microseconds > peer_drop_remainder_expires_at_) {
+        peer_drop_remainder_.reset();
+        peer_drop_remainder_expires_at_ = 0U;
+    }
 }
 
 Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
@@ -2001,6 +2097,7 @@ Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
         peer_drop_remainder_->sequences.first = effective.last.next();
     } else {
         peer_drop_remainder_.reset();
+        peer_drop_remainder_expires_at_ = 0U;
     }
     return Error::none;
 }
@@ -2015,6 +2112,7 @@ ReliabilityProcessResult ReliabilitySession::drop_too_late_receiver_impl(
     std::uint64_t now_microseconds, std::size_t* ranges_inspected,
     std::size_t* timestamp_slots_inspected) noexcept
 {
+    expire_peer_drop_remainder(now_microseconds);
     ReliabilityProcessResult result;
     if (!tsbpd_clock_.has_value() || !live_options_.receive_tsbpd
         || !live_options_.too_late_packet_drop) {
@@ -2310,6 +2408,7 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
 ReliabilityActions ReliabilitySession::poll_timers(
     std::uint64_t now_microseconds) noexcept
 {
+    expire_peer_drop_remainder(now_microseconds);
     ReliabilityActions actions;
     if (packet_filter_policy_.sensor_profile()
         && (send_buffer_.has_retained_drop()
@@ -2329,7 +2428,8 @@ ReliabilityActions ReliabilitySession::poll_timers(
         next_sensor_retirement_repeat_microseconds_ =
             now_microseconds + sensor_retirement_repeat_interval_microseconds;
     }
-    const auto due = timer_scheduler_.poll(now_microseconds);
+    const auto due =
+        timer_scheduler_.poll(now_microseconds, should_retry_window_reopen());
     const std::size_t reserved_for_timers =
         std::min(due.size, actions.values.size());
     append_pending_loss_report(actions,

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -65,9 +66,10 @@ public:
     void set_loss_state(bool has_loss, std::uint64_t now_microseconds,
         std::uint32_t nak_interval_microseconds,
         bool defer_initial_report = false) noexcept;
-    [[nodiscard]] TimerActions poll(std::uint64_t now_microseconds) noexcept;
-    [[nodiscard]] std::uint64_t next_deadline(
-        std::uint64_t now_microseconds) const noexcept;
+    [[nodiscard]] TimerActions poll(
+        std::uint64_t now_microseconds, bool retry_full_ack = false) noexcept;
+    [[nodiscard]] std::uint64_t next_deadline(std::uint64_t now_microseconds,
+        bool retry_full_ack = false) const noexcept;
 
 private:
     Configuration configuration_;
@@ -166,6 +168,12 @@ public:
         std::uint64_t now_microseconds) noexcept;
     void set_rate(std::uint64_t bytes_per_second) noexcept;
     void set_flow_window(std::size_t packets) noexcept;
+    [[nodiscard]] std::size_t flow_window() const noexcept
+    {
+        return flow_window_packets_;
+    }
+    void set_congestion_window(std::size_t packets) noexcept;
+    void clear_congestion_window() noexcept;
     void set_schedule_credit(std::uint64_t microseconds) noexcept;
     [[nodiscard]] std::uint64_t schedule_credit_microseconds() const noexcept
     {
@@ -187,6 +195,8 @@ public:
 private:
     std::uint64_t bytes_per_second_ = 1;
     std::size_t flow_window_packets_ = 1;
+    std::size_t congestion_window_packets_ =
+        (std::numeric_limits<std::size_t>::max)();
     std::uint64_t next_send_microseconds_ = 0;
     // Fraction of a microsecond owed to the schedule, in units of
     // 1 / bytes_per_second_ microseconds.

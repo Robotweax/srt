@@ -12,11 +12,13 @@
 #include "robotweax/srt/socket_options.hpp"
 #include "robotweax/srt/timing.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -561,8 +563,9 @@ public:
     [[nodiscard]] std::uint64_t next_control_deadline(
         std::uint64_t now) const noexcept
     {
-        return pending_nak_count_ != 0U ? now
-                                        : timer_scheduler_.next_deadline(now);
+        return pending_nak_count_ != 0U
+            ? now
+            : timer_scheduler_.next_deadline(now, should_retry_window_reopen());
     }
     [[nodiscard]] bool poll_sender_retransmission_timeout(
         std::uint64_t now_microseconds) noexcept;
@@ -724,18 +727,38 @@ private:
         std::uint32_t message_number, bool defer_drop, std::uint64_t deadline,
         std::uint64_t now_microseconds,
         ReliabilityProcessResult& result) noexcept;
-    void remember_peer_drop_remainder(
-        SequenceRange remainder, std::uint64_t deadline) noexcept;
+    void remember_peer_drop_remainder(SequenceRange remainder,
+        std::uint64_t deadline, std::uint64_t expires_at) noexcept;
+    void expire_peer_drop_remainder(std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] Error apply_peer_drop_remainder(SequenceNumber observed,
         std::uint64_t now_microseconds,
         ReliabilityProcessResult& result) noexcept;
 
     friend class compat::ConnectionRuntime;
+    [[nodiscard]] std::uint32_t
+    current_advertised_receive_window() const noexcept
+    {
+        const std::size_t available = packet_filter_policy_.sensor_profile()
+            ? receive_buffer_.window_available()
+            : receive_buffer_.available();
+        return static_cast<std::uint32_t>(std::min<std::size_t>(
+            available, (std::numeric_limits<std::uint32_t>::max)()));
+    }
+    [[nodiscard]] bool should_retry_window_reopen() const noexcept
+    {
+        return unconfirmed_zero_window_
+            && current_advertised_receive_window() > 0U;
+    }
+    void record_full_acknowledgement_window(
+        std::uint32_t acknowledgement_number, std::uint32_t advertised_window,
+        std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] SequenceNumber limit_member_ack(
         SequenceNumber next) const noexcept;
     [[nodiscard]] ReliabilityAction make_acknowledgement(
         std::uint64_t now_microseconds,
-        AcknowledgementKind kind = AcknowledgementKind::full) noexcept;
+        AcknowledgementKind kind = AcknowledgementKind::full,
+        std::optional<std::uint32_t> explicit_available_packets =
+            std::nullopt) noexcept;
     void set_maximum_reorder_tolerance(
         std::uint32_t packets) noexcept;
     void note_reordered_packet(
@@ -776,6 +799,7 @@ private:
     // Part of a peer DROPREQ beyond the highest observed DATA sequence; it
     // is applied once later DATA proves the peer advanced that far.
     std::optional<PendingPeerDrop> peer_drop_remainder_;
+    std::uint64_t peer_drop_remainder_expires_at_ = 0;
     ReceiveLossList receive_loss_list_;
     ReceiveLossList filter_loss_list_;
     // Scratch space for receive-window clipping and deduplication of physical
@@ -786,6 +810,8 @@ private:
     // still evict records; File mode retains prompt per-packet Full ACKs.
     AcknowledgementTracker acknowledgement_tracker_ {512};
     std::uint32_t last_advertised_receive_window_packets_ = 0;
+    std::uint64_t zero_window_generation_ = 0;
+    bool unconfirmed_zero_window_ = false;
     RttEstimator rtt_;
     ControlTimerScheduler timer_scheduler_;
     SenderRetransmissionTimer sender_retransmission_timer_;

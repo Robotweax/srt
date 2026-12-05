@@ -4423,7 +4423,7 @@ bool ConnectionRuntime::authenticate_fec_recovery(
     const auto protected_payload = decode_protected_payload(packet.payload,
         options_.payload_budget(peer_.wire_family(), CryptoMode::aes_gcm));
     std::array<std::byte, maximum_data_payload_size> plaintext {};
-    if (!protected_payload
+    if (!protected_payload || protected_payload.payload.ciphertext.empty()
         || crypto_->open(packet.data, protected_payload.payload.ciphertext,
                protected_payload.payload.authentication_tag,
                std::span {plaintext}.first(
@@ -4795,10 +4795,11 @@ bool ConnectionRuntime::process_reliability_packet_locked(
         hybrid_receive_->sync_floor(
             session_.receive_buffer().first_stored_sequence());
 #endif
-    // Reject oversized DATA before querying delivery state or doing provider
-    // work. Invalid input must neither terminate nor advance this session.
+    // Reject empty or oversized DATA before querying delivery state or doing
+    // provider work. Invalid input must neither terminate nor advance this session.
     if (packet.kind == PacketKind::data
-        && packet.payload.size() > maximum_data_payload_size) {
+        && (packet.payload.empty()
+            || packet.payload.size() > maximum_data_payload_size)) {
         return false;
     }
     const std::size_t send_size_before =
@@ -4851,7 +4852,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
                     peer_.wire_family(), CryptoMode::aes_gcm);
                 const auto protected_payload =
                     decode_protected_payload(packet.payload, budget);
-                if (!protected_payload) {
+                if (!protected_payload
+                    || protected_payload.payload.ciphertext.empty()) {
                     statistics_.note_receiver_undecryptable(
                         packet.payload.size());
                     // Missing or over-budget authenticated DATA is a bounded
@@ -5482,7 +5484,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         return;
     }
     if (incoming_packet.kind == PacketKind::data
-        && incoming_packet.payload.size() > maximum_data_payload_size) {
+        && (incoming_packet.payload.empty()
+            || incoming_packet.payload.size() > maximum_data_payload_size)) {
         reject_multicast();
         return;
     }
@@ -5809,7 +5812,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                 peer_.wire_family(), CryptoMode::aes_gcm);
             const auto protected_payload =
                 decode_protected_payload(packet.payload, budget);
-            if (!protected_payload) {
+            if (!protected_payload
+                || protected_payload.payload.ciphertext.empty()) {
                 statistics_.note_receiver_undecryptable(packet.payload.size());
                 return;
             }
@@ -6312,11 +6316,11 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
                     .file_pacing_rate_bytes_per_second();
             if (live_rate != 0U) {
                 pacer_.set_rate(live_rate);
+                pacer_.clear_congestion_window();
             } else if (file_rate != 0U) {
                 pacer_.set_rate(file_rate);
-                pacer_.set_flow_window(
-                    session_
-                        .file_congestion_window_packets());
+                pacer_.set_congestion_window(
+                    session_.file_congestion_window_packets());
             }
             if (!pacer_.query(packet_time, 0U).ready) {
                 break;
@@ -6474,6 +6478,10 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         effective_window = std::min<std::size_t>(
             effective_window, session_.experimental_window_packets());
 #endif
+    if (session_.file_congestion_window_packets() != 0U) {
+        effective_window = std::min<std::size_t>(
+            effective_window, session_.file_congestion_window_packets());
+    }
     const bool flow_blocked = !retransmission
         && session_.send_buffer().new_packet_flow_count() >= effective_window;
     bool filter_pending = fec_control_ready();
