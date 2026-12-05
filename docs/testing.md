@@ -231,29 +231,79 @@ by interposing global `new`/`delete`. It runs in ordinary and ASan/UBSan builds.
 In TSan builds this probe reports a skip because TSan owns those interceptors;
 the model's transition tests still run with TSan's own allocation instrumentation.
 
-## CI build and selection scope
+## CI workflow architecture and build scope
+
+Continuous integration is consolidated into five focused workflows in
+`.github/workflows/` (one required core gate, two path-scoped packaging
+workflows, and two manual release/diagnostic workflows):
+
+- `.github/workflows/ci.yml` (`Required CI gate`): single source-code pull-request
+  and `main` gate governed by `interop/ci_changes.py`, compiler-cached on Linux
+  and macOS via `.github/actions/compiler-cache`, covering OpenSSL, Mbed TLS 3.6,
+  and supported Windows x64 BCrypt backends.
+- `.github/workflows/packaging.yml` and `.github/workflows/windows-sdk.yml`:
+  path-scoped DEB/RPM, Homebrew, vcpkg, and Windows SDK packaging checks on
+  `packaging/**` pull requests, `v*` release tags, and manual dispatch.
+- `.github/workflows/release-integrations.yml` and
+  `.github/workflows/timing-diagnostics.yml`: on-demand `workflow_dispatch`
+  suites for full media-ecosystem qualification and isolated Linux/macOS/Windows
+  timing, throughput, group, 50x identity (`macos-identity-50x`), native Windows
+  ARM64/performance (`windows-bcrypt-qualification`), and Windows NPD
+  (`windows-npd`) investigations.
+
+`ci.yml` and `interop/ci_changes.py` organize validation into three cadence tiers:
+
+1. **Tier 1 (every C++ PR and `main` push)**: fast hygiene (`changes`, `dco`,
+   `documentation`, `format_check`, `python_tests`), default Release builds and
+   full `ctest` on Linux/macOS/Windows, consolidated shared-ABI + AEAD preview
+   gate (`aead_platform`, running `ENABLE_MAXREXMITBW` static unit partitions on
+   Linux), GCC 15 `-Werror` epoll checks, unified `sanitizers` (ASan + fatal
+   UBSan with AEAD, Controllers, Filters, ACP1, Hybrid Control, PeerAuth, and
+   AG1 P1 enabled), concurrency-scoped `thread_sanitizer`, and unified
+   `fuzz_smoke` building and exercising all 11 libFuzzer targets.
+2. **Tier 2 (subsystem path-scoped gates)**: `formal_verification` (both ACP1
+   and PeerAuth/AG1 ProVerif models when `formal/**` or `tools/*proverif*.py`
+   changes), `experimental_qualification` (targeted ACP1, `-L hybrid` + soak,
+   PeerAuth/AG1, legacy wire SHA-256, and cross-provider/legacy peer harnesses
+   when experimental subsystems change, adding Windows timer-off + hybrid checks
+   when timer/scheduler files change), `udp_batching` (targeted UDP, multicast,
+   and transport partitions on socket/UDP/multicast/epoll changes),
+   `mbedtls_backend` (Linux Mbed TLS 3.6 targeted crypto/auth/package checks on
+   crypto or package changes), `windows_bcrypt` (supported Windows x64 BCrypt
+   static, differential comparison, shared consumers, and OpenSSL/Haivision
+   encrypted interop on crypto or package changes), `multicast_qualification`
+   (5-leg backend matrix on multicast/group/UDP/crypto changes),
+   `reference_interop` (21 profiles packed into at most 5 domain shards),
+   `gosrt_interop`, and `live_transmit_integration` (Linux on internal `src/`
+   edits; 3-OS on public headers, package metadata, or harness edits).
+3. **Tier 3 (`v*` release tags, weekly Monday `schedule`, and `workflow_dispatch`)**:
+   3-OS `debug_matrix`, macOS Mbed TLS 3.6, Windows BCrypt Shared Debug plus
+   experimental `Win32`/`ARM64` cross-builds, cross-OS `experimental_qualification`,
+   3-OS `live_transmit_integration`, and full ecosystem builds (`FFmpeg`,
+   `GStreamer`, `VLC`, and Linux/Windows/macOS `OBS`).
 
 Reference preparation builds only the peers required by the selected profiles,
-with `ROBOTWEAX_SRT_BUILD_TESTS=OFF` and development tools explicitly enabled.
-Unit and public API tests still run in their dedicated validation jobs. The
-standard interop peer remains in the artifact bundle; handshake/group and
-scalability peers are added when those profiles are selected. Reference
-Haivision binaries are not included in workflow artifacts.
+with `ROBOTWEAX_SRT_BUILD_TESTS=ON` (for rollover fixtures) and development tools
+explicitly enabled while compiling only the selected peer targets. Unit and
+public API tests run in their dedicated validation jobs. The standard interop
+peer remains in the artifact bundle; handshake/group and scalability peers are
+added when those profiles are selected. Reference Haivision binaries are not
+included in workflow artifacts.
 
 Changes confined to the Python launcher and explicitly listed CI unit tests
 run Python validation without selecting protocol builds. Changes to the
 documentation checker additionally execute the documentation check. These
 exceptions do not suppress checks selected by any other changed file.
 
-Public consumer validation distinguishes three scopes without reducing the
-operating-system matrix:
+Public consumer validation distinguishes scopes without losing ABI coverage:
 
 | Changed input | Validation scope |
 | --- | --- |
-| Public demos and their test harnesses only | Build the three demos; run example tests with the default library and with AES-GCM enabled on Linux, macOS, and Windows. Do not build the unrelated native suite or shared AEAD package. |
-| Explicitly listed package templates, export/ABI manifests, or package-consumer fixtures | Static and shared package/ABI checks with AES-GCM off and on across all three platforms, plus FFmpeg integration and Python/documentation checks. No unrelated protocol interop matrix. |
-| Production code or native tests | Retain the existing native Release, sanitizer, and domain-specific interoperability selection. Production changes retain AEAD platform/ABI coverage. |
-| Top-level CMake, workflows, classifier, or unknown build/package inputs | Conservative broad validation, excluding the four full-run-only OBS platform jobs. |
+| Public demos and their test harnesses only | Build the demos; run example tests with the default library and with AES-GCM enabled on Linux, macOS, and Windows. Do not build the unrelated native suite or shared AEAD package. |
+| Explicitly listed package templates, export/ABI manifests, or package-consumer fixtures | Static and shared package/ABI checks (`aead_platform` including legacy layout relink), Linux Mbed TLS, 3-OS `srt-live-transmit`, and Python/documentation checks. No unrelated protocol interop matrix. |
+| Internal `src/` sources | Native Release across Linux/macOS/Windows, unified all-experimental ASan/UBSan, Linux `srt-live-transmit`, and domain-specific subsystem/interoperability gates (`aead_platform` / shared ABI added when `src/compat/` or crypto/API options change). |
+| Public `include/` headers | Full 3-OS Release + examples, 3-OS shared ABI + AEAD preview (`aead_platform`), 3-OS `srt-live-transmit`, `gosrt`, and interoperability shards. |
+| Top-level CMake, `ci.yml`, classifier, or unknown build/package inputs | Conservative Tier 1 + Tier 2 validation without forcing Tier 3 schedule/release-only matrices (`debug_matrix`, macOS Mbed TLS, OBS platform jobs). |
 
 `core_tests` selects the native suite, while `examples` and `package` select
 public-consumer checks. Mixed commits take the union: a demo change never

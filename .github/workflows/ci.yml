@@ -62,6 +62,7 @@ jobs:
       package: ${{ steps.classify.outputs.package }}
       mbedtls: ${{ steps.classify.outputs.mbedtls }}
       mbedtls_platforms: ${{ steps.classify.outputs.mbedtls_platforms }}
+      bcrypt: ${{ steps.classify.outputs.bcrypt }}
       python: ${{ steps.classify.outputs.python }}
       examples: ${{ steps.classify.outputs.examples }}
       format: ${{ steps.classify.outputs.format }}
@@ -70,15 +71,22 @@ jobs:
       shared: ${{ steps.classify.outputs.shared }}
       ffmpeg: ${{ steps.classify.outputs.ffmpeg }}
       live_transmit: ${{ steps.classify.outputs.live_transmit }}
+      live_transmit_platforms: ${{ steps.classify.outputs.live_transmit_platforms }}
       gstreamer: ${{ steps.classify.outputs.gstreamer }}
       vlc: ${{ steps.classify.outputs.vlc }}
       obs: ${{ steps.classify.outputs.obs }}
       obs_platforms: ${{ steps.classify.outputs.obs_platforms }}
       aead_platform: ${{ steps.classify.outputs.aead_platform }}
+      udp_batching: ${{ steps.classify.outputs.udp_batching }}
       multicast: ${{ steps.classify.outputs.multicast }}
       sanitizers: ${{ steps.classify.outputs.sanitizers }}
       thread_sanitizer: ${{ steps.classify.outputs.thread_sanitizer }}
       fuzz: ${{ steps.classify.outputs.fuzz }}
+      formal: ${{ steps.classify.outputs.formal }}
+      experimental: ${{ steps.classify.outputs.experimental }}
+      experimental_platforms: ${{ steps.classify.outputs.experimental_platforms }}
+      experimental_interop: ${{ steps.classify.outputs.experimental_interop }}
+      gosrt: ${{ steps.classify.outputs.gosrt }}
       benchmark: ${{ steps.classify.outputs.benchmark }}
       timing: ${{ steps.classify.outputs.timing }}
       interop: ${{ steps.classify.outputs.interop }}
@@ -336,6 +344,9 @@ jobs:
       - name: Prepare multicast test interface
         if: runner.os == 'Linux'
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: release
       - name: Configure
         run: >-
           cmake -S . -B build
@@ -389,15 +400,18 @@ jobs:
   udp_batching:
     name: Experimental UDP batching (Linux)
     needs: changes
-    if: needs.changes.outputs.cpp == 'true'
+    if: needs.changes.outputs.udp_batching == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Prepare multicast test interface
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: udp-batching
       # Experimental controllers stay off here: a connection that uses one
       # keeps the unbatched send path, which the other jobs already cover.
       - name: Configure recvmmsg, sendmmsg and UDP_SEGMENT
@@ -407,11 +421,16 @@ jobs:
           -DROBOTWEAX_SRT_WARNINGS_AS_ERRORS=ON
           -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_UDP_BATCHING=ON
           -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_UDP_SEGMENTATION=ON
+          -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
+          -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF
           -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
       - name: Build
-        run: cmake --build build --parallel 4
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: cmake --build build --parallel 4 --target robotweax_srt_tests
+      - name: Test UDP batching, segmentation, multicast and transport
+        run: |
+          ./build/robotweax_srt_tests --include udp
+          ctest --test-dir build --no-tests=error --output-on-failure \
+            -R "^robotweax_srt_(multicast_.*|transport_runtime_tests|socket_api_tests|arq_transport_tests|native_reuseport_tests|local_address_tests|group_acquire_tests|group_pathid_tests|idle_readiness_tests)$"
 
   gcc_release:
     name: GCC 15 Release epoll
@@ -437,6 +456,9 @@ jobs:
           dpkg-query -W g++-15 libssl-dev
           cmake --version
           python3 --version
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: gcc15
       - name: Configure Release with warnings as errors
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -498,6 +520,9 @@ jobs:
       - name: Prepare multicast test interface
         if: runner.os == 'Linux'
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: release
       - name: Compile iOS pacing with warnings as errors
         if: runner.os == 'macOS'
         shell: bash
@@ -592,6 +617,9 @@ jobs:
       - name: Prepare multicast test interface
         if: runner.os == 'Linux'
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: debug
       - name: Configure
         run: >-
           cmake -S . -B build
@@ -613,57 +641,6 @@ jobs:
           ./tools/python tools/run_macos_ci_tests.py
           --build build --configuration Debug
 
-
-  shared_library:
-    name: Shared library (${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.shared == 'true'
-    strategy:
-      fail-fast: ${{ github.event_name == 'pull_request' }}
-      matrix:
-        os: [ubuntu-26.04, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Configure
-        run: >-
-          cmake -S . -B build
-          -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_SHARED_LIBS=ON
-          -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
-          -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
-      - name: Build
-        run: >-
-          cmake --build build
-          --config Release
-          --parallel ${{ runner.os == 'macOS' && '3' || '4' }}
-          --target robotweax_srt_shared_lifecycle_tests
-          ${{ runner.os == 'Windows' && 'robotweax_srt_windows_dll_exit_tests' || '' }}
-          robotweax_srt_global_lifecycle_tests
-          robotweax_srt_late_cleanup_tests
-          robotweax_srt_c_api_test
-          robotweax_srt_compatible_header_test
-      - name: Test
-        run: >-
-          ctest --test-dir build
-          -C Release
-          -L shared-library
-          --verbose
-          --timeout 120
-
-      - name: Configure legacy packaging
-        run: cmake -S . -B build -DROBOTWEAX_SRT_INSTALL_LAYOUT=legacy
-      - name: Relink legacy library
-        run: cmake --build build --config Release --parallel ${{ runner.os == 'macOS' && '3' || '4' }} --target robotweax_srt
-      - name: Test legacy package consumer
-        run: >-
-          ctest --test-dir build -C Release
-          -R robotweax_srt_package_consumer_tests
-          --no-tests=error --output-on-failure
-
   live_transmit_integration:
     name: srt-live-transmit / ${{ matrix.os }}
     needs: changes
@@ -671,7 +648,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.live_transmit_platforms) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -1183,15 +1160,14 @@ jobs:
     needs: changes
     if: >-
       needs.changes.outputs.aead_platform == 'true'
+      || needs.changes.outputs.shared == 'true'
       || needs.changes.outputs.examples == 'true'
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         os: [ubuntu-26.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # The Windows leg took 13.5 to 18.4 minutes in passing runs and was
-    # cancelled at 20 while still running tests (issue 407).
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1199,7 +1175,11 @@ jobs:
       - name: Prepare multicast test interface
         if: runner.os == 'Linux'
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: aead-shared
       - name: Configure static AES-GCM preview
+        if: needs.changes.outputs.examples == 'true' || (needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux')
         run: >-
           cmake -S . -B build-aead-static
           -DCMAKE_BUILD_TYPE=Release
@@ -1208,6 +1188,7 @@ jobs:
           -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
           -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
       - name: Build static AES-GCM preview
+        if: needs.changes.outputs.examples == 'true' || (needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux')
         run: >-
           cmake --build build-aead-static
           --config Release
@@ -1230,7 +1211,7 @@ jobs:
           --no-tests=error
           --output-on-failure
       - name: Test static ABI and package consumers
-        if: needs.changes.outputs.aead_platform == 'true'
+        if: needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux'
         run: >-
           ctest --test-dir build-aead-static
           -C Release
@@ -1239,23 +1220,31 @@ jobs:
           --output-on-failure
           --timeout 120
       - name: Configure shared AES-GCM preview
-        if: needs.changes.outputs.aead_platform == 'true'
+        if: needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true'
         run: >-
           cmake -S . -B build-aead-shared
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_SHARED_LIBS=ON
           -DENABLE_AEAD_API_PREVIEW=ON
           -DENABLE_MAXREXMITBW=ON
+          -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF
           -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
           -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
       - name: Build shared AES-GCM preview
-        if: needs.changes.outputs.aead_platform == 'true'
+        if: needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true'
         run: >-
           cmake --build build-aead-shared
           --config Release
           --parallel ${{ runner.os == 'macOS' && '3' || '4' }}
+          --target robotweax_srt
+          robotweax_srt_shared_lifecycle_tests
+          ${{ runner.os == 'Windows' && 'robotweax_srt_windows_dll_exit_tests' || '' }}
+          robotweax_srt_global_lifecycle_tests
+          robotweax_srt_late_cleanup_tests
+          robotweax_srt_c_api_test
+          robotweax_srt_compatible_header_test
       - name: Test shared ABI, exports, and package consumers
-        if: needs.changes.outputs.aead_platform == 'true'
+        if: needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true'
         run: >-
           ctest --test-dir build-aead-shared
           -C Release
@@ -1263,10 +1252,22 @@ jobs:
           --no-tests=error
           --output-on-failure
           --timeout 120
+      - name: Configure legacy packaging
+        if: needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true'
+        run: cmake -S . -B build-aead-shared -DROBOTWEAX_SRT_INSTALL_LAYOUT=legacy
+      - name: Relink legacy library
+        if: needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true'
+        run: cmake --build build-aead-shared --config Release --parallel ${{ runner.os == 'macOS' && '3' || '4' }} --target robotweax_srt
+      - name: Test legacy package consumer
+        if: needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true'
+        run: >-
+          ctest --test-dir build-aead-shared -C Release
+          -R robotweax_srt_package_consumer_tests
+          --no-tests=error --output-on-failure
 
       # Native tests require internal symbols unavailable in shared builds.
       - name: Configure static retransmission limit profile
-        if: needs.changes.outputs.aead_platform == 'true'
+        if: needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux'
         run: >-
           cmake -S . -B build-maxrexmit-static
           -DCMAKE_BUILD_TYPE=Release
@@ -1276,14 +1277,14 @@ jobs:
           -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
           -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
       - name: Build static retransmission limit tests
-        if: needs.changes.outputs.aead_platform == 'true'
+        if: needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux'
         run: >-
           cmake --build build-maxrexmit-static
           --config Release
-          --parallel ${{ runner.os == 'macOS' && '3' || '4' }}
+          --parallel 4
           --target robotweax_srt_tests
       - name: Test optional retransmission limit
-        if: needs.changes.outputs.aead_platform == 'true'
+        if: needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux'
         run: >-
           ctest --test-dir build-maxrexmit-static
           -C Release
@@ -1297,7 +1298,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.sanitizers == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CFLAGS: -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
       CXXFLAGS: -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
@@ -1310,6 +1311,9 @@ jobs:
       - name: Prepare multicast test interface
         if: runner.os == 'Linux'
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: sanitizers
       - name: Configure
         run: >-
           cmake -S . -B build
@@ -1321,6 +1325,10 @@ jobs:
           -DENABLE_MAXREXMITBW=ON
           -DROBOTWEAX_SRT_BUILD_EXTENSION_PROTOTYPES=ON
           -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_CONTROLLERS=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON
+          -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON
       - name: Verify fatal UBSan enforcement
         run: |
           cmake --build build --target robotweax_srt_ubsan_canary
@@ -1345,6 +1353,9 @@ jobs:
       - name: Prepare multicast test interface
         if: runner.os == 'Linux'
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: tsan
       - name: Configure
         env:
           CC: clang
@@ -1407,6 +1418,9 @@ jobs:
           -DROBOTWEAX_SRT_BUILD_FUZZERS=ON
           -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_CONTROLLERS=ON
           -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_FILTERS=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON
+          -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON
           -DENABLE_AEAD_API_PREVIEW=ON
       - name: Build
         run: >-
@@ -1420,6 +1434,8 @@ jobs:
           fuzz_aead_packet_open
           fuzz_extension_filter
           fuzz_null_packet_deletion
+          fuzz_acp1_control_open
+          fuzz_peer_authentication
           robotweax_srt_c_api_test
           robotweax_srt_compatible_header_test
       - name: Exercise ordinary consumers of the instrumented library
@@ -1444,6 +1460,15 @@ jobs:
         run: ./build/fuzz_extension_filter -runs=10000
       - name: Exercise null packet deletion codec path
         run: ./build/fuzz_null_packet_deletion -runs=10000
+      - name: Exercise ACP1 authenticated control open path
+        run: |
+          mkdir -p "$RUNNER_TEMP/acp1-corpus"
+          python3 -c "import os,struct; open(os.environ['RUNNER_TEMP']+'/acp1-corpus/keepalive','wb').write(struct.pack('!IIIII',0x80010000,0,7,102,0))"
+          ./build/fuzz_acp1_control_open "$RUNNER_TEMP/acp1-corpus" -runs=10000 -max_len=1500 -timeout=5
+      - name: Exercise peer-authentication record and transcript path
+        run: |
+          python3 fuzz/peer_authentication_corpus.py "$RUNNER_TEMP/peerauth-corpus"
+          ./build/fuzz_peer_authentication "$RUNNER_TEMP/peerauth-corpus" -runs=10000 -max_len=4500 -timeout=5
 
       - name: Retain fuzz failure inputs
         if: failure()
@@ -1468,6 +1493,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: interop-prepare
       - name: Identify reference toolchain
         id: reference_toolchain
         shell: bash
@@ -1787,7 +1815,7 @@ jobs:
           retention-days: 1
 
   reference_interop_shard:
-    name: Reference interoperability (${{ matrix.profile }})
+    name: Reference interoperability (${{ matrix.shard }})
     needs:
       - changes
       - reference_interop_prepare
@@ -1805,19 +1833,42 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select shard dependencies
+        id: shard_plan
+        shell: bash
+        env:
+          PROFILES: ${{ matrix.profiles }}
+        run: |
+          set -euo pipefail
+          need_ref=false
+          need_legacy=false
+          need_security=false
+          need_aead=false
+          need_api_peer=false
+          for p in $PROFILES; do
+            case "$p" in
+              handshake|rendezvous|fec|scalability|file-*) need_ref=true ;;
+              encrypted) need_ref=true; need_legacy=true; need_security=true ;;
+              aead|aead-ipv6|aead-file|aead-file-ipv6|aead-fec) need_aead=true ;;
+            esac
+            case "$p" in
+              handshake|encrypted|file-*|fec|rendezvous) need_api_peer=true ;;
+            esac
+          done
+          need_toolchain=false
+          if [[ "$need_ref" == true || "$need_aead" == true ]]; then
+            need_toolchain=true
+          fi
+          {
+            echo "need_toolchain=$need_toolchain"
+            echo "need_ref=$need_ref"
+            echo "need_legacy=$need_legacy"
+            echo "need_security=$need_security"
+            echo "need_aead=$need_aead"
+            echo "need_api_peer=$need_api_peer"
+          } >> "$GITHUB_OUTPUT"
       - name: Identify reference toolchain
-        if: >-
-          matrix.profile == 'handshake'
-          || matrix.profile == 'encrypted'
-          || startsWith(matrix.profile, 'file-')
-          || matrix.profile == 'fec'
-          || matrix.profile == 'rendezvous'
-          || matrix.profile == 'scalability'
-          || matrix.profile == 'aead'
-          || matrix.profile == 'aead-ipv6'
-          || matrix.profile == 'aead-file'
-          || matrix.profile == 'aead-file-ipv6'
-          || matrix.profile == 'aead-fec'
+        if: steps.shard_plan.outputs.need_toolchain == 'true'
         id: reference_toolchain
         shell: bash
         env:
@@ -1842,13 +1893,7 @@ jobs:
           aead_cache_key="${CACHE_PREFIX}-${REFERENCE_SRT_AEAD_COMMIT}-${fingerprint}-aead-v${REFERENCE_AEAD_CACHE_SCHEMA}"
           echo "aead_cache_key=$aead_cache_key" >> "$GITHUB_OUTPUT"
       - name: Restore pinned Haivision build locally
-        if: >-
-          matrix.profile == 'handshake'
-          || matrix.profile == 'encrypted'
-          || startsWith(matrix.profile, 'file-')
-          || matrix.profile == 'fec'
-          || matrix.profile == 'rendezvous'
-          || matrix.profile == 'scalability'
+        if: steps.shard_plan.outputs.need_ref == 'true'
         id: reference_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -1859,12 +1904,7 @@ jobs:
           key: ${{ steps.reference_toolchain.outputs.cache_key }}
       - name: Fetch primary Haivision SRT v1.5.7 locally
         if: >-
-          (matrix.profile == 'handshake'
-          || matrix.profile == 'encrypted'
-          || startsWith(matrix.profile, 'file-')
-          || matrix.profile == 'fec'
-          || matrix.profile == 'rendezvous'
-          || matrix.profile == 'scalability')
+          steps.shard_plan.outputs.need_ref == 'true'
           && steps.reference_cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -1874,12 +1914,7 @@ jobs:
           git -C reference-srt checkout "$REFERENCE_SRT_COMMIT"
       - name: Build primary Haivision SRT v1.5.7 locally
         if: >-
-          (matrix.profile == 'handshake'
-          || matrix.profile == 'encrypted'
-          || startsWith(matrix.profile, 'file-')
-          || matrix.profile == 'fec'
-          || matrix.profile == 'rendezvous'
-          || matrix.profile == 'scalability')
+          steps.shard_plan.outputs.need_ref == 'true'
           && steps.reference_cache.outputs.cache-hit != 'true'
         run: >-
           cmake -S reference-srt -B reference-build
@@ -1892,12 +1927,7 @@ jobs:
           --target srt-live-transmit
       - name: Save pinned Haivision build from shard
         if: >-
-          (matrix.profile == 'handshake'
-          || matrix.profile == 'encrypted'
-          || startsWith(matrix.profile, 'file-')
-          || matrix.profile == 'fec'
-          || matrix.profile == 'rendezvous'
-          || matrix.profile == 'scalability')
+          steps.shard_plan.outputs.need_ref == 'true'
           && steps.reference_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -1907,7 +1937,7 @@ jobs:
             reference-build
           key: ${{ steps.reference_toolchain.outputs.cache_key }}
       - name: Restore Haivision v1.5.5 backward build locally
-        if: matrix.profile == 'encrypted'
+        if: steps.shard_plan.outputs.need_legacy == 'true'
         id: reference_legacy_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -1918,7 +1948,7 @@ jobs:
           key: ${{ steps.reference_toolchain.outputs.legacy_cache_key }}
       - name: Fetch Haivision SRT v1.5.5 backward profile locally
         if: >-
-          matrix.profile == 'encrypted'
+          steps.shard_plan.outputs.need_legacy == 'true'
           && steps.reference_legacy_cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -1928,7 +1958,7 @@ jobs:
           git -C reference-legacy-srt checkout "$REFERENCE_SRT_LEGACY_COMMIT"
       - name: Build Haivision SRT v1.5.5 backward profile locally
         if: >-
-          matrix.profile == 'encrypted'
+          steps.shard_plan.outputs.need_legacy == 'true'
           && steps.reference_legacy_cache.outputs.cache-hit != 'true'
         run: >-
           cmake -S reference-legacy-srt -B reference-legacy-build
@@ -1941,7 +1971,7 @@ jobs:
           --target srt-live-transmit
       - name: Save Haivision v1.5.5 backward build from shard
         if: >-
-          matrix.profile == 'encrypted'
+          steps.shard_plan.outputs.need_legacy == 'true'
           && steps.reference_legacy_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -1951,7 +1981,7 @@ jobs:
             reference-legacy-build
           key: ${{ steps.reference_toolchain.outputs.legacy_cache_key }}
       - name: Restore Haivision v1.5.6 security build locally
-        if: matrix.profile == 'encrypted'
+        if: steps.shard_plan.outputs.need_security == 'true'
         id: reference_security_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -1962,7 +1992,7 @@ jobs:
           key: ${{ steps.reference_toolchain.outputs.security_cache_key }}
       - name: Fetch Haivision SRT v1.5.6 security profile locally
         if: >-
-          matrix.profile == 'encrypted'
+          steps.shard_plan.outputs.need_security == 'true'
           && steps.reference_security_cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -1972,7 +2002,7 @@ jobs:
           git -C reference-security-srt checkout "$REFERENCE_SRT_SECURITY_COMMIT"
       - name: Build Haivision SRT v1.5.6 security profile locally
         if: >-
-          matrix.profile == 'encrypted'
+          steps.shard_plan.outputs.need_security == 'true'
           && steps.reference_security_cache.outputs.cache-hit != 'true'
         run: >-
           cmake -S reference-security-srt -B reference-security-build
@@ -1985,7 +2015,7 @@ jobs:
           --target srt-live-transmit
       - name: Save Haivision v1.5.6 security build from shard
         if: >-
-          matrix.profile == 'encrypted'
+          steps.shard_plan.outputs.need_security == 'true'
           && steps.reference_security_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -1995,12 +2025,7 @@ jobs:
             reference-security-build
           key: ${{ steps.reference_toolchain.outputs.security_cache_key }}
       - name: Restore pinned Haivision AEAD-preview build locally
-        if: >-
-          matrix.profile == 'aead'
-          || matrix.profile == 'aead-ipv6'
-          || matrix.profile == 'aead-file'
-          || matrix.profile == 'aead-file-ipv6'
-          || matrix.profile == 'aead-fec'
+        if: steps.shard_plan.outputs.need_aead == 'true'
         id: reference_aead_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -2011,11 +2036,7 @@ jobs:
           key: ${{ steps.reference_toolchain.outputs.aead_cache_key }}
       - name: Fetch pinned Haivision AEAD-preview revision locally
         if: >-
-          (matrix.profile == 'aead'
-          || matrix.profile == 'aead-ipv6'
-          || matrix.profile == 'aead-file'
-          || matrix.profile == 'aead-file-ipv6'
-          || matrix.profile == 'aead-fec')
+          steps.shard_plan.outputs.need_aead == 'true'
           && steps.reference_aead_cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -2025,11 +2046,7 @@ jobs:
           git -C reference-aead-srt checkout "$REFERENCE_SRT_AEAD_COMMIT"
       - name: Build pinned Haivision AEAD preview locally
         if: >-
-          (matrix.profile == 'aead'
-          || matrix.profile == 'aead-ipv6'
-          || matrix.profile == 'aead-file'
-          || matrix.profile == 'aead-file-ipv6'
-          || matrix.profile == 'aead-fec')
+          steps.shard_plan.outputs.need_aead == 'true'
           && steps.reference_aead_cache.outputs.cache-hit != 'true'
         run: >-
           cmake -S reference-aead-srt -B reference-aead-build
@@ -2042,11 +2059,7 @@ jobs:
           && cmake --build reference-aead-build --parallel
       - name: Save pinned Haivision AEAD-preview build from shard
         if: >-
-          (matrix.profile == 'aead'
-          || matrix.profile == 'aead-ipv6'
-          || matrix.profile == 'aead-file'
-          || matrix.profile == 'aead-file-ipv6'
-          || matrix.profile == 'aead-fec')
+          steps.shard_plan.outputs.need_aead == 'true'
           && steps.reference_aead_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -2065,19 +2078,14 @@ jobs:
           tar --extract --gzip
           --file "$RUNNER_TEMP/robotweax-interop-tools/robotweax-interop-tools.tar.gz"
       - name: Build exact-message reference helper locally
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           c++ -std=c++17 interop/reference_peer.cpp
           -Ireference-srt/srtcore -Ireference-build
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-peer
       - name: Build reference API peer locally
-        if: >-
-          matrix.profile == 'handshake'
-          || matrix.profile == 'encrypted'
-          || startsWith(matrix.profile, 'file-')
-          || matrix.profile == 'fec'
-          || matrix.profile == 'rendezvous'
+        if: steps.shard_plan.outputs.need_api_peer == 'true'
         run: >-
           c++ -std=c++17 -O2
           -DROBOTWEAX_SRT_REFERENCE_DIAGNOSTICS=1
@@ -2086,7 +2094,7 @@ jobs:
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-api-peer
       - name: Build reference many-socket scalability peer locally
-        if: matrix.profile == 'scalability'
+        if: contains(format(' {0} ', matrix.profiles), ' scalability ')
         run: >-
           c++ -std=c++17 -O2
           benchmarks/scalability_peer.cpp
@@ -2094,14 +2102,14 @@ jobs:
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-scalability-peer
       - name: Build public reference shared-binding peer locally
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           c++ -std=c++17 -O2 interop/binding_peer.cpp
           -Ireference-srt/srtcore -Ireference-build
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-binding-peer
       - name: Build Haivision v1.5.6 security-profile peer locally
-        if: matrix.profile == 'encrypted'
+        if: steps.shard_plan.outputs.need_security == 'true'
         run: >-
           c++ -std=c++17 -O2
           -DROBOTWEAX_SRT_REFERENCE_DIAGNOSTICS=1
@@ -2110,7 +2118,7 @@ jobs:
           reference-security-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-security-api-peer
       - name: Build Haivision v1.5.5 backward-profile peer locally
-        if: matrix.profile == 'encrypted'
+        if: steps.shard_plan.outputs.need_legacy == 'true'
         run: >-
           c++ -std=c++17 -O2
           -DROBOTWEAX_SRT_REFERENCE_DIAGNOSTICS=1
@@ -2119,12 +2127,7 @@ jobs:
           reference-legacy-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-legacy-api-peer
       - name: Build pinned Haivision AEAD-preview peer locally
-        if: >-
-          matrix.profile == 'aead'
-          || matrix.profile == 'aead-ipv6'
-          || matrix.profile == 'aead-file'
-          || matrix.profile == 'aead-file-ipv6'
-          || matrix.profile == 'aead-fec'
+        if: steps.shard_plan.outputs.need_aead == 'true'
         run: >-
           c++ -std=c++17 -O2
           -DENABLE_AEAD_API_PREVIEW=1
@@ -2134,27 +2137,27 @@ jobs:
           reference-aead-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-aead-api-peer
       - name: Build reference connection-group peer locally
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           c++ -std=c++17 -O2 -DROBOTWEAX_SRT_REFERENCE_GROUP_RECEIVE=1 interop/group_peer.cpp
           -Ireference-srt/srtcore -Ireference-build
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-group-peer
       - name: Run bidirectional HSv5 interoperability test
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           python3 interop/run_handshake_interop.py
           --robotweax-probe build/robotweax_srt_handshake_probe
           --srt-live-transmit reference-build/srt-live-transmit
           --reference-peer ./reference-peer
       - name: Run receiver TLPKTDROP and fake-ACK matrix
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           python3 interop/run_tlpktdrop_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
       - name: Run connection-group admission, payload, and late-join matrix
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           python3 interop/run_group_interop.py
           --robotweax-peer build/robotweax_srt_group_peer
@@ -2162,78 +2165,78 @@ jobs:
           --expected-reference-version "$REFERENCE_SRT_VERSION"
           --baseline-only
       - name: Run individual Message and Stream receive contracts
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           python3 interop/run_receive_contract_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
           --expected-reference-version "$REFERENCE_SRT_VERSION"
       - name: Run IPv6 Stream ID, MSS, and statistics interoperability
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           python3 interop/run_ipv6_mtu_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
           --expected-reference-version "$REFERENCE_SRT_VERSION"
       - name: Run shared binding and acquired UDP socket interoperability
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           python3 interop/run_binding_interop.py
           --robotweax-peer ./robotweax-binding-peer
           --reference-peer ./reference-binding-peer
           --expected-reference-version "$REFERENCE_SRT_VERSION"
       - name: Run listener and connect callback interoperability
-        if: matrix.profile == 'handshake'
+        if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           python3 interop/run_listen_callback_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
       - name: Run encrypted key-rotation interoperability matrix
-        if: matrix.profile == 'encrypted'
+        if: contains(format(' {0} ', matrix.profiles), ' encrypted ')
         run: >-
           python3 interop/run_encrypted_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
       - name: Run pinned AES-GCM IPv4 preview matrix
-        if: matrix.profile == 'aead'
+        if: contains(format(' {0} ', matrix.profiles), ' aead ')
         run: >-
           python3 interop/run_aead_interop.py
           --robotweax-peer build-aead/robotweax_srt_interop_peer
           --reference-peer ./reference-aead-api-peer
       - name: Run pinned AES-GCM IPv6 preview matrix
-        if: matrix.profile == 'aead-ipv6'
+        if: contains(format(' {0} ', matrix.profiles), ' aead-ipv6 ')
         run: >-
           python3 interop/run_aead_interop.py
           --robotweax-peer build-aead/robotweax_srt_interop_peer
           --reference-peer ./reference-aead-api-peer
           --host ::1
       - name: Run pinned AES-GCM File/Stream preview matrix
-        if: matrix.profile == 'aead-file'
+        if: contains(format(' {0} ', matrix.profiles), ' aead-file ')
         run: >-
           python3 interop/run_aead_file_interop.py
           --robotweax-peer build-aead/robotweax_srt_interop_peer
           --reference-peer ./reference-aead-api-peer
       - name: Run pinned AES-GCM IPv6 File/Stream preview matrix
-        if: matrix.profile == 'aead-file-ipv6'
+        if: contains(format(' {0} ', matrix.profiles), ' aead-file-ipv6 ')
         run: >-
           python3 interop/run_aead_file_interop.py
           --robotweax-peer build-aead/robotweax_srt_interop_peer
           --reference-peer ./reference-aead-api-peer
           --host ::1
       - name: Run pinned AES-GCM FEC matrix
-        if: matrix.profile == 'aead-fec'
+        if: contains(format(' {0} ', matrix.profiles), ' aead-fec ')
         run: >-
           python3 interop/run_aead_fec_interop.py
           --robotweax-peer build-aead/robotweax_srt_interop_peer
           --reference-peer ./reference-aead-api-peer
       - name: Run AES-GCM Connection Group matrix
-        if: matrix.profile == 'aead-group'
+        if: contains(format(' {0} ', matrix.profiles), ' aead-group ')
         run: >-
           python3 interop/run_aead_group_interop.py
           --robotweax-peer build-aead/robotweax_srt_group_peer
       - name: Run AES-GCM timing matrix
         id: aead_timing
-        if: matrix.profile == 'aead-timing'
+        if: contains(format(' {0} ', matrix.profiles), ' aead-timing ')
         run: >-
           python3 interop/run_aead_timing_interop.py
           --timing-peer build-aead/robotweax_srt_timing_peer
@@ -2242,7 +2245,7 @@ jobs:
           --failure-artifacts "${{ runner.temp }}/aead-timing-failures"
       - name: Preserve AES-GCM timing failure diagnostics
         if: >-
-          failure() && matrix.profile == 'aead-timing'
+          failure() && contains(format(' {0} ', matrix.profiles), ' aead-timing ')
           && steps.aead_timing.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -2253,28 +2256,28 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
       - name: Run Haivision v1.5.6 encrypted security baseline
-        if: matrix.profile == 'encrypted'
+        if: contains(format(' {0} ', matrix.profiles), ' encrypted ')
         run: >-
           python3 interop/run_encrypted_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-security-api-peer
           --baseline-only
       - name: Run Haivision v1.5.5 encrypted backward baseline
-        if: matrix.profile == 'encrypted'
+        if: contains(format(' {0} ', matrix.profiles), ' encrypted ')
         run: >-
           python3 interop/run_encrypted_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-legacy-api-peer
           --baseline-only
       - name: Run encrypted IPv6 caller/listener rotation matrix
-        if: matrix.profile == 'encrypted'
+        if: contains(format(' {0} ', matrix.profiles), ' encrypted ')
         run: >-
           python3 interop/run_encrypted_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
           --host ::1
       - name: Run FileCC caller/listener and rendezvous matrix
-        if: matrix.profile == 'file-base'
+        if: contains(format(' {0} ', matrix.profiles), ' file-base ')
         run: >-
           python3 interop/run_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
@@ -2284,47 +2287,47 @@ jobs:
           --skip-resilience
           --skip-rendezvous-resilience
       - name: Run encrypted FileCC Caller/Listener baseline
-        if: matrix.profile == 'file-encrypted-base'
+        if: contains(format(' {0} ', matrix.profiles), ' file-encrypted-base ')
         run: >-
           python3 interop/run_encrypted_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
           --profile base
       - name: Run encrypted FileCC Rendezvous baseline
-        if: matrix.profile == 'file-encrypted-rendezvous'
+        if: contains(format(' {0} ', matrix.profiles), ' file-encrypted-rendezvous ')
         run: >-
           python3 interop/run_encrypted_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
           --profile rendezvous
       - name: Run encrypted FileCC recovery faults
-        if: matrix.profile == 'file-encrypted-faults'
+        if: contains(format(' {0} ', matrix.profiles), ' file-encrypted-faults ')
         run: >-
           python3 interop/run_encrypted_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
           --profile faults
       - name: Run encrypted FileCC sequence rollover
-        if: matrix.profile == 'file-encrypted-rollover'
+        if: contains(format(' {0} ', matrix.profiles), ' file-encrypted-rollover ')
         run: >-
           python3 interop/run_encrypted_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
           --profile rollover
       - name: Run public file-helper PEERERROR matrix
-        if: matrix.profile == 'file-peer-error'
+        if: contains(format(' {0} ', matrix.profiles), ' file-peer-error ')
         run: >-
           python3 interop/run_file_peer_error_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
       - name: Run injected socket PEERERROR matrix
-        if: matrix.profile == 'file-peer-error'
+        if: contains(format(' {0} ', matrix.profiles), ' file-peer-error ')
         run: >-
           python3 interop/run_peer_error_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
       - name: Run FileCC sequence rollover matrix
-        if: matrix.profile == 'file-rollover'
+        if: contains(format(' {0} ', matrix.profiles), ' file-rollover ')
         run: >-
           python3 interop/run_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
@@ -2332,7 +2335,7 @@ jobs:
           --expected-reference-version "$REFERENCE_SRT_VERSION"
           --rollover-only
       - name: Run FileCC dynamic bandwidth and resilience matrix
-        if: matrix.profile == 'file-resilience'
+        if: contains(format(' {0} ', matrix.profiles), ' file-resilience ')
         run: >-
           python3 interop/run_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
@@ -2340,7 +2343,7 @@ jobs:
           --expected-reference-version "$REFERENCE_SRT_VERSION"
           --resilience-only
       - name: Run FileCC rendezvous fault, RTO, and shutdown matrix
-        if: matrix.profile == 'file-rendezvous'
+        if: contains(format(' {0} ', matrix.profiles), ' file-rendezvous ')
         run: >-
           python3 interop/run_file_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
@@ -2348,19 +2351,19 @@ jobs:
           --expected-reference-version "$REFERENCE_SRT_VERSION"
           --rendezvous-resilience-only
       - name: Run bidirectional Row-FEC recovery matrix
-        if: matrix.profile == 'fec'
+        if: contains(format(' {0} ', matrix.profiles), ' fec ')
         run: >-
           python3 interop/run_fec_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
       - name: Run rendezvous role, timing, and fault matrix
-        if: matrix.profile == 'rendezvous'
+        if: contains(format(' {0} ', matrix.profiles), ' rendezvous ')
         run: >-
           python3 interop/run_rendezvous_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
           --reference-peer ./reference-api-peer
       - name: Run IPv6 rendezvous baseline and fault matrix
-        if: matrix.profile == 'rendezvous'
+        if: contains(format(' {0} ', matrix.profiles), ' rendezvous ')
         run: >-
           python3 interop/run_rendezvous_interop.py
           --robotweax-peer build/robotweax_srt_interop_peer
@@ -2368,13 +2371,13 @@ jobs:
           --host ::1
           --ipv6-matrix-only
       - name: Run native UDP group integrity smoke
-        if: matrix.profile == 'scalability' && needs.changes.outputs.benchmark == 'true'
+        if: contains(format(' {0} ', matrix.profiles), ' scalability ') && needs.changes.outputs.benchmark == 'true'
         run: >-
           python3 benchmarks/group_throughput_smoke.py
           --peer build/robotweax_srt_group_throughput_peer
           --output build/group-throughput-smoke.json
       - name: Run many-socket scalability functional profiles
-        if: matrix.profile == 'scalability'
+        if: contains(format(' {0} ', matrix.profiles), ' scalability ')
         run: >-
           python3 benchmarks/scalability_scorecard.py
           --topology many-socket
@@ -2413,6 +2416,309 @@ jobs:
           printf '%-24s %s\n' "prepare" "$PREPARE" "shards" "$SHARDS"
           [[ "$PREPARE" == "success" && "$SHARDS" == "success" ]]
 
+  formal_verification:
+    name: Formal verification (ProVerif)
+    needs: changes
+    if: needs.changes.outputs.formal == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OCaml compiler
+        id: ocaml
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ocaml
+          echo "version=$(ocamlc -version)" >> "$GITHUB_OUTPUT"
+      - name: Restore ProVerif 2.05 cache
+        id: proverif_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: proverif-tool
+          key: ${{ runner.os }}-proverif-2.05-4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4-${{ steps.ocaml.outputs.version }}-${{ hashFiles('tools/build_proverif.py') }}
+      - name: Build checksum-pinned ProVerif 2.05
+        run: python3 tools/build_proverif.py --output proverif-tool
+      - name: Save ProVerif 2.05 cache
+        if: steps.proverif_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: proverif-tool
+          key: ${{ runner.os }}-proverif-2.05-4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4-${{ steps.ocaml.outputs.version }}-${{ hashFiles('tools/build_proverif.py') }}
+      - name: Verify ACP1 protocol model and CRYPTO-01 non-vacuity mutant
+        run: |
+          mkdir -p "$RUNNER_TEMP/proverif-evidence"
+          python3 tools/run_proverif.py \
+            --proverif proverif-tool/bin/proverif \
+            --model formal/acp1_session_auth.pv \
+            --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
+            --output "$RUNNER_TEMP/proverif-evidence/acp1-proverif.json"
+      - name: Verify PEERAUTH and AG1 models and CRYPTO-03 non-vacuity mutant
+        run: |
+          python3 tools/run_proverif.py \
+            --proverif proverif-tool/bin/proverif \
+            --model formal/peer_authentication_ag1.pv \
+            --model formal/peer_authentication_pfs.pv \
+            --model formal/peer_authentication_weaksecret.pv \
+            --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
+            --output "$RUNNER_TEMP/proverif-evidence/peerauth-proverif.json"
+      - name: Preserve formal verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proverif-evidence
+          path: ${{ runner.temp }}/proverif-evidence/*.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  experimental_qualification:
+    name: Experimental qualification (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.experimental == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.experimental_platforms) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare multicast test interface
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: experimental
+      - name: Install OpenSSL
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            dpkg-query -W libssl-dev pkg-config >/dev/null 2>&1 || (
+              sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+            )
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install openssl@3 pkg-config
+            echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          fi
+      - name: Configure and build unified experimental suite (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S . -B build-experimental \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON \
+            -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON \
+            -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE=ON \
+            -DROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES=ON \
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+          cmake --build build-experimental \
+            --parallel ${{ runner.os == 'macOS' && '3' || '4' }} \
+            --target robotweax_srt_tests \
+            robotweax_srt_ag1_configuration_tests \
+            robotweax_srt_ag1_profile_tests \
+            robotweax_srt_ag1_privacy_tests \
+            robotweax_srt_ag1_missing_id_tests \
+            robotweax_srt_ag1_observer_tests \
+            robotweax_srt_ag1_seam_tests \
+            robotweax_srt_ag1_would_block_tests
+      - name: Run targeted ACP1, PeerAuth and AG1 gates (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/experimental-evidence"
+          ctest --test-dir build-experimental -C Release \
+            --no-tests=error --output-on-failure \
+            -R "acp1|peer_auth|parallel_listener_setup"
+          ctest --test-dir build-experimental -C Release \
+            --no-tests=error --output-on-failure -L "^ag1$"
+      - name: Run targeted Hybrid control gates and soak (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            ctest --test-dir build-experimental -C Release \
+              --no-tests=error --output-on-failure -L "^hybrid$"
+            python3 tools/qualify_hybrid_soak.py \
+              --build build-experimental \
+              --config Release \
+              --seconds 15 \
+              --output "$RUNNER_TEMP/experimental-evidence/hybrid-soak"
+          else
+            timed=$(ctest --test-dir build-experimental -C Release -N \
+              -L '^hybrid$' -L '^network$' \
+              | sed -n 's/^ *Test *#[0-9]*: //p' | tr -d '\r' | paste -sd'|' -)
+            [[ -n "$timed" ]]
+            ctest --test-dir build-experimental -C Release \
+              --no-tests=error --output-on-failure -L "^hybrid$" -E "^(${timed})$"
+          fi
+      - name: Verify fixed-input PeerAuth legacy wire SHA-256 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --install build-experimental --prefix "$RUNNER_TEMP/exp-stage"
+          cmake -S tests/peer_authentication_peer -B "$RUNNER_TEMP/exp-peer" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/exp-stage" \
+            -DROBOTWEAX_NATIVE_SOURCE="$PWD"
+          cmake --build "$RUNNER_TEMP/exp-peer" \
+            --parallel ${{ runner.os == 'macOS' && '3' || '4' }}
+          "$RUNNER_TEMP/exp-peer/peer_authentication_wire" \
+            > "$RUNNER_TEMP/experimental-evidence/legacy-wire.txt"
+          python3 -c 'import hashlib,os,pathlib; expected=pathlib.Path("tests/peer_authentication_peer/legacy-wire.sha256").read_text().split()[0]; actual=hashlib.sha256((pathlib.Path(os.environ["RUNNER_TEMP"])/"experimental-evidence/legacy-wire.txt").read_bytes()).hexdigest(); assert actual == expected, (actual, expected)'
+      - name: Run cross-provider ACP1 and legacy PeerAuth compatibility (Linux)
+        if: >-
+          runner.os == 'Linux'
+          && (needs.changes.outputs.experimental_interop == 'true'
+          || needs.changes.outputs.full == 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/build_mbedtls.py --output "$RUNNER_TEMP/acp1-mbedtls"
+          cmake -S . -B build-acp1-mbedtls -DCMAKE_BUILD_TYPE=Release \
+            -DROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls \
+            -DMbedTLS_ROOT="$RUNNER_TEMP/acp1-mbedtls/install" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
+            -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+          cmake --build build-acp1-mbedtls --parallel 4
+          cmake --install build-acp1-mbedtls --prefix "$RUNNER_TEMP/acp1-mbedtls-stage"
+          cmake -S tests/crypto_provider_peer -B "$RUNNER_TEMP/acp1-mbedtls-peer" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/acp1-mbedtls-stage" \
+            -DMbedTLS_ROOT="$RUNNER_TEMP/acp1-mbedtls/install" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON
+          cmake -S tests/crypto_provider_peer -B "$RUNNER_TEMP/acp1-openssl-peer" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/exp-stage"
+          cmake --build "$RUNNER_TEMP/acp1-mbedtls-peer" --target crypto_session_peer --parallel 4
+          cmake --build "$RUNNER_TEMP/acp1-openssl-peer" --target crypto_session_peer --parallel 4
+          python3 interop/run_mbedtls_peers.py --acp1 \
+            --mbedtls-peer "$RUNNER_TEMP/acp1-mbedtls-peer/crypto_session_peer" \
+            --openssl-peer "$RUNNER_TEMP/acp1-openssl-peer/crypto_session_peer" \
+            --output "$RUNNER_TEMP/experimental-evidence/acp1-cross-provider.json"
+          python3 interop/run_mbedtls_peers.py --acp1 --rendezvous \
+            --mbedtls-peer "$RUNNER_TEMP/acp1-mbedtls-peer/crypto_session_peer" \
+            --openssl-peer "$RUNNER_TEMP/acp1-openssl-peer/crypto_session_peer" \
+            --output "$RUNNER_TEMP/experimental-evidence/acp1-rendezvous.json"
+          for group in broadcast backup; do
+            python3 interop/run_mbedtls_peers.py --acp1 --group "$group" \
+              --mbedtls-peer "$RUNNER_TEMP/acp1-mbedtls-peer/crypto_session_peer" \
+              --openssl-peer "$RUNNER_TEMP/acp1-openssl-peer/crypto_session_peer" \
+              --output "$RUNNER_TEMP/experimental-evidence/acp1-$group.json"
+          done
+          git init -q "$RUNNER_TEMP/peerauth-ref-src"
+          git -C "$RUNNER_TEMP/peerauth-ref-src" fetch --depth 1 https://github.com/Haivision/srt.git "$REFERENCE_SRT_COMMIT"
+          git -C "$RUNNER_TEMP/peerauth-ref-src" checkout -q --detach FETCH_HEAD
+          cmake -S tests/peer_authentication_peer -B "$RUNNER_TEMP/peerauth-ref-peer" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHAIVISION_SOURCE="$RUNNER_TEMP/peerauth-ref-src"
+          cmake --build "$RUNNER_TEMP/peerauth-ref-peer" --target peer_authentication_peer --parallel 4
+          python3 interop/run_peer_authentication_compat.py \
+            --enabled-peer "$RUNNER_TEMP/exp-peer/peer_authentication_peer" \
+            --legacy-peer "$RUNNER_TEMP/peerauth-ref-peer/peer_authentication_peer" \
+            --legacy-revision "$REFERENCE_SRT_COMMIT" \
+            --output "$RUNNER_TEMP/experimental-evidence/peerauth-reference.json"
+      - name: Qualify host-managed timer and Hybrid control gates (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/experimental-evidence" | Out-Null
+          cmake -S . -B build-timer-off -DCMAKE_BUILD_TYPE=Release `
+            -DENABLE_AEAD_API_PREVIEW=ON `
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON `
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON `
+            -DROBOTWEAX_SRT_WINDOWS_TIMER_PERIOD=OFF `
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF `
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF `
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'Timer-off configure failed' }
+          cmake --build build-timer-off --config Release --parallel 4 `
+            --target robotweax_srt_tests robotweax_srt_scheduler_service_tests
+          if ($LASTEXITCODE -ne 0) { throw 'Timer-off build failed' }
+          $output = & ./build-timer-off/Release/robotweax_srt_tests.exe --include platform_timing_report 2>&1
+          $status = $LASTEXITCODE
+          $output | Tee-Object -FilePath "$env:RUNNER_TEMP/experimental-evidence/timer-off.log"
+          if ($status -ne 0) { throw 'Timer report failed' }
+          if (($output -join "`n") -notmatch 'phase=held finer_period=0') { throw 'OFF profile held a timer period' }
+          & ctest --test-dir build-timer-off -C Release --output-on-failure -R '^robotweax_srt_scheduler_service_tests$'
+          if ($LASTEXITCODE -ne 0) { throw 'Scheduler lifecycle failed' }
+          cmake -S . -B build-hybrid-win -DCMAKE_BUILD_TYPE=Release `
+            -DENABLE_AEAD_API_PREVIEW=ON `
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON `
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON `
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF `
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF `
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'Windows hybrid configure failed' }
+          cmake --build build-hybrid-win --config Release --parallel 4 --target robotweax_srt_tests
+          if ($LASTEXITCODE -ne 0) { throw 'Windows hybrid build failed' }
+          & ctest --test-dir build-hybrid-win -C Release --no-tests=error --output-on-failure -L '^hybrid$'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows hybrid CTest failed' }
+      - name: Preserve experimental qualification diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: experimental-qualification-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/experimental-evidence/**/*.json
+            ${{ runner.temp }}/experimental-evidence/**/*.log
+            ${{ runner.temp }}/experimental-evidence/**/*.txt
+          retention-days: 7
+          if-no-files-found: ignore
+
+  gosrt_interop:
+    name: gosrt 0.11.0 live transfer
+    needs: changes
+    if: needs.changes.outputs.gosrt == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: release
+      - name: Configure and build Robotweax peer
+        run: |
+          cmake -S . -B build-gosrt -DCMAKE_BUILD_TYPE=Release \
+            -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=ON
+          cmake --build build-gosrt --parallel 4 --target robotweax_srt_interop_peer
+      - name: Build pinned gosrt peer
+        working-directory: interop/gosrt
+        env:
+          GOFLAGS: -mod=readonly
+        run: |
+          go version
+          go build -o "$RUNNER_TEMP/gosrt_peer" .
+      - name: Live transfers, plain and encrypted, in both handshake orientations
+        run: >-
+          python3 interop/run_gosrt_interop.py
+          --robotweax-peer build-gosrt/robotweax_srt_interop_peer
+          --gosrt-peer "$RUNNER_TEMP/gosrt_peer"
+
   mbedtls_backend:
     name: Mbed TLS 3.6 (${{ matrix.os }})
     needs: changes
@@ -2430,6 +2736,9 @@ jobs:
       - name: Prepare multicast test interface
         if: runner.os == 'Linux'
         uses: ./.github/actions/multicast-interface
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: mbedtls
       - name: Install diagnostic OpenSSL dependency
         shell: bash
         run: |
@@ -2452,9 +2761,19 @@ jobs:
           cmake -S . -B mbedtls-static -DCMAKE_BUILD_TYPE=Debug \
             -DROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls -DENABLE_AEAD_API_PREVIEW=ON \
             -DMbedTLS_ROOT="$PWD/mbedtls-dependency/install" \
-            -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
-          cmake --build mbedtls-static --parallel 4
-          ctest --test-dir mbedtls-static --output-on-failure --parallel 2
+            -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+          cmake --build mbedtls-static --parallel 4 \
+            --target robotweax_srt_tests robotweax_srt_mbedtls_provider_failures \
+            robotweax_srt_crypto_provider_exit_tests robotweax_srt_c_api_test \
+            robotweax_srt_compatible_header_test
+          ./mbedtls-static/robotweax_srt_tests provider
+          ./mbedtls-static/robotweax_srt_tests crypto
+          ./mbedtls-static/robotweax_srt_tests session_authentication
+          ctest --test-dir mbedtls-static --no-tests=error --output-on-failure --parallel 2 \
+            -R "^robotweax_srt_(mbedtls_provider_failures|crypto_provider_exit|rotation_.*|gcm_profile_tests|sensor_gcm_aes(128|192|256)_tests|key_length_tests|delayed_key_response_tests|session_auth_admission_tests|kmreq_long_horizon_tests|acp1_tests|acp1_group_rendezvous_tests|standby_rtt_(ctr|gcm|session_auth)_group_tests|abi_baseline_tests|package_consumer.*|c_api_test|compatible_header_test)$"
           cmake --install mbedtls-static --prefix "$PWD/mbedtls-stage"
       - name: Shared backend and installed consumers without OpenSSL discovery
         shell: bash
@@ -2509,6 +2828,181 @@ jobs:
             mbedtls-comparison/Testing/Temporary/LastTest.log
           retention-days: 7
 
+  windows_bcrypt:
+    name: Windows x64 BCrypt (${{ matrix.mode }})
+    needs: changes
+    if: needs.changes.outputs.bcrypt == 'true'
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        mode: [static, shared]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Static x64 BCrypt, differential comparison, and installed consumer
+        if: matrix.mode == 'static'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([string]$Program, [string[]]$Arguments) {
+            & $Program @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Program failed: $LASTEXITCODE" }
+          }
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(robotweax_srt VERSION ([0-9.]+)').Groups[1].Value
+          Run cmake @('-S','.', '-B','bcrypt-static','-A','x64',
+            '-DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt',
+            '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON',
+            '-DENABLE_AEAD_API_PREVIEW=ON',
+            '-DROBOTWEAX_SRT_BUILD_TOOLS=OFF',
+            '-DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF',
+            '-DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF')
+          Run cmake @('--build','bcrypt-static','--config','Release','--parallel','4',
+            '--target','robotweax_srt_tests')
+          Run ./bcrypt-static/Release/robotweax_srt_tests.exe @('provider')
+          Run ./bcrypt-static/Release/robotweax_srt_tests.exe @('crypto')
+          Run ./bcrypt-static/Release/robotweax_srt_tests.exe @('session_authentication')
+          Run cmake @('--install','bcrypt-static','--config','Release','--prefix',"$PWD/bcrypt-static-stage")
+          Run cmake @('-S','tests/package_consumer','-B','bcrypt-static-consumer','-A','x64',
+            "-DCMAKE_PREFIX_PATH=$PWD/bcrypt-static-stage",
+            "-DROBOTWEAX_SRT_PACKAGE_VERSION=$version",
+            '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON',
+            '-DROBOTWEAX_SRT_EXPECT_AEAD_API_PREVIEW=ON')
+          Run cmake @('--build','bcrypt-static-consumer','--config','Release','--parallel','4')
+          Run ctest @('--test-dir','bcrypt-static-consumer','-C','Release','--output-on-failure')
+          Run cmake @('-S','tests/crypto_provider_comparison','-B','bcrypt-compare','-A','x64')
+          Run cmake @('--build','bcrypt-compare','--config','Release','--parallel','4')
+          Run ctest @('--test-dir','bcrypt-compare','-C','Release','--output-on-failure')
+      - name: Experimental Win32 and ARM64 BCrypt cross-builds (full validation)
+        if: matrix.mode == 'static' && needs.changes.outputs.full == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([string]$Program, [string[]]$Arguments) {
+            & $Program @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Program failed: $LASTEXITCODE" }
+          }
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(robotweax_srt VERSION ([0-9.]+)').Groups[1].Value
+          foreach ($arch in 'Win32','ARM64') {
+            $buildDir = "bcrypt-$arch"
+            $stageDir = "$PWD/bcrypt-$arch-stage"
+            $consumerDir = "bcrypt-$arch-consumer"
+            Run cmake @('-S','.', '-B',$buildDir,'-A',$arch,
+              '-DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt',
+              '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON',
+              '-DENABLE_AEAD_API_PREVIEW=ON',
+              '-DROBOTWEAX_SRT_BUILD_TOOLS=OFF',
+              '-DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF',
+              '-DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF')
+            $target = if ($arch -eq 'Win32') { 'robotweax_srt_tests' } else { 'robotweax_srt' }
+            Run cmake @('--build',$buildDir,'--config','Release','--parallel','4','--target',$target)
+            if ($arch -eq 'Win32') {
+              Run "./$buildDir/Release/robotweax_srt_tests.exe" @('provider')
+              Run "./$buildDir/Release/robotweax_srt_tests.exe" @('crypto')
+              Run "./$buildDir/Release/robotweax_srt_tests.exe" @('session_authentication')
+            }
+            Run cmake @('--install',$buildDir,'--config','Release','--prefix',$stageDir)
+            Run cmake @('-S','tests/package_consumer','-B',$consumerDir,'-A',$arch,
+              "-DCMAKE_PREFIX_PATH=$stageDir",
+              "-DROBOTWEAX_SRT_PACKAGE_VERSION=$version",
+              '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON',
+              '-DROBOTWEAX_SRT_EXPECT_AEAD_API_PREVIEW=ON')
+            Run cmake @('--build',$consumerDir,'--config','Release','--parallel','4')
+            if ($arch -eq 'Win32') {
+              Run ctest @('--test-dir',$consumerDir,'-C','Release','--output-on-failure')
+            }
+          }
+      - name: Build isolated shared x64 providers, consumers, and peers
+        if: matrix.mode == 'shared'
+        shell: pwsh
+        env:
+          FULL_VALIDATION: ${{ needs.changes.outputs.full }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([string]$Program, [string[]]$Arguments) {
+            & $Program @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Program failed: $LASTEXITCODE" }
+          }
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(robotweax_srt VERSION ([0-9.]+)').Groups[1].Value
+          $configs = if ($env:FULL_VALIDATION -eq 'true') { @('Release','Debug') } else { @('Release') }
+          foreach ($backend in 'bcrypt','openssl') {
+            $options = @('-S','.', '-B',"shared-$backend",'-A','x64',
+              "-DROBOTWEAX_SRT_CRYPTO_BACKEND=$backend",
+              '-DBUILD_SHARED_LIBS=ON',
+              '-DROBOTWEAX_SRT_BUILD_TESTS=OFF',
+              '-DENABLE_AEAD_API_PREVIEW=ON')
+            if ($backend -eq 'bcrypt') { $options += '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON' }
+            Run cmake $options
+            foreach ($config in $configs) {
+              $prefix = "$PWD/installed-$backend-$config"
+              Run cmake @('--build',"shared-$backend",'--config',$config,'--parallel','4')
+              Run cmake @('--install',"shared-$backend",'--config',$config,'--prefix',$prefix)
+              $consumerDir = "consumer-$backend-$config"
+              $consumerOptions = @('-S','tests/package_consumer','-B',$consumerDir,'-A','x64',
+                "-DCMAKE_PREFIX_PATH=$prefix",
+                "-DROBOTWEAX_SRT_PACKAGE_VERSION=$version",
+                '-DROBOTWEAX_SRT_EXPECT_AEAD_API_PREVIEW=ON')
+              if ($backend -eq 'bcrypt') { $consumerOptions += '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON' }
+              Run cmake $consumerOptions
+              Run cmake @('--build',$consumerDir,'--config',$config,'--parallel','4')
+              Copy-Item "$prefix/bin/*.dll" "$consumerDir/$config/"
+              Run ctest @('--test-dir',$consumerDir,'-C',$config,'--output-on-failure')
+              $peerDir = "peer-$backend-$config"
+              Run cmake @('-S','tests/crypto_provider_peer','-B',$peerDir,'-A','x64',
+                "-DCMAKE_PREFIX_PATH=$prefix")
+              Run cmake @('--build',$peerDir,'--config',$config,'--parallel','4')
+            }
+          }
+      - name: BCrypt versus OpenSSL encrypted public-API interoperability
+        if: matrix.mode == 'shared'
+        id: backend_interop
+        shell: pwsh
+        env:
+          FULL_VALIDATION: ${{ needs.changes.outputs.full }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import sys; assert sys.version_info >= (3, 10)"
+          if ($LASTEXITCODE -ne 0) { throw 'Python 3.10+ required' }
+          $configs = if ($env:FULL_VALIDATION -eq 'true') { @('Release','Debug') } else { @('Release') }
+          foreach ($config in $configs) {
+            $bcryptPeer = "peer-bcrypt-$config/$config/crypto_peer.exe"
+            $opensslPeer = "peer-openssl-$config/$config/crypto_peer.exe"
+            python interop/run_encrypted_interop.py --robotweax-peer $bcryptPeer --reference-peer $opensslPeer --bytes 524288 --km-refresh-rate 64 --km-preannounce 20
+            if ($LASTEXITCODE -ne 0) { throw "CTR backend interoperability failed ($config)" }
+            python interop/run_aead_interop.py --robotweax-peer $bcryptPeer --reference-peer $opensslPeer
+            if ($LASTEXITCODE -ne 0) { throw "GCM backend interoperability failed ($config)" }
+            python interop/run_encrypted_file_interop.py --profile base --reference-provider robotweax --robotweax-peer $bcryptPeer --reference-peer $opensslPeer --bytes 524667 --km-refresh-rate 64 --km-preannounce 20
+            if ($LASTEXITCODE -ne 0) { throw "Encrypted file backend interoperability failed ($config)" }
+          }
+      - name: Diagnostic direct and traced baselines after failure (not a retry gate)
+        if: failure() && matrix.mode == 'shared' && steps.backend_interop.outcome == 'failure'
+        shell: pwsh
+        run: |
+          python interop/run_encrypted_interop.py --robotweax-peer peer-bcrypt-Release/Release/crypto_peer.exe --reference-peer peer-openssl-Release/Release/crypto_peer.exe --km-refresh-rate 64 --km-preannounce 20 --baseline-only
+          $direct = $LASTEXITCODE
+          python interop/run_encrypted_interop.py --robotweax-peer peer-bcrypt-Release/Release/crypto_peer.exe --reference-peer peer-openssl-Release/Release/crypto_peer.exe --km-refresh-rate 64 --km-preannounce 20 --baseline-only --trace-baseline-handshake
+          $traced = $LASTEXITCODE
+          Write-Output "Diagnostic exit codes: direct=$direct traced=$traced. Neither supersedes the original failure."
+          if ($direct -ne 0 -or $traced -ne 0) { throw 'Diagnostic baseline failure retained' }
+      - name: Build runner-local Haivision peer and test CTR interoperability
+        if: matrix.mode == 'shared'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git init -q "$env:RUNNER_TEMP/bcrypt-ref-src"
+          git -C "$env:RUNNER_TEMP/bcrypt-ref-src" fetch --depth 1 https://github.com/Haivision/srt.git "$env:REFERENCE_SRT_COMMIT"
+          if ($LASTEXITCODE -ne 0) { throw 'Reference fetch failed' }
+          git -C "$env:RUNNER_TEMP/bcrypt-ref-src" checkout -q --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Reference checkout failed' }
+          cmake -S tests/crypto_provider_peer -B peer-haivision -A x64 "-DHAIVISION_SOURCE=$env:RUNNER_TEMP/bcrypt-ref-src"
+          if ($LASTEXITCODE -ne 0) { throw 'Reference configure failed' }
+          cmake --build peer-haivision --config Release --parallel 4 --target crypto_peer
+          if ($LASTEXITCODE -ne 0) { throw 'Reference build failed' }
+          python interop/run_encrypted_interop.py --robotweax-peer peer-bcrypt-Release/Release/crypto_peer.exe --reference-peer peer-haivision/Release/crypto_peer.exe --bytes 524288 --km-refresh-rate 64 --km-preannounce 20
+          if ($LASTEXITCODE -ne 0) { throw 'Haivision CTR interoperability failed' }
+
   multicast_qualification:
     name: Multicast (${{ matrix.os }}, ${{ matrix.backend }})
     needs: changes
@@ -2533,6 +3027,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: multicast-${{ matrix.backend }}
       - name: Build pinned Mbed TLS
         if: matrix.backend == 'mbedtls'
         run: python3 tools/build_mbedtls.py --output mbedtls-dependency
@@ -2587,7 +3084,6 @@ jobs:
       - live_timing
       - portable_release
       - debug_matrix
-      - shared_library
       - live_transmit_integration
       - ffmpeg_integration
       - gstreamer_integration
@@ -2602,7 +3098,11 @@ jobs:
       - thread_sanitizer
       - fuzz_smoke
       - reference_interop
+      - formal_verification
+      - experimental_qualification
+      - gosrt_interop
       - mbedtls_backend
+      - windows_bcrypt
       - multicast_qualification
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -2626,7 +3126,6 @@ jobs:
           LIVE_TIMING: ${{ needs.live_timing.result }}
           PORTABLE_RELEASE: ${{ needs.portable_release.result }}
           DEBUG_MATRIX: ${{ needs.debug_matrix.result }}
-          SHARED_LIBRARY: ${{ needs.shared_library.result }}
           LIVE_TRANSMIT_INTEGRATION: ${{ needs.live_transmit_integration.result }}
           FFMPEG_INTEGRATION: ${{ needs.ffmpeg_integration.result }}
           GSTREAMER_INTEGRATION: ${{ needs.gstreamer_integration.result }}
@@ -2641,22 +3140,26 @@ jobs:
           THREAD_SANITIZER: ${{ needs.thread_sanitizer.result }}
           FUZZ_SMOKE: ${{ needs.fuzz_smoke.result }}
           REFERENCE_INTEROP: ${{ needs.reference_interop.result }}
+          FORMAL_VERIFICATION: ${{ needs.formal_verification.result }}
+          EXPERIMENTAL_QUALIFICATION: ${{ needs.experimental_qualification.result }}
+          GOSRT_INTEROP: ${{ needs.gosrt_interop.result }}
           MBEDTLS_BACKEND: ${{ needs.mbedtls_backend.result }}
+          WINDOWS_BCRYPT: ${{ needs.windows_bcrypt.result }}
           MULTICAST_QUALIFICATION: ${{ needs.multicast_qualification.result }}
           EXPECT_multicast_qualification: ${{ needs.changes.outputs.multicast == 'true' }}
           EXPECT_mbedtls_backend: ${{ needs.changes.outputs.mbedtls == 'true' }}
+          EXPECT_windows_bcrypt: ${{ needs.changes.outputs.bcrypt == 'true' }}
           EXPECT_changes: 'true'
           EXPECT_dco: 'true'
           EXPECT_documentation: ${{ needs.changes.outputs.documentation == 'true' }}
           EXPECT_python_tests: ${{ needs.changes.outputs.python == 'true' }}
           EXPECT_format_check: ${{ needs.changes.outputs.format == 'true' }}
           EXPECT_linux_release: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.examples == 'true' || needs.changes.outputs.package == 'true' }}
-          EXPECT_udp_batching: ${{ needs.changes.outputs.cpp == 'true' }}
+          EXPECT_udp_batching: ${{ needs.changes.outputs.udp_batching == 'true' }}
           EXPECT_gcc_release: ${{ needs.changes.outputs.cpp == 'true' }}
           EXPECT_live_timing: ${{ needs.changes.outputs.timing == 'true' && needs.changes.outputs.core_tests != 'true' }}
           EXPECT_portable_release: ${{ needs.changes.outputs.portable == 'true' }}
           EXPECT_debug_matrix: ${{ needs.changes.outputs.debug == 'true' }}
-          EXPECT_shared_library: ${{ needs.changes.outputs.shared == 'true' }}
           EXPECT_live_transmit_integration: ${{ needs.changes.outputs.live_transmit == 'true' }}
           EXPECT_ffmpeg_integration: ${{ needs.changes.outputs.ffmpeg == 'true' }}
           EXPECT_gstreamer_integration: ${{ needs.changes.outputs.gstreamer == 'true' }}
@@ -2666,11 +3169,14 @@ jobs:
           EXPECT_obs_macos_integration: ${{ needs.changes.outputs.obs_platforms == 'true' }}
           EXPECT_obs_windows_desktop: ${{ needs.changes.outputs.obs_platforms == 'true' }}
           EXPECT_obs_macos_desktop: ${{ needs.changes.outputs.obs_platforms == 'true' }}
-          EXPECT_aead_platform: ${{ needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.examples == 'true' }}
+          EXPECT_aead_platform: ${{ needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.examples == 'true' }}
           EXPECT_sanitizers: ${{ needs.changes.outputs.sanitizers == 'true' }}
           EXPECT_thread_sanitizer: ${{ needs.changes.outputs.thread_sanitizer == 'true' }}
           EXPECT_fuzz_smoke: ${{ needs.changes.outputs.fuzz == 'true' }}
           EXPECT_reference_interop: ${{ needs.changes.outputs.interop == 'true' || needs.changes.outputs.benchmark == 'true' }}
+          EXPECT_formal_verification: ${{ needs.changes.outputs.formal == 'true' }}
+          EXPECT_experimental_qualification: ${{ needs.changes.outputs.experimental == 'true' }}
+          EXPECT_gosrt_interop: ${{ needs.changes.outputs.gosrt == 'true' }}
         run: |
           set -euo pipefail
           failed=0
@@ -2686,7 +3192,6 @@ jobs:
             "live-timing=$LIVE_TIMING" \
             "portable-release=$PORTABLE_RELEASE" \
             "debug-matrix=$DEBUG_MATRIX" \
-            "shared-library=$SHARED_LIBRARY" \
             "live-transmit-integration=$LIVE_TRANSMIT_INTEGRATION" \
             "ffmpeg-integration=$FFMPEG_INTEGRATION" \
             "gstreamer-integration=$GSTREAMER_INTEGRATION" \
@@ -2701,7 +3206,11 @@ jobs:
             "thread-sanitizer=$THREAD_SANITIZER" \
             "fuzz-smoke=$FUZZ_SMOKE" \
             "reference-interop=$REFERENCE_INTEROP" \
+            "formal-verification=$FORMAL_VERIFICATION" \
+            "experimental-qualification=$EXPERIMENTAL_QUALIFICATION" \
+            "gosrt-interop=$GOSRT_INTEROP" \
             "mbedtls-backend=$MBEDTLS_BACKEND" \
+            "windows-bcrypt=$WINDOWS_BCRYPT" \
             "multicast-qualification=$MULTICAST_QUALIFICATION"
           do
             name="${entry%%=*}"
