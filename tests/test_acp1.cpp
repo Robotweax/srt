@@ -5,6 +5,7 @@
 #include "robotweax/srt/codec.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
 #include "robotweax/srt/session_authentication.hpp"
+#include "session_authentication_test_access.hpp"
 #include "srt/srt.h"
 
 #include <algorithm>
@@ -1305,8 +1306,8 @@ TEST(acp1_control_replay_reset_restores_initial_counters)
     REQUIRE(open(listener, first));
     REQUIRE(!open(listener, first));
 
-    caller.reset_control_replay_for_testing();
-    listener.reset_control_replay_for_testing();
+    SessionAuthenticationTestAccess::reset_control_replay(caller);
+    SessionAuthenticationTestAccess::reset_control_replay(listener);
 
     // After resetting both sides, the earlier counter-1 envelope is accepted
     // once again and a freshly sealed envelope produces identical counter-1
@@ -1314,7 +1315,7 @@ TEST(acp1_control_replay_reset_restores_initial_counters)
     REQUIRE(open(listener, first));
     REQUIRE(!open(listener, first));
 
-    listener.reset_control_replay_for_testing();
+    SessionAuthenticationTestAccess::reset_control_replay(listener);
     const auto second = seal(caller, control());
     REQUIRE_EQ(second.size(), first.size());
     REQUIRE(std::equal(second.begin(), second.end(), first.begin()));

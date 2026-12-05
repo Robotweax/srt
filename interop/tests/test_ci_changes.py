@@ -212,13 +212,13 @@ class CiChangeClassifierTests(unittest.TestCase):
         for path in (
             "src/null_packet_deletion.cpp",
             "tests/test_null_packet_deletion.cpp",
-            "tests/test_npd_contract.cpp",
+            "tests/test_npd_transport.cpp",
         ):
             with self.subTest(path=path):
                 self.assertTrue(ci_changes.classify([path]).fuzz)
 
     def test_abi_baselines_select_package_validation_only(self) -> None:
-        for version in ("0.3.7", "development"):
+        for version in ("0.3.7", "0.4.0", "development"):
             with self.subTest(version=version):
                 result = ci_changes.classify(
                     [f"cmake/abi/robotweax-srt-{version}.txt"]

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "robotweax/srt/codec.hpp"
+#include "../tests/session_authentication_test_access.hpp"
 #include "robotweax/srt/session_authentication.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <string_view>
 
@@ -69,15 +71,18 @@ extern "C" int LLVMFuzzerTestOneInput(
         return 0;
     const auto input = std::as_bytes(std::span {data, size});
     for (auto& fixture : established_pairs()) {
+        // A pair that cannot establish would leave nothing to fuzz, so fail
+        // loudly instead of reporting a clean run.
         if (!fixture.valid)
-            continue;
-        fixture.caller.reset_control_replay_for_testing();
-        fixture.listener.reset_control_replay_for_testing();
+            std::abort();
+        SessionAuthenticationTestAccess::reset_control_replay(fixture.caller);
+        SessionAuthenticationTestAccess::reset_control_replay(fixture.listener);
         PacketView opened;
         const auto raw = decode_packet(input);
         if (raw) {
             (void)fixture.listener.open_control(raw.packet, opened);
-            fixture.listener.reset_control_replay_for_testing();
+            SessionAuthenticationTestAccess::reset_control_replay(
+                fixture.listener);
         }
         std::array<std::byte, 1500> wire {};
         std::size_t written = 0;
