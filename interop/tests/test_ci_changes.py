@@ -177,6 +177,12 @@ class CiChangeClassifierTests(unittest.TestCase):
             "interop/tests/test_ci_gate.py",
             "interop/tests/test_ci_artifact_license.py",
             "interop/tests/test_ci_build_scope.py",
+            "tools/build_proverif.py",
+            "tools/run_proverif.py",
+            "tools/verify_release_tag.py",
+            "interop/tests/test_build_proverif.py",
+            "interop/tests/test_macos_ci_batches.py",
+            "interop/tests/test_release_tag.py",
         ):
             with self.subTest(path=path):
                 result = ci_changes.classify([path])
@@ -188,6 +194,39 @@ class CiChangeClassifierTests(unittest.TestCase):
                 self.assertFalse(result.interop)
                 self.assertFalse(result.full)
                 self.assertEqual(result.reference_profiles(), ())
+
+    def test_macos_batch_driver_selects_the_jobs_that_execute_it(self) -> None:
+        result = ci_changes.classify(["tools/run_macos_ci_tests.py"])
+        self.assertTrue(result.code)
+        self.assertTrue(result.python)
+        self.assertTrue(result.core_tests)
+        self.assertTrue(result.portable)
+        self.assertTrue(result.debug)
+        self.assertFalse(result.cpp)
+        self.assertFalse(result.sanitizers)
+        self.assertFalse(result.interop)
+        self.assertFalse(result.full)
+        self.assertEqual(result.reference_profiles(), ())
+
+    def test_null_packet_deletion_sources_select_fuzz(self) -> None:
+        for path in (
+            "src/null_packet_deletion.cpp",
+            "tests/test_null_packet_deletion.cpp",
+            "tests/test_npd_contract.cpp",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(ci_changes.classify([path]).fuzz)
+
+    def test_abi_baselines_select_package_validation_only(self) -> None:
+        for version in ("0.3.7", "development"):
+            with self.subTest(version=version):
+                result = ci_changes.classify(
+                    [f"cmake/abi/robotweax-srt-{version}.txt"]
+                )
+                self.assertTrue(result.package)
+                self.assertTrue(result.shared)
+                self.assertFalse(result.full)
+                self.assertFalse(result.interop)
 
     def test_documentation_checker_selects_its_actual_execution(self) -> None:
         result = ci_changes.classify(

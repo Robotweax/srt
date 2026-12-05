@@ -36,11 +36,15 @@ PYTHON_TOOLING_FILES = {
     "interop/tests/test_ci_build_scope.py",
     "tools/build_proverif.py",
     "tools/run_proverif.py",
-    "tools/run_macos_ci_tests.py",
     "tools/verify_release_tag.py",
     "interop/tests/test_build_proverif.py",
     "interop/tests/test_macos_ci_batches.py",
     "interop/tests/test_release_tag.py",
+}
+# The macOS batch driver is only executed by the macOS Release and Debug test
+# steps. Its unit tests mock ctest, so a change must also run those jobs.
+MACOS_TEST_DRIVER_FILES = {
+    "tools/run_macos_ci_tests.py",
 }
 MBEDTLS_TOOLING_FILES = {
     "tools/build_mbedtls.py",
@@ -631,6 +635,13 @@ def classify(
         if path in PYTHON_TOOLING_FILES:
             change_set.code = True
             change_set.python = True
+            continue
+        if path in MACOS_TEST_DRIVER_FILES:
+            change_set.code = True
+            change_set.python = True
+            change_set.core_tests = True
+            change_set.portable = True
+            change_set.debug = True
             continue
         if path in MBEDTLS_TOOLING_FILES:
             change_set.code = True
