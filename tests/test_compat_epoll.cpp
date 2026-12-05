@@ -650,8 +650,12 @@ TEST(compat_epoll_reports_group_updates_once_and_only_through_uwait)
                    static_cast<int>(events.size()), 0),
         0);
 
-    REQUIRE_EQ(srt_epoll_release(eid), 0);
+    // Closing a group with a previously observed update does not publish
+    // a new UPDATE when its readiness record disappears.
     REQUIRE_EQ(srt_close(group), 0);
+    REQUIRE_EQ(srt_epoll_uwait(eid, events.data(), 2, 0), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
+    REQUIRE_EQ(srt_epoll_release(eid), 0);
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 
@@ -1276,6 +1280,29 @@ TEST(compat_epoll_reports_a_closed_socket_once_and_then_removes_it)
             &write_count, 0, nullptr, nullptr, nullptr, nullptr),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
+}
+
+TEST(compat_epoll_silent_close_checks_empty_in_the_same_wait)
+{
+    SparseEpollFixture fixture;
+    const int poll = fixture.poll();
+    const int watched = SRT_EPOLL_IN;
+    for (const bool legacy : {false, true}) {
+        const auto socket = fixture.socket();
+        REQUIRE_EQ(srt_epoll_add_usock(poll, socket, &watched), 0);
+        REQUIRE_EQ(srt_close(socket), 0);
+        if (legacy) {
+            SRTSOCKET readable {};
+            int count = 1;
+            REQUIRE_EQ(srt_epoll_wait(poll, &readable, &count, nullptr, nullptr,
+                           0, nullptr, nullptr, nullptr, nullptr),
+                SRT_ERROR);
+        } else {
+            SRT_EPOLL_EVENT event {};
+            REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), SRT_ERROR);
+        }
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
+    }
 }
 
 TEST(compat_epoll_subscription_churn_unlinks_queued_notifications)

@@ -332,7 +332,7 @@ void update_report(PollRecord& record, Subscription& subscription) noexcept
     subscription.report = edge ? current & ~subscription.edge_seen : current;
     if (edge)
         subscription.edge_seen &= current;
-    if ((subscription.events & SRT_EPOLL_UPDATE) != 0
+    if (!readiness.released && (subscription.events & SRT_EPOLL_UPDATE) != 0
         && readiness.update_version != subscription.update_seen) {
         subscription.update_pending = readiness.update_version;
         subscription.report |= SRT_EPOLL_UPDATE;
@@ -420,6 +420,11 @@ void set_subscription(
     remove_ready(record, entry->second);
     remove_deadline(record, entry->second);
     entry->second = std::move(replacement);
+}
+bool empty_wait_disallowed(const PollRecord& record) noexcept
+{
+    return record.user_sockets.empty() && record.system_sockets.empty()
+        && (record.flags & SRT_EPOLL_ENABLE_EMPTY) == 0;
 }
 void collect_user_events(PollRecord& record,
     std::size_t maximum = std::numeric_limits<std::size_t>::max())
@@ -830,10 +835,7 @@ int epoll_wait(
             if (record->released) {
                 return fail(SRT_EINVPOLLID);
             }
-            const bool empty = record->user_sockets.empty()
-                && record->system_sockets.empty();
-            if (empty
-                && (record->flags & SRT_EPOLL_ENABLE_EMPTY) == 0) {
+            if (empty_wait_disallowed(*record)) {
                 return fail(SRT_EPOLLEMPTY);
             }
             if ((record->flags & SRT_EPOLL_ENABLE_OUTPUTCHECK) != 0) {
@@ -935,6 +937,8 @@ int epoll_wait(
             if (total != 0) {
                 return total;
             }
+            if (empty_wait_disallowed(*record))
+                return fail(SRT_EPOLLEMPTY);
             if (record->wake_pending) {
                 record->wake_pending = false;
                 return fail(SRT_ETIMEOUT);
@@ -1002,8 +1006,7 @@ int epoll_uwait(
             if (!record->system_sockets.empty()) {
                 return fail(SRT_EINVPARAM);
             }
-            if (record->user_sockets.empty()
-                && (record->flags & SRT_EPOLL_ENABLE_EMPTY) == 0) {
+            if (empty_wait_disallowed(*record)) {
                 return fail(SRT_EPOLLEMPTY);
             }
             if ((record->flags & SRT_EPOLL_ENABLE_OUTPUTCHECK) != 0
@@ -1038,6 +1041,8 @@ int epoll_uwait(
                 }
                 return written;
             }
+            if (empty_wait_disallowed(*record))
+                return fail(SRT_EPOLLEMPTY);
             if (record->wake_pending) {
                 record->wake_pending = false;
                 return 0;
