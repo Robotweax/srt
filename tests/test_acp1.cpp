@@ -1344,6 +1344,11 @@ struct InMemoryRendezvousBridge {
     bool drop_genuine_conclusion = false;
     std::string_view forged_packet_filter;
     bool inject_pre_wave_initiator_probes = false;
+    // Copies of each side's first authenticated CONCLUSION, delivered ahead
+    // of it with the handshake extension type swapped (HSREQ <-> HSRSP).
+    unsigned swapped_type_forgeries = 0;
+    std::array<bool, 2> swapped_type_done {};
+    std::atomic_uint swapped_type_injected {0};
     std::atomic_uint injected {0};
     std::atomic_uint responder_index {0};
     std::mutex mutex;
@@ -1524,6 +1529,36 @@ struct InMemoryRendezvousBridge {
         responder_index = dst;
     }
 
+    void inject_swapped_type_forgeries(unsigned dst, IpEndpoint sender,
+        std::span<const std::byte> genuine, HandshakeExtensionType original)
+    {
+        // The first extension block follows the 16-byte SRT header and the
+        // 48-byte handshake body; its type is a big-endian 16-bit word.
+        constexpr std::size_t type_offset = 64U;
+        const bool request =
+            original == HandshakeExtensionType::handshake_request;
+        std::vector<std::byte> forged {genuine.begin(), genuine.end()};
+        if (forged.size() < type_offset + 2U
+            || forged[type_offset] != std::byte {0}
+            || forged[type_offset + 1U]
+                != (request ? std::byte {1} : std::byte {2})) {
+            record_pump_failure("unexpected handshake extension layout");
+            return;
+        }
+        forged[type_offset + 1U] = request ? std::byte {2} : std::byte {1};
+        const auto decoded = decode_handshake_datagram(forged);
+        if (!decoded || !decoded.message.has_handshake_extension
+            || decoded.message.extension_type == original
+            || !decoded.message.has_session_authentication) {
+            record_pump_failure("swapped-type forgery did not decode");
+            return;
+        }
+        for (unsigned k = 0; k < swapped_type_forgeries; ++k) {
+            deliver_one(*channels[dst], sender, forged);
+            ++swapped_type_injected;
+        }
+    }
+
     void inject_tentative_initiator_probes(unsigned rsp_idx)
     {
         const unsigned ini_idx = 1U - rsp_idx;
@@ -1669,6 +1704,17 @@ struct InMemoryRendezvousBridge {
                         }
                         continue;
                     }
+                    if (swapped_type_forgeries > 0U && decoded
+                        && decoded.message.packet.request
+                            == HandshakeRequest::conclusion
+                        && decoded.message.has_handshake_extension
+                        && decoded.message.has_session_authentication
+                        && !swapped_type_done[pkt.destination]) {
+                        swapped_type_done[pkt.destination] = true;
+                        inject_swapped_type_forgeries(pkt.destination,
+                            pkt.sender, pkt.bytes,
+                            decoded.message.extension_type);
+                    }
                     const bool is_initiator_conclusion = decoded
                         && decoded.message.packet.request
                             == HandshakeRequest::conclusion
@@ -1715,6 +1761,89 @@ struct InMemoryRendezvousBridge {
     }
 };
 } // namespace
+
+TEST(acp1_rendezvous_tolerates_conclusions_of_the_other_extension_type)
+{
+    // A WAVEAHAND observer knows the cookie, socket id and flow window. It
+    // sends the Initiator a CONCLUSION carrying HSREQ and the Responder one
+    // carrying HSRSP, each ahead of the genuine packet. Neither is a proof,
+    // so both only count against the bounded allowance and setup completes.
+    constexpr std::string_view secret = "acp1-rendezvous-swapped-type-secret";
+    Sockets sockets;
+    const std::array handles {sockets.create(), sockets.create()};
+    std::array<sockaddr_storage, 2> addresses {};
+    InMemoryRendezvousBridge bridge;
+    bridge.swapped_type_forgeries = 2;
+    for (unsigned i = 0; i < 2; ++i) {
+        set(handles[i], SRTO_CRYPTOMODE, 2);
+        set(handles[i], SRTO_PBKEYLEN, 16);
+        set(handles[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+        set(handles[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+        set(handles[i], SRTO_RENDEZVOUS, 1);
+        set(handles[i], SRTO_LATENCY, 0);
+        set(handles[i], SRTO_CONNTIMEO, 1500);
+        REQUIRE_EQ(srt_setsockflag(handles[i], SRTO_PASSPHRASE, secret.data(),
+                       static_cast<int>(secret.size())),
+            0);
+        sockaddr_in local {};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        local.sin_port = 0;
+        REQUIRE_EQ(srt_bind(handles[i], reinterpret_cast<sockaddr*>(&local),
+                       sizeof(local)),
+            0);
+        int namelen = sizeof(addresses[i]);
+        REQUIRE_EQ(srt_getsockname(handles[i],
+                       reinterpret_cast<sockaddr*>(&addresses[i]), &namelen),
+            0);
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&addresses[i]);
+        bridge.endpoints[i] = IpEndpoint {Ipv4Endpoint {
+            .address = {127, 0, 0, 1},
+            .port = ntohs(sin->sin_port),
+        }};
+        bridge.records[i] = compat::SocketRegistry::instance().find(handles[i]);
+        REQUIRE(bridge.records[i] != nullptr);
+        bridge.channels[i] = bridge.records[i]->channel;
+        REQUIRE(bridge.channels[i] != nullptr);
+        bridge.contexts[i] = {&bridge, i};
+        bridge.channels[i]->set_send_hook_for_testing(
+            InMemoryRendezvousBridge::send_hook, &bridge.contexts[i]);
+    }
+
+    std::thread pump([&] {
+        bridge.run_pump();
+    });
+    std::array<int, 2> status {SRT_ERROR, SRT_ERROR};
+    std::array<int, 2> error {};
+    std::array<std::thread, 2> connectors;
+    for (unsigned i = 0; i < 2; ++i) {
+        connectors[i] = std::thread([&, i] {
+            status[i] = srt_connect(handles[i],
+                reinterpret_cast<sockaddr*>(&addresses[1U - i]),
+                sizeof(sockaddr_in));
+            error[i] = srt_getlasterror(nullptr);
+        });
+    }
+    for (auto& connector : connectors) {
+        connector.join();
+    }
+    {
+        std::lock_guard lock(bridge.mutex);
+        bridge.stop = true;
+    }
+    bridge.cv.notify_all();
+    pump.join();
+    bridge.detach();
+
+    REQUIRE_EQ(bridge.pump_failure, std::string_view {});
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE_EQ(error[i], 0);
+        REQUIRE_EQ(status[i], 0);
+        REQUIRE(flag(handles[i], SRTO_ROBOTWEAX_ACP1_ACTIVE));
+    }
+    // Both directions were attacked: two forgeries per side.
+    REQUIRE_EQ(bridge.swapped_type_injected.load(), 4U);
+}
 
 TEST(acp1_rendezvous_responder_ignores_forged_conclusions_without_latching)
 {
