@@ -18,9 +18,17 @@ deterministic known-answer and wire-tampering suites, `LibFuzzer`
 `Mbed TLS` / `BCrypt`) interop, the
 [whole-repository security source review](security-review-2026-11-04.md), and
 maintainer + AI-assisted cryptographic source audit. **Provenance disclosure:**
-ACP1 has **not** undergone an external third-party human cryptographic audit,
-and legacy unauthenticated sessions remain subject to
-[#112](https://github.com/Robotweax/srt/issues/112).
+ACP1 has **not** undergone an external third-party human cryptographic audit.
+Default unauthenticated passphrase sessions intentionally retain
+Haivision-compatible wire behavior (bounded-history replay rejection plus
+recovery on subsequent rotation); see the
+[long-horizon KMREQ replay compatibility boundary](encryption.md#long-horizon-kmreq-replay-compatibility-boundary).
+Live-UDP qualification covers long-horizon (`>= 36` rotations) `0x7f05`
+`KMREQ`/`KMRSP` replay rejection across Caller/Listener (`v3`), Rendezvous
+(`v4`), Broadcast/Backup Groups (`v5`, including per-member key/counter
+isolation and cross-member replay rejection), and Group Rendezvous (`v6`), as
+well as rejection of a stale inner `0x7f03` `KMREQ` re-wrapped inside a fresh
+outer `0x7f05` control sequence.
 
 ## Opt-in and compatibility
 

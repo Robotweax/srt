@@ -206,10 +206,12 @@ class CiTestRegistrationTests(unittest.TestCase):
             "robotweax_srt_arq_transport_tests", "robotweax_srt_npd_tests",
             "robotweax_srt_transport_runtime_tests",
             "robotweax_srt_session_auth_admission_tests",
+            "robotweax_srt_kmreq_long_horizon_tests",
             "robotweax_srt_acp1_tests",
             "robotweax_srt_acp1_rendezvous_tests",
             "robotweax_srt_acp1_groups_tests",
             "robotweax_srt_acp1_group_rendezvous_tests",
+            "robotweax_srt_acp1_kmreq_long_horizon_tests",
             "robotweax_srt_group_join_rollover_tests",
             "robotweax_srt_rotation_ctr_tests", "robotweax_srt_rotation_gcm_tests",
             "robotweax_srt_rotation_transition_tests", "robotweax_srt_rotation_blackout_tests",
@@ -258,6 +260,7 @@ class CiTestRegistrationTests(unittest.TestCase):
             "compat_runtime_keeps_live_data_flowing_while_a_key_response_is_late",
             "stale_drop_coverage", "stale_nak", "standby_rtt_native_runtime_", "compat_group_connect_joins_with_unread_messages_across_rollover",
             "tsbpd_rtt", "multicast_dispatch", "hybrid_", "hybrid_network_", "hybrid_key_network_", "hybrid_load_network_", "hybrid_soak_network_", "hybrid_harness_network_", "compat_idle_readiness_", "arq_transport_", "npd_",
+            "kmreq_long_horizon_",
             "compat_group_", "platform_timing_report",
         ])
         self.assertEqual(commands["robotweax_srt_platform_timing_report"], [
@@ -382,6 +385,9 @@ class CiTestRegistrationTests(unittest.TestCase):
         self.assertEqual(commands["robotweax_srt_session_auth_admission_tests"], [
             "--include", "srt_compat_session_auth_admission_",
         ])
+        self.assertEqual(commands["robotweax_srt_kmreq_long_horizon_tests"], [
+            "--include", "kmreq_long_horizon_", "--exclude", "acp1_", "peer_auth_",
+        ])
         self.assertEqual(commands["robotweax_srt_transport_runtime_tests"], [
             "--include", "compat_runtime_", "--exclude", "compat_runtime_rotation_",
             "key_length", "compat_runtime_keeps_live_data_flowing_while_a_key_response_is_late",
@@ -394,6 +400,7 @@ class CiTestRegistrationTests(unittest.TestCase):
         self.assertIsNotNone(bounded_properties)
         profile_partitions = {
             "robotweax_srt_session_auth_admission_tests",
+            "robotweax_srt_kmreq_long_horizon_tests",
             "robotweax_srt_gcm_profile_tests",
             "robotweax_srt_sensor_gcm_aes128_tests",
             "robotweax_srt_sensor_gcm_aes192_tests",
@@ -437,12 +444,14 @@ class CiTestRegistrationTests(unittest.TestCase):
             "robotweax_srt_acp1_rendezvous_tests",
             "robotweax_srt_acp1_groups_tests",
             "robotweax_srt_acp1_group_rendezvous_tests",
+            "robotweax_srt_acp1_kmreq_long_horizon_tests",
         }
         for name in partitions - profile_partitions - stale_partitions - network_partitions - acp1_partitions:
             self.assertIn(name, bounded_properties.group(1))
         self.assertEqual(commands["robotweax_srt_acp1_tests"], [
             "--include", "acp1", "--exclude", "acp1_rendezvous",
             "acp1_groups", "acp1_group_rendezvous",
+            "acp1_kmreq_long_horizon",
         ])
         for name in acp1_partitions:
             if name != "robotweax_srt_acp1_tests":

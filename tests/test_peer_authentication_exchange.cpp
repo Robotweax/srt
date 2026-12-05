@@ -12297,3 +12297,168 @@ TEST(ag1_child_profile_ag1_record_group_type)
     fixture.require_no_proof(true);
 }
 #endif // ROBOTWEAX_SRT_PRIVATE_AG1_P1
+
+TEST(peer_auth_kmreq_long_horizon_replay_preserves_key_and_data)
+{
+    PublicPeerSockets sockets;
+    for (const auto s : {sockets.listener, sockets.caller}) {
+        const std::int32_t timeout_ms = 3000;
+        const std::int32_t refresh = 8;
+        const std::int32_t preannounce = 2;
+        const std::int32_t latency = 0;
+        REQUIRE_EQ(
+            srt_setsockflag(s, SRTO_CONNTIMEO, &timeout_ms, sizeof(timeout_ms)),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(s, SRTO_SNDTIMEO, &timeout_ms, sizeof(timeout_ms)),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(s, SRTO_RCVTIMEO, &timeout_ms, sizeof(timeout_ms)),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(s, SRTO_LATENCY, &latency, sizeof(latency)), 0);
+        REQUIRE_EQ(
+            srt_setsockflag(s, SRTO_KMREFRESHRATE, &refresh, sizeof(refresh)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(s, SRTO_KMPREANNOUNCE, &preannounce,
+                       sizeof(preannounce)),
+            0);
+    }
+    sockets.listen();
+    std::thread accept_thread([&] {
+        sockets.child = srt_accept(sockets.listener, nullptr, nullptr);
+    });
+    REQUIRE_EQ(sockets.connect(), 0);
+    accept_thread.join();
+    REQUIRE(sockets.child != SRT_INVALID_SOCK);
+
+    struct Captured {
+        std::vector<std::byte> bytes;
+        IpEndpoint peer {};
+    };
+    struct WireHook {
+        std::shared_ptr<compat::DatagramChannel> channel;
+        mutable std::mutex mutex;
+        std::vector<Captured> kmreqs;
+        std::vector<Captured> kmrsps;
+
+        static UdpIoResult on_send(std::span<const std::byte> datagram,
+            IpEndpoint destination, void* context) noexcept
+        {
+            auto* self = static_cast<WireHook*>(context);
+            const auto decoded = decode_packet(datagram);
+            if (decoded && decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.type == ControlType::user_defined) {
+                const auto sub = decoded.packet.control.subtype;
+                if (sub == authenticated_key_request_subtype
+                    || sub == authenticated_key_response_subtype) {
+                    std::lock_guard lock(self->mutex);
+                    auto& list = sub == authenticated_key_request_subtype
+                        ? self->kmreqs
+                        : self->kmrsps;
+                    std::vector<std::byte> copy(
+                        datagram.begin(), datagram.end());
+                    if (list.empty() || list.back().bytes != copy) {
+                        list.push_back(Captured {
+                            .bytes = std::move(copy), .peer = destination});
+                    }
+                }
+            }
+            return self->channel->socket.send_to(datagram, destination);
+        }
+
+        void detach()
+        {
+            if (channel != nullptr) {
+                channel->set_send_hook_for_testing(nullptr, nullptr);
+                channel.reset();
+            }
+        }
+        ~WireHook()
+        {
+            detach();
+        }
+    };
+
+    const auto channel_of = [](SRTSOCKET s) {
+        const auto record = compat::SocketRegistry::instance().find(s);
+        REQUIRE(record != nullptr);
+        std::lock_guard lock(record->mutex);
+        REQUIRE(record->channel != nullptr);
+        return record->channel;
+    };
+
+    WireHook caller_hook {.channel = channel_of(sockets.caller)};
+    WireHook listener_hook {.channel = channel_of(sockets.child)};
+    caller_hook.channel->set_send_hook_for_testing(
+        WireHook::on_send, &caller_hook);
+    listener_hook.channel->set_send_hook_for_testing(
+        WireHook::on_send, &listener_hook);
+
+    std::uint32_t seq = 1;
+    const auto send_recv_batch = [&](int count) {
+        std::array<char, 1500> received {};
+        for (int i = 0; i < count; ++i) {
+            std::array<char, 64> payload {};
+            const auto id = seq++;
+            std::memcpy(payload.data(), &id, sizeof(id));
+            for (std::size_t k = sizeof(id); k < payload.size(); ++k) {
+                payload[k] = static_cast<char>((id + k) & 0xffU);
+            }
+            REQUIRE_EQ(srt_sendmsg(sockets.caller, payload.data(),
+                           static_cast<int>(payload.size()), -1, 1),
+                static_cast<int>(payload.size()));
+            REQUIRE_EQ(srt_recvmsg(sockets.child, received.data(),
+                           static_cast<int>(received.size())),
+                static_cast<int>(payload.size()));
+            REQUIRE_EQ(
+                std::memcmp(received.data(), payload.data(), payload.size()),
+                0);
+        }
+    };
+
+    // Drive >= 40 live key rotations over loopback UDP.
+    for (int round = 0; round < 42; ++round) {
+        send_recv_batch(8);
+    }
+
+    Captured stale_req {};
+    Captured stale_rsp {};
+    std::size_t rotations_before = 0;
+    {
+        std::lock_guard l1(caller_hook.mutex);
+        std::lock_guard l2(listener_hook.mutex);
+        REQUIRE(caller_hook.kmreqs.size() >= 38U);
+        REQUIRE(listener_hook.kmrsps.size() >= 38U);
+        stale_req = caller_hook.kmreqs.front();
+        stale_rsp = listener_hook.kmrsps.front();
+        rotations_before = caller_hook.kmreqs.size();
+    }
+
+    // Re-inject rotation-1 0x7f03 and 0x7f04 over UDP multiple times.
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE_EQ(
+            caller_hook.channel->socket.send_to(stale_req.bytes, stale_req.peer)
+                .error,
+            Error::none);
+        REQUIRE_EQ(listener_hook.channel->socket
+                       .send_to(stale_rsp.bytes, stale_rsp.peer)
+                       .error,
+            Error::none);
+    }
+
+    // Verify uninterrupted byte-exact DATA and subsequent rotations.
+    for (int round = 0; round < 6; ++round) {
+        send_recv_batch(8);
+    }
+    {
+        std::lock_guard l1(caller_hook.mutex);
+        REQUIRE(caller_hook.kmreqs.size() >= rotations_before + 4U);
+    }
+    SRT_TRACEBSTATS stats {};
+    REQUIRE_EQ(srt_bstats(sockets.child, &stats, 0), 0);
+    REQUIRE_EQ(stats.pktRcvUndecryptTotal, 0);
+
+    caller_hook.detach();
+    listener_hook.detach();
+}

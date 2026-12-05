@@ -549,6 +549,26 @@ a fresh announcement. Unused provisional replacements can still be removed to
 recover original retransmissions, while older legitimate generations remain
 available.
 
+### Long-horizon KMREQ replay compatibility boundary
+
+Default passphrase mode (`SRTO_ROBOTWEAX_SESSIONAUTH = false`) preserves
+`draft-sharabayko-srt-01` and Haivision `v1.5.x` wire compatibility (`KEKI == 0`,
+unauthenticated `SRT_CMD_KMREQ` and `SRT_CMD_KMRSP`). Changing the default wire
+format to carry a MAC or monotonic key epoch would break interoperability with
+standard SRT peers. Default passphrase mode therefore provides **bounded-history
+replay rejection plus recovery on subsequent legitimate rotation**, not
+unbounded key-epoch freshness.
+
+Applications that require unbounded long-horizon `KMREQ`/`KMRSP` replay
+protection must opt into one of the authenticated profiles:
+
+| Profile | Topologies | Data cipher | Key-control replay protection |
+| --- | --- | --- | --- |
+| Default passphrase (`SRTO_ROBOTWEAX_SESSIONAUTH = false`) | All Haivision-compatible modes | `AES-CTR` or `AES-GCM` | Bounded-history rejection (4 retired generations per selector) + recovery on subsequent rotation |
+| `SRTO_ROBOTWEAX_SESSIONAUTH = true` ([session-authentication.md](session-authentication.md)) | Caller/Listener | `AES-CTR` or `AES-GCM` | Unbounded monotonic `uint64` `0x7f03`/`0x7f04` MAC counters; fail-closed negotiation without downgrade |
+| `SRTO_ROBOTWEAX_PEERAUTH` (`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`) | Caller/Listener (and Backup groups when enabled) | `AES-GCM` | Unbounded monotonic `uint64` `0x7f03`/`0x7f04` MAC counters bound to mutual peer identity |
+| `SRTO_ROBOTWEAX_ACP1_REQUIRED = true` ([experimental-acp1.md](experimental-acp1.md)) | Caller/Listener (`v3`), Rendezvous (`v4`), Broadcast/Backup Groups (`v5`), Group Rendezvous (`v6`) | `AES-GCM` mandatory | Unbounded monotonic `0x7f03`/`0x7f04` counters inside `0x7f05` directional control envelopes, with per-member group isolation |
+
 A delayed DATA packet names only its selector, which both the retired and the
 current generation share. Generations occupy disjoint, ordered sequence ranges
 and the companion selector's generation lies between two generations of one
