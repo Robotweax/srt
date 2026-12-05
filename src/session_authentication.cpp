@@ -43,8 +43,13 @@ bool equal(
         difference |= std::to_integer<unsigned>(left[i] ^ right[i]);
 #if defined(__GNUC__) || defined(__clang__)
     asm volatile("" : "+r"(difference));
-#endif
     return difference == 0;
+#elif defined(_MSC_VER)
+    volatile unsigned sink = difference;
+    return sink == 0;
+#else
+    return difference == 0;
+#endif
 }
 void put64(std::span<std::byte, 8> out, std::uint64_t value) noexcept
 {

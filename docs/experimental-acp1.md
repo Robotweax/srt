@@ -187,6 +187,19 @@ CONNECTED only after its protected runtime is installed; ACTIVE is then true.
 Lost AGREEMENT is recovered by the Responder's authenticated HSRSP retry and
 the connected Initiator's cached authenticated AGREEMENT.
 
+In both version-4 Rendezvous and version-6 Group Rendezvous, the Responder
+validates and unwraps the incoming `KMREQ` before latching session
+authentication so an observer without a valid passphrase-wrapped `KMREQ` cannot
+pin a forged `caller_nonce` or abort setup on a single spoofed `CONCLUSION` (an
+on-path attacker replaying a genuine Initiator `KMREQ` with a mutated
+`caller_nonce` is instead rejected when handshake proof verification fails).
+Symmetric with Initiator spoof resistance, up to 4 unverified or bad-passphrase
+Responder `CONCLUSION` packets are ignored before setup fails closed with
+`SRT_ESECFAIL` (`SRT_REJ_BADSECRET`); consequently, a misconfigured passphrase
+combined with a very short `SRTO_CONNTIMEO` (fewer than 4 retransmissions) can
+end as a connection timeout (`SRT_ENOSERVER` / `SRT_REJ_TIMEOUT`, or
+`SRT_ETIMEOUT` on `srt_epoll_wait`) instead of `SRT_ESECFAIL`.
+
 The 32-byte PBKDF result is used as the pseudorandom key for two single-block
 [HKDF-Expand](https://www.rfc-editor.org/rfc/rfc5869) operations:
 

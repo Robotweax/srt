@@ -2172,6 +2172,10 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
         configuration.has_distinct_peer_initial_sequence
         ? configuration.peer_initial_sequence
         : configuration.initial_sequence;
+    if (crypto_ != nullptr && crypto_->enabled()) {
+        crypto_->note_accepted_receive_sequence(EncryptionKey::none,
+            peer_initial_sequence.advanced(SequenceNumber::mask));
+    }
     const std::size_t fec_payload_size =
         effective_fec_payload_size(configuration, crypto_);
     if (row_only_fec) {
@@ -2855,9 +2859,14 @@ bool ConnectionRuntime::discard_received_before_locked(
     if (result != Error::none) {
         return false;
     }
-    if (session_.receive_buffer().first_stored_sequence()
-        == previous_sequence) {
+    const SequenceNumber current_sequence =
+        session_.receive_buffer().first_stored_sequence();
+    if (current_sequence == previous_sequence) {
         return true;
+    }
+    if (crypto_ != nullptr && crypto_->enabled()) {
+        crypto_->note_accepted_receive_sequence(EncryptionKey::none,
+            current_sequence.advanced(SequenceNumber::mask));
     }
     sample_receiver_buffer_statistics(now_microseconds());
     if (!session_.data_ready_at(now_microseconds())) {
@@ -4409,11 +4418,13 @@ bool ConnectionRuntime::authenticate_fec_recovery(
     const auto protected_payload = decode_protected_payload(packet.payload,
         options_.payload_budget(peer_.wire_family(), CryptoMode::aes_gcm));
     std::array<std::byte, maximum_data_payload_size> plaintext {};
+    CryptoSession::PendingReceivePosition unused_position;
     if (!protected_payload
         || crypto_->open(packet.data, protected_payload.payload.ciphertext,
                protected_payload.payload.authentication_tag,
                std::span {plaintext}.first(
-                   protected_payload.payload.ciphertext.size()))
+                   protected_payload.payload.ciphertext.size()),
+               unused_position)
             != Error::none) {
         statistics_.note_receiver_undecryptable(packet.payload.size());
         return false;
@@ -4766,10 +4777,25 @@ bool ConnectionRuntime::service_key_rotation(
     return true;
 }
 
+bool ConnectionRuntime::data_sequence_within_epoch_locked(
+    SequenceNumber sequence) const noexcept
+{
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_) {
+        return true;
+    }
+#endif
+    constexpr auto limit =
+        static_cast<std::int32_t>(SequenceNumber::half_range / 2U);
+    const std::int32_t distance = sequence.distance_from(
+        session_.receive_buffer().first_stored_sequence());
+    return distance >= -limit && distance <= limit;
+}
+
 bool ConnectionRuntime::process_reliability_packet_locked(
     const PacketView& packet, std::uint64_t now,
     ReliabilityReceiveContext context, bool wire_received,
-    std::span<const std::byte> authenticated_plaintext,
+    PreauthenticatedData preauthenticated,
     std::optional<hybrid::DataPath> observation_path,
     std::uint64_t observation_arrival_us) noexcept
 {
@@ -4810,6 +4836,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
         filter_disposition
         == PacketFilterReceiveDisposition::
             consume_filter_control;
+    CryptoSession::PendingReceivePosition pending_gcm_position =
+        preauthenticated.position;
     if (packet.kind == PacketKind::data) {
         if (options_.enforced_encryption()
             && packet.data.encryption_key != EncryptionKey::none
@@ -4821,10 +4849,15 @@ bool ConnectionRuntime::process_reliability_packet_locked(
             // FEC control payloads contain recovery bytes for ciphertext;
             // the outer KK selector is descriptive and does not request a
             // second decryption pass.
-        } else if (!authenticated_plaintext.empty()) {
+        } else if (preauthenticated.position.valid()) {
             clear_packet.data.encryption_key = EncryptionKey::none;
-            clear_packet.payload = authenticated_plaintext;
+            clear_packet.payload = preauthenticated.plaintext;
         } else if (crypto_ != nullptr && crypto_->enabled()) {
+            if (!context.filter_supplied
+                && !data_sequence_within_epoch_locked(packet.data.sequence)) {
+                statistics_.note_receiver_undecryptable(packet.payload.size());
+                return false;
+            }
             if (options_.enforced_encryption()
                 && packet.data.encryption_key == EncryptionKey::none) {
                 statistics_.note_receiver_undecryptable(packet.payload.size());
@@ -4849,7 +4882,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
                     protected_payload.payload.ciphertext.size());
                 decrypted = crypto_->open(packet.data,
                     protected_payload.payload.ciphertext,
-                    protected_payload.payload.authentication_tag, destination);
+                    protected_payload.payload.authentication_tag, destination,
+                    pending_gcm_position);
             } else {
                 destination =
                     std::span {clear_payload}.first(packet.payload.size());
@@ -4961,26 +4995,23 @@ bool ConnectionRuntime::process_reliability_packet_locked(
         }
     }
     if (packet.kind == PacketKind::data && crypto_ != nullptr
-        && crypto_->enabled() && !crypto_->authenticated_data_enabled()
-        && !consume_filter_control
+        && crypto_->enabled() && !consume_filter_control
         && (processed.receiver_packet_accepted_unique
             || processed.receiver_member_copy_behind_group)
         && packet.data.encryption_key != EncryptionKey::none) {
-        // AES-CTR cannot authenticate a packet. Only a sequence the receive
-        // window accepted may advance the key-generation frontier and the
-        // accepted range of the generation that decrypted it; a spoofed
-        // far-ahead sequence would otherwise misroute later packets to a
-        // retired key after the next rotation.
-        //
-        // A group member also reports its copy of a sequence the group has
-        // already taken from another member. Such a copy lies behind the
-        // member's window, so it cannot move the frontier ahead of what the
-        // group accepted. Without it, a member whose copies of one whole key
-        // generation all arrived second has no position of that generation,
-        // and it opens the first copies of the next generation under the same
-        // selector with the retired key.
-        crypto_->note_accepted_receive_sequence(
-            packet.data.encryption_key, packet.data.sequence);
+        // Only a sequence the receive window accepted (or a group member's
+        // copy of a sequence the group already took) may advance the
+        // key-generation frontier and the accepted range of the generation
+        // that opened or decrypted it. In AES-CTR an unauthenticated far-ahead
+        // sequence, and in AES-GCM a replayed out-of-window authentic packet
+        // across refresh overrun, would otherwise poison companion bounds and
+        // misroute or exclude subsequent generations.
+        if (crypto_->authenticated_data_enabled()) {
+            crypto_->commit_receive_position(pending_gcm_position);
+        } else {
+            crypto_->note_accepted_receive_sequence(
+                packet.data.encryption_key, packet.data.sequence);
+        }
     }
     if (processed.peer_available_receive_buffer_packets.has_value()) {
         const std::size_t previous_flow_window = flow_window_packets_;
@@ -5786,9 +5817,15 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
     }
 
     if (packet.kind == PacketKind::data && fec_decoder_active()) {
+        if (packet.data.message_number != 0U && crypto_ != nullptr
+            && crypto_->enabled()
+            && !data_sequence_within_epoch_locked(packet.data.sequence)) {
+            statistics_.note_receiver_undecryptable(packet.payload.size());
+            return;
+        }
         // Read only through the destination of a successful open.
         std::array<std::byte, maximum_data_payload_size> authenticated_payload;
-        std::span<const std::byte> authenticated_plaintext;
+        PreauthenticatedData preauthenticated;
         if (packet.data.message_number != 0U && crypto_ != nullptr
             && crypto_->authenticated_data_enabled()) {
             const auto budget = options_.payload_budget(
@@ -5802,7 +5839,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             auto destination = std::span {authenticated_payload}.first(
                 protected_payload.payload.ciphertext.size());
             if (crypto_->open(packet.data, protected_payload.payload.ciphertext,
-                    protected_payload.payload.authentication_tag, destination)
+                    protected_payload.payload.authentication_tag, destination,
+                    preauthenticated.position)
                 != Error::none) {
                 statistics_.note_receiver_undecryptable(packet.payload.size());
                 return;
@@ -5814,7 +5852,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             // Only authenticated source wire bytes may contribute to parity
             // recovery. Reuse the verified plaintext for the ordinary receive
             // path, while recovered packets still undergo their own open.
-            authenticated_plaintext = destination;
+            preauthenticated.plaintext = destination;
         }
         const auto filtered =
             receive_fec_packet(packet);
@@ -5825,7 +5863,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             // original DATA from the reliability receive window.
             if (packet.data.message_number != 0U
                 && process_reliability_packet_locked(
-                    packet, now, {}, true, authenticated_plaintext)) {
+                    packet, now, {}, true, preauthenticated)) {
                 last_peer_activity_microseconds_ = now;
             }
             return;
@@ -5879,7 +5917,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         }
         if (!filtered.reconstructed_packets.empty()) {
             if (!process_reliability_packet_locked(packet, now,
-                    {.defer_feedback = true}, true, authenticated_plaintext)) {
+                    {.defer_feedback = true}, true, preauthenticated)) {
                 return;
             }
             last_peer_activity_microseconds_ = now;
@@ -5892,7 +5930,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             return;
         }
         if (!process_reliability_packet_locked(
-                packet, now, {}, true, authenticated_plaintext)) {
+                packet, now, {}, true, preauthenticated)) {
             return;
         }
         last_peer_activity_microseconds_ = now;

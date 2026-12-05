@@ -25,8 +25,10 @@ void Admission::abort() noexcept
     erase_passphrase();
     peer_.fill(std::byte {});
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    initial_request_ = {};
-    initial_response_ = {};
+    provider_.secure_erase(initial_request_.bytes);
+    initial_request_.size = 0;
+    provider_.secure_erase(initial_response_.bytes);
+    initial_response_.size = 0;
 #endif
     for (auto& flight : flights_)
         flight.size = 0;

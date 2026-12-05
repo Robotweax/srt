@@ -160,6 +160,8 @@ public:
     [[nodiscard]] Error set_session_authentication(
         const SessionAuthenticationParameters& local,
         const SessionAuthenticationParameters& expected_peer = {}) noexcept;
+    void reset_uncommitted_security(
+        std::uint16_t encryption_field, std::uint32_t extension_flags) noexcept;
     [[nodiscard]] HandshakeActions receive(
         const Handshake& packet) noexcept;
     [[nodiscard]] HandshakeActions receive(
