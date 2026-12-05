@@ -6777,7 +6777,8 @@ void ConnectionRuntime::notify_idle_expiry_locked(std::uint64_t now) noexcept
         return;
     }
     // Null outside a poll: disconnect_peer() sends from the caller's thread.
-    if (poll_send_budget_ != nullptr)
+    // This notice bypasses the budget; an exhausted one must stay at zero.
+    if (poll_send_budget_ != nullptr && *poll_send_budget_ != 0U)
         --*poll_send_budget_;
     std::span<const std::byte> bytes =
         std::span {datagram}.first(encoded.bytes_written);
