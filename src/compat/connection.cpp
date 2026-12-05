@@ -4222,8 +4222,8 @@ private:
         }
         std::array<std::byte, acp1_group_rendezvous_context_size>
             candidate_group_context {};
-        const int group_status = prepare_group_authentication(message, role,
-            request, response, candidate_group_context);
+        const int group_status = prepare_group_authentication(
+            message, role, request, response, candidate_group_context);
         if (group_status != 0)
             return group_status;
         const auto group_context = setup_.configuration.has_group_membership
