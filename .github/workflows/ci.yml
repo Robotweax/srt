@@ -2573,7 +2573,8 @@ jobs:
           cmake -S tests/peer_authentication_peer -B "$RUNNER_TEMP/exp-peer" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/exp-stage" \
-            -DROBOTWEAX_NATIVE_SOURCE="$PWD"
+            -DROBOTWEAX_NATIVE_SOURCE="$PWD" \
+            -DROBOTWEAX_NATIVE_DEFINITIONS="ROBOTWEAX_SRT_EXPERIMENTAL_ACP1;ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL;ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH"
           cmake --build "$RUNNER_TEMP/exp-peer" \
             --parallel ${{ runner.os == 'macOS' && '3' || '4' }}
           "$RUNNER_TEMP/exp-peer/peer_authentication_wire" \

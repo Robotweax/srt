@@ -31,5 +31,11 @@ if(DEFINED ROBOTWEAX_NATIVE_SOURCE AND NOT DEFINED HAIVISION_SOURCE)
     add_executable(peer_authentication_wire wire.cpp)
     target_compile_features(peer_authentication_wire PRIVATE cxx_std_20)
     target_include_directories(peer_authentication_wire PRIVATE "${ROBOTWEAX_NATIVE_SOURCE}/include")
+    # The native headers change layout with the library's feature macros, and
+    # the installed package does not export them. Name the macros the
+    # installed library was built with.
+    set(ROBOTWEAX_NATIVE_DEFINITIONS "" CACHE STRING
+        "Feature macros the installed library was built with")
+    target_compile_definitions(peer_authentication_wire PRIVATE ${ROBOTWEAX_NATIVE_DEFINITIONS})
     target_link_libraries(peer_authentication_wire PRIVATE RobotweaxSRT::srt)
 endif()
