@@ -1190,10 +1190,12 @@ class CiChangeClassifierTests(unittest.TestCase):
 
         bcrypt_only = ci_changes.classify(["src/crypto_bcrypt.cpp"])
         self.assertTrue(bcrypt_only.bcrypt)
+        self.assertTrue(bcrypt_only.experimental)
         self.assertFalse(bcrypt_only.mbedtls)
 
         mbedtls_only = ci_changes.classify(["src/crypto_mbedtls.cpp"])
         self.assertTrue(mbedtls_only.mbedtls)
+        self.assertTrue(mbedtls_only.experimental)
         self.assertFalse(mbedtls_only.bcrypt)
 
         shared_crypto = ci_changes.classify(["src/crypto.cpp"])
