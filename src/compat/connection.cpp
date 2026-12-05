@@ -4279,10 +4279,13 @@ private:
                 // authentication so a forger without a valid passphrase-wrapped
                 // KMREQ (such as an off-passphrase WAVEAHAND observer) can
                 // neither pin a fake caller nonce nor abort the Responder
-                // handshake on a single spoofed packet. A replayed genuine
-                // KMREQ paired with a mutated caller nonce is not rejected
-                // here (KMREQ does not bind caller_nonce) and instead fails
-                // handshake proof verification.
+                // handshake on a single spoofed packet. If an on-path observer
+                // copies a genuine Initiator KMREQ into a CONCLUSION with a
+                // modified caller nonce that arrives first, the Responder
+                // latches that modified nonce (KMREQ does not bind
+                // caller_nonce), causing genuine retransmissions and handshake
+                // proof verification to mismatch and aborting the setup attempt
+                // without authenticating or learning keys.
                 const auto material =
                     decode_key_material(message.key_material.view());
                 const bool invalid_material = !material
@@ -4424,13 +4427,18 @@ private:
             return;
         }
         role_prepared_ = false;
+        peer_authenticated_ = false;
         setup_.crypto = initial_crypto_;
         setup_.crypto_key_length = configured_crypto_key_length_;
         (void)setup_.options.set(
             SocketOption::encryption_key_length, configured_option_key_length_);
+        group_authentication_context_ = {};
+        group_authentication_context_ready_ = false;
         default_crypto_provider().secure_erase(
             authentication_initial_material_.bytes);
         authentication_initial_material_ = {};
+        acp1_caller_transcript_ = {};
+        authentication_transcript_ = {};
         machine_.reset_uncommitted_security(
             configured_encryption_field_, configured_extension_flags_);
         {
