@@ -1583,16 +1583,12 @@ ReliabilityProcessResult ReliabilitySession::receive(
             != Error::none)
             return {.error = experimental_error_};
 #endif
-        if (file_rate_controller_.has_value()
-            && first_lost.has_value()) {
-            // The highest sequence sent so far, not the highest queued: a
-            // loss beyond it starts the next decrease period, and a deep
-            // send queue would otherwise put that out of reach.
-            file_rate_controller_->on_loss(*first_lost,
-                send_buffer_.next_unsent_sequence().advanced(
-                    SequenceNumber::mask),
-                lost_packets, send_buffer_.packets_in_flight(), 0,
-                rtt_.smoothed_microseconds());
+        if (file_rate_controller_ && first_lost) {
+            if (const auto submitted =
+                    send_buffer_.highest_submitted_sequence())
+                file_rate_controller_->on_loss(*first_lost, *submitted,
+                    lost_packets, send_buffer_.packets_in_flight(), 0,
+                    rtt_.smoothed_microseconds());
         }
         return result;
     }

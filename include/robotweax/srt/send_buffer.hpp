@@ -98,13 +98,13 @@ public:
         return first_sequence_.advanced(
             static_cast<std::uint32_t>(sequence_span_));
     }
-    // The sequence the next first transmission will carry. Everything
-    // before it has been sent at least once; packets from here to
-    // next_sequence() are queued only.
-    [[nodiscard]] SequenceNumber next_unsent_sequence() const noexcept
+    // The highest original confirmed by a transport submission, across rollover.
+    [[nodiscard]] std::optional<SequenceNumber>
+    highest_submitted_sequence() const noexcept
     {
-        return first_sequence_.advanced(
-            static_cast<std::uint32_t>(next_unsent_offset_));
+        if (highest_submitted_)
+            return highest_submitted_->sequence;
+        return std::nullopt;
     }
     [[nodiscard]] bool synchronize_empty(
         SequenceNumber next_sequence) noexcept;
@@ -348,6 +348,7 @@ private:
     static_assert(sizeof(Slot) <= 80U, "sender slot metadata budget exceeded");
 
     [[nodiscard]] Slot* find(SequenceNumber sequence) noexcept;
+    void record_submission(Slot& slot) noexcept;
     void record_group_submission(Slot&, std::uint64_t now) noexcept;
     void discard_slot(Slot& slot, bool retain_drop_marker = false) noexcept;
     void refresh_first_buffered_enqueue_time() noexcept;
@@ -369,6 +370,7 @@ private:
     detail::RangeDropQueue range_drop_request_queue_;
     SequenceNumber first_sequence_;
     std::uint64_t next_sequence_position_ = 0;
+    std::optional<GroupOriginalSubmission> highest_submitted_;
     std::size_t maximum_payload_size_ = maximum_data_payload_size;
     std::size_t head_ = 0;
     // The wire-sequence span includes retained drop tombstones, whereas
