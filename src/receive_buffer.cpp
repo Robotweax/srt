@@ -1171,15 +1171,19 @@ Error ReceiveBuffer::discard_before(
         discarding_message_span_ = 0U;
     }
     advance_frontier(count);
-    if (rejected_root_ != no_rejected_node || discarding_message_.has_value()) {
-        trim_dropped_prefix();
-    }
     if (next_ack_sequence_.distance_from(next_sequence) < 0) {
         next_ack_sequence_ = next_sequence;
         // DATA already held after the discarded gap is received. Without
         // this walk, reading it later moves the frontier past the ACK point,
         // which then can never advance again.
         advance_acknowledgement();
+    }
+    if (rejected_root_ != no_rejected_node || discarding_message_.has_value()) {
+        trim_dropped_prefix();
+        if (first_stored_sequence_.distance_from(next_ack_sequence_) > 0) {
+            next_ack_sequence_ = first_stored_sequence_;
+            advance_acknowledgement();
+        }
     }
     refresh_first_buffered_timestamp();
     return Error::none;

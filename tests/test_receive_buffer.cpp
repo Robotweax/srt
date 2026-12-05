@@ -1570,4 +1570,33 @@ TEST(
     const auto msg99 = buffer.pop_message(delivered);
     REQUIRE(msg99);
     REQUIRE_EQ(msg99.message_number, 99U);
+
+    // If the last fragment of a rejected message is already buffered beyond a
+    // gap when discard_before advances up to that fragment, trimming that
+    // fragment must not leave next_ack_sequence_ behind first_stored_sequence_,
+    // and the next ordinary DATA packet must advance the cumulative ACK.
+    const auto buffered_tail_base = buffer.first_stored_sequence();
+    REQUIRE(buffer.insert(
+        data_packet(buffered_tail_base, 105, MessageBoundary::first, payload)));
+    buffer.discard_message_payload(buffered_tail_base);
+    REQUIRE(buffer.insert(data_packet(
+        buffered_tail_base.advanced(2), 105, MessageBoundary::last, payload)));
+    REQUIRE_EQ(buffer.next_ack_sequence(), buffered_tail_base.next());
+    REQUIRE_EQ(
+        buffer.discard_before(buffered_tail_base.advanced(2)), Error::none);
+    REQUIRE_EQ(buffer.occupied(), 0U);
+    REQUIRE_EQ(buffer.first_stored_sequence(), buffered_tail_base.advanced(3));
+    REQUIRE_EQ(buffer.next_ack_sequence(), buffered_tail_base.advanced(3));
+    REQUIRE(!detail::ReceiveBufferTestAccess::discarding_message(buffer)
+            .has_value());
+
+    const auto next_insert = buffer.insert(data_packet(
+        buffered_tail_base.advanced(3), 106, MessageBoundary::solo, payload));
+    REQUIRE(next_insert);
+    REQUIRE_EQ(next_insert.status, ReceiveStatus::accepted_in_order);
+    REQUIRE_EQ(next_insert.contiguous_advance, 1U);
+    REQUIRE_EQ(buffer.next_ack_sequence(), buffered_tail_base.advanced(4));
+    const auto msg106 = buffer.pop_message(delivered);
+    REQUIRE(msg106);
+    REQUIRE_EQ(msg106.message_number, 106U);
 }

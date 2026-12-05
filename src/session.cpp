@@ -93,6 +93,18 @@ constexpr std::uint64_t sensor_retirement_repeat_interval_microseconds =
 constexpr std::uint64_t sensor_repair_deadline_microseconds = 20'000U;
 constexpr auto maximum_peer_drop_distance =
     static_cast<std::int32_t>(SequenceNumber::half_range / 2U);
+
+[[nodiscard]] constexpr bool is_newer_peer_ack_number(std::uint32_t candidate,
+    std::uint32_t previous, bool peer_uses_32bit_ack_numbers) noexcept
+{
+    if (peer_uses_32bit_ack_numbers || candidate >= 0x8000'0000U) {
+        return candidate != previous
+            && static_cast<std::int32_t>(candidate - previous) > 0;
+    }
+    constexpr std::uint32_t mask_31 = 0x7fff'ffffU;
+    const std::uint32_t delta = (candidate - previous) & mask_31;
+    return delta != 0U && delta < 0x4000'0000U;
+}
 struct NakRangeSlices {
     Error error = Error::none;
     std::optional<SequenceRange> stale;
@@ -352,8 +364,11 @@ Error ReliabilitySession::skip_group_sequences(
     if (!send_buffer_.queue_range_drop_requests(skipped)) {
         return Error::buffer_too_small;
     }
-    return send_buffer_.synchronize_empty(next_sequence) ? Error::none
-                                                         : Error::invalid_state;
+    if (!send_buffer_.synchronize_empty(next_sequence)) {
+        return Error::invalid_state;
+    }
+    prune_peer_window_sequence();
+    return Error::none;
 }
 
 Error ReliabilitySession::retire_group_prefix(
@@ -383,9 +398,11 @@ Error ReliabilitySession::retire_group_prefix(
     // This retires group-confirmed storage without fabricating a peer ACK or
     // changing this member's response time, RTT or congestion feedback.
     (void)send_buffer_.acknowledge_before(current);
-    return send_buffer_.synchronize_empty(confirmed_sequence)
-        ? Error::none
-        : Error::invalid_state;
+    if (!send_buffer_.synchronize_empty(confirmed_sequence)) {
+        return Error::invalid_state;
+    }
+    prune_peer_window_sequence();
+    return Error::none;
 }
 
 StreamEnqueueResult ReliabilitySession::queue_stream(
@@ -790,8 +807,19 @@ void ReliabilitySession::compact_sensor_retired_prefix() noexcept
                     sensor_prefix_repeat_cursor_ = first;
                 sensor_retired_prefix_ = SequenceRange {first, prefix->last};
                 send_buffer_.release_retired_prefix();
+                prune_peer_window_sequence();
             }
         }
+    }
+}
+
+void ReliabilitySession::prune_peer_window_sequence() noexcept
+{
+    if (last_peer_window_sequence_.has_value()
+        && send_buffer_.first_sequence().distance_from(
+               *last_peer_window_sequence_)
+            > 0) {
+        last_peer_window_sequence_.reset();
     }
 }
 
@@ -1311,9 +1339,38 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 now_microseconds, send_buffer_.packets_in_flight() != 0U);
         }
         if (decoded.acknowledgement.kind != AcknowledgementKind::lite) {
+            const bool has_ack_number =
+                decoded.acknowledgement.kind == AcknowledgementKind::full
+                || decoded.acknowledgement.acknowledgement_number != 0U;
+            const std::uint32_t ack_number =
+                decoded.acknowledgement.acknowledgement_number;
+            if (has_ack_number && ack_number >= 0x8000'0000U) {
+                peer_uses_32bit_ack_numbers_ = true;
+            }
             if (acknowledgement_is_current) {
-                result.peer_available_receive_buffer_packets =
-                    decoded.acknowledgement.available_receive_buffer_packets;
+                const bool newer_sequence =
+                    !last_peer_window_sequence_.has_value()
+                    || acknowledged.distance_from(*last_peer_window_sequence_)
+                        > 0;
+                const bool same_sequence =
+                    last_peer_window_sequence_.has_value()
+                    && *last_peer_window_sequence_ == acknowledged;
+                const bool accept_window = newer_sequence
+                    || (same_sequence
+                        && (!has_ack_number
+                            || !last_peer_window_ack_number_.has_value()
+                            || is_newer_peer_ack_number(ack_number,
+                                *last_peer_window_ack_number_,
+                                peer_uses_32bit_ack_numbers_)));
+                if (accept_window) {
+                    result.peer_available_receive_buffer_packets =
+                        decoded.acknowledgement
+                            .available_receive_buffer_packets;
+                    last_peer_window_sequence_ = acknowledged;
+                    if (has_ack_number) {
+                        last_peer_window_ack_number_ = ack_number;
+                    }
+                }
             }
             rtt_.observe_peer_estimate(
                 decoded.acknowledgement.round_trip_time_microseconds,
@@ -1332,12 +1389,10 @@ ReliabilityProcessResult ReliabilitySession::receive(
             // expects those packets to participate in the ACK/ACKACK exchange.
             // A non-zero number therefore identifies that compatible legacy
             // variant without weakening standard Small-ACK emission.
-            if (decoded.acknowledgement.kind == AcknowledgementKind::full
-                || decoded.acknowledgement.acknowledgement_number != 0U) {
+            if (has_ack_number) {
                 result.actions.push({
                     .kind = ReliabilityActionKind::acknowledgement_of_ack,
-                    .acknowledgement_number =
-                        decoded.acknowledgement.acknowledgement_number,
+                    .acknowledgement_number = ack_number,
                 });
             }
         }
@@ -1742,6 +1797,7 @@ ReliabilityActions ReliabilitySession::drop_too_late_sender(
     const auto dropped = send_buffer_.drop_messages_older_than(
         now_microseconds - threshold_microseconds, now_microseconds);
     if (dropped) {
+        prune_peer_window_sequence();
         actions.push({
             .kind = ReliabilityActionKind::drop_request,
             .drop = {
