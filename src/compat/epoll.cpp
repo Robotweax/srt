@@ -849,13 +849,13 @@ int epoll_wait(
             has_system_sockets = !record->system_sockets.empty();
             user_wakeup = record->next_user_wakeup;
             int total = 0;
-            const bool read_requested = read_count != nullptr;
-            const bool write_requested = write_count != nullptr;
+            const bool read_requested = readfds != nullptr;
+            const bool write_requested = writefds != nullptr;
             for (const auto& event : user_ready) {
-                const bool read_open =
-                    read_requested && *read_count < read_capacity;
-                const bool write_open =
-                    write_requested && *write_count < write_capacity;
+                const bool read_open = read_requested && read_count != nullptr
+                    && *read_count < read_capacity;
+                const bool write_open = write_requested
+                    && write_count != nullptr && *write_count < write_capacity;
                 if ((read_requested || write_requested) && !read_open
                     && !write_open) {
                     break;
@@ -898,13 +898,14 @@ int epoll_wait(
             }
             for (const auto& event : system_ready) {
                 if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0
-                    && system_read_count != nullptr
+                    && system_readfds != nullptr && system_read_count != nullptr
                     && *system_read_count < system_read_capacity) {
                     system_readfds[*system_read_count] = event.socket;
                     ++*system_read_count;
                     ++total;
                 }
                 if ((event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR)) != 0
+                    && system_writefds != nullptr
                     && system_write_count != nullptr
                     && *system_write_count < system_write_capacity) {
                     system_writefds[*system_write_count] = event.socket;

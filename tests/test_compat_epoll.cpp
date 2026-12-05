@@ -1468,6 +1468,58 @@ TEST(compat_epoll_legacy_wait_consumes_unrequested_direction_edges)
                    nullptr, nullptr, nullptr, nullptr),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
+    REQUIRE_EQ(srt_epoll_remove_usock(poll, both_ready), 0);
+
+    // 3. A null fd-array paired with a non-null zero count (nullptr, &zero) is
+    // accepted by valid_output() and still represents an unrequested direction
+    // rather than a truncated requested array.
+    const SRTSOCKET null_write_zero_count = fixture.socket();
+    const auto null_write_runtime =
+        attach_test_runtime(null_write_zero_count, peer, SequenceNumber {200});
+    REQUIRE_EQ(srt_epoll_add_usock(poll, null_write_zero_count, &mask), 0);
+
+    read_fd = SRT_INVALID_SOCK;
+    read_count = 1;
+    int zero_write = 0;
+    REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &read_count, nullptr, &zero_write,
+                   0, nullptr, nullptr, nullptr, nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
+    REQUIRE_EQ(read_count, 0);
+    REQUIRE_EQ(zero_write, 0);
+
+    write_fd = SRT_INVALID_SOCK;
+    write_count = 1;
+    REQUIRE_EQ(srt_epoll_wait(poll, nullptr, nullptr, &write_fd, &write_count,
+                   0, nullptr, nullptr, nullptr, nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
+    REQUIRE_EQ(srt_epoll_remove_usock(poll, null_write_zero_count), 0);
+    (void)null_write_runtime;
+
+    const SRTSOCKET null_read_zero_count = fixture.socket();
+    const auto null_read_runtime =
+        attach_test_runtime(null_read_zero_count, peer, SequenceNumber {250});
+    null_read_runtime->process_packet(
+        single_packet(SequenceNumber {250}, 1, payload), peer);
+    REQUIRE_EQ(srt_epoll_add_usock(poll, null_read_zero_count, &mask), 0);
+
+    int zero_read = 0;
+    write_fd = SRT_INVALID_SOCK;
+    write_count = 1;
+    REQUIRE_EQ(srt_epoll_wait(poll, nullptr, &zero_read, &write_fd,
+                   &write_count, 0, nullptr, nullptr, nullptr, nullptr),
+        1);
+    REQUIRE_EQ(zero_read, 0);
+    REQUIRE_EQ(write_count, 1);
+    REQUIRE_EQ(write_fd, null_read_zero_count);
+
+    read_fd = SRT_INVALID_SOCK;
+    read_count = 1;
+    REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &read_count, nullptr, nullptr, 0,
+                   nullptr, nullptr, nullptr, nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
 }
 
 TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)

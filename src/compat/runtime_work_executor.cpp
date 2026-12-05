@@ -11,6 +11,12 @@
 
 namespace robotweax::srt::compat {
 
+namespace {
+
+thread_local const void* current_executor_state = nullptr;
+
+} // namespace
+
 struct RuntimeWorkExecutor::State {
     explicit State(Configuration requested)
         : configuration(requested)
@@ -39,9 +45,11 @@ struct RuntimeWorkExecutor::State {
     mutable ::robotweax::srt::compat::lks::Mutex<> mutex;
     ::robotweax::srt::compat::lks::Mutex<> lifecycle_mutex;
     ::robotweax::srt::compat::lks::ConditionVariable ready;
+    ::robotweax::srt::compat::lks::ConditionVariable stopped;
     CoalescedNode* coalesced_head = nullptr;
     CoalescedNode* coalesced_tail = nullptr;
     std::size_t coalesced_size = 0;
+    std::size_t active_workers = 0;
     std::size_t head = 0;
     std::size_t size = 0;
     std::size_t executing = 0;
@@ -87,11 +95,26 @@ bool RuntimeWorkExecutor::start() noexcept
     try {
         for (std::size_t index = 0; index < state->configuration.worker_count;
             ++index) {
-            state->workers.emplace_back([state, index] {
-                name_current_thread("rwx-worker-", index);
-                mark_runtime_cleanup_worker_thread();
-                run(state);
-            });
+            {
+                std::lock_guard lock(state->mutex);
+                ++state->active_workers;
+            }
+            try {
+                state->workers.emplace_back([state, index] {
+                    name_current_thread("rwx-worker-", index);
+                    mark_runtime_cleanup_worker_thread();
+                    run(state);
+                });
+            } catch (...) {
+                {
+                    std::lock_guard lock(state->mutex);
+                    --state->active_workers;
+                    if (state->active_workers == 0U) {
+                        state->stopped.notify_all();
+                    }
+                }
+                throw;
+            }
         }
         return true;
     } catch (...) {
@@ -237,29 +260,36 @@ void RuntimeWorkExecutor::stop() noexcept
             worker.join();
         }
     }
-    if (workers.empty()) {
-        for (;;) {
-            Task abandoned;
-            {
-                std::lock_guard lock(state->mutex);
-                if (state->coalesced_head == nullptr) {
-                    break;
-                }
-                CoalescedNode* const node = state->coalesced_head;
-                state->coalesced_head = node->next;
-                if (state->coalesced_head != nullptr) {
-                    state->coalesced_head->previous = nullptr;
-                } else {
-                    state->coalesced_tail = nullptr;
-                }
-                node->previous = nullptr;
-                node->next = nullptr;
-                node->queued = false;
-                --state->coalesced_size;
-                abandoned = std::move(node->task);
+    if (current_executor_state == state.get()) {
+        return;
+    }
+    {
+        std::unique_lock lock(state->mutex);
+        state->stopped.wait(lock, [&state] {
+            return state->active_workers == 0U;
+        });
+    }
+    for (;;) {
+        Task abandoned;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->coalesced_head == nullptr) {
+                break;
             }
-            abandoned.context.reset();
+            CoalescedNode* const node = state->coalesced_head;
+            state->coalesced_head = node->next;
+            if (state->coalesced_head != nullptr) {
+                state->coalesced_head->previous = nullptr;
+            } else {
+                state->coalesced_tail = nullptr;
+            }
+            node->previous = nullptr;
+            node->next = nullptr;
+            node->queued = false;
+            --state->coalesced_size;
+            abandoned = std::move(node->task);
         }
+        abandoned.context.reset();
     }
 }
 
@@ -287,6 +317,19 @@ RuntimeWorkExecutor::Snapshot RuntimeWorkExecutor::snapshot() const noexcept
 
 void RuntimeWorkExecutor::run(std::shared_ptr<State> state) noexcept
 {
+    struct CurrentWorkerScope {
+        const void* previous;
+        explicit CurrentWorkerScope(const void* active) noexcept
+            : previous(current_executor_state)
+        {
+            current_executor_state = active;
+        }
+        ~CurrentWorkerScope()
+        {
+            current_executor_state = previous;
+        }
+    } worker_scope {state.get()};
+
     for (;;) {
         Task task;
         {
@@ -297,6 +340,12 @@ void RuntimeWorkExecutor::run(std::shared_ptr<State> state) noexcept
             });
             if (state->size == 0U && state->coalesced_head == nullptr) {
                 if (state->stop_requested) {
+                    --state->active_workers;
+                    const bool last_worker = state->active_workers == 0U;
+                    lock.unlock();
+                    if (last_worker) {
+                        state->stopped.notify_all();
+                    }
                     return;
                 }
                 continue;
