@@ -1093,6 +1093,9 @@ void ListenerConnectionSetupActor::handle_peer_result(
     output.peer_datagram_count = result.size;
     output.peer_progress = result.peer_progress;
     output.peer_proof_verified = result.peer_proof_verified;
+    if (result.peer_proof_verified) {
+        peer_proof_verified_.store(true, std::memory_order_release);
+    }
     output.unauthenticated_credit_bytes =
         result.duplicate_offer_accepted ? inbound_wire_bytes : 0U;
     output.peer_handshake = admission_.conclusion.message;

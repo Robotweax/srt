@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
+#include "listener_runtime_test_access.hpp"
 #include "peer_authentication.hpp"
 #include "peer_authentication_admission.hpp"
 #include "robotweax/srt/handshake.hpp"
@@ -12948,6 +12949,10 @@ TEST(peer_auth_in_memory_listener_stale_eviction_not_defeated_by_m2_retries)
     PeerHandshake silent1(cfg1, opts1);
     std::vector<std::byte> m1_1, m2_1;
     REQUIRE(open_caller_to_m2(21001, silent1, m1_1, m2_1));
+    const auto silent1_admitted_at = Clock::now();
+
+    // Admit silent2 200 ms after silent1 so silent1 is strictly older.
+    std::this_thread::sleep_until(silent1_admitted_at + 200ms);
 
     auto opts2 = peer_handshake_options(true);
     auto cfg2 = peer_handshake_configuration(true, opts2);
@@ -12955,8 +12960,6 @@ TEST(peer_auth_in_memory_listener_stale_eviction_not_defeated_by_m2_retries)
     PeerHandshake silent2(cfg2, opts2);
     std::vector<std::byte> m1_2, m2_2;
     REQUIRE(open_caller_to_m2(21002, silent2, m1_2, m2_2));
-
-    const auto both_admitted_at = Clock::now();
 
     // Immediately (< 1 s), a 3rd claim from 127.0.0.1 hits per-IP cap == 2
     // and is dropped without an M2 response.
@@ -12969,10 +12972,11 @@ TEST(peer_auth_in_memory_listener_stale_eviction_not_defeated_by_m2_retries)
         REQUIRE(!open_caller_to_m2(21003, blocked, m1_3, m2_3, 250ms));
     }
 
-    // Halfway through 1 s, inject duplicate M1 + invalid M3 + early DATA to
-    // silent1 while multiple 250 ms M2 retry ticks also fire. None of these
-    // may reset silent1's last_progress!
-    std::this_thread::sleep_until(both_admitted_at + 550ms);
+    // At +600 ms (AFTER silent2 was admitted), inject duplicate M1 + invalid M3
+    // + early DATA to silent1 while multiple 250 ms M2 retry ticks also fire.
+    // If any of these refreshed silent1's last_progress, silent1 would appear
+    // newer than silent2 and stale eviction would evict silent2 instead!
+    std::this_thread::sleep_until(silent1_admitted_at + 600ms);
     const auto decoded_m2_1 = decode_handshake_datagram(m2_1);
     REQUIRE(decoded_m2_1);
     const std::uint32_t child1_id = decoded_m2_1.message.packet.socket_id;
@@ -12980,9 +12984,10 @@ TEST(peer_auth_in_memory_listener_stale_eviction_not_defeated_by_m2_retries)
 
     // Craft an unverified M3 (invalid signature, before confirmation check)
     // addressed to child1_id so silent1 remains active without progress.
+    const auto step1 = silent1.receive(m2_1, Clock::now());
+    REQUIRE(!step1.failed);
+    REQUIRE_EQ(step1.size, 2U);
     {
-        const auto step1 = silent1.receive(m2_1, Clock::now());
-        REQUIRE_EQ(step1.size, 2U);
         std::vector<std::byte> bad_m3(
             step1.outgoing[0].view().begin(), step1.outgoing[0].view().end());
         bad_m3[bad_m3.size() - 40] ^= std::byte {0xff};
@@ -13004,12 +13009,13 @@ TEST(peer_auth_in_memory_listener_stale_eviction_not_defeated_by_m2_retries)
             IpEndpoint::loopback(21001));
     }
 
-    // Sleep past 1.0 s since silent1's admission (1150 ms << 3000 ms proof_wait!).
-    std::this_thread::sleep_until(both_admitted_at + 1150ms);
-    REQUIRE(Clock::now() - both_admitted_at < 2500ms);
+    // Sleep until BOTH silent1 (~1250 ms old) and silent2 (~1050 ms old) are
+    // over 1 s old, while still well below the 3000 ms proof wait.
+    std::this_thread::sleep_until(silent1_admitted_at + 1250ms);
+    REQUIRE(Clock::now() - silent1_admitted_at < 2500ms);
 
-    // Now an honest caller from the SAME /32 source evicts silent1 immediately
-    // and completes the full handshake without waiting for the 3000 ms proof_wait!
+    // Honest caller from the SAME /32 source must evict the OLDER entry
+    // (silent1) while preserving silent2!
     auto honest_opts = peer_handshake_options(true);
     auto honest_cfg = peer_handshake_configuration(true, honest_opts);
     honest_cfg.local_socket_id = 4104U;
@@ -13034,9 +13040,45 @@ TEST(peer_auth_in_memory_listener_stale_eviction_not_defeated_by_m2_retries)
             harness.inject(step.outgoing[i].view(), honest_peer);
         }
     }
-    const SRTSOCKET accepted = harness.wait_accept(3000ms);
-    REQUIRE(accepted != SRT_INVALID_SOCK);
-    REQUIRE(Clock::now() - both_admitted_at < 2800ms);
+    const SRTSOCKET honest_accepted = harness.wait_accept(3000ms);
+    REQUIRE(honest_accepted != SRT_INVALID_SOCK);
+    REQUIRE(Clock::now() - silent1_admitted_at < 2800ms);
+
+    // 1. Verify silent1 WAS evicted: delivering silent1's valid M3 + KMREQ on
+    //    its original child route elicits no reply and no accept.
+    {
+        const IpEndpoint peer1 = IpEndpoint::loopback(21001);
+        std::size_t cursor1 = harness.wire.packet_count();
+        harness.inject(step1.outgoing[0].view(), peer1);
+        harness.inject(step1.outgoing[1].view(), peer1);
+        std::vector<std::byte> unexpected_pkt;
+        REQUIRE(
+            !harness.wire.wait_for_peer(peer1, cursor1, unexpected_pkt, 200ms));
+        REQUIRE_EQ(
+            srt_accept(harness.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
+
+    // 2. Complete silent2's EXISTING handshake (from m2_2, without sending a
+    //    new M1!) to prove stale eviction removed silent1 rather than silent2!
+    const IpEndpoint peer2 = IpEndpoint::loopback(21002);
+    std::size_t cursor2 = harness.wire.packet_count();
+    const auto step2 = silent2.receive(m2_2, Clock::now());
+    REQUIRE(!step2.failed);
+    REQUIRE_EQ(step2.size, 2U);
+    harness.inject(step2.outgoing[0].view(), peer2);
+    harness.inject(step2.outgoing[1].view(), peer2);
+    while (!silent2.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(peer2, cursor2, pkt, 3000ms));
+        const auto next = silent2.receive(pkt, Clock::now());
+        REQUIRE(!next.failed);
+        for (std::size_t i = 0; i < next.size; ++i) {
+            harness.inject(next.outgoing[i].view(), peer2);
+        }
+    }
+    const SRTSOCKET silent2_accepted = harness.wait_accept(3000ms);
+    REQUIRE(silent2_accepted != SRT_INVALID_SOCK);
+    REQUIRE(silent2_accepted != honest_accepted);
 }
 
 TEST(
@@ -13108,6 +13150,197 @@ TEST(
 
     // Prove Caller 1's post-M3 setup remained alive by completing its KM
     // exchange and accepting its socket.
+    const auto caller1_kmrsp = caller1.receive(listener_kmreq, Clock::now());
+    REQUIRE(!caller1_kmrsp.failed);
+    for (std::size_t i = 0; i < caller1_kmrsp.size; ++i) {
+        harness.inject(caller1_kmrsp.outgoing[i].view(), peer1);
+    }
+    harness.inject(step1.outgoing[1].view(), peer1);
+    while (!caller1.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, pkt, 3000ms));
+        const auto next = caller1.receive(pkt, Clock::now());
+        REQUIRE(!next.failed);
+        for (std::size_t i = 0; i < next.size; ++i) {
+            harness.inject(next.outgoing[i].view(), peer1);
+        }
+    }
+    REQUIRE(harness.wait_accept(3000ms) != SRT_INVALID_SOCK);
+}
+
+TEST(
+    peer_auth_in_memory_listener_queued_verified_m3_not_evicted_by_concurrent_admission)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    InMemoryPeerAuthListener harness(6000, 1);
+    const auto listener_record =
+        compat::SocketRegistry::instance().find(harness.listener);
+    REQUIRE(listener_record != nullptr);
+    std::shared_ptr<compat::ListenerRuntime> runtime;
+    {
+        std::lock_guard lock(listener_record->mutex);
+        runtime = listener_record->listener_runtime;
+    }
+    REQUIRE(runtime != nullptr);
+
+    // 1. Caller 1 connects up to M2 and holds the single per-IP slot.
+    const IpEndpoint peer1 = IpEndpoint::loopback(24011);
+    auto opts1 = peer_handshake_options(true);
+    auto cfg1 = peer_handshake_configuration(true, opts1);
+    cfg1.local_socket_id = 7201U;
+    PeerHandshake caller1(cfg1, opts1);
+
+    std::size_t cursor1 = 0U;
+    const auto init1 = caller1.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init1.outgoing[0].view(), peer1);
+    std::vector<std::byte> cookie1;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, cookie1, 3000ms));
+    const auto offer1 = caller1.receive(cookie1, Clock::now());
+    REQUIRE_EQ(offer1.size, 1U);
+    harness.inject(offer1.outgoing[0].view(), peer1);
+    std::vector<std::byte> m2_1;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, m2_1, 3000ms));
+    const auto caller1_admitted_at = Clock::now();
+
+    const auto step1 = caller1.receive(m2_1, Clock::now());
+    REQUIRE(!step1.failed);
+    REQUIRE_EQ(step1.size, 2U);
+
+    // 2. Pre-fetch stateless cookies for same-source Callers 2 and 3 so their
+    //    M1 admissions can be queued without waiting for induction replies.
+    const IpEndpoint peer2 = IpEndpoint::loopback(24012);
+    auto opts2 = peer_handshake_options(true);
+    auto cfg2 = peer_handshake_configuration(true, opts2);
+    cfg2.local_socket_id = 7202U;
+    PeerHandshake caller2(cfg2, opts2);
+    std::size_t cursor2 = harness.wire.packet_count();
+    const auto init2 = caller2.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init2.outgoing[0].view(), peer2);
+    std::vector<std::byte> cookie2;
+    REQUIRE(harness.wire.wait_for_peer(peer2, cursor2, cookie2, 3000ms));
+    const auto offer2 = caller2.receive(cookie2, Clock::now());
+    REQUIRE_EQ(offer2.size, 1U);
+
+    const IpEndpoint peer3 = IpEndpoint::loopback(24013);
+    auto opts3 = peer_handshake_options(true);
+    auto cfg3 = peer_handshake_configuration(true, opts3);
+    cfg3.local_socket_id = 7203U;
+    PeerHandshake caller3(cfg3, opts3);
+    std::size_t cursor3 = harness.wire.packet_count();
+    const auto init3 = caller3.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init3.outgoing[0].view(), peer3);
+    std::vector<std::byte> cookie3;
+    REQUIRE(harness.wire.wait_for_peer(peer3, cursor3, cookie3, 3000ms));
+    const auto offer3 = caller3.receive(cookie3, Clock::now());
+    REQUIRE_EQ(offer3.size, 1U);
+    const auto dec_init3 = decode_handshake_datagram(init3.outgoing[0].view());
+    const auto dec_offer3 =
+        decode_handshake_datagram(offer3.outgoing[0].view());
+    REQUIRE(dec_init3);
+    REQUIRE(dec_offer3);
+    const compat::ListenerHandshakeAdmission third_admission {
+        .initial =
+            {
+                .message = dec_init3.message,
+                .control = dec_init3.control,
+                .peer = peer3,
+            },
+        .conclusion =
+            {
+                .message = dec_offer3.message,
+                .control = dec_offer3.control,
+                .peer = peer3,
+            },
+        .protocol = compat::ListenerHandshakeProtocol::hsv5,
+        .validated_cookie = dec_offer3.message.packet.syn_cookie,
+    };
+
+    // 3. Wait until Caller 1 is > 1 s old so it would be stale-evictable if
+    //    its verified M3 were not yet visible.
+    std::this_thread::sleep_until(caller1_admitted_at + 1080ms);
+
+    const auto setup_actor = compat::ListenerRuntimeTestAccess::actor(*runtime);
+    const auto hs_actor =
+        compat::ListenerRuntimeTestAccess::handshake_actor(*runtime);
+    REQUIRE(setup_actor != nullptr);
+    REQUIRE(hs_actor != nullptr);
+    REQUIRE(!setup_actor->peer_proof_verified());
+
+    // 4. Pause ListenerRuntime result draining with an empty setup result queue
+    //    so setup_actor verifies M3 and queues its result BEFORE
+    //    process_setup_result can run or emit KMREQ!
+    const auto pause_deadline = Clock::now() + 3000ms;
+    for (;;) {
+        REQUIRE(Clock::now() < pause_deadline);
+        if (!compat::ListenerRuntimeTestAccess::
+                pause_results_with_active_setups(*runtime)) {
+            std::this_thread::sleep_for(1ms);
+            continue;
+        }
+        if (setup_actor->snapshot().queued_results == 0U) {
+            break;
+        }
+        compat::ListenerRuntimeTestAccess::kick_results(*runtime);
+        std::this_thread::sleep_for(2ms);
+    }
+
+    struct ResumeGuard {
+        compat::ListenerRuntime* rt = nullptr;
+        ~ResumeGuard()
+        {
+            if (rt != nullptr) {
+                compat::ListenerRuntimeTestAccess::kick_results(*rt);
+            }
+        }
+    } resume_guard {runtime.get()};
+
+    cursor1 = harness.wire.packet_count();
+    const std::size_t bytes_before_m3 = harness.wire.bytes_sent_to(peer1);
+
+    // 5. Inject Caller 1's valid M3 while ListenerRuntime is paused: setup_actor
+    //    verifies M3 and queues its result, while KMREQ is NOT yet sent!
+    harness.inject(step1.outgoing[0].view(), peer1);
+    const auto m3_queue_deadline = Clock::now() + 3000ms;
+    while (setup_actor->snapshot().queued_results == 0U) {
+        REQUIRE(Clock::now() < m3_queue_deadline);
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(setup_actor->peer_proof_verified());
+    REQUIRE_EQ(harness.wire.bytes_sent_to(peer1), bytes_before_m3);
+
+    // 6. Queue Caller 2's same-source M1 admission in handshake_actor at the
+    //    same time Caller 1's verified-M3 result is still queued!
+    cursor2 = harness.wire.packet_count();
+    harness.inject(offer2.outgoing[0].view(), peer2);
+    const auto hs_queue_deadline = Clock::now() + 3000ms;
+    while (!hs_actor->snapshot().admission_pending
+        || hs_actor->snapshot().queued_results == 0U) {
+        REQUIRE(Clock::now() < hs_queue_deadline);
+        std::this_thread::sleep_for(1ms);
+    }
+
+    // 7. Also exercise start_admitted_socket directly BEFORE setup_actor's
+    //    result is popped: atomic proof synchronization must protect Caller 1!
+    compat::clear_last_error();
+    REQUIRE_EQ(compat::ListenerRuntimeTestAccess::admit(
+                   *runtime, listener_record, third_admission, Clock::now()),
+        SRT_INVALID_SOCK);
+    REQUIRE_EQ(compat::last_error().code, SRT_ENOBUF);
+
+    // 8. Resume drain_results() with BOTH Caller 2's M1 admission and Caller 1's
+    //    verified-M3 result queued: Caller 1 must emit KMREQ, Caller 2 must be
+    //    dropped without M2, and Caller 1 must complete KM + srt_accept!
+    resume_guard.rt = nullptr;
+    compat::ListenerRuntimeTestAccess::kick_results(*runtime);
+
+    std::vector<std::byte> listener_kmreq;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, listener_kmreq, 3000ms));
+
+    std::vector<std::byte> m2_2;
+    REQUIRE(!harness.wire.wait_for_peer(peer2, cursor2, m2_2, 250ms));
+
     const auto caller1_kmrsp = caller1.receive(listener_kmreq, Clock::now());
     REQUIRE(!caller1_kmrsp.failed);
     for (std::size_t i = 0; i < caller1_kmrsp.size; ++i) {

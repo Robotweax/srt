@@ -1,4 +1,5 @@
 #include "test.hpp"
+#include "listener_runtime_test_access.hpp"
 #include "compat/group_registry.hpp"
 #include "compat/connection.hpp"
 #include "compat/listener_handshake_sources.hpp"
@@ -11,60 +12,6 @@
 #include <chrono>
 #include <thread>
 #include <vector>
-
-namespace robotweax::srt::compat {
-// Drive the production post-cookie boundary and consume its real actor results
-// explicitly, so admission budgets can use a frozen clock without sleeping.
-struct ListenerRuntimeTestAccess {
-    static bool pause_results(ListenerRuntime& runtime)
-    {
-        std::lock_guard lock(runtime.mutex_);
-        if (runtime.result_work_active_ || runtime.result_work_scheduled_
-            || !runtime.active_setups_.empty())
-            return false;
-        runtime.result_work_scheduled_ = true;
-        return true;
-    }
-    static void resume_results(ListenerRuntime& runtime)
-    {
-        std::lock_guard lock(runtime.mutex_);
-        runtime.result_work_scheduled_ = false;
-        runtime.result_work_pending_ = false;
-    }
-    static SRTSOCKET admit(ListenerRuntime& runtime,
-        const std::shared_ptr<SocketRecord>& listener,
-        const ListenerHandshakeAdmission& admission,
-        std::chrono::steady_clock::time_point time)
-    {
-        return runtime.start_admitted_socket(listener, admission, time);
-    }
-    static auto actor(ListenerRuntime& runtime)
-    {
-        std::lock_guard lock(runtime.mutex_);
-        return runtime.active_setups_.empty()
-            ? std::shared_ptr<ListenerConnectionSetupActor> {}
-            : runtime.active_setups_.front().actor;
-    }
-    static SRT_ERRNO complete(ListenerRuntime& runtime,
-        const ListenerConnectionSetupActorResult& result)
-    {
-        auto context = [&] {
-            std::lock_guard lock(runtime.mutex_);
-            return runtime.active_setups_.empty()
-                ? std::shared_ptr<ListenerRuntime::SetupContext> {}
-                : runtime.active_setups_.front().context;
-        }();
-        REQUIRE(context);
-        clear_last_error();
-        (void)runtime.process_setup_result(context, result);
-        return static_cast<SRT_ERRNO>(last_error().code);
-    }
-    static void close_accepts(ListenerRuntime& runtime)
-    {
-        runtime.accepts_.close();
-    }
-};
-}
 
 namespace {
 using namespace robotweax::srt;
