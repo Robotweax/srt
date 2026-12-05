@@ -1196,7 +1196,9 @@ TEST(compat_epoll_small_outputs_rotate_levels_and_preserve_pending_edges)
                 REQUIRE_EQ(srt_epoll_add_usock(poll, socket, &mask), 0);
                 REQUIRE_EQ(srt_close(socket), 0);
             }
-            for (unsigned round = 0; round < (edge ? 1U : 2U); ++round) {
+            // A closed socket is reported once, level or edge, and then
+            // leaves the set.
+            for (unsigned round = 0; round < 1U; ++round) {
                 std::set<SRTSOCKET> seen;
                 for (unsigned index = 0; index < 3; ++index) {
                     if (legacy) {
@@ -1216,12 +1218,65 @@ TEST(compat_epoll_small_outputs_rotate_levels_and_preserve_pending_edges)
                 }
                 REQUIRE_EQ(seen, expected);
             }
-            if (edge) {
-                SRT_EPOLL_EVENT event;
-                REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
-            }
+            SRT_EPOLL_EVENT event;
+            REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
         }
     }
+}
+
+TEST(compat_epoll_reports_a_closed_socket_once_and_then_removes_it)
+{
+    SparseEpollFixture fixture;
+    const auto poll = fixture.poll();
+    REQUIRE_EQ(srt_epoll_set(poll, SRT_EPOLL_ENABLE_EMPTY), 0);
+    std::array<SRT_EPOLL_EVENT, 4> events {};
+
+    // Watching for errors: one report, then the subscription is gone and a
+    // wait runs to its timeout instead of returning at once for ever.
+    const auto watched_socket = fixture.socket();
+    const int watched = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+    REQUIRE_EQ(srt_epoll_add_usock(poll, watched_socket, &watched), 0);
+    REQUIRE_EQ(srt_epoll_uwait(poll, events.data(), 4, 0), 0);
+    REQUIRE_EQ(srt_close(watched_socket), 0);
+    REQUIRE_EQ(srt_epoll_uwait(poll, events.data(), 4, 0), 1);
+    REQUIRE_EQ(events[0].fd, watched_socket);
+    REQUIRE_EQ(events[0].events, SRT_EPOLL_ERR);
+    const auto before = std::chrono::steady_clock::now();
+    REQUIRE_EQ(srt_epoll_uwait(poll, events.data(), 4, 30), 0);
+    REQUIRE(std::chrono::steady_clock::now() - before
+        >= std::chrono::milliseconds(25));
+
+    // Not watching for errors: nothing to report, removed all the same.
+    const auto silent_socket = fixture.socket();
+    const int silent = SRT_EPOLL_IN;
+    REQUIRE_EQ(srt_epoll_add_usock(poll, silent_socket, &silent), 0);
+    REQUIRE_EQ(srt_close(silent_socket), 0);
+    REQUIRE_EQ(srt_epoll_uwait(poll, events.data(), 4, 0), 0);
+    REQUIRE_EQ(srt_epoll_set(poll, 0), SRT_EPOLL_ENABLE_EMPTY);
+    REQUIRE_EQ(srt_epoll_uwait(poll, events.data(), 4, 0), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
+
+    // The legacy wait delivers the one report in its read and write sets.
+    const auto legacy_socket = fixture.socket();
+    REQUIRE_EQ(srt_epoll_add_usock(poll, legacy_socket, nullptr), 0);
+    REQUIRE_EQ(srt_close(legacy_socket), 0);
+    std::array<SRTSOCKET, 2> readable {};
+    std::array<SRTSOCKET, 2> writable {};
+    int read_count = 2;
+    int write_count = 2;
+    REQUIRE(srt_epoll_wait(poll, readable.data(), &read_count,
+                writable.data(), &write_count, 0, nullptr, nullptr, nullptr,
+                nullptr)
+        > 0);
+    REQUIRE_EQ(read_count, 1);
+    REQUIRE_EQ(readable[0], legacy_socket);
+    read_count = write_count = 2;
+    REQUIRE_EQ(srt_epoll_wait(poll, readable.data(), &read_count,
+                   writable.data(), &write_count, 0, nullptr, nullptr, nullptr,
+                   nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
 }
 
 TEST(compat_epoll_subscription_churn_unlinks_queued_notifications)

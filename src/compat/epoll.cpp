@@ -71,6 +71,9 @@ struct PollRecord {
     // Declared before subscriptions: watches unlink before their observer dies.
     ReadinessObserver observer;
     std::vector<SRTSOCKET> changed_scratch;
+    // Released handles that have nothing left to report; see
+    // collect_user_events.
+    std::vector<SRTSOCKET> released_scratch;
     std::vector<Subscription*> deadlines;
     Subscription* ready_head = nullptr;
     std::uint64_t readiness_queries = 0;
@@ -226,11 +229,12 @@ private:
 {
     const auto group = GroupRegistry::instance().find_receive_group(handle);
     if (group == nullptr) {
-        const bool closed =
-            GroupRegistry::instance().state(handle) == SRTS_CLOSED;
+        const auto state = GroupRegistry::instance().state(handle);
+        const bool closed = state == SRTS_CLOSED;
         SubjectReadiness readiness {};
         readiness.events = closed ? SRT_EPOLL_ERR : 0;
         readiness.exists = closed;
+        readiness.released = closed || state == SRTS_NONEXIST;
         return readiness;
     }
     return group_poll_readiness(group);
@@ -364,6 +368,8 @@ void refresh_subscription(PollRecord& record, Subscription& subscription)
     subscription.cached = std::move(readiness);
     update_report(record, subscription);
     remove_deadline(record, subscription);
+    if (subscription.cached.released && subscription.report == 0)
+        record.released_scratch.push_back(subscription.handle);
     if ((subscription.events & SRT_EPOLL_IN) != 0
         && (subscription.cached.events & SRT_EPOLL_IN) == 0
         && subscription.cached.read_wakeup.has_value()) {
@@ -395,6 +401,7 @@ void set_subscription(
             values.reserve(std::max(needed, values.capacity() * 2));
     };
     reserve(record.changed_scratch, capacity * 2);
+    reserve(record.released_scratch, capacity);
     reserve(record.user_ready_scratch, capacity);
     reserve(record.deadlines, capacity);
     Subscription replacement;
@@ -437,6 +444,13 @@ void collect_user_events(PollRecord& record,
                 refresh_subscription(record, entry->second);
         }
     }
+    // A closed and released handle leaves the set, as in libsrt, where
+    // closing a socket removes it from every epoll. Its error event is
+    // delivered once first if the subscription watches for it; a
+    // subscription with nothing to report goes at once.
+    for (auto handle : record.released_scratch)
+        erase_subscription(record, handle);
+    record.released_scratch.clear();
     record.next_user_wakeup = record.deadlines.empty()
         ? std::nullopt
         : record.deadlines.front()->deadline;
@@ -461,6 +475,11 @@ void consume_event(PollRecord& record, Subscription& subscription, int consumed,
     }
     // Delivered level readiness goes to the tail; output truncation cannot
     // indefinitely favor one handle. Undelivered edges remain pending.
+    if (subscription.cached.released && (consumed & SRT_EPOLL_ERR) != 0) {
+        // The one report of a released handle has been delivered.
+        erase_subscription(record, subscription.handle);
+        return;
+    }
     remove_ready(record, subscription);
     update_report(record, subscription);
 }
