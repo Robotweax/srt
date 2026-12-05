@@ -729,8 +729,8 @@ private:
         std::uint32_t message_number, bool defer_drop, std::uint64_t deadline,
         std::uint64_t now_microseconds,
         ReliabilityProcessResult& result) noexcept;
-    void remember_peer_drop_remainder(
-        SequenceRange remainder, std::uint64_t deadline) noexcept;
+    void remember_peer_drop_remainder(SequenceRange remainder,
+        std::uint64_t deadline, std::uint32_t message_number) noexcept;
     [[nodiscard]] Error apply_peer_drop_remainder(SequenceNumber observed,
         std::uint64_t now_microseconds,
         ReliabilityProcessResult& result) noexcept;
