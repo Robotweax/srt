@@ -227,3 +227,24 @@ docker run --rm --platform linux/arm64 --network none \
 ```
 
 The image build fetches public Ubuntu packages and the two pinned upstream sources. The runner keeps socket traffic on the isolated loopback interface. The recorded package versions above describe the observed build. If the package mirror has advanced, compare the new package manifest and artifact hashes before treating the result as evidence for the same binaries.
+
+## v0.3.7 local rerun
+
+On 2026-12-05, the same offline Ubuntu 26.04.1 arm64 image (glibc 2.43) ran the unchanged skill helper against the v0.3.7 tag at `9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`. Reused peers were stock Haivision v1.5.7, Ubuntu GStreamer 1.28.2 with Ubuntu SRT 1.5.4/GnuTLS, and pinned FFmpeg `3acec0a1af2dda0a0838689b8b8649e7deb080a0` with stock Haivision. A separate Ubuntu FFmpeg 8.0.1 decoded both tracks. All 24 positive trials matched 75 video and 125 audio frames. All eight intentional provider mismatches were rejected before media transfer, and the zero-trial fixture-generation failure was rejected by the verifier. These are clear loopback trials with stop and port reuse between sessions. [Per-trial results](compatibility-matrix.csv)
+
+For this run, archive the v0.3.7 commit in the source directory mounted at `/src`. The output directory is mounted at `/evidence`. Build the bridge and install the same Release shared build for the installed consumer.
+
+```sh
+cmake -S /src -B /evidence/rw-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON -DROBOTWEAX_SRT_BUILD_EXAMPLES=ON \
+  -DROBOTWEAX_SRT_BUILD_TESTS=OFF -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF \
+  -DROBOTWEAX_SRT_BUILD_TOOLS=OFF -DCMAKE_INSTALL_PREFIX=/evidence/install
+cmake --build /evidence/rw-build --parallel 6
+cmake --install /evidence/rw-build
+```
+
+Run the documented shell runner with `pin=9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`, the Robotweax build ID starting with `v0.3.7`, and the library path `/evidence/rw-build/librobotweax-srt.so.0.3.7`. Use the bridge in the same build directory. The bridge SHA-256 was `c1f236ef16455995bcf5a2e2421752514e33bea8a3baff9ef81f362b72bc1182` and the library SHA-256 was `affc382fa8738803482b1955eee35fa64f9fdc03b340c6112fdeec63296566ef`. The reused peer hashes are in the original manifest above.
+
+The tagged [installed-consumer example][v037-consumer] also configured, built and passed CTest with its lookup changed to `find_package(RobotweaxSRT 0.3.7 EXACT CONFIG REQUIRED)` and `CMAKE_PREFIX_PATH=/evidence/install`.
+
+[v037-consumer]: https://github.com/Robotweax/srt/tree/v0.3.7/examples/installed-consumer
