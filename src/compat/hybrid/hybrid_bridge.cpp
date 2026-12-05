@@ -328,7 +328,7 @@ bool CoordinatorBridge::transact(Entry* entry, bool wake_actor) noexcept
     // An unavailable runtime cannot carry a hybrid policy lease. History-only
     // failures on an enrolled member can still return an explicit denial.
     std::shared_ptr<ConnectionRuntime> runtime = guard.runtime_;
-    std::unique_lock<std::mutex> fallback;
+    std::unique_lock<decltype(runtime->mutex_)> fallback;
     if (!runtime) {
         runtime = found->runtime.lock();
         if (!runtime) {

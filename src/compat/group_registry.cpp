@@ -2520,6 +2520,7 @@ void GroupRegistry::close(SRTSOCKET group) noexcept
             receive_channel.swap(record->dispatch->receive_channel);
             control_channel = record->dispatch->control_channel.lock();
             record->dispatch->control_channel.reset();
+            record->dispatch->owner_runtime.reset();
             ingress_group_id = record->dispatch->ingress_group_id;
             record->dispatch->joined = false;
         }

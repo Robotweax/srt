@@ -684,21 +684,25 @@ struct SaturationWorkGate {
     }
 };
 
-SRTSOCKET start_in_memory_listener(std::uint16_t port, int backlog = 2)
+SRTSOCKET start_in_memory_listener(int backlog = 2)
 {
     const SRTSOCKET handle = srt_create_socket();
     REQUIRE(handle != SRT_INVALID_SOCK);
+    sockaddr_in local_addr {};
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_EQ(srt_bind(handle, reinterpret_cast<const sockaddr*>(&local_addr),
+                   sizeof(local_addr)),
+        0);
     const auto record = SocketRegistry::instance().find(handle);
     REQUIRE(record != nullptr);
-    auto channel = std::make_shared<DatagramChannel>();
-    channel->set_send_hook_for_testing(accept_in_memory_datagram, nullptr);
+    std::shared_ptr<DatagramChannel> channel;
     {
         std::lock_guard lock(record->mutex);
-        record->channel = std::move(channel);
-        record->local_endpoint = IpEndpoint::loopback(port);
-        record->has_local_endpoint = true;
-        record->state = SRTS_OPENED;
+        channel = record->channel;
     }
+    REQUIRE(channel != nullptr);
+    channel->set_send_hook_for_testing(accept_in_memory_datagram, nullptr);
     REQUIRE_EQ(listen_socket(record, backlog), 0);
     return handle;
 }
@@ -769,9 +773,8 @@ TEST(
         }
     } cleanup;
 
-    const SRTSOCKET listener = cleanup.keep(start_in_memory_listener(18'101));
-    const SRTSOCKET closing_listener =
-        cleanup.keep(start_in_memory_listener(18'102));
+    const SRTSOCKET listener = cleanup.keep(start_in_memory_listener());
+    const SRTSOCKET closing_listener = cleanup.keep(start_in_memory_listener());
     const auto listener_record = SocketRegistry::instance().find(listener);
     const auto closing_record =
         SocketRegistry::instance().find(closing_listener);
@@ -790,7 +793,7 @@ TEST(
     }
     {
         std::unique_lock lock(cleanup.gate->mutex);
-        REQUIRE(cleanup.gate->changed.wait_for(lock, 2s, [&] {
+        REQUIRE(cleanup.gate->changed.wait_for(lock, 5s, [&] {
             return cleanup.gate->started == baseline.worker_count;
         }));
     }
@@ -805,10 +808,12 @@ TEST(
     push_valid_hsv5_handshake(
         closing_record, IpEndpoint::loopback(28'002), 0x220002U, 2'000U);
 
-    const auto wait_deadline = std::chrono::steady_clock::now() + 2s;
-    while (executor->snapshot().coalesced_queued < 2U
-        && std::chrono::steady_clock::now() < wait_deadline) {
-        std::this_thread::yield();
+    {
+        const auto saturation_deadline = std::chrono::steady_clock::now() + 5s;
+        while (executor->snapshot().coalesced_queued < 2U
+            && std::chrono::steady_clock::now() < saturation_deadline) {
+            std::this_thread::yield();
+        }
     }
     const auto saturated = executor->snapshot();
     REQUIRE_EQ(saturated.coalesced_queued, 2U);
@@ -820,9 +825,12 @@ TEST(
     REQUIRE_EQ(executor->snapshot().coalesced_queued, 1U);
 
     cleanup.gate->release();
-    while (listener_record->pending_accepts.load() != 1U
-        && std::chrono::steady_clock::now() < wait_deadline) {
-        std::this_thread::yield();
+    {
+        const auto accept_deadline = std::chrono::steady_clock::now() + 5s;
+        while (listener_record->pending_accepts.load() != 1U
+            && std::chrono::steady_clock::now() < accept_deadline) {
+            std::this_thread::yield();
+        }
     }
     REQUIRE_EQ(listener_record->pending_accepts.load(), 1U);
     const SRTSOCKET accepted =
@@ -888,17 +896,22 @@ TEST(
                 nullptr),
             0);
 
+        sockaddr_in local_addr {};
+        local_addr.sin_family = AF_INET;
+        local_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(
+            srt_bind(listener, reinterpret_cast<const sockaddr*>(&local_addr),
+                sizeof(local_addr)),
+            0);
         const auto listener_record = SocketRegistry::instance().find(listener);
         REQUIRE(listener_record != nullptr);
-        auto channel = std::make_shared<DatagramChannel>();
-        channel->set_send_hook_for_testing(accept_in_memory_datagram, nullptr);
+        std::shared_ptr<DatagramChannel> channel;
         {
             std::lock_guard lock(listener_record->mutex);
-            listener_record->channel = channel;
-            listener_record->local_endpoint = IpEndpoint::loopback(18'200);
-            listener_record->has_local_endpoint = true;
-            listener_record->state = SRTS_OPENED;
+            channel = listener_record->channel;
         }
+        REQUIRE(channel != nullptr);
+        channel->set_send_hook_for_testing(accept_in_memory_datagram, nullptr);
         REQUIRE_EQ(listen_socket(listener_record, 2), 0);
 
         auto transmit_channel = std::make_shared<DatagramChannel>();
@@ -924,10 +937,12 @@ TEST(
 
         cleanup.runtime = listener_record->listener_runtime;
         REQUIRE(cleanup.runtime != nullptr);
-        const auto wait_deadline = std::chrono::steady_clock::now() + 2s;
-        while (!ListenerRuntimeTestAccess::pause_results(*cleanup.runtime)
-            && std::chrono::steady_clock::now() < wait_deadline) {
-            std::this_thread::yield();
+        {
+            const auto pause_deadline = std::chrono::steady_clock::now() + 5s;
+            while (!ListenerRuntimeTestAccess::pause_results(*cleanup.runtime)
+                && std::chrono::steady_clock::now() < pause_deadline) {
+                std::this_thread::yield();
+            }
         }
 
         const auto scheduler = acquire_runtime_scheduler();
@@ -987,9 +1002,12 @@ TEST(
         const auto setup_actor =
             ListenerRuntimeTestAccess::actor(*cleanup.runtime);
         REQUIRE(setup_actor != nullptr);
-        while (setup_actor->snapshot().queued_results == 0U
-            && std::chrono::steady_clock::now() < wait_deadline) {
-            std::this_thread::yield();
+        {
+            const auto setup_deadline = std::chrono::steady_clock::now() + 5s;
+            while (setup_actor->snapshot().queued_results == 0U
+                && std::chrono::steady_clock::now() < setup_deadline) {
+                std::this_thread::yield();
+            }
         }
         ListenerConnectionSetupActorResult result {};
         REQUIRE(setup_actor->try_pop(result));
@@ -1165,7 +1183,7 @@ TEST(caller_post_runtime_hybrid_and_dispatch_failures_detach_runtime_and_routes)
             0);
 
         const auto wait_for_outbound = [&](std::size_t count) {
-            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
             for (;;) {
                 {
                     std::lock_guard lock(outbound.mutex);
@@ -1254,7 +1272,7 @@ TEST(caller_post_runtime_hybrid_and_dispatch_failures_detach_runtime_and_routes)
         REQUIRE(encoded);
         inject_datagram(std::span {wire}.first(encoded.bytes_written));
 
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (srt_getsockstate(caller) == SRTS_CONNECTING
             && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);

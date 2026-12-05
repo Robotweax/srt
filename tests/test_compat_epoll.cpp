@@ -1403,18 +1403,19 @@ TEST(compat_epoll_wake_extension_ends_one_empty_wait_and_stays_pending)
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 
-TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)
+TEST(compat_epoll_legacy_wait_consumes_unrequested_direction_edges)
 {
     SparseEpollFixture fixture;
     const int poll = fixture.poll();
-    const Ipv4Endpoint peer = Ipv4Endpoint::loopback(9'050);
-
-    // Case 1: Polling read-only must not consume a pending OUT-only edge.
-    const SRTSOCKET single = fixture.socket();
-    const auto single_runtime =
-        attach_test_runtime(single, peer, SequenceNumber {200});
+    const Ipv4Endpoint peer = Ipv4Endpoint::loopback(9'040);
     const int mask = SRT_EPOLL_IN | SRT_EPOLL_OUT | SRT_EPOLL_ET;
-    REQUIRE_EQ(srt_epoll_add_usock(poll, single, &mask), 0);
+
+    // 1. Socket with only OUT ready: a read-only srt_epoll_wait visits the
+    // socket and clears the unrequested OUT edge per Haivision CEPoll::wait.
+    const SRTSOCKET out_only = fixture.socket();
+    const auto out_runtime =
+        attach_test_runtime(out_only, peer, SequenceNumber {100});
+    REQUIRE_EQ(srt_epoll_add_usock(poll, out_only, &mask), 0);
 
     SRTSOCKET read_fd = SRT_INVALID_SOCK;
     int read_count = 1;
@@ -1428,26 +1429,65 @@ TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)
     int write_count = 1;
     REQUIRE_EQ(srt_epoll_wait(poll, nullptr, nullptr, &write_fd, &write_count,
                    0, nullptr, nullptr, nullptr, nullptr),
-        1);
-    REQUIRE_EQ(write_count, 1);
-    REQUIRE_EQ(write_fd, single);
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
+    REQUIRE_EQ(write_count, 0);
 
+    // An incoming data packet still delivers a fresh IN edge on the same socket.
+    const std::array<std::byte, 1> payload {std::byte {0x11}};
+    out_runtime->process_packet(
+        single_packet(SequenceNumber {100}, 1, payload), peer);
+    read_count = 1;
+    REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &read_count, nullptr, nullptr, 0,
+                   nullptr, nullptr, nullptr, nullptr),
+        1);
+    REQUIRE_EQ(read_count, 1);
+    REQUIRE_EQ(read_fd, out_only);
+    REQUIRE_EQ(srt_epoll_remove_usock(poll, out_only), 0);
+
+    // 2. Socket with IN | OUT ready: write-only srt_epoll_wait delivers OUT
+    // and clears the unrequested IN edge on that visited socket.
+    const SRTSOCKET both_ready = fixture.socket();
+    const auto both_runtime =
+        attach_test_runtime(both_ready, peer, SequenceNumber {150});
+    both_runtime->process_packet(
+        single_packet(SequenceNumber {150}, 1, payload), peer);
+    REQUIRE_EQ(srt_epoll_add_usock(poll, both_ready, &mask), 0);
+
+    write_fd = SRT_INVALID_SOCK;
     write_count = 1;
     REQUIRE_EQ(srt_epoll_wait(poll, nullptr, nullptr, &write_fd, &write_count,
                    0, nullptr, nullptr, nullptr, nullptr),
+        1);
+    REQUIRE_EQ(write_count, 1);
+    REQUIRE_EQ(write_fd, both_ready);
+
+    read_fd = SRT_INVALID_SOCK;
+    read_count = 1;
+    REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &read_count, nullptr, nullptr, 0,
+                   nullptr, nullptr, nullptr, nullptr),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
-    REQUIRE_EQ(srt_epoll_remove_usock(poll, single), 0);
+}
 
-    // Case 2: Two ET sockets with IN | OUT ready, drained one direction and
-    // one handle at a time without losing any undelivered edge.
+TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)
+{
+    SparseEpollFixture fixture;
+    const int poll = fixture.poll();
+    const Ipv4Endpoint peer = Ipv4Endpoint::loopback(9'050);
+    const int mask = SRT_EPOLL_IN | SRT_EPOLL_OUT | SRT_EPOLL_ET;
+    const std::array<std::byte, 1> payload {std::byte {0x42}};
+
+    // Case 1: Two ET sockets with IN | OUT ready and rnum == 1, writefds ==
+    // nullptr. Socket 1 is visited (delivering IN and clearing its unrequested
+    // OUT), while socket 2 is truncated by rnum == 1 and retains both IN and
+    // OUT edges for the next wait.
     const SRTSOCKET first = fixture.socket();
     const SRTSOCKET second = fixture.socket();
     const auto first_runtime =
         attach_test_runtime(first, peer, SequenceNumber {300});
     const auto second_runtime =
         attach_test_runtime(second, peer, SequenceNumber {400});
-    const std::array<std::byte, 1> payload {std::byte {0x42}};
     first_runtime->process_packet(
         single_packet(SequenceNumber {300}, 1, payload), peer);
     second_runtime->process_packet(
@@ -1455,40 +1495,78 @@ TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)
     REQUIRE_EQ(srt_epoll_add_usock(poll, first, &mask), 0);
     REQUIRE_EQ(srt_epoll_add_usock(poll, second, &mask), 0);
 
-    std::set<SRTSOCKET> seen_reads;
-    for (unsigned i = 0; i < 2; ++i) {
-        read_fd = SRT_INVALID_SOCK;
-        read_count = 1;
-        REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &read_count, nullptr, nullptr,
-                       0, nullptr, nullptr, nullptr, nullptr),
-            1);
-        REQUIRE_EQ(read_count, 1);
-        seen_reads.insert(read_fd);
-    }
-    REQUIRE_EQ(seen_reads, (std::set<SRTSOCKET> {first, second}));
-
-    read_count = 1;
+    SRTSOCKET read_fd = SRT_INVALID_SOCK;
+    int read_count = 1;
     REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &read_count, nullptr, nullptr, 0,
                    nullptr, nullptr, nullptr, nullptr),
-        SRT_ERROR);
-    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
+        1);
+    REQUIRE_EQ(read_count, 1);
+    const SRTSOCKET first_delivered = read_fd;
+    const SRTSOCKET remaining = first_delivered == first ? second : first;
 
-    std::set<SRTSOCKET> seen_writes;
-    for (unsigned i = 0; i < 2; ++i) {
-        write_fd = SRT_INVALID_SOCK;
-        write_count = 1;
-        REQUIRE_EQ(srt_epoll_wait(poll, nullptr, nullptr, &write_fd,
-                       &write_count, 0, nullptr, nullptr, nullptr, nullptr),
-            1);
-        REQUIRE_EQ(write_count, 1);
-        seen_writes.insert(write_fd);
-    }
-    REQUIRE_EQ(seen_writes, (std::set<SRTSOCKET> {first, second}));
+    SRTSOCKET next_read_fd = SRT_INVALID_SOCK;
+    SRTSOCKET next_write_fd = SRT_INVALID_SOCK;
+    read_count = 1;
+    int write_count = 1;
+    REQUIRE_EQ(srt_epoll_wait(poll, &next_read_fd, &read_count, &next_write_fd,
+                   &write_count, 0, nullptr, nullptr, nullptr, nullptr),
+        2);
+    REQUIRE_EQ(read_count, 1);
+    REQUIRE_EQ(write_count, 1);
+    REQUIRE_EQ(next_read_fd, remaining);
+    REQUIRE_EQ(next_write_fd, remaining);
 
+    read_count = 1;
     write_count = 1;
-    REQUIRE_EQ(srt_epoll_wait(poll, nullptr, nullptr, &write_fd, &write_count,
-                   0, nullptr, nullptr, nullptr, nullptr),
+    REQUIRE_EQ(srt_epoll_wait(poll, &next_read_fd, &read_count, &next_write_fd,
+                   &write_count, 0, nullptr, nullptr, nullptr, nullptr),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
-    (void)single_runtime;
+    REQUIRE_EQ(srt_epoll_remove_usock(poll, first), 0);
+    REQUIRE_EQ(srt_epoll_remove_usock(poll, second), 0);
+
+    // Case 2: Asymmetric truncation (rnum == 1, wnum == 2) when two ET sockets
+    // both have IN | OUT ready. Both OUT edges are delivered, while the second
+    // socket's truncated IN edge remains pending for the following wait.
+    const SRTSOCKET third = fixture.socket();
+    const SRTSOCKET fourth = fixture.socket();
+    const auto third_runtime =
+        attach_test_runtime(third, peer, SequenceNumber {500});
+    const auto fourth_runtime =
+        attach_test_runtime(fourth, peer, SequenceNumber {600});
+    third_runtime->process_packet(
+        single_packet(SequenceNumber {500}, 1, payload), peer);
+    fourth_runtime->process_packet(
+        single_packet(SequenceNumber {600}, 1, payload), peer);
+    REQUIRE_EQ(srt_epoll_add_usock(poll, third, &mask), 0);
+    REQUIRE_EQ(srt_epoll_add_usock(poll, fourth, &mask), 0);
+
+    std::array<SRTSOCKET, 1> reads {SRT_INVALID_SOCK};
+    std::array<SRTSOCKET, 2> writes {SRT_INVALID_SOCK, SRT_INVALID_SOCK};
+    read_count = 1;
+    write_count = 2;
+    REQUIRE_EQ(srt_epoll_wait(poll, reads.data(), &read_count, writes.data(),
+                   &write_count, 0, nullptr, nullptr, nullptr, nullptr),
+        3);
+    REQUIRE_EQ(read_count, 1);
+    REQUIRE_EQ(write_count, 2);
+    REQUIRE_EQ((std::set<SRTSOCKET> {writes[0], writes[1]}),
+        (std::set<SRTSOCKET> {third, fourth}));
+    const SRTSOCKET truncated_in = reads[0] == third ? fourth : third;
+
+    read_count = 1;
+    write_count = 2;
+    REQUIRE_EQ(srt_epoll_wait(poll, reads.data(), &read_count, writes.data(),
+                   &write_count, 0, nullptr, nullptr, nullptr, nullptr),
+        1);
+    REQUIRE_EQ(read_count, 1);
+    REQUIRE_EQ(write_count, 0);
+    REQUIRE_EQ(reads[0], truncated_in);
+
+    read_count = 1;
+    write_count = 2;
+    REQUIRE_EQ(srt_epoll_wait(poll, reads.data(), &read_count, writes.data(),
+                   &write_count, 0, nullptr, nullptr, nullptr, nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
 }

@@ -849,23 +849,42 @@ int epoll_wait(
             has_system_sockets = !record->system_sockets.empty();
             user_wakeup = record->next_user_wakeup;
             int total = 0;
+            const bool read_requested = read_count != nullptr;
+            const bool write_requested = write_count != nullptr;
             for (const auto& event : user_ready) {
-                int consumed = 0;
-                if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0
-                    && read_count != nullptr
-                    && *read_count < read_capacity) {
-                    consumed |= event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR);
-                    readfds[*read_count] = event.fd;
-                    ++*read_count;
-                    ++total;
+                const bool read_open =
+                    read_requested && *read_count < read_capacity;
+                const bool write_open =
+                    write_requested && *write_count < write_capacity;
+                if ((read_requested || write_requested) && !read_open
+                    && !write_open) {
+                    break;
                 }
-                if ((event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR)) != 0
-                    && write_count != nullptr
-                    && *write_count < write_capacity) {
-                    consumed |= event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR);
-                    writefds[*write_count] = event.fd;
-                    ++*write_count;
-                    ++total;
+                int consumed = 0;
+                if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0) {
+                    if (read_open) {
+                        consumed |=
+                            event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR);
+                        readfds[*read_count] = event.fd;
+                        ++*read_count;
+                        ++total;
+                    } else if (!read_requested) {
+                        consumed |= event.events & SRT_EPOLL_IN;
+                    }
+                }
+                if ((event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR)) != 0) {
+                    if (write_open) {
+                        consumed |=
+                            event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR);
+                        writefds[*write_count] = event.fd;
+                        ++*write_count;
+                        ++total;
+                    } else if (!write_requested) {
+                        consumed |= event.events & SRT_EPOLL_OUT;
+                    }
+                }
+                if (!read_requested && !write_requested) {
+                    consumed |= event.events & SRT_EPOLL_ERR;
                 }
                 if (consumed != 0) {
                     const auto found = record->user_sockets.find(event.fd);
