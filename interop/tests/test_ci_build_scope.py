@@ -42,14 +42,39 @@ class CiBuildScopeTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         body = workflow.split("  fuzz_smoke:\n", 1)[1]
         body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
-        for flag in ("CONTROLLERS",):
+        for flag in ("CONTROLLERS", "FILTERS", "ACP1", "PEERAUTH"):
             self.assertIn(f"-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_{flag}=ON", body)
+        self.assertIn("-DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON", body)
         for target in ("fuzz_extension_controller", "fuzz_null_packet_deletion"):
             self.assertIn(f"          {target}\n", body)
             self.assertIn(f"./build/{target} -runs=10000", body)
         self.assertIn("name: Retain fuzz failure inputs", body)
         self.assertIn("if: failure()", body)
         self.assertIn("crash-*", body)
+
+    def test_fuzz_smoke_builds_every_fuzzer(self) -> None:
+        cmake = (ROOT / "CMakeLists.txt").read_text()
+        fuzz_targets = set(re.findall(r"add_executable\((fuzz_\w+)\b", cmake))
+        self.assertEqual(len(fuzz_targets), 11)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  fuzz_smoke:\n", 1)[1]
+        body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
+        for target in sorted(fuzz_targets):
+            with self.subTest(target=target):
+                self.assertIn(target, body)
+                self.assertRegex(body, rf"\./build/{target}\b[^\n]*-runs=10000")
+
+    def test_sanitizers_job_enables_all_experimental_subsystems(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  sanitizers:\n", 1)[1]
+        body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
+        for flag in (
+            "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON",
+            "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON",
+            "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON",
+            "-DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON",
+        ):
+            self.assertIn(flag, body)
 
     def test_default_off_extensions_are_exercised_by_required_ci_jobs(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -212,6 +237,17 @@ class CiTestRegistrationTests(unittest.TestCase):
             "robotweax_srt_acp1_groups_tests",
             "robotweax_srt_acp1_group_rendezvous_tests",
             "robotweax_srt_acp1_kmreq_long_horizon_tests",
+            "robotweax_srt_peer_auth_unit_tests",
+            "robotweax_srt_peer_auth_public_tests",
+            "robotweax_srt_peer_auth_transport_tests",
+            "robotweax_srt_peer_auth_admission_tests",
+            "robotweax_srt_peer_auth_kmreq_long_horizon_tests",
+            "robotweax_srt_parallel_listener_setup_tests",
+            "robotweax_srt_peer_auth_g1_tests",
+            "robotweax_srt_peer_auth_g2_tests",
+            "robotweax_srt_ag1_child_profile_tests",
+            "robotweax_srt_ag1_live_tests",
+            "robotweax_srt_ag1_key_lifetime_tests",
             "robotweax_srt_group_join_rollover_tests",
             "robotweax_srt_rotation_ctr_tests", "robotweax_srt_rotation_gcm_tests",
             "robotweax_srt_rotation_transition_tests", "robotweax_srt_rotation_blackout_tests",
@@ -262,6 +298,7 @@ class CiTestRegistrationTests(unittest.TestCase):
             "tsbpd_rtt", "multicast_dispatch", "hybrid_", "hybrid_network_", "hybrid_key_network_", "hybrid_load_network_", "hybrid_soak_network_", "hybrid_harness_network_", "compat_idle_readiness_", "arq_transport_", "npd_",
             "kmreq_long_horizon_",
             "compat_group_", "platform_timing_report",
+            "peer_auth_", "parallel_listener_setup_", "g1_", "g2_", "ag1_",
         ])
         self.assertEqual(commands["robotweax_srt_platform_timing_report"], [
             "--include", "platform_timing_report",
@@ -371,7 +408,14 @@ class CiTestRegistrationTests(unittest.TestCase):
         self.assertIn("RUN_SERIAL TRUE", soak_properties.group(1))
         self.assertIn("TIMEOUT 30", soak_properties.group(1))
         self.assertIn("ROBOTWEAX_TEST_HYBRID_SOAK_SECONDS=4", soak_properties.group(1))
-        self.assertEqual(commands["robotweax_srt_npd_tests"], ["--include", "npd_"])
+        self.assertEqual(
+            commands["robotweax_srt_npd_tests"],
+            ["--include", "npd_", "--exclude", "peer_auth_"],
+        )
+        self.assertEqual(
+            commands["robotweax_srt_key_length_tests"],
+            ["--include", "key_length", "--exclude", "peer_auth_", "g2_"],
+        )
         self.assertEqual(commands["robotweax_srt_tsbpd_rtt_tests"], [
             "--include", "tsbpd_rtt",
         ])
@@ -446,8 +490,28 @@ class CiTestRegistrationTests(unittest.TestCase):
             "robotweax_srt_acp1_group_rendezvous_tests",
             "robotweax_srt_acp1_kmreq_long_horizon_tests",
         }
-        for name in partitions - profile_partitions - stale_partitions - network_partitions - acp1_partitions:
+        peerauth_partitions = {
+            "robotweax_srt_peer_auth_unit_tests",
+            "robotweax_srt_peer_auth_public_tests",
+            "robotweax_srt_peer_auth_transport_tests",
+            "robotweax_srt_peer_auth_admission_tests",
+            "robotweax_srt_peer_auth_kmreq_long_horizon_tests",
+            "robotweax_srt_parallel_listener_setup_tests",
+            "robotweax_srt_peer_auth_g1_tests",
+            "robotweax_srt_peer_auth_g2_tests",
+            "robotweax_srt_ag1_child_profile_tests",
+            "robotweax_srt_ag1_live_tests",
+            "robotweax_srt_ag1_key_lifetime_tests",
+        }
+        for name in partitions - profile_partitions - stale_partitions - network_partitions - acp1_partitions - peerauth_partitions:
             self.assertIn(name, bounded_properties.group(1))
+        for name in peerauth_partitions:
+            peerauth_properties = re.search(
+                r"set_tests_properties\(" + name + r"\s+PROPERTIES\s+([^)]*)\)", cmake,
+            )
+            self.assertIsNotNone(peerauth_properties)
+            self.assertIn("TIMEOUT 60", peerauth_properties.group(1))
+            self.assertIn("experimental;peerauth", peerauth_properties.group(1))
         self.assertEqual(commands["robotweax_srt_acp1_tests"], [
             "--include", "acp1", "--exclude", "acp1_rendezvous",
             "acp1_groups", "acp1_group_rendezvous",
@@ -515,38 +579,57 @@ class CiTestRegistrationTests(unittest.TestCase):
             r"add_executable\(robotweax_srt_tests\s+([^)]*)\)", cmake,
         )
         self.assertIsNotNone(target)
-        cases = []
+        base_cases = []
         for source in target.group(1).split():
-            cases.extend(re.findall(
+            base_cases.extend(re.findall(
                 r"\bTEST\s*\(\s*(\w+)\s*\)",
                 (ROOT / source).read_text(),
             ))
-        self.assertTrue(cases)
-        coverage = {case: [] for case in cases}
-        for name in partitions:
-            arguments = commands[name]
-            included_cases = cases
-            if arguments[0] == "--include":
-                self.assertGreaterEqual(len(arguments), 2)
-                included_cases = [case for case in cases if arguments[1] in case]
-                arguments = arguments[2:]
-            if not arguments:
-                selected = included_cases
-            elif arguments[0] == "--exclude":
-                self.assertGreater(len(arguments), 1)
-                selected = [case for case in included_cases
-                            if not any(value in case for value in arguments[1:])]
-            else:
-                self.assertEqual(len(arguments), 1)
-                self.assertTrue(arguments[0])
-                selected = [case for case in included_cases if arguments[0] in case]
-            self.assertTrue(selected, f"empty native partition: {name}")
-            for case in selected:
-                coverage[case].append(name)
-        # Check the actual source cases: changing filters must neither omit
-        # coverage nor run a case in multiple partitions.
-        for case, owners in coverage.items():
-            self.assertEqual(len(owners), 1, f"{case}: {owners}")
+        self.assertTrue(base_cases)
+        peerauth_sources = [
+            "tests/test_peer_authentication.cpp",
+            "tests/test_peer_authentication_p256.cpp",
+            "tests/test_peer_authentication_exchange.cpp",
+            "tests/test_ag1_live_prepared.cpp",
+            "tests/test_ag1_live_member_api.cpp",
+        ]
+        peerauth_cases = []
+        for source in peerauth_sources:
+            self.assertIn(source, cmake)
+            peerauth_cases.extend(re.findall(
+                r"\bTEST\s*\(\s*(\w+)\s*\)",
+                (ROOT / source).read_text(),
+            ))
+        self.assertTrue(peerauth_cases)
+
+        def assert_one_to_one_coverage(cases: list[str], active_partitions: set[str]) -> None:
+            coverage = {case: [] for case in cases}
+            for name in active_partitions:
+                arguments = commands[name]
+                included_cases = cases
+                if arguments[0] == "--include":
+                    self.assertGreaterEqual(len(arguments), 2)
+                    included_cases = [case for case in cases if arguments[1] in case]
+                    arguments = arguments[2:]
+                if not arguments:
+                    selected = included_cases
+                elif arguments[0] == "--exclude":
+                    self.assertGreater(len(arguments), 1)
+                    selected = [case for case in included_cases
+                                if not any(value in case for value in arguments[1:])]
+                else:
+                    self.assertEqual(len(arguments), 1)
+                    self.assertTrue(arguments[0])
+                    selected = [case for case in included_cases if arguments[0] in case]
+                self.assertTrue(selected, f"empty native partition: {name}")
+                for case in selected:
+                    coverage[case].append(name)
+            for case, owners in coverage.items():
+                self.assertEqual(len(owners), 1, f"{case}: {owners}")
+
+        # Verify 1-to-1 coverage both when PEERAUTH=OFF and when PEERAUTH+AG1=ON.
+        assert_one_to_one_coverage(base_cases, partitions - peerauth_partitions)
+        assert_one_to_one_coverage(base_cases + peerauth_cases, partitions)
         self.assertNotIn("NAME robotweax_srt_compat_tests", cmake)
         # Process/lifetime probes are independent coverage, not duplicates.
         for name in ("robotweax_srt_lifecycle_tests",
@@ -633,10 +716,28 @@ class CiConsumerScopeTests(unittest.TestCase):
                               self.step(job, step))
             self.assertIn("-DROBOTWEAX_SRT_BUILD_TOOLS=${{ needs.changes.outputs.core_tests }}",
                           self.step(job, "Configure"))
-        for step in ("Test static ABI and package consumers", "Configure shared AES-GCM preview",
-                     "Build shared AES-GCM preview", "Test shared ABI, exports, and package consumers"):
-            self.assertIn("if: needs.changes.outputs.aead_platform == 'true'",
-                          self.step("aead_platform", step))
+        for step in (
+            "Test static ABI and package consumers",
+            "Configure static retransmission limit profile",
+            "Build static retransmission limit tests",
+            "Test optional retransmission limit",
+        ):
+            self.assertIn(
+                "if: needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux'",
+                self.step("aead_platform", step),
+            )
+        for step in (
+            "Configure shared AES-GCM preview",
+            "Build shared AES-GCM preview",
+            "Test shared ABI, exports, and package consumers",
+            "Configure legacy packaging",
+            "Relink legacy library",
+            "Test legacy package consumer",
+        ):
+            self.assertIn(
+                "if: needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true'",
+                self.step("aead_platform", step),
+            )
         for step in ("Build AES-GCM public demos", "Test explicit CTR and GCM demo modes"):
             self.assertIn("if: needs.changes.outputs.examples == 'true'",
                           self.step("aead_platform", step))

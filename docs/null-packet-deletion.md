@@ -436,11 +436,11 @@ This evidence covers the listed configurations and loopback traffic; it does
 not establish Win32, Debug, Windows ARM64/OpenSSL or physical-network timing
 qualification.
 
-The existing Windows backend workflow has a focused `npd_only` manual mode:
+The timing-diagnostics workflow has a focused `windows-npd` manual mode:
 
 ```sh
-gh workflow run windows-bcrypt.yml --repo Robotweax/srt \
-  --ref dev/null-packet-deletion -f npd_only=true -f qualification=false
+gh workflow run timing-diagnostics.yml --repo Robotweax/srt \
+  --ref dev/null-packet-deletion -f investigation=windows-npd
 ```
 
 It selects native x64 BCrypt, native x64 OpenSSL and native ARM64 BCrypt
