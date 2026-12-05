@@ -34,10 +34,20 @@ private:
 
 class AcknowledgementTracker {
 public:
+    struct ConfirmedAcknowledgement {
+        std::uint32_t advertised_receive_window_packets = 0;
+        std::uint64_t zero_window_generation = 0;
+    };
+
     explicit AcknowledgementTracker(std::size_t capacity);
 
     void record(std::uint32_t acknowledgement_number,
-        std::uint64_t sent_at_microseconds) noexcept;
+        std::uint64_t sent_at_microseconds,
+        std::uint32_t advertised_receive_window_packets = 0,
+        std::uint64_t zero_window_generation = 0) noexcept;
+    [[nodiscard]] std::optional<ConfirmedAcknowledgement> peek_confirmed(
+        std::uint32_t acknowledgement_number,
+        std::uint64_t received_at_microseconds) const noexcept;
     [[nodiscard]] std::optional<std::uint32_t> acknowledge(
         std::uint32_t acknowledgement_number,
         std::uint64_t received_at_microseconds) noexcept;
@@ -46,6 +56,8 @@ private:
     struct Entry {
         std::uint32_t acknowledgement_number = 0;
         std::uint64_t sent_at_microseconds = 0;
+        std::uint32_t advertised_receive_window_packets = 0;
+        std::uint64_t zero_window_generation = 0;
         bool active = false;
     };
 

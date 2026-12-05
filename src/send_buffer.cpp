@@ -981,14 +981,20 @@ void SendBuffer::note_retransmission_sent(
 std::optional<std::uint64_t>
 SendBuffer::oldest_outstanding_microseconds() const noexcept
 {
-    if (sequence_span_ == 0U)
+    if (occupied_count_ == 0U || sequence_span_ == 0U)
         return std::nullopt;
-    // Originals are sent in sequence order, so the head is the oldest. A head
-    // that could not go out yet has waited since it was queued.
-    const auto& first = slots_[head_];
-    const bool sent =
-        first.sent && !(first.external_original && !first.submitted);
-    return sent ? first.first_send_microseconds : first.enqueue_microseconds;
+    // Originals are sent in sequence order, so the first live slot is the
+    // oldest. Skip leading expired-TTL tombstones, which hold no payload.
+    for (std::size_t offset = 0U; offset < sequence_span_; ++offset) {
+        const auto& slot = slots_[(head_ + offset) % capacity()];
+        if (!slot.occupied) {
+            continue;
+        }
+        const bool sent =
+            slot.sent && !(slot.external_original && !slot.submitted);
+        return sent ? slot.first_send_microseconds : slot.enqueue_microseconds;
+    }
+    return std::nullopt;
 }
 
 bool SendBuffer::request_retransmission_of_last_sent() noexcept
@@ -1145,7 +1151,7 @@ SendDropResult SendBuffer::drop_messages_older_than(
     std::uint64_t cutoff_microseconds, std::uint64_t now_microseconds) noexcept
 {
     SendDropResult result;
-    if (sequence_span_ == 0U) {
+    if (occupied_count_ == 0U || sequence_span_ == 0U) {
         return result;
     }
     // Too-late packet drop abandons retained copies of packets that stayed
@@ -1154,25 +1160,35 @@ SendDropResult SendBuffer::drop_messages_older_than(
     // abandoned for that wait: it is still sent in order, and the receiver
     // applies its own deadline. Originals are sent in sequence order, so
     // first-send times grow along the buffer and unsent packets follow the
-    // sent prefix.
-    const auto& first = slots_[head_];
+    // sent prefix. Skip leading expired-TTL tombstones when inspecting the
+    // oldest retained live message.
+    std::size_t first_live_offset = 0U;
+    while (first_live_offset < sequence_span_
+        && !slots_[(head_ + first_live_offset) % capacity()].occupied) {
+        ++first_live_offset;
+    }
+    if (first_live_offset >= sequence_span_) {
+        return result;
+    }
+    const auto& first = slots_[(head_ + first_live_offset) % capacity()];
     if (!first.sent || (first.external_original && !first.submitted)
         || first.first_send_microseconds > cutoff_microseconds) {
         return result;
     }
-    result.first_message_number = first.header.message_number;
-    result.sequences.first = first_sequence_;
 
+    std::size_t retired_slots = 0U;
     std::uint32_t last_message_number = first.header.message_number;
-    while (result.packets < sequence_span_) {
-        auto& slot = slots_[(head_ + result.packets) % capacity()];
+    bool dropped_any_live = false;
+    for (std::size_t offset = first_live_offset; offset < sequence_span_;
+        ++offset) {
+        const auto& slot = slots_[(head_ + offset) % capacity()];
         if (!slot.occupied) {
-            break;
+            continue;
         }
         // Once a message is abandoned, retire its complete tail, including
         // fragments first sent later than the cutoff and unsent fragments.
         // Only a different message gets its own age/first-send decision.
-        const bool continues_dropped_message = result.packets != 0U
+        const bool continues_dropped_message = dropped_any_live
             && slot.header.message_number == last_message_number
             && (slot.header.boundary == MessageBoundary::subsequent
                 || slot.header.boundary == MessageBoundary::last);
@@ -1182,22 +1198,35 @@ SendDropResult SendBuffer::drop_messages_older_than(
             break;
         }
         last_message_number = slot.header.message_number;
-        diagnostics::trace_tlpktdrop(now_microseconds, cutoff_microseconds,
-            slot.header.sequence.value(), slot.enqueue_microseconds, slot.sent,
-            slot.retransmission_queued, slot.plaintext_size, occupied_count_,
-            packets_in_flight_);
-        result.bytes += slot.plaintext_size;
-        discard_slot(slot);
-        ++result.packets;
+        dropped_any_live = true;
+        retired_slots = offset + 1U;
     }
-    if (result.packets == 0U) {
+    if (!dropped_any_live) {
         return result;
     }
+
+    const auto& head_slot = slots_[head_];
+    result.first_message_number = head_slot.header.message_number != 0U
+        ? head_slot.header.message_number
+        : first.header.message_number;
+    result.sequences.first = first_sequence_;
     result.sequences.last = first_sequence_.advanced(
-        static_cast<std::uint32_t>(result.packets - 1U));
-    head_ = (head_ + result.packets) % capacity();
-    sequence_span_ -= result.packets;
-    next_unsent_offset_ -= std::min(next_unsent_offset_, result.packets);
+        static_cast<std::uint32_t>(retired_slots - 1U));
+    for (std::size_t offset = 0U; offset < retired_slots; ++offset) {
+        auto& slot = slots_[(head_ + offset) % capacity()];
+        if (slot.occupied) {
+            diagnostics::trace_tlpktdrop(now_microseconds, cutoff_microseconds,
+                slot.header.sequence.value(), slot.enqueue_microseconds,
+                slot.sent, slot.retransmission_queued, slot.plaintext_size,
+                occupied_count_, packets_in_flight_);
+            result.bytes += slot.plaintext_size;
+            ++result.packets;
+        }
+        discard_slot(slot);
+    }
+    head_ = (head_ + retired_slots) % capacity();
+    sequence_span_ -= retired_slots;
+    next_unsent_offset_ -= std::min(next_unsent_offset_, retired_slots);
     first_sequence_ = result.sequences.last.next();
     refresh_first_buffered_enqueue_time();
     return result;

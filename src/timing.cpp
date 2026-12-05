@@ -148,15 +148,16 @@ void ControlTimerScheduler::set_loss_state(bool has_loss,
 }
 
 std::uint64_t ControlTimerScheduler::next_deadline(
-    std::uint64_t now) const noexcept
+    std::uint64_t now, bool retry_full_ack) const noexcept
 {
     const auto maximum = (std::numeric_limits<std::uint64_t>::max)();
     auto deadline = last_send_microseconds_
         + std::min(configuration_.keepalive_interval_microseconds,
             maximum - last_send_microseconds_);
-    if (acknowledgement_dirty_) {
+    if (acknowledgement_dirty_ || retry_full_ack) {
         deadline = std::min(deadline, next_ack_microseconds_);
-        if (packets_since_full_ack_ >= next_lite_ack_threshold_) {
+        if (acknowledgement_dirty_
+            && packets_since_full_ack_ >= next_lite_ack_threshold_) {
             deadline = std::min(deadline, now);
         }
     }
@@ -166,10 +167,11 @@ std::uint64_t ControlTimerScheduler::next_deadline(
     return deadline;
 }
 
-TimerActions ControlTimerScheduler::poll(std::uint64_t now_microseconds) noexcept
+TimerActions ControlTimerScheduler::poll(
+    std::uint64_t now_microseconds, bool retry_full_ack) noexcept
 {
     TimerActions actions;
-    if (acknowledgement_dirty_
+    if ((acknowledgement_dirty_ || retry_full_ack)
         && now_microseconds >= next_ack_microseconds_) {
         actions.push(TimerActionKind::full_acknowledgement);
         acknowledgement_dirty_ = false;
@@ -285,8 +287,10 @@ PacketPacer::PacketPacer(std::uint64_t bytes_per_second,
 PaceDecision PacketPacer::query(std::uint64_t now_microseconds,
     std::size_t packets_in_flight) const noexcept
 {
+    const std::size_t effective_window =
+        std::min(flow_window_packets_, congestion_window_packets_);
     return {
-        .ready = packets_in_flight < flow_window_packets_
+        .ready = packets_in_flight < effective_window
             && now_microseconds >= next_send_microseconds_,
         .next_ready_microseconds = next_send_microseconds_,
     };
@@ -445,6 +449,16 @@ void PacketPacer::set_rate(std::uint64_t bytes_per_second) noexcept
 void PacketPacer::set_flow_window(std::size_t packets) noexcept
 {
     flow_window_packets_ = std::max<std::size_t>(packets, 1U);
+}
+
+void PacketPacer::set_congestion_window(std::size_t packets) noexcept
+{
+    congestion_window_packets_ = std::max<std::size_t>(packets, 1U);
+}
+
+void PacketPacer::clear_congestion_window() noexcept
+{
+    congestion_window_packets_ = (std::numeric_limits<std::size_t>::max)();
 }
 
 TsbpdClock::TsbpdClock(std::uint64_t handshake_arrival_microseconds,

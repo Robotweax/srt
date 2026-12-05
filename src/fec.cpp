@@ -304,9 +304,8 @@ Error RowFecEncoder::feed_source(
 {
     if (wire_packet.kind != PacketKind::data
         || wire_packet.data.message_number == 0U
-        || wire_packet.data.retransmitted
-        || wire_packet.payload.size()
-            > maximum_payload_size_) {
+        || wire_packet.data.retransmitted || wire_packet.payload.empty()
+        || wire_packet.payload.size() > maximum_payload_size_) {
         return Error::invalid_packet_type;
     }
     if (control_ready_) {
@@ -675,9 +674,9 @@ RowFecReceiveResult RowFecDecoder::try_reconstruct(
         || group.collected != columns_ - 1U) {
         return {};
     }
-    if (group.missing_position_xor >= columns_
-        || group.flags_recovery > 3U || !group.has_message_anchor
-        || group.message_anchor_number == 0U) {
+    if (group.missing_position_xor >= columns_ || group.flags_recovery > 3U
+        || !group.has_message_anchor || group.message_anchor_number == 0U
+        || group.length_recovery == 0U) {
         if (validator_.function != nullptr) {
             group.recovery_rejected = true;
             return {};
@@ -916,6 +915,11 @@ RowFecReceiveResult RowFecDecoder::receive(const PacketView& wire_packet,
         return finish_result(result);
     }
 
+    if (wire_packet.payload.empty()
+        || wire_packet.payload.size() > maximum_data_payload_size) {
+        return {.error = Error::invalid_payload_size};
+    }
+
     const auto index = unwrap(wire_packet.data.sequence, true, receive_floor);
     if (!index.has_value()) {
         return {};
@@ -1097,9 +1101,8 @@ Error ColumnFecEncoder::feed_source(
 {
     if (wire_packet.kind != PacketKind::data
         || wire_packet.data.message_number == 0U
-        || wire_packet.data.retransmitted
-        || wire_packet.payload.size()
-            > maximum_payload_size_) {
+        || wire_packet.data.retransmitted || wire_packet.payload.empty()
+        || wire_packet.payload.size() > maximum_payload_size_) {
         return Error::invalid_packet_type;
     }
     if (control_ready_) {
@@ -1601,9 +1604,9 @@ ColumnFecDecoder::try_reconstruct(
         || group.dismissed || group.collected != rows_ - 1U) {
         return {};
     }
-    if (group.missing_position_xor >= rows_
-        || group.flags_recovery > 3U || !group.has_message_anchor
-        || group.message_anchor_number == 0U) {
+    if (group.missing_position_xor >= rows_ || group.flags_recovery > 3U
+        || !group.has_message_anchor || group.message_anchor_number == 0U
+        || group.length_recovery == 0U) {
         if (validator_.function != nullptr) {
             group.recovery_rejected = true;
             return {};
@@ -1929,6 +1932,11 @@ ColumnFecReceiveResult ColumnFecDecoder::receive(const PacketView& wire_packet,
         return finish_result(result);
     }
 
+    if (wire_packet.payload.empty()
+        || wire_packet.payload.size() > maximum_data_payload_size) {
+        return {.error = Error::invalid_payload_size};
+    }
+
     const auto index = unwrap(wire_packet.data.sequence, true, receive_floor);
     if (!index.has_value()) {
         return finish_result();
@@ -2178,11 +2186,9 @@ Error MatrixFecDecoder::append_losses(
 Error MatrixFecDecoder::append_reconstructed(
     const PacketView& packet) noexcept
 {
-    if (packet.kind != PacketKind::data
-        || packet.payload.size()
-            > maximum_payload_size_
-        || reconstructed_packet_count_
-            == reconstructed_packets_.size()) {
+    if (packet.kind != PacketKind::data || packet.payload.empty()
+        || packet.payload.size() > maximum_payload_size_
+        || reconstructed_packet_count_ == reconstructed_packets_.size()) {
         return Error::buffer_too_small;
     }
     const std::size_t index =

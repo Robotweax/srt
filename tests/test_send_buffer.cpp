@@ -1606,3 +1606,84 @@ TEST(send_buffer_group_recovery_reports_exact_remaining_prefix_expiration)
     REQUIRE_EQ(unavailable.earliest_expiration_microseconds, 0U);
     REQUIRE_EQ(unavailable.originals + unavailable.repairs, 0U);
 }
+
+TEST(
+    send_buffer_expired_ttl_tombstones_do_not_block_too_late_drop_or_oldest_age)
+{
+    const SequenceNumber initial {SequenceNumber::mask - 2U};
+    SendBuffer buffer {initial, 8, 2};
+    const std::array<std::byte, 2> solo {std::byte {'a'}, std::byte {'b'}};
+    const std::array<std::byte, 3> pair {
+        std::byte {'c'}, std::byte {'d'}, std::byte {'e'}};
+
+    // Msg 1 (1 pkt, TTL=50), Msg 2 (2 pkts, no TTL), Msg 3 (1 pkt, TTL=50),
+    // Msg 4 (1 pkt, no TTL), Msg 5 (1 pkt, TTL=50), Msg 6 (1 pkt, fresh).
+    REQUIRE_EQ(
+        buffer.enqueue_message(solo, 1, PacketTimestamp {1}, 9, true, 5, 50),
+        Error::none);
+    REQUIRE_EQ(
+        buffer.enqueue_message(pair, 2, PacketTimestamp {2}, 9, true, 6, 0),
+        Error::none);
+    REQUIRE_EQ(
+        buffer.enqueue_message(solo, 3, PacketTimestamp {3}, 9, true, 7, 50),
+        Error::none);
+    REQUIRE_EQ(
+        buffer.enqueue_message(solo, 4, PacketTimestamp {4}, 9, true, 8, 0),
+        Error::none);
+    REQUIRE_EQ(
+        buffer.enqueue_message(solo, 5, PacketTimestamp {5}, 9, true, 9, 50),
+        Error::none);
+    REQUIRE_EQ(
+        buffer.enqueue_message(solo, 6, PacketTimestamp {6}, 9, true, 90, 0),
+        Error::none);
+
+    for (unsigned index = 0; index < 6; ++index) {
+        REQUIRE(buffer.next_packet(false, true, 10U + index).has_value());
+    }
+    REQUIRE(buffer.next_packet(false, true, 200U).has_value());
+
+    // Expire Msg 1, Msg 3, and Msg 5 into tombstones.
+    REQUIRE_EQ(buffer.drop_expired_message(60U).packets, 1U);
+    REQUIRE_EQ(buffer.drop_expired_message(60U).packets, 1U);
+    REQUIRE_EQ(buffer.drop_expired_message(60U).packets, 1U);
+    REQUIRE(buffer.has_retained_drop());
+
+    // oldest_outstanding_microseconds skips leading tombstone Msg 1 (sent at 10)
+    // and reports live Msg 2's first send time (11).
+    REQUIRE_EQ(buffer.oldest_outstanding_microseconds(),
+        std::optional<std::uint64_t> {11U});
+
+    // Cutoff before Msg 2's send time leaves leading tombstones intact.
+    REQUIRE(!buffer.drop_messages_older_than(10U, 100U));
+    REQUIRE_EQ(buffer.first_sequence(), initial);
+
+    // Cutoff=20 retires leading tombstone Msg 1, live Msg 2 (2 pkts, 3 bytes),
+    // interspersed tombstone Msg 3, and live Msg 4 (1 pkt, 2 bytes), while
+    // keeping trailing tombstone Msg 5 and fresh Msg 6.
+    const auto dropped = buffer.drop_messages_older_than(20U, 150U);
+    REQUIRE(dropped);
+    REQUIRE_EQ(dropped.packets, 3U);
+    REQUIRE_EQ(dropped.bytes, 5U);
+    REQUIRE_EQ(dropped.sequences.first, initial);
+    REQUIRE_EQ(dropped.sequences.last, initial.advanced(4));
+    REQUIRE_EQ(buffer.first_sequence(), initial.advanced(5));
+    REQUIRE_EQ(buffer.sequence_span(), 2U);
+    REQUIRE_EQ(buffer.size(), 1U);
+    REQUIRE(buffer.has_retained_drop());
+    REQUIRE_EQ(buffer.oldest_outstanding_microseconds(),
+        std::optional<std::uint64_t> {200U});
+    REQUIRE_EQ(buffer.validate_retransmission_range(
+                   {initial.advanced(5), initial.advanced(6)}),
+        Error::none);
+
+    // Tombstone-only send buffer reports nullopt oldest_outstanding_microseconds.
+    SendBuffer tombstones_only {SequenceNumber {50}, 4, 2};
+    REQUIRE_EQ(tombstones_only.enqueue_message(
+                   solo, 1, PacketTimestamp {1}, 9, true, 5, 20),
+        Error::none);
+    REQUIRE_EQ(tombstones_only.drop_expired_message(25U).packets, 1U);
+    REQUIRE_EQ(tombstones_only.sequence_span(), 1U);
+    REQUIRE_EQ(tombstones_only.size(), 0U);
+    REQUIRE(!tombstones_only.oldest_outstanding_microseconds().has_value());
+    REQUIRE(!tombstones_only.drop_messages_older_than(1'000U, 2'000U));
+}

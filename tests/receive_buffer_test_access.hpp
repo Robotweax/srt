@@ -78,5 +78,14 @@ struct ReceiveBufferTestAccess {
     {
         return buffer.query_first_buffered_packet(&inspected);
     }
+    static std::size_t armed_gap_deadlines(const ReceiveBuffer& buffer) noexcept
+    {
+        return buffer.armed_gap_deadlines_;
+    }
+    static std::optional<std::uint32_t> discarding_message(
+        const ReceiveBuffer& buffer) noexcept
+    {
+        return buffer.discarding_message_;
+    }
 };
 }
