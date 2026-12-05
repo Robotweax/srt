@@ -1,6 +1,6 @@
 # Qualify the exact peer combination
 
-Start with the pinned release's documented common profile and immutable Haivision upstream reference. For v0.3.5, the primary reference is stock v1.5.7 at `899348d8318eb9a3c5a5b6ec43c4a1114288773a`. Build it unchanged or verify matching distribution provenance. Run it in a separate process and retain the build flags, executable and library hashes. A stock Haivision build is a reference baseline. Also prioritize the actual FFmpeg and GStreamer builds customers deploy, followed by available OBS, VLC and named commercial devices and firmware. [Compatibility][compat] · [Official Haivision reference source][haivision] · [Tagged interop harnesses][interop]
+Start with the pinned release's documented common profile and immutable Haivision upstream reference. For v0.3.7 and v0.3.5, the primary reference is stock v1.5.7 at `899348d8318eb9a3c5a5b6ec43c4a1114288773a`. Build it unchanged or verify matching distribution provenance. Run it in a separate process and retain the build flags, executable and library hashes. A stock Haivision build is a reference baseline. Also prioritize the actual FFmpeg and GStreamer builds customers deploy, followed by available OBS, VLC and named commercial devices and firmware. [Compatibility][compat] · [Official Haivision reference source][haivision] · [Tagged interop harnesses][interop]
 
 ## Matrix and acceptance
 
@@ -27,13 +27,13 @@ Pass the actual endpoint executables as `--bridge` and `--peer-bin`. The loader 
 
 Install the canonical `robotweax-srt` directory, with all its references and scripts, as `.agents/skills/robotweax-srt/` for Codex or `.claude/skills/robotweax-srt/` for Claude Code. Start the agent in the external project and invoke `$robotweax-srt` in Codex or `/robotweax-srt` in Claude Code. The installed skill needs the documented tools and built artifacts for the checks. Its release references resolve to the public tagged repository. [Codex skill installation][codex-skill] · [Claude Code skill installation][claude-skill]
 
-Run the following command from the installed skill directory.
+Run the following v0.3.7 example from the installed skill directory. For another version, use its matching bridge, library and build ID.
 
 ```sh
 python3 scripts/smoke_live.py \
   --bridge /path/to/robotweax_srt_udp_bridge \
   --robotweax-library /trusted/robotweax/lib/librobotweax-srt.so.0.3 \
-  --robotweax-build 'v0.3.5:fd9dac31675b12022579d28a748abb0839004cde:OpenSSL:shared' \
+  --robotweax-build 'v0.3.7:9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69:OpenSSL:shared' \
   --peer gstreamer --peer-bin /path/to/gst-launch-1.0 \
   --peer-library /trusted/haivision/lib/libsrt.so.1.5 \
   --peer-build 'replace with exact GStreamer and provider build IDs' \
@@ -42,12 +42,12 @@ python3 scripts/smoke_live.py \
 
 Use `--peer haivision` with a stock `srt-live-transmit`, or `--peer ffmpeg` with an FFmpeg build supporting SRT, UDP, and raw data input/output. The raw data adapter transports the same TS bytes into the receiver's independent decoder. Qualify the customer's normal demux/mux pipeline separately. Inspect the generated `results.json`, fixture, captures and per-process logs. Treat any failed scenario as FAIL. Report the exact profile captured by the smoke. Use the tagged or customer harnesses for encrypted or extended profiles, loss, long duration and application-specific reconnect. See the [compatibility matrix](compatibility-matrix.csv) and [implementation evidence](validation.md) for the exact local builds and results.
 
-[compat]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/compatibility.md
+[compat]: https://github.com/Robotweax/srt/blob/v0.3.7/docs/compatibility.md
 [haivision]: https://github.com/Haivision/srt/tree/899348d8318eb9a3c5a5b6ec43c4a1114288773a
-[interop]: https://github.com/Robotweax/srt/tree/v0.3.5/interop
-[testing]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/testing.md
-[file]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/file-mode.md
-[stats]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/statistics.md
-[bridge]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/udp-srt-bridge.md
+[interop]: https://github.com/Robotweax/srt/tree/v0.3.7/interop
+[testing]: https://github.com/Robotweax/srt/blob/v0.3.7/docs/testing.md
+[file]: https://github.com/Robotweax/srt/blob/v0.3.7/docs/file-mode.md
+[stats]: https://github.com/Robotweax/srt/blob/v0.3.7/docs/statistics.md
+[bridge]: https://github.com/Robotweax/srt/blob/v0.3.7/docs/udp-srt-bridge.md
 [codex-skill]: https://learn.chatgpt.com/docs/build-skills
 [claude-skill]: https://code.claude.com/docs/en/skills

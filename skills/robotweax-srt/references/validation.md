@@ -1,4 +1,6 @@
-# Implementation validation
+# Original v0.3.5 implementation validation
+
+For the updated helper run against v0.3.7, see the [separate Linux rerun](validation-linux.md#v037-local-rerun).
 
 Local test date 2026-11-28. Host macOS 27.2.1 (26B131), arm64, AppleClang 21.0.0. CMake 4.4.4, Python 3.15.2. The implementation started from public main `75766e6b4ea8228bd5e4eefb69243cdce1ac55d2`. All Robotweax test builds used the v0.3.5 tag, `fd9dac31675b12022579d28a748abb0839004cde`. The final-tag release workflow concluded successfully at that SHA. The tag matrix records successful FFmpeg, GStreamer, VLC and OBS jobs with job-specific links. The qualification boundaries include decoded video only for the pinned Linux VLC input. The installed GStreamer 1.28.9 and locally built stock-FFmpeg peer have separate rows and providers. [v0.3.5 release][release] · [Final-tag CI][ci]
 
