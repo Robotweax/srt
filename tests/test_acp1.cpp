@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
 #include "compat/acp1_group_context.hpp"
+#include "compat/group_registry.hpp"
 #include "compat/socket_registry.hpp"
 #include "robotweax/srt/codec.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
@@ -12,8 +13,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <mutex>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -1320,5 +1325,623 @@ TEST(acp1_control_replay_reset_restores_initial_counters)
     REQUIRE_EQ(second.size(), first.size());
     REQUIRE(std::equal(second.begin(), second.end(), first.begin()));
     REQUIRE(open(listener, second));
+}
+
+namespace {
+struct InMemoryRendezvousPacket {
+    unsigned destination = 0;
+    IpEndpoint sender {};
+    std::vector<std::byte> bytes;
+};
+
+struct InMemoryRendezvousBridge {
+    std::array<std::shared_ptr<compat::DatagramChannel>, 2> channels {};
+    std::array<std::shared_ptr<compat::SocketRecord>, 2> records {};
+    std::array<IpEndpoint, 2> endpoints {};
+    unsigned forged_conclusions = 0;
+    bool drop_genuine_conclusion = false;
+    std::atomic_uint injected {0};
+    std::atomic_uint responder_index {0};
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<InMemoryRendezvousPacket> queue;
+    std::string pump_failure;
+    bool stop = false;
+    bool intercepted = false;
+
+    struct HookContext {
+        InMemoryRendezvousBridge* bridge = nullptr;
+        unsigned sender_index = 0;
+    };
+    std::array<HookContext, 2> contexts {};
+
+    static UdpIoResult send_hook(
+        std::span<const std::byte> bytes, IpEndpoint, void* opaque) noexcept
+    {
+        auto& ctx = *static_cast<HookContext*>(opaque);
+        auto& self = *ctx.bridge;
+        {
+            std::lock_guard lock(self.mutex);
+            self.queue.push_back({
+                .destination = 1U - ctx.sender_index,
+                .sender = self.endpoints[ctx.sender_index],
+                .bytes = {bytes.begin(), bytes.end()},
+            });
+        }
+        self.cv.notify_one();
+        return {.bytes_transferred = bytes.size()};
+    }
+
+    static void deliver_one(compat::DatagramChannel& channel, IpEndpoint sender,
+        std::span<const std::byte> payload)
+    {
+        std::lock_guard lock(channel.receive_mutex);
+        bool delivered = false;
+        auto receive =
+            [&](std::span<std::byte> buffer) noexcept -> UdpIoResult {
+            if (delivered) {
+                return {.error = Error::would_block};
+            }
+            delivered = true;
+            std::copy(payload.begin(), payload.end(), buffer.begin());
+            return {.bytes_transferred = payload.size(), .peer = sender};
+        };
+        (void)channel.run_once_for_testing(receive);
+    }
+
+    void inject_forgeries(
+        unsigned dst, IpEndpoint sender, std::span<const std::byte> genuine)
+    {
+        const auto decoded = decode_handshake_datagram(genuine);
+        REQUIRE(decoded);
+        CryptoSession wrong_crypto {{
+            .passphrase = "wrong-on-path-observer-secret",
+            .mode = CryptoMode::aes_gcm,
+            .negotiation_context = CryptoNegotiationContext::rendezvous,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+        }};
+        REQUIRE_EQ(wrong_crypto.start_initiator(), Error::none);
+        CryptoSession wrong_len_crypto {{
+            .passphrase = "acp1-rendezvous-responder-spoof-secret",
+            .mode = CryptoMode::aes_gcm,
+            .negotiation_context = CryptoNegotiationContext::rendezvous,
+            .enable_aes_gcm = true,
+            .key_length = 32,
+        }};
+        REQUIRE_EQ(wrong_len_crypto.start_initiator(), Error::none);
+
+        for (unsigned k = 0; k < forged_conclusions; ++k) {
+            HandshakeAction forged_action {};
+            forged_action.kind = HandshakeActionKind::send;
+            forged_action.packet = decoded.message.packet;
+            forged_action.has_handshake_extension = true;
+            forged_action.extension_type =
+                HandshakeExtensionType::handshake_request;
+            forged_action.extension_parameters =
+                decoded.message.extension_parameters;
+            forged_action.has_congestion_extension =
+                decoded.message.has_congestion_extension;
+            forged_action.congestion_controller =
+                decoded.message.congestion_controller;
+            forged_action.has_group_membership =
+                decoded.message.has_group_membership;
+            forged_action.group_membership = decoded.message.group_membership;
+            forged_action.has_session_authentication = true;
+            forged_action.session_authentication =
+                decoded.message.session_authentication;
+            // Distinct forged caller_nonce so latching it would break the real
+            // Initiator's CONCLUSION.
+            forged_action.session_authentication.caller_nonce[0] ^=
+                static_cast<std::byte>(0x50U + k);
+            if (k == 1U) {
+                // Missing KMREQ extension.
+                forged_action.has_key_material_extension = false;
+                forged_action.packet.extension_field &= ~std::uint16_t {2U};
+            } else {
+                forged_action.has_key_material_extension = true;
+                forged_action.key_material_extension_type =
+                    HandshakeExtensionType::key_material_request;
+                const auto bad_km = (k == 2U)
+                    ? wrong_len_crypto.pending_key_material()
+                    : wrong_crypto.pending_key_material();
+                std::copy(bad_km.begin(), bad_km.end(),
+                    forged_action.key_material.bytes.begin());
+                forged_action.key_material.size = bad_km.size();
+                if (k >= 3U) {
+                    forged_action.key_material
+                        .bytes[forged_action.key_material.size - 1U] ^=
+                        static_cast<std::byte>(k);
+                }
+            }
+            std::array<std::byte, 1500> encoded_bytes {};
+            const auto encoded = encode_handshake_datagram(forged_action,
+                decoded.control.timestamp,
+                decoded.control.destination_socket_id, encoded_bytes);
+            REQUIRE(encoded);
+            deliver_one(*channels[dst], sender,
+                std::span {encoded_bytes}.first(encoded.bytes_written));
+            ++injected;
+        }
+        responder_index = dst;
+    }
+
+    void run_pump()
+    {
+        try {
+            for (;;) {
+                InMemoryRendezvousPacket pkt;
+                bool has_pkt = false;
+                {
+                    std::unique_lock lock(mutex);
+                    cv.wait_for(lock, std::chrono::milliseconds {2}, [&] {
+                        return stop || !queue.empty();
+                    });
+                    if (stop && queue.empty()) {
+                        return;
+                    }
+                    if (!queue.empty()) {
+                        pkt = std::move(queue.front());
+                        queue.pop_front();
+                        has_pkt = true;
+                    }
+                }
+                if (has_pkt) {
+                    const auto decoded = decode_handshake_datagram(pkt.bytes);
+                    const bool is_initiator_conclusion = decoded
+                        && decoded.message.packet.request
+                            == HandshakeRequest::conclusion
+                        && decoded.message.has_handshake_extension
+                        && decoded.message.extension_type
+                            == HandshakeExtensionType::handshake_request
+                        && decoded.message.has_session_authentication;
+                    if (is_initiator_conclusion && !intercepted) {
+                        intercepted = true;
+                        inject_forgeries(
+                            pkt.destination, pkt.sender, pkt.bytes);
+                        if (drop_genuine_conclusion) {
+                            continue;
+                        }
+                    } else if (is_initiator_conclusion
+                        && drop_genuine_conclusion) {
+                        continue;
+                    }
+                    deliver_one(
+                        *channels[pkt.destination], pkt.sender, pkt.bytes);
+                }
+                for (auto& channel : channels) {
+                    if (channel) {
+                        std::lock_guard lock(channel->receive_mutex);
+                        (void)channel->poll_connections_for_testing();
+                    }
+                }
+            }
+        } catch (const std::exception& error) {
+            std::lock_guard lock(mutex);
+            pump_failure = error.what();
+        }
+    }
+
+    void detach()
+    {
+        for (auto& channel : channels) {
+            if (channel) {
+                channel->set_send_hook_for_testing(nullptr, nullptr);
+            }
+        }
+    }
+};
+} // namespace
+
+TEST(acp1_rendezvous_responder_ignores_forged_conclusions_without_latching)
+{
+    constexpr std::string_view secret =
+        "acp1-rendezvous-responder-spoof-secret";
+    for (const bool group_mode : {false, true}) {
+        // 1. Four forged Responder CONCLUSIONs before the genuine Initiator
+        // CONCLUSION neither latch SessionAuthentication/CryptoSession nor
+        // break srt_connect; the real handshake completes and carries DATA.
+        {
+            Sockets sockets;
+            std::array<SRTSOCKET, 2> groups {
+                SRT_INVALID_SOCK, SRT_INVALID_SOCK};
+            if (group_mode) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    groups[i] = srt_create_group(SRT_GTYPE_BACKUP);
+                    REQUIRE(groups[i] != SRT_INVALID_SOCK);
+                    sockets.handles.push_back(groups[i]);
+                    set(groups[i], SRTO_CRYPTOMODE, 2);
+                    set(groups[i], SRTO_PBKEYLEN, 16);
+                    set(groups[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+                    set(groups[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+                    set(groups[i], SRTO_RENDEZVOUS, 1);
+                    REQUIRE_EQ(
+                        srt_setsockflag(groups[i], SRTO_PASSPHRASE,
+                            secret.data(), static_cast<int>(secret.size())),
+                        0);
+                }
+            }
+            const std::array handles {sockets.create(), sockets.create()};
+            std::array<sockaddr_storage, 2> addresses {};
+            InMemoryRendezvousBridge bridge;
+            bridge.forged_conclusions = 4;
+            bridge.drop_genuine_conclusion = false;
+            for (unsigned i = 0; i < 2; ++i) {
+                set(handles[i], SRTO_CRYPTOMODE, 2);
+                set(handles[i], SRTO_PBKEYLEN, 16);
+                set(handles[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+                set(handles[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+                set(handles[i], SRTO_RENDEZVOUS, 1);
+                set(handles[i], SRTO_LATENCY, 0);
+                set(handles[i], SRTO_CONNTIMEO, 1500);
+                set(handles[i], SRTO_RCVTIMEO, 1500);
+                set(handles[i], SRTO_SNDTIMEO, 1500);
+                REQUIRE_EQ(srt_setsockflag(handles[i], SRTO_PASSPHRASE,
+                               secret.data(), static_cast<int>(secret.size())),
+                    0);
+                sockaddr_in local {};
+                local.sin_family = AF_INET;
+                local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                local.sin_port = 0;
+                REQUIRE_EQ(
+                    srt_bind(handles[i], reinterpret_cast<sockaddr*>(&local),
+                        sizeof(local)),
+                    0);
+                int namelen = sizeof(addresses[i]);
+                REQUIRE_EQ(
+                    srt_getsockname(handles[i],
+                        reinterpret_cast<sockaddr*>(&addresses[i]), &namelen),
+                    0);
+                const auto* sin =
+                    reinterpret_cast<const sockaddr_in*>(&addresses[i]);
+                bridge.endpoints[i] = IpEndpoint {Ipv4Endpoint {
+                    .address = {127, 0, 0, 1},
+                    .port = ntohs(sin->sin_port),
+                }};
+                bridge.records[i] =
+                    compat::SocketRegistry::instance().find(handles[i]);
+                REQUIRE(bridge.records[i] != nullptr);
+                bridge.channels[i] = bridge.records[i]->channel;
+                REQUIRE(bridge.channels[i] != nullptr);
+                bridge.contexts[i] = {&bridge, i};
+                bridge.channels[i]->set_send_hook_for_testing(
+                    InMemoryRendezvousBridge::send_hook, &bridge.contexts[i]);
+            }
+            if (group_mode) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    std::uint64_t group_gen = 0;
+                    std::uint64_t member_gen = 0;
+                    const auto group_rec =
+                        compat::GroupRegistry::instance().find(groups[i]);
+                    REQUIRE(group_rec != nullptr);
+                    REQUIRE(compat::GroupRegistry::instance().add_member(
+                        groups[i], handles[i], addresses[1 - i], 1U,
+                        static_cast<int>(i + 1U), group_gen, member_gen,
+                        nullptr, {}, true));
+                    {
+                        std::lock_guard lock(bridge.records[i]->mutex);
+                        bridge.records[i]->connection_initial_sequence =
+                            group_rec->initial_sequence;
+                        bridge.records[i]->peer_connection_initial_sequence =
+                            group_rec->initial_sequence;
+                        bridge.records[i]->group_id = groups[i];
+                        bridge.records[i]->group_generation = group_gen;
+                        bridge.records[i]->member_generation = member_gen;
+                        bridge.records[i]->group_type = SRT_GTYPE_BACKUP;
+                        bridge.records[i]->group_weight = 1U;
+                    }
+                    compat::GroupRegistry::instance().mark_opened(
+                        groups[i], group_gen);
+                }
+            }
+
+            struct PumpGuard {
+                InMemoryRendezvousBridge& bridge;
+                std::thread thread;
+                void finish()
+                {
+                    if (thread.joinable()) {
+                        {
+                            std::lock_guard lock(bridge.mutex);
+                            bridge.stop = true;
+                        }
+                        bridge.cv.notify_all();
+                        thread.join();
+                        bridge.detach();
+                    }
+                }
+                ~PumpGuard()
+                {
+                    finish();
+                }
+            } pump {bridge, std::thread([&] {
+                        bridge.run_pump();
+                    })};
+            int left = SRT_ERROR;
+            int right = SRT_ERROR;
+            int left_err = 0;
+            int right_err = 0;
+            std::thread first([&] {
+                left = srt_connect(handles[0],
+                    reinterpret_cast<sockaddr*>(&addresses[1]),
+                    sizeof(sockaddr_in));
+                left_err = srt_getlasterror(nullptr);
+            });
+            std::thread second([&] {
+                right = srt_connect(handles[1],
+                    reinterpret_cast<sockaddr*>(&addresses[0]),
+                    sizeof(sockaddr_in));
+                right_err = srt_getlasterror(nullptr);
+            });
+            first.join();
+            second.join();
+
+            REQUIRE_EQ(bridge.pump_failure, std::string_view {});
+            REQUIRE_EQ(left_err, 0);
+            REQUIRE_EQ(right_err, 0);
+            REQUIRE_EQ(left, 0);
+            REQUIRE_EQ(right, 0);
+            REQUIRE_EQ(bridge.injected.load(), 4U);
+            REQUIRE(flag(handles[0], SRTO_ROBOTWEAX_ACP1_ACTIVE));
+            REQUIRE(flag(handles[1], SRTO_ROBOTWEAX_ACP1_ACTIVE));
+
+            pump.finish();
+            REQUIRE_EQ(bridge.pump_failure, std::string_view {});
+
+            {
+                const unsigned rsp_idx = bridge.responder_index.load();
+                const unsigned ini_idx = 1U - rsp_idx;
+                std::shared_ptr<CryptoSession> initiator_crypto;
+                std::shared_ptr<CryptoSession> responder_crypto;
+                {
+                    std::lock_guard lock(bridge.records[ini_idx]->mutex);
+                    initiator_crypto = bridge.records[ini_idx]->crypto;
+                }
+                {
+                    std::lock_guard lock(bridge.records[rsp_idx]->mutex);
+                    responder_crypto = bridge.records[rsp_idx]->crypto;
+                }
+                REQUIRE(initiator_crypto != nullptr);
+                REQUIRE(responder_crypto != nullptr);
+                REQUIRE(initiator_crypto->session_authentication() != nullptr);
+                REQUIRE(responder_crypto->session_authentication() != nullptr);
+                REQUIRE(initiator_crypto->session_authentication()->ready());
+                REQUIRE(responder_crypto->session_authentication()->ready());
+                REQUIRE_EQ(
+                    responder_crypto->receiver_state(), CryptoState::secured);
+                REQUIRE_EQ(
+                    responder_crypto->sender_state(), CryptoState::secured);
+                REQUIRE(initiator_crypto->authenticated_data_enabled());
+                REQUIRE(responder_crypto->authenticated_data_enabled());
+
+                // Verify ACP1 control authentication keys match across peers
+                // (proving none of the 4 forged caller_nonces latched).
+                constexpr std::array<std::byte, 8> ctrl_body {std::byte {0xde},
+                    std::byte {0xad}, std::byte {0xbe}, std::byte {0xef},
+                    std::byte {0xca}, std::byte {0xfe}, std::byte {0xba},
+                    std::byte {0xbe}};
+                std::array<std::byte, 64> sealed_ctrl {};
+                std::size_t sealed_ctrl_len = 0;
+                REQUIRE_EQ(initiator_crypto->session_authentication()->seal(
+                               false, ctrl_body, sealed_ctrl, sealed_ctrl_len),
+                    Error::none);
+                std::span<const std::byte> opened_ctrl;
+                REQUIRE(responder_crypto->session_authentication()->open(false,
+                    std::span {sealed_ctrl}.first(sealed_ctrl_len),
+                    opened_ctrl));
+                REQUIRE(std::ranges::equal(opened_ctrl, ctrl_body));
+
+                // Verify the initial handshake AES-GCM key unwrapped by
+                // Responder matches Initiator's receive key, and complete the
+                // directional KMREQ/KMRSP to verify the reverse direction too.
+                constexpr std::string_view msg =
+                    "acp1-rendezvous-after-4-forged-conclusions";
+                const auto clear =
+                    std::as_bytes(std::span {msg.data(), msg.size()});
+                std::vector<std::byte> cipher(clear.size());
+                std::array<std::byte, srt_gcm_authentication_tag_size> tag {};
+                DataHeader rsp_header {
+                    .sequence = SequenceNumber {bridge.records[rsp_idx]
+                            ->connection_initial_sequence},
+                    .message_number = 1U,
+                    .boundary = MessageBoundary::solo,
+                    .in_order = true,
+                    .encryption_key = responder_crypto->active_sender_key(),
+                    .timestamp = PacketTimestamp {1'000U},
+                    .destination_socket_id = 1U,
+                };
+                EncryptionKey used_key = EncryptionKey::none;
+                REQUIRE_EQ(responder_crypto->seal(
+                               rsp_header, clear, cipher, tag, used_key),
+                    Error::none);
+                rsp_header.encryption_key = used_key;
+                std::vector<std::byte> opened(clear.size());
+                REQUIRE_EQ(
+                    initiator_crypto->open(rsp_header, cipher, tag, opened),
+                    Error::none);
+                REQUIRE(std::ranges::equal(opened, clear));
+
+                if (!initiator_crypto->ready_to_send_data()) {
+                    const auto dir_km =
+                        initiator_crypto->pending_key_material();
+                    REQUIRE(!dir_km.empty());
+                    REQUIRE_EQ(
+                        responder_crypto->accept_key_material(dir_km, false),
+                        Error::none);
+                    REQUIRE_EQ(
+                        initiator_crypto->acknowledge_key_material(
+                            responder_crypto->key_material_response(), false),
+                        Error::none);
+                }
+                DataHeader ini_header {
+                    .sequence = SequenceNumber {bridge.records[ini_idx]
+                            ->connection_initial_sequence},
+                    .message_number = 1U,
+                    .boundary = MessageBoundary::solo,
+                    .in_order = true,
+                    .encryption_key = initiator_crypto->active_sender_key(),
+                    .timestamp = PacketTimestamp {2'000U},
+                    .destination_socket_id = 2U,
+                };
+                REQUIRE_EQ(initiator_crypto->seal(
+                               ini_header, clear, cipher, tag, used_key),
+                    Error::none);
+                ini_header.encryption_key = used_key;
+                std::ranges::fill(opened, std::byte {0});
+                REQUIRE_EQ(
+                    responder_crypto->open(ini_header, cipher, tag, opened),
+                    Error::none);
+                REQUIRE(std::ranges::equal(opened, clear));
+            }
+        }
+
+        // 2. Five forged Responder CONCLUSIONs exhaust the bounded allowance
+        // and fail closed immediately with SRT_ESECFAIL / SRT_REJ_BADSECRET.
+        {
+            Sockets sockets;
+            std::array<SRTSOCKET, 2> groups {
+                SRT_INVALID_SOCK, SRT_INVALID_SOCK};
+            if (group_mode) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    groups[i] = srt_create_group(SRT_GTYPE_BACKUP);
+                    REQUIRE(groups[i] != SRT_INVALID_SOCK);
+                    sockets.handles.push_back(groups[i]);
+                    set(groups[i], SRTO_CRYPTOMODE, 2);
+                    set(groups[i], SRTO_PBKEYLEN, 16);
+                    set(groups[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+                    set(groups[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+                    set(groups[i], SRTO_RENDEZVOUS, 1);
+                    REQUIRE_EQ(
+                        srt_setsockflag(groups[i], SRTO_PASSPHRASE,
+                            secret.data(), static_cast<int>(secret.size())),
+                        0);
+                }
+            }
+            const std::array handles {sockets.create(), sockets.create()};
+            std::array<sockaddr_storage, 2> addresses {};
+            InMemoryRendezvousBridge bridge;
+            bridge.forged_conclusions = 5;
+            bridge.drop_genuine_conclusion = true;
+            for (unsigned i = 0; i < 2; ++i) {
+                set(handles[i], SRTO_CRYPTOMODE, 2);
+                set(handles[i], SRTO_PBKEYLEN, 16);
+                set(handles[i], SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);
+                set(handles[i], SRTO_ROBOTWEAX_SESSIONAUTH, 1);
+                set(handles[i], SRTO_RENDEZVOUS, 1);
+                set(handles[i], SRTO_CONNTIMEO, 150);
+                REQUIRE_EQ(srt_setsockflag(handles[i], SRTO_PASSPHRASE,
+                               secret.data(), static_cast<int>(secret.size())),
+                    0);
+                sockaddr_in local {};
+                local.sin_family = AF_INET;
+                local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                local.sin_port = 0;
+                REQUIRE_EQ(
+                    srt_bind(handles[i], reinterpret_cast<sockaddr*>(&local),
+                        sizeof(local)),
+                    0);
+                int namelen = sizeof(addresses[i]);
+                REQUIRE_EQ(
+                    srt_getsockname(handles[i],
+                        reinterpret_cast<sockaddr*>(&addresses[i]), &namelen),
+                    0);
+                const auto* sin =
+                    reinterpret_cast<const sockaddr_in*>(&addresses[i]);
+                bridge.endpoints[i] = IpEndpoint {Ipv4Endpoint {
+                    .address = {127, 0, 0, 1},
+                    .port = ntohs(sin->sin_port),
+                }};
+                bridge.records[i] =
+                    compat::SocketRegistry::instance().find(handles[i]);
+                REQUIRE(bridge.records[i] != nullptr);
+                bridge.channels[i] = bridge.records[i]->channel;
+                REQUIRE(bridge.channels[i] != nullptr);
+                bridge.contexts[i] = {&bridge, i};
+                bridge.channels[i]->set_send_hook_for_testing(
+                    InMemoryRendezvousBridge::send_hook, &bridge.contexts[i]);
+            }
+            if (group_mode) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    std::uint64_t group_gen = 0;
+                    std::uint64_t member_gen = 0;
+                    const auto group_rec =
+                        compat::GroupRegistry::instance().find(groups[i]);
+                    REQUIRE(group_rec != nullptr);
+                    REQUIRE(compat::GroupRegistry::instance().add_member(
+                        groups[i], handles[i], addresses[1 - i], 1U,
+                        static_cast<int>(i + 1U), group_gen, member_gen,
+                        nullptr, {}, true));
+                    {
+                        std::lock_guard lock(bridge.records[i]->mutex);
+                        bridge.records[i]->connection_initial_sequence =
+                            group_rec->initial_sequence;
+                        bridge.records[i]->peer_connection_initial_sequence =
+                            group_rec->initial_sequence;
+                        bridge.records[i]->group_id = groups[i];
+                        bridge.records[i]->group_generation = group_gen;
+                        bridge.records[i]->member_generation = member_gen;
+                        bridge.records[i]->group_type = SRT_GTYPE_BACKUP;
+                        bridge.records[i]->group_weight = 1U;
+                    }
+                    compat::GroupRegistry::instance().mark_opened(
+                        groups[i], group_gen);
+                }
+            }
+
+            struct PumpGuard {
+                InMemoryRendezvousBridge& bridge;
+                std::thread thread;
+                void finish()
+                {
+                    if (thread.joinable()) {
+                        {
+                            std::lock_guard lock(bridge.mutex);
+                            bridge.stop = true;
+                        }
+                        bridge.cv.notify_all();
+                        thread.join();
+                        bridge.detach();
+                    }
+                }
+                ~PumpGuard()
+                {
+                    finish();
+                }
+            } pump {bridge, std::thread([&] {
+                        bridge.run_pump();
+                    })};
+            int left = 0, right = 0;
+            int left_err = 0, right_err = 0;
+            std::thread first([&] {
+                left = srt_connect(handles[0],
+                    reinterpret_cast<sockaddr*>(&addresses[1]),
+                    sizeof(sockaddr_in));
+                left_err = srt_getlasterror(nullptr);
+            });
+            std::thread second([&] {
+                right = srt_connect(handles[1],
+                    reinterpret_cast<sockaddr*>(&addresses[0]),
+                    sizeof(sockaddr_in));
+                right_err = srt_getlasterror(nullptr);
+            });
+            first.join();
+            second.join();
+
+            pump.finish();
+            REQUIRE_EQ(bridge.pump_failure, std::string_view {});
+
+            REQUIRE_EQ(left, SRT_ERROR);
+            REQUIRE_EQ(right, SRT_ERROR);
+            REQUIRE_EQ(bridge.injected.load(), 5U);
+            const bool saw_responder_secfail =
+                (left_err == SRT_ESECFAIL
+                    && srt_getrejectreason(handles[0]) == SRT_REJ_BADSECRET)
+                || (right_err == SRT_ESECFAIL
+                    && srt_getrejectreason(handles[1]) == SRT_REJ_BADSECRET);
+            REQUIRE(saw_responder_secfail);
+            REQUIRE(!flag(handles[0], SRTO_ROBOTWEAX_ACP1_ACTIVE));
+            REQUIRE(!flag(handles[1], SRTO_ROBOTWEAX_ACP1_ACTIVE));
+        }
+    }
 }
 #endif

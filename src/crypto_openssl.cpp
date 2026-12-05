@@ -110,6 +110,9 @@ public:
                 ? Error::buffer_too_small
                 : Error::cryptographic_failure;
         }
+        if (input.empty()) {
+            return Error::none;
+        }
         if (EVP_EncryptInit_ex(context_.get(), nullptr, nullptr,
                 nullptr,
                 reinterpret_cast<const unsigned char*>(

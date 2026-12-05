@@ -451,8 +451,13 @@ bool same(
         difference |= std::to_integer<unsigned>(left[i] ^ right[i]);
 #if defined(__GNUC__) || defined(__clang__)
     asm volatile("" : "+r"(difference));
-#endif
     return difference == 0;
+#elif defined(_MSC_VER)
+    volatile unsigned sink = difference;
+    return sink == 0;
+#else
+    return difference == 0;
+#endif
 }
 bool same_record(const Record& left, const Record& right) noexcept
 {
@@ -1050,16 +1055,8 @@ Error Exchange::prepare_confirmation(
     Digest hash {}, tag {};
     if (error == Error::none)
         error = hash_flights(input, false, hash);
-    if (error == Error::none)
-        error = establish(response_, hash);
-    if (error == Error::none)
-        error = schedule_.listener_confirmation(response_.signature, tag);
     if (error != Error::none)
         return fail(error);
-    const bool response_confirmed = same(tag, response_.confirmation);
-    provider_.secure_erase(tag);
-    if (!response_confirmed)
-        return fail(Error::authentication_failure);
     if (!canonical_signature(response_.signature))
         return fail(Error::authentication_failure);
     std::array<std::byte, 160> message {};
@@ -1068,6 +1065,15 @@ Error Exchange::prepare_confirmation(
         response_.signature);
     if (error != Error::none)
         return fail(error);
+    error = establish(response_, hash);
+    if (error == Error::none)
+        error = schedule_.listener_confirmation(response_.signature, tag);
+    if (error != Error::none)
+        return fail(error);
+    const bool response_confirmed = same(tag, response_.confirmation);
+    provider_.secure_erase(tag);
+    if (!response_confirmed)
+        return fail(Error::authentication_failure);
     flights_[1].assign(input);
     confirmation_.message = Message::confirmation;
     confirmation_.key_length = response_.key_length;
