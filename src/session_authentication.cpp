@@ -875,6 +875,16 @@ bool SessionAuthentication::open_control(
     packet = decoded.packet;
     return true;
 }
+void SessionAuthentication::reset_control_replay_for_testing() noexcept
+{
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+    if (hybrid_claimed_ || hybrid_revoked_)
+        return;
+#endif
+    control_sent_counter_ = 0;
+    control_received_counter_ = 0;
+    control_received_bitmap_ = 0;
+}
 #endif
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL

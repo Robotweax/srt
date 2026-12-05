@@ -544,7 +544,9 @@ See [group admission](connection-groups.md) for the complete domain contract.
 A separate default-off [experimental ACP1 build](experimental-acp1.md) adds
 strict session-authentication version 3 for Caller/Listener, version 4 for
 Rendezvous, version 5 for Broadcast/Backup Caller/Listener group members, or
-version 6 for Group Rendezvous members, requiring `AES-GCM` and authenticating
-runtime controls. It is experimental and outside the supported security and
-Haivision interoperability boundary. SESSIONAUTH alone continues to use version
-2; ordinary connections retain their existing behavior.
+version 6 for Group Rendezvous members, with authenticated runtime controls;
+`AES-GCM` (`SRTO_CRYPTOMODE=2`) becomes mandatory starting in `0.4.0` (unreleased;
+`0.3.7` and earlier experimental ACP1 builds still permitted `AES-CTR`). It is
+experimental and outside the supported security and Haivision interoperability
+boundary. SESSIONAUTH alone continues to use version 2; ordinary connections
+retain their existing behavior.

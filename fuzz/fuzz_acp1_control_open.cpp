@@ -16,11 +16,10 @@ struct EstablishedPair {
     bool valid = false;
 };
 
-// Setup costs two 200,000-iteration PBKDF2 derivations per pair, so the pairs
-// are established once. The control counters they keep do not make an input
-// depend on earlier ones: unauthenticated input cannot commit replay state,
-// and each sealed control is opened at once, so both counters advance in step
-// and every input takes the "one newer, then replayed" path.
+// Setup costs two 2,048-iteration PBKDF2-HMAC-SHA1 derivations per pair (eight
+// derivations across all four ACP1 versions), so the pairs derive and cache
+// their session and control keys once while resetting their send and receive
+// replay state before every fuzz input.
 std::array<EstablishedPair, 4>& established_pairs()
 {
     static std::array<EstablishedPair, 4> pairs {};
@@ -72,10 +71,14 @@ extern "C" int LLVMFuzzerTestOneInput(
     for (auto& fixture : established_pairs()) {
         if (!fixture.valid)
             continue;
+        fixture.caller.reset_control_replay_for_testing();
+        fixture.listener.reset_control_replay_for_testing();
         PacketView opened;
         const auto raw = decode_packet(input);
-        if (raw)
+        if (raw) {
             (void)fixture.listener.open_control(raw.packet, opened);
+            fixture.listener.reset_control_replay_for_testing();
+        }
         std::array<std::byte, 1500> wire {};
         std::size_t written = 0;
         if (fixture.caller.seal_control(input, wire, written) == Error::none) {
