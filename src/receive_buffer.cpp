@@ -1306,10 +1306,12 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
     std::uint32_t message_number, std::size_t* newly_dropped_packets,
     DropPreservation preservation) noexcept
 {
-    // The sequence range is authoritative. The message number is advisory
-    // metadata used by the wire protocol and may refer to packets that have
-    // not reached this receiver yet.
-    (void)message_number;
+    // The sequence range is authoritative for what is dropped inside it. A
+    // peer request may also start in the middle of a message: a reference
+    // sender whose message TTL expires while it retransmits a later fragment
+    // names that fragment as the first sequence and the message number in
+    // the control header. The message's earlier fragments are then searched
+    // behind the range, as the reference receiver does.
     if (newly_dropped_packets != nullptr) {
         *newly_dropped_packets = 0U;
     }
@@ -1330,8 +1332,21 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
         static_cast<std::size_t>(end_offset), capacity() - 1U);
     std::optional<SequenceNumber> first_preserved_sequence;
     std::optional<std::size_t> preserve_through_offset;
+    // Number 0 is the wire value for "no message"; a range starting at the
+    // buffer head has nothing stored behind it.
+    bool drop_earlier_fragments =
+        preservation == DropPreservation::complete_messages
+        && message_number != 0U && start_offset > 0
+        && first_offset < capacity();
     for (std::size_t offset = first_offset; offset <= final_offset; ++offset) {
         auto& slot = slots_[(head_ + offset) % capacity()];
+        if (drop_earlier_fragments && slot.occupied
+            && slot.header.message_number == message_number
+            && (slot.header.boundary == MessageBoundary::first
+                || slot.header.boundary == MessageBoundary::solo)) {
+            // The message starts inside the range.
+            drop_earlier_fragments = false;
+        }
         if (preservation == DropPreservation::received_packets && slot.occupied
             && !slot.rejected_payload
             && slot.header.sequence
@@ -1353,6 +1368,11 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
                     first_preserved_sequence = slot.header.sequence;
                 }
                 preserve_through_offset = *last;
+                if (slot.header.message_number == message_number) {
+                    // The named message completed before the request
+                    // arrived; it stays deliverable as a whole.
+                    drop_earlier_fragments = false;
+                }
                 continue;
             }
         }
@@ -1374,6 +1394,43 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
         }
         slot.dropped = true;
         clear_gap_deadline(slot);
+    }
+    if (drop_earlier_fragments) {
+        for (std::size_t offset = first_offset; offset-- > 0U;) {
+            auto& slot = slots_[(head_ + offset) % capacity()];
+            if (!slot.occupied
+                || slot.header.sequence
+                    != first_stored_sequence_.advanced(
+                        static_cast<std::uint32_t>(offset))) {
+                // Not received, or dropped already: nothing identifies it.
+                continue;
+            }
+            if (slot.header.message_number != message_number
+                || slot.header.boundary == MessageBoundary::solo) {
+                break;
+            }
+            const bool message_start =
+                slot.header.boundary == MessageBoundary::first;
+            if (newly_dropped_packets != nullptr) {
+                ++*newly_dropped_packets;
+            }
+            invalidate_delivery_queries();
+            buffered_payload_bytes_ -=
+                static_cast<std::size_t>(slot.payload_size)
+                - static_cast<std::size_t>(slot.payload_offset);
+            payloads_.release(slot.payload_index);
+            index_occupied((head_ + offset) % capacity(), false);
+            remove_rejected_message(slot);
+            slot.occupied = false;
+            slot.payload_size = 0;
+            slot.payload_offset = 0;
+            --occupied_;
+            slot.dropped = true;
+            clear_gap_deadline(slot);
+            if (message_start) {
+                break;
+            }
+        }
     }
 
     advance_acknowledgement();

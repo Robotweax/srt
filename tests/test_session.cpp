@@ -8143,3 +8143,64 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
     }
     REQUIRE(!standby.next_receive_delivery_time().has_value());
 }
+
+TEST(session_file_message_drop_request_from_mid_message_unblocks_delivery)
+{
+    // File message mode against a reference sender with a message TTL: the
+    // DROPREQ starts at the fragment being retransmitted, not at the start
+    // of the message. `held` covers a lost tail with nothing received after
+    // it, so the request waits as a remainder until later DATA arrives.
+    const std::array<std::byte, 1> payload {std::byte {'t'}};
+    for (const bool held : {false, true}) {
+        std::array<std::byte, 64> storage {};
+        ReliabilitySession receiver {{
+            .local_initial_sequence = SequenceNumber {1},
+            .peer_initial_sequence = SequenceNumber {50},
+            .send_capacity_packets = 16,
+            .receive_capacity_packets = 16,
+        }};
+        receiver.configure_file(true);
+        PacketView data;
+        data.kind = PacketKind::data;
+        data.payload = payload;
+        data.data.message_number = 4;
+        data.data.sequence = SequenceNumber {50};
+        data.data.boundary = MessageBoundary::first;
+        REQUIRE(receiver.receive(data, 100));
+        data.data.sequence = SequenceNumber {51};
+        data.data.boundary = MessageBoundary::subsequent;
+        REQUIRE(receiver.receive(data, 110));
+
+        PacketView next = data;
+        next.data.message_number = 5;
+        next.data.sequence = SequenceNumber {54};
+        next.data.boundary = MessageBoundary::solo;
+        if (!held) {
+            REQUIRE(receiver.receive(next, 120));
+        }
+        const auto processed = receiver.receive(
+            encode_and_decode(
+                {.kind = ReliabilityActionKind::drop_request,
+                    .drop = {4, {SequenceNumber {52}, SequenceNumber {53}}}},
+                storage),
+            200);
+        REQUIRE(processed);
+        if (held) {
+            REQUIRE_EQ(processed.receiver_drop_packets, 0U);
+            const auto arrived = receiver.receive(next, 300);
+            REQUIRE(arrived);
+            REQUIRE_EQ(arrived.receiver_drop_packets, 4U);
+            REQUIRE_EQ(arrived.receiver_loss_packets, 0U);
+        } else {
+            REQUIRE_EQ(processed.receiver_drop_packets, 4U);
+        }
+        REQUIRE_EQ(receiver.receive_buffer().first_stored_sequence(),
+            SequenceNumber {54});
+        std::array<std::byte, 4> output {};
+        const auto popped = receiver.pop_message(output);
+        REQUIRE(popped);
+        REQUIRE_EQ(popped.message_number, 5U);
+        REQUIRE_EQ(receiver.receive_buffer().next_ack_sequence(),
+            SequenceNumber {55});
+    }
+}

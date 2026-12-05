@@ -1066,6 +1066,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 } else {
                     peer_drop_remainder_->sequences.first =
                         packet.data.sequence.next();
+                    peer_drop_remainder_message_number_ = 0U;
                 }
             }
         }
@@ -1730,7 +1731,10 @@ ReliabilityProcessResult ReliabilitySession::receive(
             && remainder->first.distance_from(
                    receive_buffer_.first_stored_sequence())
                 < maximum_peer_drop_remainder_horizon()) {
-            remember_peer_drop_remainder(*remainder, deadline);
+            // The message number names the request's first sequence. Once
+            // the observed part has been applied it has served its purpose.
+            remember_peer_drop_remainder(*remainder, deadline,
+                effective.has_value() ? 0U : decoded.request.message_number);
         }
         update_loss_timer(now_microseconds);
         if (packet_filter_policy_.sensor_profile()) {
@@ -1981,6 +1985,7 @@ Error ReliabilitySession::discard_received_before(
                        next_sequence)
             < 0) {
             peer_drop_remainder_->sequences.first = next_sequence;
+            peer_drop_remainder_message_number_ = 0U;
         }
     }
     receive_loss_list_.remove_through(last);
@@ -2104,8 +2109,8 @@ ReliabilitySession::maximum_peer_drop_remainder_horizon() const noexcept
         static_cast<std::size_t>(maximum_peer_drop_distance)));
 }
 
-void ReliabilitySession::remember_peer_drop_remainder(
-    SequenceRange remainder, std::uint64_t deadline) noexcept
+void ReliabilitySession::remember_peer_drop_remainder(SequenceRange remainder,
+    std::uint64_t deadline, std::uint32_t message_number) noexcept
 {
     if (peer_drop_remainder_.has_value()) {
         auto& pending = peer_drop_remainder_->sequences;
@@ -2115,6 +2120,10 @@ void ReliabilitySession::remember_peer_drop_remainder(
         if (overlaps_or_adjacent) {
             if (remainder.first.distance_from(pending.first) < 0) {
                 pending.first = remainder.first;
+                peer_drop_remainder_message_number_ = message_number;
+            } else if (remainder.first == pending.first
+                && message_number != 0U) {
+                peer_drop_remainder_message_number_ = message_number;
             }
             if (remainder.last.distance_from(pending.last) > 0) {
                 pending.last = remainder.last;
@@ -2127,6 +2136,7 @@ void ReliabilitySession::remember_peer_drop_remainder(
     // send position. An older, disjoint remainder is recovered through the
     // ordinary NAK -> DROPREQ exchange instead.
     peer_drop_remainder_ = PendingPeerDrop {remainder, deadline};
+    peer_drop_remainder_message_number_ = message_number;
 }
 
 Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
@@ -2147,8 +2157,9 @@ Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
     };
     const bool defer_drop = live_options_.receive_tsbpd
         && live_options_.too_late_packet_drop && tsbpd_clock_.has_value();
-    const Error error = apply_peer_drop_range(
-        effective, 0U, defer_drop, deadline, now_microseconds, result);
+    const Error error = apply_peer_drop_range(effective,
+        peer_drop_remainder_message_number_, defer_drop, deadline,
+        now_microseconds, result);
     if (error != Error::none) {
         return error;
     }
@@ -2156,6 +2167,7 @@ Error ReliabilitySession::apply_peer_drop_remainder(SequenceNumber observed,
     // leave the complete remainder available for a later DATA retry.
     if (pending.last.distance_from(effective.last) > 0) {
         peer_drop_remainder_->sequences.first = effective.last.next();
+        peer_drop_remainder_message_number_ = 0U;
     } else {
         peer_drop_remainder_.reset();
     }

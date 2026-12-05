@@ -1600,3 +1600,67 @@ TEST(
     REQUIRE(msg106);
     REQUIRE_EQ(msg106.message_number, 106U);
 }
+
+TEST(receive_buffer_peer_drop_from_mid_message_removes_earlier_fragments)
+{
+    // A reference sender whose message TTL expires while it retransmits a
+    // later fragment requests a drop from that fragment to the end of the
+    // message, naming the message number. The fragments already received
+    // can never complete and must not block the messages behind them.
+    const std::array<std::byte, 1> payload {std::byte {'m'}};
+    const SequenceNumber initial {SequenceNumber::mask - 1U};
+    ReceiveBuffer buffer {initial, 16};
+    REQUIRE(buffer.insert(
+        data_packet(initial, 7, MessageBoundary::first, payload)));
+    REQUIRE(buffer.insert(data_packet(
+        initial.advanced(1), 7, MessageBoundary::subsequent, payload)));
+    // Fragments 2 and 3 of message 7 are lost; message 8 arrived complete.
+    REQUIRE(buffer.insert(
+        data_packet(initial.advanced(4), 8, MessageBoundary::solo, payload)));
+    REQUIRE(!buffer.first_complete_message()
+        || buffer.first_complete_message()->first_sequence
+            == initial.advanced(4));
+
+    std::size_t dropped = 0;
+    REQUIRE_EQ(buffer.drop_peer_requested_range(
+                   {initial.advanced(2), initial.advanced(3)}, 7, &dropped),
+        Error::none);
+    REQUIRE_EQ(dropped, 4U);
+    REQUIRE_EQ(buffer.first_stored_sequence(), initial.advanced(4));
+    REQUIRE_EQ(buffer.next_ack_sequence(), initial.advanced(5));
+    std::array<std::byte, 4> output {};
+    const auto popped = buffer.pop_message(output);
+    REQUIRE(popped);
+    REQUIRE_EQ(popped.message_number, 8U);
+    REQUIRE_EQ(buffer.occupied(), 0U);
+
+    // A different message number in front of the range is left alone, and so
+    // is a range that starts on the first fragment.
+    ReceiveBuffer other {SequenceNumber {100}, 16};
+    REQUIRE(other.insert(data_packet(
+        SequenceNumber {100}, 3, MessageBoundary::solo, payload)));
+    REQUIRE(other.insert(data_packet(
+        SequenceNumber {103}, 5, MessageBoundary::solo, payload)));
+    REQUIRE_EQ(other.drop_peer_requested_range(
+                   {SequenceNumber {101}, SequenceNumber {102}}, 4, &dropped),
+        Error::none);
+    REQUIRE_EQ(dropped, 2U);
+    REQUIRE_EQ(other.first_stored_sequence(), SequenceNumber {100});
+    REQUIRE_EQ(other.pop_message(output).message_number, 3U);
+    REQUIRE_EQ(other.pop_message(output).message_number, 5U);
+
+    // A message that completed before the request arrived is preserved whole,
+    // even though the range names its tail.
+    ReceiveBuffer complete {SequenceNumber {200}, 16};
+    REQUIRE(complete.insert(data_packet(
+        SequenceNumber {200}, 9, MessageBoundary::first, payload)));
+    REQUIRE(complete.insert(
+        data_packet(SequenceNumber {201}, 9, MessageBoundary::last, payload)));
+    REQUIRE_EQ(complete.drop_peer_requested_range(
+                   {SequenceNumber {201}, SequenceNumber {201}}, 9, &dropped),
+        Error::none);
+    REQUIRE_EQ(dropped, 0U);
+    const auto kept = complete.pop_message(output);
+    REQUIRE(kept);
+    REQUIRE_EQ(kept.bytes_written, 2U);
+}
