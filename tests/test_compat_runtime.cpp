@@ -14926,6 +14926,7 @@ TEST(
                     header.message_number = ++discarded;
                     header.encryption_key = EncryptionKey::even;
                     header.destination_socket_id = 1;
+                    packet.payload = payload;
                     ++received;
                     const auto encoded = encode_packet(packet, storage);
                     return {.bytes_transferred = encoded.bytes_written,
@@ -16185,5 +16186,99 @@ TEST(compat_runtime_file_congestion_window_limit_blocks_without_busy_spin)
     now += 10'000;
     const auto blocked_poll = sender.poll();
     REQUIRE(!blocked_poll.immediate_work);
+    REQUIRE(take_datagrams(output).empty());
+}
+
+TEST(
+    compat_runtime_file_stream_drop_request_breaks_only_on_missing_in_window_bytes)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const Ipv4Endpoint peer {{192, 0, 2, 95}, 15'095};
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::transmission_type, 1), Error::none);
+    REQUIRE_EQ(options.set(SocketOption::message_api, 0), Error::none);
+    REQUIRE_EQ(
+        options.set(SocketOption::receive_buffer_packets, 8), Error::none);
+
+    std::uint64_t now = 1'000;
+    ConnectionRuntime receiver {{
+        .channel = channel,
+        .peer = peer,
+        .peer_socket_id = 950,
+        .initial_sequence = SequenceNumber {300},
+        .flow_window_packets = 8,
+        .options = options,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+
+    const std::array<std::byte, 4> chunk_a {
+        std::byte {'a'}, std::byte {'b'}, std::byte {'c'}, std::byte {'d'}};
+    const std::array<std::byte, 4> chunk_c {
+        std::byte {'w'}, std::byte {'x'}, std::byte {'y'}, std::byte {'z'}};
+
+    PacketView pkt300;
+    pkt300.kind = PacketKind::data;
+    pkt300.data.sequence = SequenceNumber {300};
+    pkt300.data.message_number = 1;
+    pkt300.data.boundary = MessageBoundary::solo;
+    pkt300.data.in_order = true;
+    pkt300.payload = chunk_a;
+    receiver.process_packet(pkt300, peer);
+
+    std::array<std::byte, 4> read_out {};
+    const auto first_read = receiver.receive_stream(read_out, false, -1);
+    REQUIRE_EQ(first_read.status, MessageIoStatus::success);
+    REQUIRE_EQ(first_read.bytes, 4U);
+
+    // Deliver 302 so 301 is a missing in-window gap and 302 is already held.
+    PacketView pkt302 = pkt300;
+    pkt302.data.sequence = SequenceNumber {302};
+    pkt302.data.message_number = 3;
+    pkt302.payload = chunk_c;
+    now += 1'000;
+    receiver.process_packet(pkt302, peer);
+    (void)take_datagrams(output);
+
+    auto send_drop_request = [&](SequenceRange range) {
+        std::array<std::byte, 8> drop_payload {};
+        REQUIRE(encode_drop_request_payload({1U, range}, drop_payload));
+        PacketView drop;
+        drop.kind = PacketKind::control;
+        drop.control.type = ControlType::drop_request;
+        drop.payload = drop_payload;
+        receiver.process_packet(drop, peer);
+    };
+
+    // Malformed, stale (< 301), far-ahead (>= 301 + 8), and already-received
+    // (302) DROPREQ controls must not break a File stream connection.
+    std::array<std::byte, 7> short_payload {};
+    receiver.process_packet({.kind = PacketKind::control,
+                                .control = {.type = ControlType::drop_request},
+                                .payload = short_payload},
+        peer);
+    REQUIRE(!receiver.broken());
+
+    send_drop_request({SequenceNumber {300}, SequenceNumber {300}});
+    REQUIRE(!receiver.broken());
+
+    send_drop_request({SequenceNumber {309}, SequenceNumber {310}});
+    REQUIRE(!receiver.broken());
+
+    send_drop_request({SequenceNumber {302}, SequenceNumber {302}});
+    REQUIRE(!receiver.broken());
+
+    // In-window DROPREQ covering missing sequence 301 breaks the File stream
+    // immediately instead of stalling forever in NAK retries.
+    now += 1'000;
+    send_drop_request({SequenceNumber {301}, SequenceNumber {301}});
+    REQUIRE(receiver.broken());
+    REQUIRE_EQ(receiver.receive_stream(read_out, false, -1).status,
+        MessageIoStatus::broken);
+    now += 50'000;
+    (void)receiver.poll();
     REQUIRE(take_datagrams(output).empty());
 }

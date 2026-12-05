@@ -256,6 +256,7 @@ private:
     void note_inserted(std::size_t offset) noexcept;
     void clear_gap_deadline(Slot& slot) noexcept;
     std::optional<std::uint32_t> discarding_message_;
+    std::uint64_t discarding_message_span_ = 0;
     detail::PayloadPool payloads_;
     std::vector<Slot> slots_;
     // One leaf bit per readable DATA slot; each next level marks nonempty

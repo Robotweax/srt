@@ -4933,6 +4933,9 @@ bool ConnectionRuntime::process_reliability_packet_locked(
     }
 #endif
     if (!processed) {
+        if (processed.unrecoverable_peer_drop) {
+            break_locked(0);
+        }
         return false;
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL

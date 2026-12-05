@@ -7766,7 +7766,10 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
     std::array<std::byte, 64> storage {};
     const std::array<std::byte, 1> payload {std::byte {'f'}};
 
-    // 1. File stream mode rejects DROPREQ; File message mode still accepts it.
+    // 1. File stream mode ignores stale/far-ahead/already-received DROPREQ,
+    // rejects malformed DROPREQ without unrecoverable_peer_drop, and flags
+    // unrecoverable_peer_drop when an in-window DROPREQ covers missing bytes.
+    // File message mode still accepts DROPREQ normally.
     for (const bool message_api : {false, true}) {
         ReliabilitySession file_receiver {{
             .local_initial_sequence = SequenceNumber {1},
@@ -7775,7 +7778,54 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
             .receive_capacity_packets = 8,
         }};
         file_receiver.configure_file(message_api);
-        observe_peer_horizon(file_receiver, SequenceNumber {52}, 100);
+        PacketView received_52;
+        received_52.kind = PacketKind::data;
+        received_52.data.sequence = SequenceNumber {52};
+        received_52.data.message_number = 3;
+        received_52.data.boundary = MessageBoundary::solo;
+        received_52.payload = payload;
+        REQUIRE(file_receiver.receive(received_52, 100));
+
+        if (!message_api) {
+            PacketView malformed_drop;
+            malformed_drop.kind = PacketKind::control;
+            malformed_drop.control.type = ControlType::drop_request;
+            malformed_drop.payload = std::span {storage}.first(4U);
+            const auto malformed = file_receiver.receive(malformed_drop, 120);
+            REQUIRE_EQ(malformed.error, Error::invalid_control_payload);
+            REQUIRE(!malformed.unrecoverable_peer_drop);
+
+            const auto stale = file_receiver.receive(
+                encode_and_decode(
+                    {.kind = ReliabilityActionKind::drop_request,
+                        .drop = {1,
+                            {SequenceNumber {48}, SequenceNumber {49}}}},
+                    storage),
+                130);
+            REQUIRE(stale);
+            REQUIRE(!stale.unrecoverable_peer_drop);
+
+            const auto far_ahead = file_receiver.receive(
+                encode_and_decode(
+                    {.kind = ReliabilityActionKind::drop_request,
+                        .drop = {1,
+                            {SequenceNumber {58}, SequenceNumber {60}}}},
+                    storage),
+                140);
+            REQUIRE(far_ahead);
+            REQUIRE(!far_ahead.unrecoverable_peer_drop);
+
+            const auto already_received = file_receiver.receive(
+                encode_and_decode(
+                    {.kind = ReliabilityActionKind::drop_request,
+                        .drop = {3,
+                            {SequenceNumber {52}, SequenceNumber {52}}}},
+                    storage),
+                150);
+            REQUIRE(already_received);
+            REQUIRE(!already_received.unrecoverable_peer_drop);
+        }
+
         const auto drop = encode_and_decode(
             {.kind = ReliabilityActionKind::drop_request,
                 .drop = {1, {SequenceNumber {50}, SequenceNumber {50}}}},
@@ -7783,17 +7833,19 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
         const auto processed = file_receiver.receive(drop, 200);
         if (!message_api) {
             REQUIRE_EQ(processed.error, Error::invalid_control_payload);
+            REQUIRE(processed.unrecoverable_peer_drop);
             REQUIRE_EQ(file_receiver.receive_buffer().next_ack_sequence(),
                 SequenceNumber {50});
         } else {
             REQUIRE(processed);
+            REQUIRE(!processed.unrecoverable_peer_drop);
             REQUIRE_EQ(file_receiver.receive_buffer().next_ack_sequence(),
                 SequenceNumber {51});
         }
     }
 
-    // 2. Wide forged DROPREQ (~2^29) cannot suppress ARQ when genuine DATA
-    // arrives inside the forged remainder after a real packet loss.
+    // 2. Wide forged DROPREQ (~2^29) is ignored when starting far ahead and
+    // canceled when wire DATA arrives inside it after a real packet loss.
     const SequenceNumber initial {1'000};
     ReliabilitySession live_receiver {{
         .local_initial_sequence = SequenceNumber {1},
@@ -7804,6 +7856,11 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
     live_receiver.configure_live({}, 0, PacketTimestamp {0});
     const auto forged_last =
         initial.advanced(SequenceNumber::half_range / 2U - 2U);
+    const auto forged_far_start = encode_and_decode(
+        {.kind = ReliabilityActionKind::drop_request,
+            .drop = {1, {initial.advanced(128U), forged_last}}},
+        storage);
+    REQUIRE(live_receiver.receive(forged_far_start, 950));
     const auto forged =
         encode_and_decode({.kind = ReliabilityActionKind::drop_request,
                               .drop = {1, {initial, forged_last}}},
@@ -7823,27 +7880,86 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
     REQUIRE_EQ(gap_detected.receiver_loss_packets, 1U);
     REQUIRE_EQ(live_receiver.receive_buffer().next_ack_sequence(), initial);
 
-    // 3. Small unobserved remainder expires after bounded lifetime so later
-    // losses are reported normally.
-    ReliabilitySession expiring_receiver {{
+    // 3. Narrow TTL DROPREQ(500..501) survives a >2s idle pause and skips
+    // 500..501 immediately with zero loss reports when DATA(502) arrives.
+    ReliabilitySession paused_receiver {{
         .local_initial_sequence = SequenceNumber {1},
         .peer_initial_sequence = SequenceNumber {500},
         .send_capacity_packets = 16,
         .receive_capacity_packets = 16,
     }};
-    expiring_receiver.configure_live({}, 0, PacketTimestamp {0});
+    paused_receiver.configure_live({}, 0, PacketTimestamp {0});
     const auto small_drop = encode_and_decode(
         {.kind = ReliabilityActionKind::drop_request,
             .drop = {1, {SequenceNumber {500}, SequenceNumber {501}}}},
         storage);
-    REQUIRE(expiring_receiver.receive(small_drop, 1'000));
+    REQUIRE(paused_receiver.receive(small_drop, 1'000));
+    (void)paused_receiver.poll_timers(2'500'000U);
+    (void)paused_receiver.drop_too_late_receiver(2'500'000U);
     data.data.sequence = SequenceNumber {502};
-    const auto after_expiry = expiring_receiver.receive(data, 2'000'001U);
-    REQUIRE(after_expiry);
-    REQUIRE_EQ(after_expiry.receiver_drop_packets, 0U);
-    REQUIRE_EQ(after_expiry.receiver_loss_packets, 2U);
+    const auto after_pause = paused_receiver.receive(data, 2'500'100U);
+    REQUIRE(after_pause);
+    REQUIRE_EQ(after_pause.receiver_drop_packets, 2U);
+    REQUIRE_EQ(after_pause.receiver_loss_packets, 0U);
+    REQUIRE_EQ(paused_receiver.receive_buffer().next_ack_sequence(),
+        SequenceNumber {503});
 
-    // 4. discard_received_before prunes pending_peer_drops_ and remainder
+    // 4. Overtaken retransmitted DATA(12) inside narrow remainder 10..15 trims
+    // 10..12 without canceling the remaining 13..15 skip.
+    ReliabilitySession overtaken_receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 16,
+        .receive_capacity_packets = 16,
+    }};
+    overtaken_receiver.configure_live({}, 0, PacketTimestamp {0});
+    REQUIRE(overtaken_receiver.receive(
+        encode_and_decode(
+            {.kind = ReliabilityActionKind::drop_request,
+                .drop = {1, {SequenceNumber {10}, SequenceNumber {15}}}},
+            storage),
+        1'000));
+    PacketView rexmit_12 = data;
+    rexmit_12.data.sequence = SequenceNumber {12};
+    rexmit_12.data.message_number = 3;
+    rexmit_12.data.retransmitted = true;
+    const auto trimmed_12 = overtaken_receiver.receive(rexmit_12, 1'005);
+    REQUIRE(trimmed_12);
+    REQUIRE_EQ(trimmed_12.receiver_drop_packets, 2U);
+    REQUIRE_EQ(trimmed_12.receiver_loss_packets, 0U);
+    REQUIRE(
+        overtaken_receiver.receive_buffer().contains_data(SequenceNumber {12}));
+
+    PacketView post_drop_16 = data;
+    post_drop_16.data.sequence = SequenceNumber {16};
+    post_drop_16.data.message_number = 7;
+    post_drop_16.data.retransmitted = false;
+    const auto skipped_tail = overtaken_receiver.receive(post_drop_16, 1'010);
+    REQUIRE(skipped_tail);
+    REQUIRE_EQ(skipped_tail.receiver_drop_packets, 3U);
+    REQUIRE_EQ(skipped_tail.receiver_loss_packets, 0U);
+    REQUIRE_EQ(overtaken_receiver.receive_buffer().next_ack_sequence(),
+        SequenceNumber {17});
+
+    // 5. Explicit zero window in make_staged_receive_acknowledgement must not
+    // cause poll_timers to emit unsolicited reopening Full ACKs from the
+    // session's own empty receive_buffer_.
+    ReliabilitySession staged_receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {1},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+    }};
+    staged_receiver.configure_live({}, 0, PacketTimestamp {0});
+    const auto staged_zero =
+        staged_receiver.make_staged_receive_acknowledgement(
+            SequenceNumber {1}, 0U, 1'000U);
+    REQUIRE_EQ(
+        staged_zero.acknowledgement.available_receive_buffer_packets, 0U);
+    REQUIRE_EQ(staged_receiver.poll_timers(11'000U).size, 0U);
+    REQUIRE_EQ(staged_receiver.poll_timers(21'000U).size, 0U);
+
+    // 6. discard_received_before prunes pending_peer_drops_ and remainder
     // cleanly across multi-epoch sequence wrap.
     const SequenceNumber wrap_start {SequenceNumber::mask - 3U};
     ReliabilitySession standby {{

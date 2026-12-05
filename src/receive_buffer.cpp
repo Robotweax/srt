@@ -77,6 +77,16 @@ void ReceiveBuffer::advance_frontier(std::size_t packets) noexcept
     first_stored_sequence_ =
         first_stored_sequence_.advanced(static_cast<std::uint32_t>(packets));
     classified_loss_prefix_ -= std::min(packets, classified_loss_prefix_);
+    if (discarding_message_.has_value()) {
+        constexpr std::uint64_t maximum_discarding_message_span = 1ULL << 25U;
+        if (packets
+            >= maximum_discarding_message_span - discarding_message_span_) {
+            discarding_message_.reset();
+            discarding_message_span_ = 0U;
+        } else {
+            discarding_message_span_ += packets;
+        }
+    }
 }
 
 std::optional<std::size_t> ReceiveBuffer::next_occupied_bit(std::size_t level,
@@ -344,18 +354,21 @@ void ReceiveBuffer::trim_dropped_prefix() noexcept
         auto& slot = slots_[head_];
         if (slot.dropped) {
             slot.dropped = false;
-            discarding_message_.reset();
         } else {
             if (!slot.occupied) {
                 return;
             }
             if (discarding_message_.has_value()
-                && slot.header.message_number != *discarding_message_) {
+                && (slot.header.message_number != *discarding_message_
+                    || slot.header.boundary == MessageBoundary::first
+                    || slot.header.boundary == MessageBoundary::solo)) {
                 discarding_message_.reset();
+                discarding_message_span_ = 0U;
             }
             if (!discarding_message_.has_value()
                 && message_rejected(slot.header.message_number)) {
                 discarding_message_ = slot.header.message_number;
+                discarding_message_span_ = 0U;
             }
             if (!discarding_message_.has_value()) {
                 return;
@@ -367,6 +380,7 @@ void ReceiveBuffer::trim_dropped_prefix() noexcept
             if (slot.header.boundary == MessageBoundary::last
                 || slot.header.boundary == MessageBoundary::solo) {
                 discarding_message_.reset();
+                discarding_message_span_ = 0U;
             }
         }
         index_occupied(head_, false);
@@ -1122,13 +1136,19 @@ Error ReceiveBuffer::discard_before(
     }
 
     invalidate_delivery_queries();
-    discarding_message_.reset();
     const auto count = static_cast<std::uint32_t>(distance);
     const std::size_t inspected = std::min<std::size_t>(
         count, slots_.size());
     for (std::size_t index = 0; index < inspected; ++index) {
         auto& slot = slots_[(head_ + index) % capacity()];
         if (slot.occupied) {
+            if (discarding_message_.has_value()
+                && (slot.header.message_number != *discarding_message_
+                    || slot.header.boundary == MessageBoundary::last
+                    || slot.header.boundary == MessageBoundary::solo)) {
+                discarding_message_.reset();
+                discarding_message_span_ = 0U;
+            }
             buffered_payload_bytes_ -=
                 static_cast<std::size_t>(slot.payload_size)
                 - static_cast<std::size_t>(slot.payload_offset);
@@ -1147,8 +1167,13 @@ Error ReceiveBuffer::discard_before(
         occupied_ = 0U;
         buffered_payload_bytes_ = 0U;
         armed_gap_deadlines_ = 0U;
+        discarding_message_.reset();
+        discarding_message_span_ = 0U;
     }
     advance_frontier(count);
+    if (rejected_root_ != no_rejected_node || discarding_message_.has_value()) {
+        trim_dropped_prefix();
+    }
     if (next_ack_sequence_.distance_from(next_sequence) < 0) {
         next_ack_sequence_ = next_sequence;
         // DATA already held after the discarded gap is received. Without
