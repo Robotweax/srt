@@ -200,7 +200,11 @@ failure, though without authenticating or learning keys). Symmetric with
 Initiator spoof resistance, up to 4 unverified, bad-passphrase, or
 incompatible-filter Responder `CONCLUSION` packets are ignored locally without
 sending a wire rejection before setup fails closed on the 5th attempt with
-`SRT_ESECFAIL` (`SRT_REJ_BADSECRET` or `SRT_REJ_FILTER`). Consequently, a
+`SRT_ESECFAIL` (`SRT_REJ_BADSECRET` or `SRT_REJ_FILTER`). The same allowance
+covers every packet that fails before a proof verifies, on either role,
+including a `CONCLUSION` whose handshake extension type does not fit the
+receiving role (`HSREQ` at the Initiator, `HSRSP` at the Responder) and a
+failed group membership check. Consequently, a
 misconfigured passphrase combined with a very short `SRTO_CONNTIMEO` (fewer than
 4 retransmissions) can end as a connection timeout (`SRT_ENOSERVER` /
 `SRT_REJ_TIMEOUT`, or `SRT_ETIMEOUT` on `srt_epoll_wait`) instead of
