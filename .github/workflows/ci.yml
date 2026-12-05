@@ -1419,6 +1419,7 @@ jobs:
           fuzz_extension_controller
           fuzz_aead_packet_open
           fuzz_extension_filter
+          fuzz_null_packet_deletion
           robotweax_srt_c_api_test
           robotweax_srt_compatible_header_test
       - name: Exercise ordinary consumers of the instrumented library
@@ -1441,6 +1442,8 @@ jobs:
         run: ./build/fuzz_aead_packet_open -runs=10000
       - name: Exercise experimental member-filter repair path
         run: ./build/fuzz_extension_filter -runs=10000
+      - name: Exercise null packet deletion codec path
+        run: ./build/fuzz_null_packet_deletion -runs=10000
 
       - name: Retain fuzz failure inputs
         if: failure()

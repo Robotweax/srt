@@ -34,6 +34,17 @@ PYTHON_TOOLING_FILES = {
     "interop/tests/test_ci_gate.py",
     "interop/tests/test_ci_artifact_license.py",
     "interop/tests/test_ci_build_scope.py",
+    "tools/build_proverif.py",
+    "tools/run_proverif.py",
+    "tools/verify_release_tag.py",
+    "interop/tests/test_build_proverif.py",
+    "interop/tests/test_macos_ci_batches.py",
+    "interop/tests/test_release_tag.py",
+}
+# The macOS batch driver is only executed by the macOS Release and Debug test
+# steps. Its unit tests mock ctest, so a change must also run those jobs.
+MACOS_TEST_DRIVER_FILES = {
+    "tools/run_macos_ci_tests.py",
 }
 MBEDTLS_TOOLING_FILES = {
     "tools/build_mbedtls.py",
@@ -58,10 +69,9 @@ PACKAGE_FILES = {
     "tests/package_consumer/cpp_consumer.cpp",
     "tests/package_consumer/pkgconfig_consumer.cpp",
     "tests/package_consumer/ffmpeg_configure_probe.c",
-} | {
-    f"cmake/abi/robotweax-srt-{version}.txt"
-    for version in ("0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5")
 }
+# Every ABI baseline, including ones added by future releases.
+ABI_BASELINE_PREFIX = "cmake/abi/robotweax-srt-"
 AEAD_CONTRACT_FILES = {
     "compat/robotweax-0.2-aead-fixtures.json",
     "compat/robotweax-0.2-aead.json",
@@ -88,6 +98,7 @@ FUZZ_TOKENS = {
     "fec",
     "handshake",
     "key_material",
+    "npd",
     "packet",
 }
 BROAD_INTEROP_TOKENS = {
@@ -602,6 +613,13 @@ def classify(
             change_set.code = True
             change_set.python = True
             continue
+        if path in MACOS_TEST_DRIVER_FILES:
+            change_set.code = True
+            change_set.python = True
+            change_set.core_tests = True
+            change_set.portable = True
+            change_set.debug = True
+            continue
         if path in MBEDTLS_TOOLING_FILES:
             change_set.code = True
             change_set.python = True
@@ -623,7 +641,9 @@ def classify(
             change_set.code = True
             change_set.python = True
             continue
-        if path in PACKAGE_FILES:
+        if path in PACKAGE_FILES or (
+            path.startswith(ABI_BASELINE_PREFIX) and path.endswith(".txt")
+        ):
             change_set.live_transmit = True
             change_set.code = True
             change_set.package = True

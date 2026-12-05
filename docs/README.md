@@ -187,7 +187,7 @@ named as public contracts may change between pre-1.0 releases.
 - [Project changelog](../CHANGELOG.md)
 
 Robotweax release numbers, the shared-library ABI, the compatible SRT API
-value, and the wire handshake generation are independent. For 0.3.5, the ABI
+value, and the wire handshake generation are independent. For 0.3.7, the ABI
 line is 0.3, the default public API and `srt_getversion()` value are 1.5.7,
 and supported connection establishment uses HSv5.
 
@@ -210,7 +210,11 @@ See [Optional session authentication](session-authentication.md) for the default
 ## Experimental ACP1 prototype
 
 A separate default-off [experimental ACP1 build](experimental-acp1.md) adds
-strict session-authentication version 3 for Caller/Listener or version 4 for
-Rendezvous, with authenticated runtime controls. It is experimental and outside the supported
-security and Haivision interoperability boundary. SESSIONAUTH alone continues
-to use version 2; ordinary connections retain their existing behavior.
+strict session-authentication version 3 for Caller/Listener, version 4 for
+Rendezvous, version 5 for Broadcast/Backup Caller/Listener group members, or
+version 6 for Group Rendezvous members, with authenticated runtime controls;
+`AES-GCM` (`SRTO_CRYPTOMODE=2`) becomes mandatory starting in `0.4.0` (unreleased;
+`0.3.7` and earlier experimental ACP1 builds still permitted `AES-CTR`). It is
+experimental and outside the supported security and Haivision interoperability
+boundary. SESSIONAUTH alone continues to use version 2; ordinary connections
+retain their existing behavior.
