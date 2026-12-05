@@ -384,10 +384,29 @@ bool HandshakeMachine::is_stale_induction(
 bool HandshakeMachine::ignores_setup_message(
     const HandshakeMessage& message) const noexcept
 {
-    if (configuration_.role != ConnectionRole::caller)
-        return false;
     const auto& packet = message.packet;
     const bool rejection = static_cast<std::int32_t>(packet.request) >= 1'000;
+    if (configuration_.role != ConnectionRole::caller) {
+        // Before the cookie is confirmed the machine is driven only by the
+        // listener's own admission path. Afterwards a setup packet needs no
+        // more than the caller's address and socket ID to reach this child,
+        // so it must not undo what the caller already proved.
+        if (state_ == HandshakeState::awaiting_authentication_confirmation) {
+            // Every remaining flight belongs to the confirmed caller.
+            return packet.socket_id != peer_socket_id_
+                || packet.syn_cookie != cookie_
+                || (!rejection && packet.request != HandshakeRequest::conclusion
+                    && packet.request != HandshakeRequest::agreement);
+        }
+        if (state_ == HandshakeState::connected) {
+            // Only a repeated CONCLUSION is answered. The connection itself
+            // ends through the runtime, as with a reference listener.
+            return packet.request != HandshakeRequest::conclusion
+                || packet.socket_id != peer_socket_id_
+                || packet.syn_cookie != cookie_;
+        }
+        return false;
+    }
     if (state_ == HandshakeState::awaiting_induction_response) {
         // Compatible early rejections precede learning a cookie. Endpoint
         // filtering remains the available binding in this phase.
