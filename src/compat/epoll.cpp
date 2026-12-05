@@ -850,18 +850,6 @@ int epoll_wait(
             user_wakeup = record->next_user_wakeup;
             int total = 0;
             for (const auto& event : user_ready) {
-                const auto found = record->user_sockets.find(event.fd);
-                // Collection and consumption hold this mutex; every ready
-                // event must still have its registered subscription.
-                if (found == record->user_sockets.end()) {
-                    return fail(SRT_ESYSOBJ);
-                }
-                auto& subscription = found->second;
-                if ((subscription.events & SRT_EPOLL_ET) != 0) {
-                    consume_event(*record, subscription, event.events, false);
-                }
-            }
-            for (const auto& event : user_ready) {
                 int consumed = 0;
                 if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0
                     && read_count != nullptr
@@ -881,6 +869,8 @@ int epoll_wait(
                 }
                 if (consumed != 0) {
                     const auto found = record->user_sockets.find(event.fd);
+                    // Collection and consumption hold this mutex; every ready
+                    // event must still have its registered subscription.
                     if (found == record->user_sockets.end()) {
                         return fail(SRT_ESYSOBJ);
                     }

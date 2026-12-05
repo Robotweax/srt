@@ -220,3 +220,81 @@ TEST(runtime_work_executor_can_stop_from_its_own_worker)
     REQUIRE(!executor->snapshot().accepting);
     context->executor.reset();
 }
+
+TEST(runtime_work_executor_coalesced_nodes_drain_under_saturation_and_cancel)
+{
+    auto executor = std::make_shared<RuntimeWorkExecutor>(
+        RuntimeWorkExecutor::Configuration {
+            .worker_count = 1U,
+            .queue_capacity = 1U,
+        });
+    REQUIRE(executor->start());
+    const auto gate = std::make_shared<WorkGate>();
+    REQUIRE_EQ(executor->submit({
+                   .function = wait_at_work_gate,
+                   .context = gate,
+               }),
+        RuntimeWorkExecutor::SubmitStatus::accepted);
+    {
+        std::unique_lock lock(gate->mutex);
+        REQUIRE(gate->changed.wait_for(lock, std::chrono::seconds {2}, [&gate] {
+            return gate->started;
+        }));
+    }
+
+    const auto ordinary = std::make_shared<WorkCounter>();
+    REQUIRE_EQ(executor->submit({
+                   .function = count_work,
+                   .context = ordinary,
+               }),
+        RuntimeWorkExecutor::SubmitStatus::accepted);
+    REQUIRE_EQ(executor->submit({
+                   .function = count_work,
+                   .context = ordinary,
+               }),
+        RuntimeWorkExecutor::SubmitStatus::full);
+
+    RuntimeWorkExecutor::CoalescedNode first_node {};
+    RuntimeWorkExecutor::CoalescedNode cancelled_node {};
+    const auto first_counter = std::make_shared<WorkCounter>();
+    const auto cancelled_counter = std::make_shared<WorkCounter>();
+
+    REQUIRE_EQ(executor->submit_coalesced(first_node,
+                   {
+                       .function = count_work,
+                       .context = first_counter,
+                   }),
+        RuntimeWorkExecutor::SubmitStatus::accepted);
+    // Duplicate submission while queued coalesces without double-enqueuing.
+    REQUIRE_EQ(executor->submit_coalesced(first_node,
+                   {
+                       .function = count_work,
+                       .context = first_counter,
+                   }),
+        RuntimeWorkExecutor::SubmitStatus::accepted);
+    REQUIRE_EQ(executor->submit_coalesced(cancelled_node,
+                   {
+                       .function = count_work,
+                       .context = cancelled_counter,
+                   }),
+        RuntimeWorkExecutor::SubmitStatus::accepted);
+
+    const auto saturated = executor->snapshot();
+    REQUIRE_EQ(saturated.queued, 1U);
+    REQUIRE_EQ(saturated.coalesced_queued, 2U);
+    REQUIRE_EQ(cancelled_counter.use_count(), 2L);
+
+    REQUIRE(executor->cancel_coalesced(cancelled_node));
+    REQUIRE(!executor->cancel_coalesced(cancelled_node));
+    REQUIRE_EQ(cancelled_counter.use_count(), 1L);
+    REQUIRE_EQ(executor->snapshot().coalesced_queued, 1U);
+
+    release_work_gate(gate);
+    executor->stop();
+    const auto final_snapshot = executor->snapshot();
+    REQUIRE_EQ(final_snapshot.queued, 0U);
+    REQUIRE_EQ(final_snapshot.coalesced_queued, 0U);
+    REQUIRE_EQ(ordinary->value, 1U);
+    REQUIRE_EQ(first_counter->value, 1U);
+    REQUIRE_EQ(cancelled_counter->value, 0U);
+}

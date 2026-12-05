@@ -1,14 +1,21 @@
 #include "test.hpp"
 #include "compat/group_registry.hpp"
 #include "compat/connection.hpp"
+#include "compat/hybrid/hybrid_setup.hpp"
 #include "compat/listener_handshake_sources.hpp"
 #include "compat/listener_connection_setup_sources.hpp"
 #include "compat/error_state.hpp"
+#include "compat/runtime_scheduler_service.hpp"
+#include "compat/runtime_work_executor_service.hpp"
 #include "compat/socket_registry.hpp"
+#include "robotweax/srt/codec.hpp"
 #include "srt/srt.h"
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -630,3 +637,650 @@ TEST(listener_admission_closed_queue_reports_closed_for_first_group_member)
         SRT_ESCLOSED);
     REQUIRE(!SocketRegistry::instance().find(incoming));
 }
+
+namespace {
+
+UdpIoResult accept_in_memory_datagram(
+    std::span<const std::byte> bytes, IpEndpoint, void*) noexcept
+{
+    return {.bytes_transferred = bytes.size()};
+}
+
+struct SaturationWorkGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::size_t started = 0;
+    std::size_t drained = 0;
+    bool released = false;
+
+    static void block(void* opaque) noexcept
+    {
+        auto& gate = *static_cast<SaturationWorkGate*>(opaque);
+        std::unique_lock lock(gate.mutex);
+        ++gate.started;
+        gate.changed.notify_all();
+        gate.changed.wait(lock, [&gate] {
+            return gate.released;
+        });
+    }
+
+    static void count(void* opaque) noexcept
+    {
+        auto& gate = *static_cast<SaturationWorkGate*>(opaque);
+        {
+            std::lock_guard lock(gate.mutex);
+            ++gate.drained;
+        }
+        gate.changed.notify_all();
+    }
+
+    void release() noexcept
+    {
+        {
+            std::lock_guard lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+    }
+};
+
+SRTSOCKET start_in_memory_listener(std::uint16_t port, int backlog = 2)
+{
+    const SRTSOCKET handle = srt_create_socket();
+    REQUIRE(handle != SRT_INVALID_SOCK);
+    const auto record = SocketRegistry::instance().find(handle);
+    REQUIRE(record != nullptr);
+    auto channel = std::make_shared<DatagramChannel>();
+    channel->set_send_hook_for_testing(accept_in_memory_datagram, nullptr);
+    {
+        std::lock_guard lock(record->mutex);
+        record->channel = std::move(channel);
+        record->local_endpoint = IpEndpoint::loopback(port);
+        record->has_local_endpoint = true;
+        record->state = SRTS_OPENED;
+    }
+    REQUIRE_EQ(listen_socket(record, backlog), 0);
+    return handle;
+}
+
+void push_valid_hsv5_handshake(const std::shared_ptr<SocketRecord>& listener,
+    IpEndpoint peer, std::uint32_t caller_socket_id, std::uint32_t sequence)
+{
+    StatelessListenerHandshakeRouter::Configuration configuration {};
+    std::shared_ptr<HandshakeInbox> inbox;
+    {
+        std::lock_guard lock(listener->mutex);
+        configuration.listener_socket_id = listener->protocol_socket_id;
+        configuration.cookie_secret = listener->listener_cookie_secret;
+        inbox = listener->listener_inbox;
+    }
+    REQUIRE(inbox != nullptr);
+    const std::uint64_t window = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count()
+        / 60);
+    ListenerHandshakeAdmissionSteps steps {configuration};
+    HandshakeEnvelope envelope {};
+    envelope.peer = peer;
+    envelope.message.packet.version = handshake_version_4;
+    envelope.message.packet.extension_field = udt_datagram_socket_type;
+    envelope.message.packet.request = HandshakeRequest::induction;
+    envelope.message.packet.socket_id = caller_socket_id;
+    envelope.message.packet.initial_sequence = SequenceNumber {sequence};
+    envelope.message.packet.maximum_transmission_unit = 1500;
+    envelope.message.packet.flow_window = 8192;
+    const auto induction = steps.receive(envelope, window);
+    REQUIRE_EQ(induction.kind, ListenerHandshakeAdmissionStepKind::send);
+
+    envelope.control.destination_socket_id = configuration.listener_socket_id;
+    envelope.message.packet.version = handshake_version_5;
+    envelope.message.packet.request = HandshakeRequest::conclusion;
+    envelope.message.packet.syn_cookie = induction.response.packet.syn_cookie;
+    envelope.message.packet.extension_field = 1U;
+    envelope.message.has_handshake_extension = true;
+    envelope.message.extension_type = HandshakeExtensionType::handshake_request;
+    envelope.message.extension_parameters =
+        SocketOptions {}.handshake_parameters();
+    REQUIRE(inbox->push(envelope));
+}
+
+} // namespace
+
+TEST(
+    listener_runtime_recovers_after_work_executor_saturation_and_cancels_on_close)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    struct Cleanup {
+        std::vector<SRTSOCKET> sockets;
+        std::shared_ptr<SaturationWorkGate> gate;
+        ~Cleanup()
+        {
+            if (gate != nullptr)
+                gate->release();
+            for (const auto socket : sockets)
+                (void)srt_close(socket);
+            (void)srt_cleanup();
+        }
+        SRTSOCKET keep(SRTSOCKET socket)
+        {
+            sockets.push_back(socket);
+            return socket;
+        }
+    } cleanup;
+
+    const SRTSOCKET listener = cleanup.keep(start_in_memory_listener(18'101));
+    const SRTSOCKET closing_listener =
+        cleanup.keep(start_in_memory_listener(18'102));
+    const auto listener_record = SocketRegistry::instance().find(listener);
+    const auto closing_record =
+        SocketRegistry::instance().find(closing_listener);
+    REQUIRE(listener_record != nullptr);
+    REQUIRE(closing_record != nullptr);
+
+    const auto executor = acquire_runtime_work_executor();
+    REQUIRE(executor != nullptr);
+    const auto baseline = executor->snapshot();
+    cleanup.gate = std::make_shared<SaturationWorkGate>();
+
+    for (std::size_t i = 0; i < baseline.worker_count; ++i) {
+        REQUIRE_EQ(executor->submit({.function = SaturationWorkGate::block,
+                       .context = cleanup.gate}),
+            RuntimeWorkExecutor::SubmitStatus::accepted);
+    }
+    {
+        std::unique_lock lock(cleanup.gate->mutex);
+        REQUIRE(cleanup.gate->changed.wait_for(lock, 2s, [&] {
+            return cleanup.gate->started == baseline.worker_count;
+        }));
+    }
+    for (std::size_t i = 0; i < baseline.queue_capacity; ++i) {
+        REQUIRE_EQ(executor->submit({.function = SaturationWorkGate::count,
+                       .context = cleanup.gate}),
+            RuntimeWorkExecutor::SubmitStatus::accepted);
+    }
+
+    push_valid_hsv5_handshake(
+        listener_record, IpEndpoint::loopback(28'001), 0x220001U, 1'000U);
+    push_valid_hsv5_handshake(
+        closing_record, IpEndpoint::loopback(28'002), 0x220002U, 2'000U);
+
+    const auto wait_deadline = std::chrono::steady_clock::now() + 2s;
+    while (executor->snapshot().coalesced_queued < 2U
+        && std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::yield();
+    }
+    const auto saturated = executor->snapshot();
+    REQUIRE_EQ(saturated.coalesced_queued, 2U);
+    REQUIRE(saturated.rejected_full >= baseline.rejected_full + 2U);
+
+    // Closing a listener while saturated unlinks its coalesced work without
+    // blocking on the stalled executor workers.
+    REQUIRE_EQ(srt_close(closing_listener), 0);
+    REQUIRE_EQ(executor->snapshot().coalesced_queued, 1U);
+
+    cleanup.gate->release();
+    while (listener_record->pending_accepts.load() != 1U
+        && std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::yield();
+    }
+    REQUIRE_EQ(listener_record->pending_accepts.load(), 1U);
+    const SRTSOCKET accepted =
+        cleanup.keep(srt_accept(listener, nullptr, nullptr));
+    REQUIRE(accepted != SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_getsockstate(accepted), SRTS_CONNECTED);
+}
+
+TEST(
+    listener_concurrent_close_rolls_back_new_mirror_and_coordinated_dispatch_groups)
+{
+    for (const bool coordinated_dispatch : {false, true}) {
+        REQUIRE_EQ(srt_startup(), 0);
+        struct Cleanup {
+            std::vector<SRTSOCKET> handles;
+            std::shared_ptr<ListenerRuntime> runtime;
+            ~Cleanup()
+            {
+                if (runtime != nullptr)
+                    ListenerRuntimeTestAccess::resume_results(*runtime);
+                for (const auto handle : handles)
+                    (void)srt_close(handle);
+                (void)srt_cleanup();
+            }
+            SRTSOCKET keep(SRTSOCKET handle)
+            {
+                REQUIRE(handle != SRT_INVALID_SOCK);
+                handles.push_back(handle);
+                return handle;
+            }
+        } cleanup;
+
+        const SRTSOCKET listener = cleanup.keep(srt_create_socket());
+        if (!coordinated_dispatch) {
+            const bool enabled = true;
+            REQUIRE_EQ(srt_setsockflag(listener, SRTO_GROUPCONNECT, &enabled,
+                           sizeof(enabled)),
+                0);
+        }
+        REQUIRE_EQ(
+            srt_listen_callback(
+                listener,
+                [](void*, SRTSOCKET socket, int, const sockaddr*,
+                    const char*) -> int {
+                    const std::uint64_t domain = 77;
+                    if (srt_setsockflag(socket, SRTO_ROBOTWEAX_GROUPDOMAIN,
+                            &domain, sizeof(domain))
+                        != 0)
+                        return -1;
+                    std::int32_t group_type = SRT_GTYPE_UNDEFINED;
+                    int size = sizeof(group_type);
+                    if (srt_getsockflag(
+                            socket, SRTO_GROUPTYPE, &group_type, &size)
+                        != 0)
+                        return -1;
+                    if (group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST) {
+                        constexpr char key[] = "stream-alpha";
+                        return srt_setsockflag(socket, SRTO_ROBOTWEAX_MULTICAST,
+                            key, sizeof(key) - 1);
+                    }
+                    return 0;
+                },
+                nullptr),
+            0);
+
+        const auto listener_record = SocketRegistry::instance().find(listener);
+        REQUIRE(listener_record != nullptr);
+        auto channel = std::make_shared<DatagramChannel>();
+        channel->set_send_hook_for_testing(accept_in_memory_datagram, nullptr);
+        {
+            std::lock_guard lock(listener_record->mutex);
+            listener_record->channel = channel;
+            listener_record->local_endpoint = IpEndpoint::loopback(18'200);
+            listener_record->has_local_endpoint = true;
+            listener_record->state = SRTS_OPENED;
+        }
+        REQUIRE_EQ(listen_socket(listener_record, 2), 0);
+
+        auto transmit_channel = std::make_shared<DatagramChannel>();
+        transmit_channel->set_send_hook_for_testing(
+            accept_in_memory_datagram, nullptr);
+        if (coordinated_dispatch) {
+            std::lock_guard lock(listener_record->mutex);
+            IpEndpoint mcast_group {};
+            mcast_group.family = IpAddressFamily::ipv4;
+            mcast_group.address = {239, 255, 133, 14};
+            mcast_group.port = 21'500;
+            listener_record->public_options.multicast_group = mcast_group;
+            listener_record->public_options.multicast_group_set = true;
+            listener_record->public_options.multicast_independent = true;
+            listener_record->public_options.multicast_coordinated = true;
+            listener_record->public_options.multicast_source_set = true;
+            listener_record->public_options.maximum_bandwidth_bytes_per_second =
+                1'000'000;
+            listener_record->multicast_transmit_channel = transmit_channel;
+            listener_record->multicast_transmit_source =
+                IpEndpoint::loopback(18'201);
+        }
+
+        cleanup.runtime = listener_record->listener_runtime;
+        REQUIRE(cleanup.runtime != nullptr);
+        const auto wait_deadline = std::chrono::steady_clock::now() + 2s;
+        while (!ListenerRuntimeTestAccess::pause_results(*cleanup.runtime)
+            && std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::yield();
+        }
+
+        const auto scheduler = acquire_runtime_scheduler();
+        REQUIRE(scheduler != nullptr);
+        const std::size_t baseline_services =
+            scheduler->snapshot().services_reserved;
+
+        const SRTSOCKET peer_group = cleanup.keep(srt_create_group(
+            coordinated_dispatch ? ROBOTWEAX_SRT_GTYPE_MULTICAST
+                                 : SRT_GTYPE_BROADCAST));
+        StatelessListenerHandshakeRouter::Configuration router_cfg {};
+        {
+            std::lock_guard lock(listener_record->mutex);
+            router_cfg.listener_socket_id = listener_record->protocol_socket_id;
+            router_cfg.cookie_secret = listener_record->listener_cookie_secret;
+        }
+        ListenerHandshakeAdmissionSteps steps {router_cfg};
+        HandshakeEnvelope envelope {};
+        envelope.peer = IpEndpoint::loopback(28'300);
+        envelope.message.packet.version = handshake_version_4;
+        envelope.message.packet.extension_field = udt_datagram_socket_type;
+        envelope.message.packet.request = HandshakeRequest::induction;
+        envelope.message.packet.socket_id = 0x330001U;
+        envelope.message.packet.initial_sequence = SequenceNumber {5'000U};
+        envelope.message.packet.maximum_transmission_unit = 1500;
+        envelope.message.packet.flow_window = 8192;
+        const auto induction = steps.receive(envelope, 0);
+        REQUIRE_EQ(induction.kind, ListenerHandshakeAdmissionStepKind::send);
+
+        envelope.control.destination_socket_id = router_cfg.listener_socket_id;
+        envelope.message.packet.version = handshake_version_5;
+        envelope.message.packet.request = HandshakeRequest::conclusion;
+        envelope.message.packet.syn_cookie =
+            induction.response.packet.syn_cookie;
+        envelope.message.packet.extension_field = 1U;
+        envelope.message.has_handshake_extension = true;
+        envelope.message.extension_type =
+            HandshakeExtensionType::handshake_request;
+        envelope.message.extension_parameters =
+            SocketOptions {}.handshake_parameters();
+        envelope.message.has_group_membership = true;
+        envelope.message.group_membership.group_id =
+            static_cast<std::uint32_t>(peer_group);
+        envelope.message.group_membership.type =
+            coordinated_dispatch ? GroupType::multicast : GroupType::broadcast;
+        if (coordinated_dispatch) {
+            envelope.message.has_multicast_source = true;
+            envelope.message.multicast_source.kind = MulticastSourceKind::offer;
+        }
+        const auto admitted_step = steps.receive(envelope, 0);
+        REQUIRE_EQ(
+            admitted_step.kind, ListenerHandshakeAdmissionStepKind::admit);
+
+        const SRTSOCKET incoming = ListenerRuntimeTestAccess::admit(
+            *cleanup.runtime, listener_record, admitted_step.admission, {});
+        REQUIRE(incoming != SRT_INVALID_SOCK);
+        const auto setup_actor =
+            ListenerRuntimeTestAccess::actor(*cleanup.runtime);
+        REQUIRE(setup_actor != nullptr);
+        while (setup_actor->snapshot().queued_results == 0U
+            && std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::yield();
+        }
+        ListenerConnectionSetupActorResult result {};
+        REQUIRE(setup_actor->try_pop(result));
+        REQUIRE_EQ(
+            result.setup.outcome, ListenerConnectionSetupOutcome::connected);
+
+        SRTSOCKET staged_group = SRT_INVALID_SOCK;
+        for (std::size_t i = 0; i < result.setup.hsv5_actions.size; ++i) {
+            const auto& action = result.setup.hsv5_actions.values[i];
+            if (action.kind == HandshakeActionKind::send
+                && action.has_group_membership) {
+                staged_group =
+                    static_cast<SRTSOCKET>(action.group_membership.group_id);
+            }
+        }
+        REQUIRE(staged_group != SRT_INVALID_SOCK);
+        REQUIRE(GroupRegistry::instance().find(staged_group) != nullptr);
+        if (coordinated_dispatch) {
+            REQUIRE_EQ(scheduler->snapshot().services_reserved,
+                baseline_services + 2U);
+        }
+
+        // Simulate concurrent listener close after attach_runtime/activate:
+        // keep LISTENING past line 7085, then flip to CLOSING via the channel
+        // send hook when apply_actions sends the final CONCLUSION response so
+        // finish_setup_context observes !listener_is_open.
+        channel->set_send_hook_for_testing(
+            [](std::span<const std::byte> bytes, IpEndpoint,
+                void* opaque) noexcept -> UdpIoResult {
+                auto& record = *static_cast<SocketRecord*>(opaque);
+                std::lock_guard lock(record.mutex);
+                record.state = SRTS_CLOSING;
+                return {.bytes_transferred = bytes.size()};
+            },
+            listener_record.get());
+
+        (void)ListenerRuntimeTestAccess::complete(*cleanup.runtime, result);
+        {
+            std::lock_guard lock(listener_record->mutex);
+            listener_record->state = SRTS_LISTENING;
+        }
+        channel->set_send_hook_for_testing(accept_in_memory_datagram, nullptr);
+
+        REQUIRE(SocketRegistry::instance().find(incoming) == nullptr);
+        REQUIRE(GroupRegistry::instance().find(staged_group) == nullptr);
+        REQUIRE_EQ(
+            GroupRegistry::instance().state(staged_group), SRTS_NONEXIST);
+        REQUIRE_EQ(scheduler->snapshot().services_reserved, baseline_services);
+    }
+}
+
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+TEST(caller_post_runtime_hybrid_and_dispatch_failures_detach_runtime_and_routes)
+{
+    for (const bool fail_in_attach_dispatch : {true, false}) {
+        REQUIRE_EQ(srt_startup(), 0);
+        struct Cleanup {
+            std::vector<SRTSOCKET> handles;
+            ~Cleanup()
+            {
+                for (const auto handle : handles)
+                    (void)srt_close(handle);
+                (void)srt_cleanup();
+            }
+            SRTSOCKET keep(SRTSOCKET handle)
+            {
+                REQUIRE(handle != SRT_INVALID_SOCK);
+                handles.push_back(handle);
+                return handle;
+            }
+        } cleanup;
+
+        const SRTSOCKET group =
+            cleanup.keep(srt_create_group(ROBOTWEAX_SRT_GTYPE_MULTICAST));
+        const bool independent = true;
+        REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_MCAST_INDEPENDENT,
+                       &independent, sizeof(independent)),
+            0);
+        {
+            hybrid::StartupOptions startup {};
+            startup.native.owner = std::make_shared<std::byte>();
+            startup.native.resolve = [](void*, const hybrid::CredentialRequest&,
+                                         hybrid::Authorization&,
+                                         std::span<std::byte, 32>) noexcept {
+                return false;
+            };
+            startup.native.revalidate = [](void*,
+                                            const hybrid::CredentialRequest&,
+                                            const hybrid::Authorization&,
+                                            hybrid::Authorization&) noexcept {
+                return false;
+            };
+            startup.native.enroll = [](void*, const hybrid::Context&,
+                                        const hybrid::Authorization&,
+                                        std::uint64_t) noexcept {
+                return false;
+            };
+            startup.native.policy.supported |=
+                hybrid::startup_fallback | hybrid::policy_query;
+            startup.native.policy.required |=
+                hybrid::startup_fallback | hybrid::policy_query;
+            startup.native.timeout_us = 100'000;
+            startup.admission_timeout_us = 200'000;
+            startup.poll_interval_us = 1'000;
+            startup.membership = {
+                IpEndpoint::any(), 2, 100'000, 10'000, 20'000};
+            REQUIRE(hybrid::provision_startup(group, std::move(startup)));
+        }
+
+        const SRTSOCKET caller = cleanup.keep(srt_create_socket());
+        const auto caller_record = SocketRegistry::instance().find(caller);
+        const auto group_record = GroupRegistry::instance().find(group);
+        REQUIRE(caller_record != nullptr);
+        REQUIRE(group_record != nullptr);
+
+        sockaddr_in local_addr {};
+        local_addr.sin_family = AF_INET;
+        local_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(
+            srt_bind(caller, reinterpret_cast<const sockaddr*>(&local_addr),
+                sizeof(local_addr)),
+            0);
+
+        struct OutboundCapture {
+            std::mutex mutex;
+            std::vector<std::vector<std::byte>> datagrams;
+        } outbound;
+        std::shared_ptr<DatagramChannel> caller_channel;
+        {
+            std::lock_guard lock(caller_record->mutex);
+            caller_channel = caller_record->channel;
+        }
+        REQUIRE(caller_channel != nullptr);
+        caller_channel->set_send_hook_for_testing(
+            [](std::span<const std::byte> bytes, IpEndpoint,
+                void* opaque) noexcept -> UdpIoResult {
+                auto& cap = *static_cast<OutboundCapture*>(opaque);
+                std::lock_guard lock(cap.mutex);
+                cap.datagrams.emplace_back(bytes.begin(), bytes.end());
+                return {.bytes_transferred = bytes.size()};
+            },
+            &outbound);
+
+        const IpEndpoint peer = IpEndpoint::loopback(29'400);
+        sockaddr_in peer_addr {};
+        peer_addr.sin_family = AF_INET;
+        peer_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        peer_addr.sin_port = htons(peer.port);
+        sockaddr_storage peer_storage {};
+        std::memcpy(&peer_storage, &peer_addr, sizeof(peer_addr));
+        std::uint64_t group_gen = 0;
+        std::uint64_t member_gen = 0;
+        REQUIRE(GroupRegistry::instance().add_member(
+            group, caller, peer_storage, 0U, -1, group_gen, member_gen));
+
+        GroupRegistry::ConnectDescription desc {};
+        REQUIRE(GroupRegistry::instance().describe_connect(group, desc));
+        {
+            std::lock_guard lock(caller_record->mutex);
+            caller_record->public_options.receive_synchronous = false;
+            caller_record->public_options.multicast_independent = true;
+            caller_record->public_options.connection_timeout_milliseconds = 300;
+            caller_record->group_id = group;
+            caller_record->group_generation = group_gen;
+            caller_record->member_generation = member_gen;
+            caller_record->group_type = ROBOTWEAX_SRT_GTYPE_MULTICAST;
+            caller_record->hybrid_startup_options = desc.hybrid_startup_options;
+        }
+
+        REQUIRE_EQ(connect_socket(caller_record,
+                       reinterpret_cast<const sockaddr*>(&peer_addr),
+                       sizeof(peer_addr)),
+            0);
+
+        const auto wait_for_outbound = [&](std::size_t count) {
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            for (;;) {
+                {
+                    std::lock_guard lock(outbound.mutex);
+                    if (outbound.datagrams.size() >= count)
+                        return outbound.datagrams[count - 1];
+                }
+                REQUIRE(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+        };
+
+        const auto inject_datagram = [&](std::span<const std::byte> wire) {
+            bool delivered = false;
+            auto receive =
+                [&](std::span<std::byte> destination) noexcept -> UdpIoResult {
+                if (delivered)
+                    return {.error = Error::would_block};
+                delivered = true;
+                std::memcpy(destination.data(), wire.data(), wire.size());
+                return {.bytes_transferred = wire.size(), .peer = peer};
+            };
+            (void)caller_channel->run_once_for_testing(receive);
+        };
+
+        const auto caller_induction =
+            decode_handshake_datagram(wait_for_outbound(1));
+        REQUIRE(caller_induction);
+
+        HandshakeAction induction_reply {};
+        induction_reply.kind = HandshakeActionKind::send;
+        induction_reply.packet = caller_induction.message.packet;
+        induction_reply.packet.version = handshake_version_5;
+        induction_reply.packet.extension_field = handshake_srt_magic;
+        induction_reply.packet.syn_cookie = 0x5566'7788U;
+        induction_reply.packet.socket_id = 0x440001U;
+        std::array<std::byte, 512> wire {};
+        auto encoded = encode_handshake_datagram(induction_reply,
+            PacketTimestamp {100}, caller_record->protocol_socket_id, wire);
+        REQUIRE(encoded);
+        inject_datagram(std::span {wire}.first(encoded.bytes_written));
+
+        const auto caller_conclusion =
+            decode_handshake_datagram(wait_for_outbound(2));
+        REQUIRE(caller_conclusion);
+
+        constexpr std::uint32_t dispatch_group_id = 0x4000'5555U;
+        HandshakeAction conclusion_reply {};
+        conclusion_reply.kind = HandshakeActionKind::send;
+        conclusion_reply.packet = caller_conclusion.message.packet;
+        conclusion_reply.packet.socket_id = 0x440001U;
+        conclusion_reply.has_handshake_extension = true;
+        conclusion_reply.extension_type =
+            HandshakeExtensionType::handshake_response;
+        conclusion_reply.extension_parameters =
+            SocketOptions {}.handshake_parameters();
+        conclusion_reply.has_group_membership = true;
+        conclusion_reply.group_membership = {
+            .group_id = dispatch_group_id,
+            .type = GroupType::multicast,
+        };
+        conclusion_reply.has_multicast_dispatch = true;
+        conclusion_reply.multicast_dispatch.group_id = dispatch_group_id;
+        conclusion_reply.multicast_dispatch.multicast_group.family =
+            IpAddressFamily::ipv4;
+        conclusion_reply.multicast_dispatch.multicast_group.address = {
+            239, 255, 133, 15};
+        conclusion_reply.multicast_dispatch.multicast_group.port = 21'501;
+        conclusion_reply.multicast_dispatch.initial_sequence =
+            caller_conclusion.message.packet.initial_sequence.value();
+        conclusion_reply.multicast_dispatch.time_to_live = 1;
+        conclusion_reply.has_multicast_source = true;
+        conclusion_reply.multicast_source.kind =
+            MulticastSourceKind::announcement;
+        conclusion_reply.multicast_source.group_id = dispatch_group_id;
+        conclusion_reply.multicast_source.endpoint =
+            IpEndpoint::loopback(29'401);
+
+        if (fail_in_attach_dispatch) {
+            // Force attach_dispatch_receiver to fail after attach_runtime.
+            std::lock_guard lock(group_record->mutex);
+            group_record->dispatch.reset();
+        }
+
+        encoded = encode_handshake_datagram(conclusion_reply,
+            PacketTimestamp {200}, caller_record->protocol_socket_id, wire);
+        REQUIRE(encoded);
+        inject_datagram(std::span {wire}.first(encoded.bytes_written));
+
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (srt_getsockstate(caller) == SRTS_CONNECTING
+            && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        REQUIRE_EQ(srt_getsockstate(caller), SRTS_BROKEN);
+
+        {
+            std::lock_guard lock(caller_record->mutex);
+            REQUIRE(caller_record->runtime == nullptr);
+            REQUIRE(caller_record->hybrid_startup_session == nullptr);
+        }
+        // Verify neither protocol_socket_id nor dispatch_group_id remains
+        // routed on the caller's DatagramChannel.
+        REQUIRE(!caller_channel->has_ingress_route(
+            dispatch_group_id, nullptr, PacketIngress::unicast_session));
+        const std::uint64_t unrouted_before =
+            caller_channel->unrouted_datagrams();
+        std::array<std::byte, 64> probe {};
+        const auto keepalive = encode_reliability_action(
+            {.kind = ReliabilityActionKind::keepalive}, PacketTimestamp {300},
+            caller_record->protocol_socket_id, probe);
+        REQUIRE(keepalive);
+        inject_datagram(std::span {probe}.first(keepalive.bytes_written));
+        REQUIRE_EQ(caller_channel->unrouted_datagrams(), unrouted_before + 1U);
+        caller_channel->set_send_hook_for_testing(
+            accept_in_memory_datagram, nullptr);
+    }
+}
+#endif

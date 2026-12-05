@@ -36,8 +36,9 @@ to its tail, so small output arrays can make progress across all ready sockets.
 Results are no longer numerically sorted by handle. `srt_epoll_uwait` copies only
 its bounded output prefix and consumes only returned edge/UPDATE events.
 
-The legacy `srt_epoll_wait` path retains its existing behavior: all collected
-edge bits are consumed even if its fd arrays truncate output; UPDATE is consumed
+The legacy `srt_epoll_wait` path consumes only the edge bits actually delivered
+to `readfds` and/or `writefds`, preserving undelivered directions and truncated
+sockets for subsequent waits just like `srt_epoll_uwait`; UPDATE is consumed
 only through `uwait`. Its existing read/write counting, output validation and
 timeout return conventions are unchanged. The legacy path still visits the
 ready set to distribute events across separate read/write outputs.

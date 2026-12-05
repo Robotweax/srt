@@ -24,6 +24,15 @@ public:
         std::shared_ptr<void> context;
     };
 
+    // Pre-allocated intrusive node for single-flight coalesced consumers that
+    // must still drain after an ordinary queue-saturation burst.
+    struct CoalescedNode {
+        Task task {};
+        CoalescedNode* previous = nullptr;
+        CoalescedNode* next = nullptr;
+        bool queued = false;
+    };
+
     enum class SubmitStatus : std::uint8_t {
         accepted,
         full,
@@ -42,6 +51,7 @@ public:
         std::uint64_t rejected_stopped = 0;
         std::uint64_t rejected_invalid = 0;
         bool accepting = false;
+        std::size_t coalesced_queued = 0;
     };
 
     explicit RuntimeWorkExecutor(Configuration configuration);
@@ -52,6 +62,9 @@ public:
 
     [[nodiscard]] bool start() noexcept;
     [[nodiscard]] SubmitStatus submit(Task task) noexcept;
+    [[nodiscard]] SubmitStatus submit_coalesced(
+        CoalescedNode& node, Task task) noexcept;
+    [[nodiscard]] bool cancel_coalesced(CoalescedNode& node) noexcept;
     void stop() noexcept;
 
     [[nodiscard]] Snapshot snapshot() const noexcept;

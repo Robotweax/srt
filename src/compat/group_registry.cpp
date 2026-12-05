@@ -2096,6 +2096,23 @@ void GroupRegistry::release_empty_mirror(
         retired = record;
         groups_.erase(entry);
     }
+    if (retired != nullptr) {
+        std::shared_ptr<GroupSendCoordinator> coordinator;
+        std::shared_ptr<DatagramChannel> transmit_channel;
+        {
+            std::lock_guard record_lock(retired->mutex);
+            (void)retired->member_native_options.set_passphrase({});
+            retired->member_native_options = {};
+            if (retired->dispatch != nullptr) {
+                coordinator = std::move(retired->dispatch->coordinator);
+                transmit_channel =
+                    std::move(retired->dispatch->transmit_channel);
+            }
+        }
+        if (coordinator != nullptr) {
+            coordinator->close();
+        }
+    }
 }
 
 bool GroupRegistry::add_member(SRTSOCKET group, SRTSOCKET socket,
