@@ -84,7 +84,6 @@ public:
         std::span<std::byte> output, std::size_t& written) noexcept;
     [[nodiscard]] bool open_control(
         const PacketView& envelope, PacketView& packet) noexcept;
-    void reset_control_replay_for_testing() noexcept;
 #endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     [[nodiscard]] bool hybrid_control_ready(
@@ -158,6 +157,8 @@ public:
         std::span<const std::byte>& parity) noexcept;
 
 private:
+    // Defined only by the tests and fuzzers; the library ships no definition.
+    friend struct SessionAuthenticationTestAccess;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     friend class CryptoSession;
     [[nodiscard]] Error import_peer_key(bool caller,

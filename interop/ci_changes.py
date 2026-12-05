@@ -69,31 +69,9 @@ PACKAGE_FILES = {
     "tests/package_consumer/cpp_consumer.cpp",
     "tests/package_consumer/pkgconfig_consumer.cpp",
     "tests/package_consumer/ffmpeg_configure_probe.c",
-} | {
-    f"cmake/abi/robotweax-srt-{version}.txt"
-    for version in (
-        "0.1.0",
-        "0.2.0",
-        "0.2.1",
-        "0.2.2",
-        "0.2.3",
-        "0.2.4",
-        "0.2.5",
-        "0.2.6",
-        "0.2.7",
-        "0.2.8",
-        "0.2.9",
-        "0.3.0",
-        "0.3.1",
-        "0.3.2",
-        "0.3.3",
-        "0.3.4",
-        "0.3.5",
-        "0.3.6",
-        "0.3.7",
-        "development",
-    )
 }
+# Every ABI baseline, including ones added by future releases.
+ABI_BASELINE_PREFIX = "cmake/abi/robotweax-srt-"
 AEAD_CONTRACT_FILES = {
     "compat/robotweax-0.2-aead-fixtures.json",
     "compat/robotweax-0.2-aead.json",
@@ -121,7 +99,6 @@ FUZZ_TOKENS = {
     "handshake",
     "key_material",
     "npd",
-    "null_packet_deletion",
     "packet",
 }
 BROAD_INTEROP_TOKENS = {
@@ -664,7 +641,9 @@ def classify(
             change_set.code = True
             change_set.python = True
             continue
-        if path in PACKAGE_FILES:
+        if path in PACKAGE_FILES or (
+            path.startswith(ABI_BASELINE_PREFIX) and path.endswith(".txt")
+        ):
             change_set.live_transmit = True
             change_set.code = True
             change_set.package = True
