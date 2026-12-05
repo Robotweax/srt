@@ -85,6 +85,14 @@ public:
     {
         return state_ == State::failed;
     }
+    [[nodiscard]] bool receiver_key_secured() const noexcept
+    {
+        return crypto_ && crypto_->receiver_state() == CryptoState::secured;
+    }
+    [[nodiscard]] bool sender_key_ready() const noexcept
+    {
+        return crypto_ && crypto_->ready_to_send_data();
+    }
     [[nodiscard]] bool ready_to_publish(Time now) noexcept;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     [[nodiscard]] std::shared_ptr<CryptoSession> retain_live_crypto(

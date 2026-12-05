@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
+#include "listener_runtime_test_access.hpp"
 #include "peer_authentication.hpp"
 #include "peer_authentication_admission.hpp"
 #include "robotweax/srt/handshake.hpp"
@@ -13,7 +14,9 @@
 #include "compat/ag1_observer.hpp"
 #include "compat/peer_authentication_handshake.hpp"
 #include "compat/peer_credentials.hpp"
+#include "compat/listener_connection_setup_sources.hpp"
 #include "compat/listener_handshake_sources.hpp"
+#include "compat/runtime_scheduler_service.hpp"
 #include "compat/runtime_work_executor_service.hpp"
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 #include "robotweax/srt/private/ag1_live_member_v1.h"
@@ -2858,8 +2861,11 @@ struct ProofWaitListener {
         while (udp.wait_readable(0).ready)
             REQUIRE(udp.receive_from(wire));
         auto options = peer_handshake_options(true);
-        PeerHandshake caller(
-            peer_handshake_configuration(true, options), options);
+        auto caller_config = peer_handshake_configuration(true, options);
+        REQUIRE(caller_config.stream_id.assign("proof-wait-test"));
+        caller_config.maximum_retries = static_cast<std::uint32_t>(
+            std::max<long long>(1, patience.count() / 250 + 2));
+        PeerHandshake caller(caller_config, options);
         const auto started = Clock::now();
         const auto deadline = started + patience;
         auto initial = caller.start(started, deadline);
@@ -2956,8 +2962,7 @@ TEST(
         const auto silent_outcome =
             test.attempt(silent, false, milliseconds {3000});
         REQUIRE(silent_outcome == Outcome::proof_withheld
-            || silent_outcome == Outcome::unanswered
-            || silent_outcome == Outcome::rejected);
+            || silent_outcome == Outcome::unanswered);
         const auto held = ProofWaitListener::Clock::now();
         UdpSocket honest;
         REQUIRE_EQ(honest.bind(IpEndpoint::loopback(0)), Error::none);
@@ -12461,4 +12466,1338 @@ TEST(peer_auth_kmreq_long_horizon_replay_preserves_key_and_data)
 
     caller_hook.detach();
     listener_hook.detach();
+}
+
+namespace {
+
+struct InMemoryWireCapture {
+    struct Packet {
+        std::vector<std::byte> bytes;
+        IpEndpoint peer {};
+    };
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<Packet> packets;
+
+    static UdpIoResult on_send(std::span<const std::byte> datagram,
+        IpEndpoint peer, void* ctx) noexcept
+    {
+        auto* self = static_cast<InMemoryWireCapture*>(ctx);
+        {
+            std::lock_guard lock(self->mutex);
+            self->packets.push_back(Packet {
+                .bytes =
+                    std::vector<std::byte>(datagram.begin(), datagram.end()),
+                .peer = peer,
+            });
+        }
+        self->cv.notify_all();
+        return {.bytes_transferred = datagram.size()};
+    }
+
+    bool wait_for_peer(IpEndpoint peer, std::size_t& cursor,
+        std::vector<std::byte>& out, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(mutex);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            while (cursor < packets.size()) {
+                const auto& pkt = packets[cursor++];
+                if (pkt.peer == peer) {
+                    out = pkt.bytes;
+                    return true;
+                }
+            }
+            if (cv.wait_until(lock, deadline) == std::cv_status::timeout) {
+                return false;
+            }
+        }
+    }
+
+    std::size_t bytes_sent_to(IpEndpoint peer)
+    {
+        std::lock_guard lock(mutex);
+        std::size_t total = 0U;
+        for (const auto& pkt : packets) {
+            if (pkt.peer == peer) {
+                total += pkt.bytes.size();
+            }
+        }
+        return total;
+    }
+
+    std::size_t packet_count()
+    {
+        std::lock_guard lock(mutex);
+        return packets.size();
+    }
+
+    std::size_t count_sent_to(IpEndpoint peer)
+    {
+        std::lock_guard lock(mutex);
+        std::size_t count = 0U;
+        for (const auto& pkt : packets) {
+            if (pkt.peer == peer) {
+                ++count;
+            }
+        }
+        return count;
+    }
+};
+
+struct InMemoryPeerAuthListener {
+    struct RuntimeCleanup {
+        RuntimeCleanup()
+        {
+            REQUIRE_EQ(srt_startup(), 0);
+        }
+        ~RuntimeCleanup()
+        {
+            (void)srt_cleanup();
+        }
+    } runtime_cleanup;
+
+    SRTSOCKET listener = SRT_INVALID_SOCK;
+    std::vector<SRTSOCKET> accepted_children;
+    std::shared_ptr<compat::DatagramChannel> channel;
+    InMemoryWireCapture wire;
+
+    explicit InMemoryPeerAuthListener(int conntimeo_ms = 6000,
+        std::int32_t max_per_ip = 2, bool require_peerauth_on_listener = true,
+        srt_listen_callback_fn* callback = nullptr,
+        void* callback_opaque = nullptr)
+    {
+        (void)public_key(1);
+        listener = srt_create_socket();
+        REQUIRE(listener != SRT_INVALID_SOCK);
+
+        const bool nonblocking = false;
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_RCVSYN, &nonblocking,
+                       sizeof(nonblocking)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_CONNTIMEO, &conntimeo_ms,
+                       sizeof(conntimeo_ms)),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP,
+                &max_per_ip, sizeof(max_per_ip)),
+            0);
+
+        if (require_peerauth_on_listener) {
+            constexpr std::string_view pw = "packet adapter test passphrase";
+            const int gcm = 2;
+            const int key_len = 16;
+            const int enabled = 1;
+            REQUIRE_EQ(srt_setsockflag(listener, SRTO_PASSPHRASE, pw.data(),
+                           static_cast<int>(pw.size())),
+                0);
+            REQUIRE_EQ(
+                srt_setsockflag(listener, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)),
+                0);
+            REQUIRE_EQ(srt_setsockflag(
+                           listener, SRTO_PBKEYLEN, &key_len, sizeof(key_len)),
+                0);
+            REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_SESSIONAUTH,
+                           &enabled, sizeof(enabled)),
+                0);
+            REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_KEY,
+                           scalar(2).data(), 32),
+                0);
+            REQUIRE_EQ(
+                srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                    public_key(1).data(), 64),
+                0);
+            REQUIRE_EQ(srt_setsockflag(listener, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                           &enabled, sizeof(enabled)),
+                0);
+        }
+
+        if (callback != nullptr) {
+            REQUIRE_EQ(
+                srt_listen_callback(listener, callback, callback_opaque), 0);
+        }
+
+        sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(srt_bind(listener, reinterpret_cast<const sockaddr*>(&addr),
+                       sizeof(addr)),
+            0);
+
+        const auto record = compat::SocketRegistry::instance().find(listener);
+        REQUIRE(record != nullptr);
+        {
+            std::lock_guard lock(record->mutex);
+            channel = record->channel;
+        }
+        REQUIRE(channel != nullptr);
+        channel->set_send_hook_for_testing(InMemoryWireCapture::on_send, &wire);
+
+        REQUIRE_EQ(srt_listen(listener, 64), 0);
+    }
+
+    ~InMemoryPeerAuthListener()
+    {
+        for (const SRTSOCKET child : accepted_children) {
+            (void)srt_close(child);
+        }
+        if (listener != SRT_INVALID_SOCK) {
+            (void)srt_close(listener);
+        }
+        if (channel != nullptr) {
+            channel->set_send_hook_for_testing(nullptr, nullptr);
+        }
+    }
+
+    void inject(std::span<const std::byte> datagram, IpEndpoint peer)
+    {
+        channel->inject_setup_datagram_for_testing(datagram, peer);
+    }
+
+    SRTSOCKET wait_accept(std::chrono::milliseconds timeout)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const SRTSOCKET child = srt_accept(listener, nullptr, nullptr);
+            if (child != SRT_INVALID_SOCK) {
+                accepted_children.push_back(child);
+                return child;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        }
+        return SRT_INVALID_SOCK;
+    }
+};
+
+} // namespace
+
+TEST(peer_auth_in_memory_handshake_and_actor_progress_and_credit_contracts)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    (void)public_key(1);
+
+    auto caller_opts = peer_handshake_options(true);
+    auto listener_opts = peer_handshake_options(false);
+    auto caller_cfg = peer_handshake_configuration(true, caller_opts);
+    caller_cfg.local_socket_id = 3101U;
+    PeerHandshake caller(caller_cfg, caller_opts);
+
+    const Clock::time_point t0 = Clock::now();
+    const Clock::time_point deadline = t0 + 5s;
+
+    auto initial = caller.start(t0, deadline);
+    REQUIRE_EQ(initial.size, 1U);
+    REQUIRE(!initial.peer_progress);
+    REQUIRE(!initial.peer_proof_verified);
+    REQUIRE(!initial.duplicate_offer_accepted);
+
+    compat::StatelessListenerHandshakeRouter router({
+        .listener_socket_id = 9001U,
+        .cookie_secret = {std::byte {0x5a}},
+    });
+    const IpEndpoint peer = IpEndpoint::loopback(31001);
+    const auto decoded_initial =
+        decode_handshake_datagram(initial.outgoing[0].view());
+    REQUIRE(decoded_initial);
+    const auto ind_route = router.route(decoded_initial.message, peer, 11);
+    REQUIRE_EQ(ind_route.kind,
+        compat::ListenerHandshakeRouteKind::send_induction_response);
+    std::array<std::byte, 1500> cookie_wire {};
+    const auto encoded_cookie = encode_handshake_datagram(
+        ind_route.response, {}, caller_cfg.local_socket_id, cookie_wire);
+    REQUIRE(encoded_cookie);
+
+    const auto offer = caller.receive(
+        std::span {cookie_wire}.first(encoded_cookie.bytes_written), t0);
+    REQUIRE(!offer.failed);
+    REQUIRE_EQ(offer.size, 1U);
+    const std::size_t m1_wire_size = offer.outgoing[0].size;
+    REQUIRE_EQ(m1_wire_size, 220U);
+
+    const auto decoded_m1 = decode_handshake_datagram(offer.outgoing[0].view());
+    REQUIRE(decoded_m1);
+    const auto conc_route = router.route(decoded_m1.message, peer, 11);
+    REQUIRE_EQ(
+        conc_route.kind, compat::ListenerHandshakeRouteKind::admit_conclusion);
+
+    compat::ListenerHandshakeAdmission admission {
+        .initial =
+            {
+                .message = conc_route.reconstructed_induction,
+                .control = decoded_initial.control,
+                .peer = peer,
+            },
+        .conclusion =
+            {
+                .message = decoded_m1.message,
+                .control = decoded_m1.control,
+                .peer = peer,
+            },
+        .protocol = conc_route.protocol,
+        .validated_cookie = conc_route.validated_cookie,
+    };
+    std::uint32_t approved_cookie = conc_route.validated_cookie;
+    const auto cookie_gen = +[](const Handshake&, void* ctx) noexcept {
+        return *static_cast<const std::uint32_t*>(ctx);
+    };
+
+    // 1. Direct PeerAuthenticationHandshake contract checks.
+    {
+        auto direct_opts = peer_handshake_options(false);
+        auto direct_cfg = peer_handshake_configuration(false, direct_opts);
+        direct_cfg.local_socket_id = 9002U;
+        direct_cfg.cookie_generator = cookie_gen;
+        direct_cfg.cookie_context = &approved_cookie;
+        PeerHandshake listener_hs(direct_cfg, direct_opts);
+
+        const auto started =
+            listener_hs.start_admitted_listener(admission, t0, deadline);
+        REQUIRE(!started.failed);
+        REQUIRE_EQ(started.size, 1U);
+        REQUIRE(!started.peer_progress);
+        REQUIRE(!started.peer_proof_verified);
+        REQUIRE(!started.duplicate_offer_accepted);
+
+        // Retry in State::proofs does NOT count as peer_progress.
+        const auto retry_proofs = listener_hs.retry(t0 + 250ms);
+        REQUIRE(!retry_proofs.failed);
+        REQUIRE_EQ(retry_proofs.size, 1U);
+        REQUIRE(!retry_proofs.peer_progress);
+        REQUIRE(!retry_proofs.peer_proof_verified);
+        REQUIRE(!retry_proofs.duplicate_offer_accepted);
+
+        // Byte-identical duplicate M1 credits unauthenticated offer without
+        // advancing peer_progress.
+        std::array<std::byte, 1500> readdressed_m1 {};
+        const auto readdr = encode_peer_authentication_datagram(
+            decoded_m1.message.peer_authentication_payload.view(),
+            decoded_m1.control.timestamp, direct_cfg.local_socket_id,
+            readdressed_m1);
+        REQUIRE(readdr);
+        const auto dup_m1 = listener_hs.receive(
+            std::span {readdressed_m1}.first(readdr.bytes_written), t0 + 300ms);
+        REQUIRE(!dup_m1.failed);
+        REQUIRE_EQ(dup_m1.size, 1U);
+        REQUIRE(!dup_m1.peer_progress);
+        REQUIRE(!dup_m1.peer_proof_verified);
+        REQUIRE(dup_m1.duplicate_offer_accepted);
+
+        // Mutated M1 neither credits nor advances progress.
+        auto mutated_m1 = readdressed_m1;
+        mutated_m1[readdr.bytes_written - 1] ^= std::byte {0x01};
+        const auto bad_m1 = listener_hs.receive(
+            std::span {mutated_m1}.first(readdr.bytes_written), t0 + 350ms);
+        REQUIRE(!bad_m1.peer_progress);
+        REQUIRE(!bad_m1.peer_proof_verified);
+        REQUIRE(!bad_m1.duplicate_offer_accepted);
+    }
+
+    // 2. Full ListenerConnectionSetupActor check including out-of-order KMRSP
+    //    (result.size == 0 with peer_progress == true).
+    REQUIRE_EQ(srt_startup(), 0);
+    struct Guard {
+        ~Guard()
+        {
+            (void)srt_cleanup();
+        }
+    } guard;
+
+    const auto scheduler = compat::acquire_runtime_scheduler();
+    REQUIRE(scheduler != nullptr);
+    (void)compat::acquire_runtime_work_executor();
+
+    const auto inbox = std::make_shared<compat::DatagramInbox>(16U);
+    auto actor_opts = peer_handshake_options(false);
+    compat::ListenerConnectionSetupSteps::Configuration step_cfg {};
+    step_cfg.hsv5 = peer_handshake_configuration(false, actor_opts);
+    step_cfg.hsv5.local_socket_id = 9003U;
+    step_cfg.hsv5.timeout_milliseconds = 250U;
+    step_cfg.hsv5.cookie_generator = cookie_gen;
+    step_cfg.hsv5.cookie_context = &approved_cookie;
+    step_cfg.peer_authentication = std::make_shared<PeerHandshake>(
+        step_cfg.hsv5, actor_opts, default_crypto_provider(), t0);
+
+    auto actor = std::make_shared<compat::ListenerConnectionSetupActor>(
+        scheduler, 9003U, inbox, admission, step_cfg, 1U);
+    REQUIRE_EQ(actor->start(deadline),
+        compat::ListenerConnectionSetupDispatchStatus::completed);
+
+    // Initial M2 result: peer_progress == false, peer_proof_verified == false.
+    auto r0 = actor->wait();
+    REQUIRE_EQ(r0.kind, compat::ListenerConnectionSetupActorResultKind::setup);
+    REQUIRE_EQ(
+        r0.setup.outcome, compat::ListenerConnectionSetupOutcome::running);
+    REQUIRE_EQ(r0.peer_datagram_count, 1U);
+    REQUIRE(!r0.peer_progress);
+    REQUIRE(!r0.peer_proof_verified);
+    REQUIRE_EQ(r0.unauthenticated_credit_bytes, 0U);
+    REQUIRE(actor->complete_result());
+
+    // Wait for one 250 ms retry tick: peer_progress == false, credit == 0.
+    auto r_retry = actor->wait();
+    REQUIRE_EQ(
+        r_retry.setup.outcome, compat::ListenerConnectionSetupOutcome::running);
+    REQUIRE_EQ(r_retry.peer_datagram_count, 1U);
+    REQUIRE(!r_retry.peer_progress);
+    REQUIRE(!r_retry.peer_proof_verified);
+    REQUIRE_EQ(r_retry.unauthenticated_credit_bytes, 0U);
+    REQUIRE(actor->complete_result());
+
+    // Push duplicate M1 (addressed to listener discovery ID 0): actor readdresses
+    // it and reports unauthenticated_credit_bytes == 220, peer_progress == false.
+    REQUIRE(inbox->push(offer.outgoing[0].view(), peer));
+    auto r_dup = actor->wait();
+    REQUIRE_EQ(
+        r_dup.setup.outcome, compat::ListenerConnectionSetupOutcome::running);
+    REQUIRE_EQ(r_dup.peer_datagram_count, 1U);
+    REQUIRE(!r_dup.peer_progress);
+    REQUIRE(!r_dup.peer_proof_verified);
+    REQUIRE_EQ(r_dup.unauthenticated_credit_bytes, m1_wire_size);
+    REQUIRE(actor->complete_result());
+
+    // Caller receives M2 -> produces M3 (outgoing[0]) and KMREQ (outgoing[1]).
+    const auto caller_step =
+        caller.receive(r0.peer_datagrams[0].view(), Clock::now());
+    REQUIRE(!caller_step.failed);
+    REQUIRE_EQ(caller_step.size, 2U);
+
+    // Push valid M3 -> peer_progress == true, peer_proof_verified == true,
+    // emits listener's KMREQ.
+    REQUIRE(inbox->push(caller_step.outgoing[0].view(), peer));
+    auto r_m3 = actor->wait();
+    REQUIRE_EQ(
+        r_m3.setup.outcome, compat::ListenerConnectionSetupOutcome::running);
+    REQUIRE_EQ(r_m3.peer_datagram_count, 1U);
+    REQUIRE(r_m3.peer_progress);
+    REQUIRE(r_m3.peer_proof_verified);
+    REQUIRE_EQ(r_m3.unauthenticated_credit_bytes, 0U);
+    REQUIRE(actor->complete_result());
+
+    // Duplicate M3 in State::keys -> peer_progress == false, verified == true.
+    REQUIRE(inbox->push(caller_step.outgoing[0].view(), peer));
+    auto r_dup_m3 = actor->wait();
+    REQUIRE_EQ(r_dup_m3.setup.outcome,
+        compat::ListenerConnectionSetupOutcome::running);
+    REQUIRE(!r_dup_m3.peer_progress);
+    REQUIRE(r_dup_m3.peer_proof_verified);
+    REQUIRE(actor->complete_result());
+
+    // Caller receives listener's KMREQ -> emits caller's KMRSP.
+    const auto caller_kmrsp =
+        caller.receive(r_m3.peer_datagrams[0].view(), Clock::now());
+    REQUIRE(!caller_kmrsp.failed);
+    REQUIRE_EQ(caller_kmrsp.size, 1U);
+
+    // Deliver caller's KMRSP BEFORE caller's KMREQ: result.size == 0 on
+    // PeerAuthenticationHandshake, yet actor publishes peer_progress == true!
+    REQUIRE(inbox->push(caller_kmrsp.outgoing[0].view(), peer));
+    auto r_kmrsp = actor->wait();
+    REQUIRE_EQ(
+        r_kmrsp.setup.outcome, compat::ListenerConnectionSetupOutcome::running);
+    REQUIRE_EQ(r_kmrsp.peer_datagram_count, 0U);
+    REQUIRE(r_kmrsp.peer_progress);
+    REQUIRE(r_kmrsp.peer_proof_verified);
+    REQUIRE(actor->complete_result());
+
+    // Deliver caller's KMREQ -> completes setup with peer_progress == true!
+    REQUIRE(inbox->push(caller_step.outgoing[1].view(), peer));
+    auto r_done = actor->wait();
+    REQUIRE_EQ(r_done.setup.outcome,
+        compat::ListenerConnectionSetupOutcome::connected);
+    REQUIRE(r_done.peer_progress);
+    REQUIRE(r_done.peer_proof_verified);
+    actor->stop();
+}
+
+TEST(peer_auth_in_memory_listener_stale_eviction_not_defeated_by_m2_retries)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    // conntimeo = 6000 ms => proof_wait = 3000 ms; per-IP cap = 2.
+    InMemoryPeerAuthListener harness(6000, 2);
+
+    const auto open_caller_to_m2 =
+        [&](std::uint16_t port, PeerHandshake& caller,
+            std::vector<std::byte>& m1_out, std::vector<std::byte>& m2_out,
+            std::chrono::milliseconds m2_timeout = 3000ms) -> bool {
+        const IpEndpoint peer = IpEndpoint::loopback(port);
+        std::size_t cursor = harness.wire.packet_count();
+        const auto now = Clock::now();
+        const auto init = caller.start(now, now + 8s);
+        REQUIRE_EQ(init.size, 1U);
+        harness.inject(init.outgoing[0].view(), peer);
+
+        std::vector<std::byte> cookie_pkt;
+        if (!harness.wire.wait_for_peer(peer, cursor, cookie_pkt, 3000ms)) {
+            return false;
+        }
+        const auto m1 = caller.receive(cookie_pkt, Clock::now());
+        REQUIRE(!m1.failed);
+        REQUIRE_EQ(m1.size, 1U);
+        m1_out.assign(
+            m1.outgoing[0].view().begin(), m1.outgoing[0].view().end());
+        harness.inject(m1.outgoing[0].view(), peer);
+
+        return harness.wire.wait_for_peer(peer, cursor, m2_out, m2_timeout);
+    };
+
+    auto opts1 = peer_handshake_options(true);
+    auto cfg1 = peer_handshake_configuration(true, opts1);
+    cfg1.local_socket_id = 4101U;
+    PeerHandshake silent1(cfg1, opts1);
+    std::vector<std::byte> m1_1, m2_1;
+    REQUIRE(open_caller_to_m2(21001, silent1, m1_1, m2_1));
+    const auto silent1_admitted_at = Clock::now();
+
+    // Admit silent2 200 ms after silent1 so silent1 is strictly older.
+    std::this_thread::sleep_until(silent1_admitted_at + 200ms);
+
+    auto opts2 = peer_handshake_options(true);
+    auto cfg2 = peer_handshake_configuration(true, opts2);
+    cfg2.local_socket_id = 4102U;
+    PeerHandshake silent2(cfg2, opts2);
+    std::vector<std::byte> m1_2, m2_2;
+    REQUIRE(open_caller_to_m2(21002, silent2, m1_2, m2_2));
+
+    // Immediately (< 1 s), a 3rd claim from 127.0.0.1 hits per-IP cap == 2
+    // and is dropped without an M2 response.
+    {
+        auto opts3 = peer_handshake_options(true);
+        auto cfg3 = peer_handshake_configuration(true, opts3);
+        cfg3.local_socket_id = 4103U;
+        PeerHandshake blocked(cfg3, opts3);
+        std::vector<std::byte> m1_3, m2_3;
+        REQUIRE(!open_caller_to_m2(21003, blocked, m1_3, m2_3, 250ms));
+    }
+
+    // At +600 ms (AFTER silent2 was admitted), inject duplicate M1 + invalid M3
+    // + early DATA to silent1 while multiple 250 ms M2 retry ticks also fire.
+    // If any of these refreshed silent1's last_progress, silent1 would appear
+    // newer than silent2 and stale eviction would evict silent2 instead!
+    std::this_thread::sleep_until(silent1_admitted_at + 600ms);
+    const auto decoded_m2_1 = decode_handshake_datagram(m2_1);
+    REQUIRE(decoded_m2_1);
+    const std::uint32_t child1_id = decoded_m2_1.message.packet.socket_id;
+    harness.inject(m1_1, IpEndpoint::loopback(21001));
+
+    // Craft an unverified M3 (invalid signature, before confirmation check)
+    // addressed to child1_id so silent1 remains active without progress.
+    const auto step1 = silent1.receive(m2_1, Clock::now());
+    REQUIRE(!step1.failed);
+    REQUIRE_EQ(step1.size, 2U);
+    {
+        std::vector<std::byte> bad_m3(
+            step1.outgoing[0].view().begin(), step1.outgoing[0].view().end());
+        bad_m3[bad_m3.size() - 40] ^= std::byte {0xff};
+        harness.inject(bad_m3, IpEndpoint::loopback(21001));
+    }
+    // Craft an early DATA packet addressed to child1_id.
+    {
+        std::array<std::byte, 32> raw_data {};
+        const std::array<std::byte, 4> body {
+            std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+        MutablePacketView data_pkt {};
+        data_pkt.kind = PacketKind::data;
+        data_pkt.data.sequence = SequenceNumber {1};
+        data_pkt.data.destination_socket_id = child1_id;
+        data_pkt.payload = body;
+        const auto enc = encode_packet(data_pkt, raw_data);
+        REQUIRE(enc);
+        harness.inject(std::span {raw_data}.first(enc.bytes_written),
+            IpEndpoint::loopback(21001));
+    }
+
+    // Sleep until BOTH silent1 (~1250 ms old) and silent2 (~1050 ms old) are
+    // over 1 s old, while still well below the 3000 ms proof wait.
+    std::this_thread::sleep_until(silent1_admitted_at + 1250ms);
+    REQUIRE(Clock::now() - silent1_admitted_at < 2500ms);
+
+    // Honest caller from the SAME /32 source must evict the OLDER entry
+    // (silent1) while preserving silent2!
+    auto honest_opts = peer_handshake_options(true);
+    auto honest_cfg = peer_handshake_configuration(true, honest_opts);
+    honest_cfg.local_socket_id = 4104U;
+    PeerHandshake honest(honest_cfg, honest_opts);
+    const IpEndpoint honest_peer = IpEndpoint::loopback(21004);
+    std::vector<std::byte> honest_m1, honest_m2;
+    REQUIRE(open_caller_to_m2(21004, honest, honest_m1, honest_m2));
+
+    std::size_t cursor = harness.wire.packet_count();
+    const auto honest_m3_km = honest.receive(honest_m2, Clock::now());
+    REQUIRE(!honest_m3_km.failed);
+    REQUIRE_EQ(honest_m3_km.size, 2U);
+    harness.inject(honest_m3_km.outgoing[0].view(), honest_peer);
+    harness.inject(honest_m3_km.outgoing[1].view(), honest_peer);
+
+    while (!honest.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(honest_peer, cursor, pkt, 3000ms));
+        const auto step = honest.receive(pkt, Clock::now());
+        REQUIRE(!step.failed);
+        for (std::size_t i = 0; i < step.size; ++i) {
+            harness.inject(step.outgoing[i].view(), honest_peer);
+        }
+    }
+    const SRTSOCKET honest_accepted = harness.wait_accept(3000ms);
+    REQUIRE(honest_accepted != SRT_INVALID_SOCK);
+    REQUIRE(Clock::now() - silent1_admitted_at < 2800ms);
+
+    // 1. Verify silent1 WAS evicted: delivering silent1's valid M3 + KMREQ on
+    //    its original child route elicits no reply and no accept.
+    {
+        const IpEndpoint peer1 = IpEndpoint::loopback(21001);
+        std::size_t cursor1 = harness.wire.packet_count();
+        harness.inject(step1.outgoing[0].view(), peer1);
+        harness.inject(step1.outgoing[1].view(), peer1);
+        std::vector<std::byte> unexpected_pkt;
+        REQUIRE(
+            !harness.wire.wait_for_peer(peer1, cursor1, unexpected_pkt, 200ms));
+        REQUIRE_EQ(
+            srt_accept(harness.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
+
+    // 2. Complete silent2's EXISTING handshake (from m2_2, without sending a
+    //    new M1!) to prove stale eviction removed silent1 rather than silent2!
+    const IpEndpoint peer2 = IpEndpoint::loopback(21002);
+    std::size_t cursor2 = harness.wire.packet_count();
+    const auto step2 = silent2.receive(m2_2, Clock::now());
+    REQUIRE(!step2.failed);
+    REQUIRE_EQ(step2.size, 2U);
+    harness.inject(step2.outgoing[0].view(), peer2);
+    harness.inject(step2.outgoing[1].view(), peer2);
+    while (!silent2.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(peer2, cursor2, pkt, 3000ms));
+        const auto next = silent2.receive(pkt, Clock::now());
+        REQUIRE(!next.failed);
+        for (std::size_t i = 0; i < next.size; ++i) {
+            harness.inject(next.outgoing[i].view(), peer2);
+        }
+    }
+    const SRTSOCKET silent2_accepted = harness.wait_accept(3000ms);
+    REQUIRE(silent2_accepted != SRT_INVALID_SOCK);
+    REQUIRE(silent2_accepted != honest_accepted);
+}
+
+TEST(
+    peer_auth_in_memory_listener_verified_m3_exempt_from_pre_proof_stale_eviction)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    // conntimeo = 6000 ms => proof_wait = 3000 ms, km_wait = 3000 ms;
+    // per-IP cap = 1 so a second caller from 127.0.0.1 can enter only if
+    // caller 1 is evicted or retired.
+    InMemoryPeerAuthListener harness(6000, 1);
+
+    const IpEndpoint peer1 = IpEndpoint::loopback(24001);
+    auto opts1 = peer_handshake_options(true);
+    auto cfg1 = peer_handshake_configuration(true, opts1);
+    cfg1.local_socket_id = 7101U;
+    PeerHandshake caller1(cfg1, opts1);
+
+    std::size_t cursor1 = 0U;
+    const auto init1 = caller1.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init1.outgoing[0].view(), peer1);
+    std::vector<std::byte> cookie1;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, cookie1, 3000ms));
+
+    const auto offer1 = caller1.receive(cookie1, Clock::now());
+    REQUIRE_EQ(offer1.size, 1U);
+    harness.inject(offer1.outgoing[0].view(), peer1);
+
+    std::vector<std::byte> m2_1;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, m2_1, 3000ms));
+
+    // Caller 1 sends valid M3 ONLY (withholding KMREQ/KMRSP for > 1 s).
+    const auto step1 = caller1.receive(m2_1, Clock::now());
+    REQUIRE(!step1.failed);
+    REQUIRE_EQ(step1.size, 2U);
+    harness.inject(step1.outgoing[0].view(), peer1);
+
+    // Wait for listener's initial KMREQ (confirming M3 verified and
+    // peer_proof_verified == true on SetupContext).
+    std::vector<std::byte> listener_kmreq;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, listener_kmreq, 3000ms));
+    const auto m3_verified_at = Clock::now();
+
+    // Sleep past the 1 s pre-proof stale-eviction age while staying well inside
+    // the 3 s post-proof KM wait cap.
+    std::this_thread::sleep_until(m3_verified_at + 1150ms);
+    REQUIRE(Clock::now() - m3_verified_at < 2500ms);
+
+    // Caller 2 from the same /32 source attempts M1 while the single per-IP
+    // slot is held by authenticated Caller 1. Caller 1 MUST NOT be evicted!
+    const IpEndpoint peer2 = IpEndpoint::loopback(24002);
+    auto opts2 = peer_handshake_options(true);
+    auto cfg2 = peer_handshake_configuration(true, opts2);
+    cfg2.local_socket_id = 7102U;
+    PeerHandshake caller2(cfg2, opts2);
+
+    std::size_t cursor2 = harness.wire.packet_count();
+    const auto init2 = caller2.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init2.outgoing[0].view(), peer2);
+    std::vector<std::byte> cookie2;
+    REQUIRE(harness.wire.wait_for_peer(peer2, cursor2, cookie2, 3000ms));
+    const auto offer2 = caller2.receive(cookie2, Clock::now());
+    REQUIRE_EQ(offer2.size, 1U);
+    harness.inject(offer2.outgoing[0].view(), peer2);
+
+    std::vector<std::byte> m2_2;
+    REQUIRE(!harness.wire.wait_for_peer(peer2, cursor2, m2_2, 250ms));
+
+    // Prove Caller 1's post-M3 setup remained alive by completing its KM
+    // exchange and accepting its socket.
+    const auto caller1_kmrsp = caller1.receive(listener_kmreq, Clock::now());
+    REQUIRE(!caller1_kmrsp.failed);
+    for (std::size_t i = 0; i < caller1_kmrsp.size; ++i) {
+        harness.inject(caller1_kmrsp.outgoing[i].view(), peer1);
+    }
+    harness.inject(step1.outgoing[1].view(), peer1);
+    while (!caller1.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, pkt, 3000ms));
+        const auto next = caller1.receive(pkt, Clock::now());
+        REQUIRE(!next.failed);
+        for (std::size_t i = 0; i < next.size; ++i) {
+            harness.inject(next.outgoing[i].view(), peer1);
+        }
+    }
+    REQUIRE(harness.wait_accept(3000ms) != SRT_INVALID_SOCK);
+}
+
+TEST(
+    peer_auth_in_memory_listener_queued_verified_m3_not_evicted_by_concurrent_admission)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    InMemoryPeerAuthListener harness(6000, 1);
+    const auto listener_record =
+        compat::SocketRegistry::instance().find(harness.listener);
+    REQUIRE(listener_record != nullptr);
+    std::shared_ptr<compat::ListenerRuntime> runtime;
+    {
+        std::lock_guard lock(listener_record->mutex);
+        runtime = listener_record->listener_runtime;
+    }
+    REQUIRE(runtime != nullptr);
+
+    // 1. Caller 1 connects up to M2 and holds the single per-IP slot.
+    const IpEndpoint peer1 = IpEndpoint::loopback(24011);
+    auto opts1 = peer_handshake_options(true);
+    auto cfg1 = peer_handshake_configuration(true, opts1);
+    cfg1.local_socket_id = 7201U;
+    PeerHandshake caller1(cfg1, opts1);
+
+    std::size_t cursor1 = 0U;
+    const auto init1 = caller1.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init1.outgoing[0].view(), peer1);
+    std::vector<std::byte> cookie1;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, cookie1, 3000ms));
+    const auto offer1 = caller1.receive(cookie1, Clock::now());
+    REQUIRE_EQ(offer1.size, 1U);
+    harness.inject(offer1.outgoing[0].view(), peer1);
+    std::vector<std::byte> m2_1;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, m2_1, 3000ms));
+    const auto caller1_admitted_at = Clock::now();
+
+    const auto step1 = caller1.receive(m2_1, Clock::now());
+    REQUIRE(!step1.failed);
+    REQUIRE_EQ(step1.size, 2U);
+
+    // 2. Pre-fetch stateless cookies for same-source Callers 2 and 3 so their
+    //    M1 admissions can be queued without waiting for induction replies.
+    const IpEndpoint peer2 = IpEndpoint::loopback(24012);
+    auto opts2 = peer_handshake_options(true);
+    auto cfg2 = peer_handshake_configuration(true, opts2);
+    cfg2.local_socket_id = 7202U;
+    PeerHandshake caller2(cfg2, opts2);
+    std::size_t cursor2 = harness.wire.packet_count();
+    const auto init2 = caller2.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init2.outgoing[0].view(), peer2);
+    std::vector<std::byte> cookie2;
+    REQUIRE(harness.wire.wait_for_peer(peer2, cursor2, cookie2, 3000ms));
+    const auto offer2 = caller2.receive(cookie2, Clock::now());
+    REQUIRE_EQ(offer2.size, 1U);
+
+    const IpEndpoint peer3 = IpEndpoint::loopback(24013);
+    auto opts3 = peer_handshake_options(true);
+    auto cfg3 = peer_handshake_configuration(true, opts3);
+    cfg3.local_socket_id = 7203U;
+    PeerHandshake caller3(cfg3, opts3);
+    std::size_t cursor3 = harness.wire.packet_count();
+    const auto init3 = caller3.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init3.outgoing[0].view(), peer3);
+    std::vector<std::byte> cookie3;
+    REQUIRE(harness.wire.wait_for_peer(peer3, cursor3, cookie3, 3000ms));
+    const auto offer3 = caller3.receive(cookie3, Clock::now());
+    REQUIRE_EQ(offer3.size, 1U);
+    const auto dec_init3 = decode_handshake_datagram(init3.outgoing[0].view());
+    const auto dec_offer3 =
+        decode_handshake_datagram(offer3.outgoing[0].view());
+    REQUIRE(dec_init3);
+    REQUIRE(dec_offer3);
+    const compat::ListenerHandshakeAdmission third_admission {
+        .initial =
+            {
+                .message = dec_init3.message,
+                .control = dec_init3.control,
+                .peer = peer3,
+            },
+        .conclusion =
+            {
+                .message = dec_offer3.message,
+                .control = dec_offer3.control,
+                .peer = peer3,
+            },
+        .protocol = compat::ListenerHandshakeProtocol::hsv5,
+        .validated_cookie = dec_offer3.message.packet.syn_cookie,
+    };
+
+    // 3. Wait until Caller 1 is > 1 s old so it would be stale-evictable if
+    //    its verified M3 were not yet visible.
+    std::this_thread::sleep_until(caller1_admitted_at + 1080ms);
+
+    const auto setup_actor = compat::ListenerRuntimeTestAccess::actor(*runtime);
+    const auto hs_actor =
+        compat::ListenerRuntimeTestAccess::handshake_actor(*runtime);
+    REQUIRE(setup_actor != nullptr);
+    REQUIRE(hs_actor != nullptr);
+    REQUIRE(!setup_actor->peer_proof_verified());
+
+    // 4. Pause ListenerRuntime result draining with an empty setup result queue
+    //    so setup_actor verifies M3 and queues its result BEFORE
+    //    process_setup_result can run or emit KMREQ!
+    const auto pause_deadline = Clock::now() + 3000ms;
+    for (;;) {
+        REQUIRE(Clock::now() < pause_deadline);
+        if (!compat::ListenerRuntimeTestAccess::
+                pause_results_with_active_setups(*runtime)) {
+            std::this_thread::sleep_for(1ms);
+            continue;
+        }
+        if (setup_actor->snapshot().queued_results == 0U) {
+            break;
+        }
+        compat::ListenerRuntimeTestAccess::kick_results(*runtime);
+        std::this_thread::sleep_for(2ms);
+    }
+
+    struct ResumeGuard {
+        compat::ListenerRuntime* rt = nullptr;
+        ~ResumeGuard()
+        {
+            if (rt != nullptr) {
+                compat::ListenerRuntimeTestAccess::kick_results(*rt);
+            }
+        }
+    } resume_guard {runtime.get()};
+
+    cursor1 = harness.wire.packet_count();
+    const std::size_t bytes_before_m3 = harness.wire.bytes_sent_to(peer1);
+
+    // 5. Inject Caller 1's valid M3 while ListenerRuntime is paused: setup_actor
+    //    verifies M3 and queues its result, while KMREQ is NOT yet sent!
+    harness.inject(step1.outgoing[0].view(), peer1);
+    const auto m3_queue_deadline = Clock::now() + 3000ms;
+    while (setup_actor->snapshot().queued_results == 0U) {
+        REQUIRE(Clock::now() < m3_queue_deadline);
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(setup_actor->peer_proof_verified());
+    REQUIRE_EQ(harness.wire.bytes_sent_to(peer1), bytes_before_m3);
+
+    // 6. Queue Caller 2's same-source M1 admission in handshake_actor at the
+    //    same time Caller 1's verified-M3 result is still queued!
+    cursor2 = harness.wire.packet_count();
+    harness.inject(offer2.outgoing[0].view(), peer2);
+    const auto hs_queue_deadline = Clock::now() + 3000ms;
+    while (!hs_actor->snapshot().admission_pending
+        || hs_actor->snapshot().queued_results == 0U) {
+        REQUIRE(Clock::now() < hs_queue_deadline);
+        std::this_thread::sleep_for(1ms);
+    }
+
+    // 7. Also exercise start_admitted_socket directly BEFORE setup_actor's
+    //    result is popped: atomic proof synchronization must protect Caller 1!
+    compat::clear_last_error();
+    REQUIRE_EQ(compat::ListenerRuntimeTestAccess::admit(
+                   *runtime, listener_record, third_admission, Clock::now()),
+        SRT_INVALID_SOCK);
+    REQUIRE_EQ(compat::last_error().code, SRT_ENOBUF);
+
+    // 8. Resume drain_results() with BOTH Caller 2's M1 admission and Caller 1's
+    //    verified-M3 result queued: Caller 1 must emit KMREQ, Caller 2 must be
+    //    dropped without M2, and Caller 1 must complete KM + srt_accept!
+    resume_guard.rt = nullptr;
+    compat::ListenerRuntimeTestAccess::kick_results(*runtime);
+
+    std::vector<std::byte> listener_kmreq;
+    REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, listener_kmreq, 3000ms));
+
+    std::vector<std::byte> m2_2;
+    REQUIRE(!harness.wire.wait_for_peer(peer2, cursor2, m2_2, 250ms));
+
+    const auto caller1_kmrsp = caller1.receive(listener_kmreq, Clock::now());
+    REQUIRE(!caller1_kmrsp.failed);
+    for (std::size_t i = 0; i < caller1_kmrsp.size; ++i) {
+        harness.inject(caller1_kmrsp.outgoing[i].view(), peer1);
+    }
+    harness.inject(step1.outgoing[1].view(), peer1);
+    while (!caller1.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(peer1, cursor1, pkt, 3000ms));
+        const auto next = caller1.receive(pkt, Clock::now());
+        REQUIRE(!next.failed);
+        for (std::size_t i = 0; i < next.size; ++i) {
+            harness.inject(next.outgoing[i].view(), peer1);
+        }
+    }
+    REQUIRE(harness.wait_accept(3000ms) != SRT_INVALID_SOCK);
+}
+
+TEST(peer_auth_in_memory_listener_unauthenticated_amplification_cap)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    // 1. Proof-wait expiration / terminal pre-proof rejection gating:
+    //    conntimeo = 2000 ms => proof_wait = 1000 ms, per-IP cap = 1.
+    {
+        InMemoryPeerAuthListener expiry_harness(2000, 1);
+
+        // 1a. Single 220-byte silent M1 (budget = 660 bytes):
+        //     2 M2s (632 bytes) leave 28 bytes (< 64), so the terminal
+        //     SRT_REJ_UNSECURE at proof-wait expiration is suppressed and total
+        //     post-cookie bytes stay strictly <= 660 (632 bytes).
+        const IpEndpoint peer_min = IpEndpoint::loopback(22010);
+        auto opts_min = peer_handshake_options(true);
+        auto cfg_min = peer_handshake_configuration(true, opts_min);
+        cfg_min.local_socket_id = 5110U;
+        PeerHandshake caller_min(cfg_min, opts_min);
+
+        std::size_t cursor_min = 0U;
+        const auto init_min = caller_min.start(Clock::now(), Clock::now() + 8s);
+        expiry_harness.inject(init_min.outgoing[0].view(), peer_min);
+        std::vector<std::byte> cookie_min;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_min, cursor_min, cookie_min, 3000ms));
+        const std::size_t ind_min_sent =
+            expiry_harness.wire.bytes_sent_to(peer_min);
+
+        const auto offer_min = caller_min.receive(cookie_min, Clock::now());
+        REQUIRE_EQ(offer_min.size, 1U);
+        REQUIRE_EQ(offer_min.outgoing[0].size, 220U);
+        expiry_harness.inject(offer_min.outgoing[0].view(), peer_min);
+
+        std::vector<std::byte> m2_min;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_min, cursor_min, m2_min, 3000ms));
+        REQUIRE_EQ(m2_min.size(), 316U);
+
+        // Sleep past the 1000 ms proof wait + 250 ms retry tick so proof-wait
+        // expiration runs and retires the pending setup.
+        std::this_thread::sleep_for(1350ms);
+        const std::size_t total_min_post_cookie =
+            expiry_harness.wire.bytes_sent_to(peer_min) - ind_min_sent;
+        REQUIRE_EQ(total_min_post_cookie, 2U * 316U);
+        REQUIRE(total_min_post_cookie <= 3U * 220U);
+        REQUIRE_EQ(expiry_harness.wire.count_sent_to(peer_min), 3U);
+
+        // 1b. Single 240-byte silent M1 (with Stream ID, budget = 720 bytes):
+        //     2 M2s (632 bytes) + 1 SRT_REJ_UNSECURE (64 bytes) = 696 <= 720,
+        //     so the terminal rejection IS sent and charged within budget!
+        const IpEndpoint peer_sid = IpEndpoint::loopback(22011);
+        auto opts_sid = peer_handshake_options(true);
+        auto cfg_sid = peer_handshake_configuration(true, opts_sid);
+        cfg_sid.local_socket_id = 5111U;
+        REQUIRE(cfg_sid.stream_id.assign("amp-sid-1234567"));
+        PeerHandshake caller_sid(cfg_sid, opts_sid);
+
+        std::size_t cursor_sid = expiry_harness.wire.packet_count();
+        const auto init_sid = caller_sid.start(Clock::now(), Clock::now() + 8s);
+        expiry_harness.inject(init_sid.outgoing[0].view(), peer_sid);
+        std::vector<std::byte> cookie_sid;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_sid, cursor_sid, cookie_sid, 3000ms));
+        const std::size_t ind_sid_sent =
+            expiry_harness.wire.bytes_sent_to(peer_sid);
+
+        const auto offer_sid = caller_sid.receive(cookie_sid, Clock::now());
+        REQUIRE_EQ(offer_sid.size, 1U);
+        REQUIRE_EQ(offer_sid.outgoing[0].size, 240U);
+        expiry_harness.inject(offer_sid.outgoing[0].view(), peer_sid);
+
+        std::vector<std::byte> m2_sid;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_sid, cursor_sid, m2_sid, 3000ms));
+        REQUIRE_EQ(m2_sid.size(), 316U);
+
+        std::this_thread::sleep_for(1350ms);
+        const std::size_t total_sid_post_cookie =
+            expiry_harness.wire.bytes_sent_to(peer_sid) - ind_sid_sent;
+        REQUIRE_EQ(total_sid_post_cookie, 2U * 316U + 64U);
+        REQUIRE(total_sid_post_cookie <= 3U * 240U);
+    }
+
+    // 2. Live setup recovery, 3-duplicate-M1 credit bound, and large M1 sizing:
+    //    conntimeo = 6000 ms => proof_wait = 3000 ms.
+    InMemoryPeerAuthListener harness(6000, 8);
+
+    // Case A: Minimal 220-byte M1 -> pre-proof budget = 3 * 220 = 660 bytes.
+    const IpEndpoint peer_a = IpEndpoint::loopback(22001);
+    auto opts_a = peer_handshake_options(true);
+    auto cfg_a = peer_handshake_configuration(true, opts_a);
+    cfg_a.local_socket_id = 5101U;
+    PeerHandshake caller_a(cfg_a, opts_a);
+
+    std::size_t cursor_a = 0U;
+    const auto init_a = caller_a.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init_a.outgoing[0].view(), peer_a);
+    std::vector<std::byte> cookie_a;
+    REQUIRE(harness.wire.wait_for_peer(peer_a, cursor_a, cookie_a, 3000ms));
+    const std::size_t induction_bytes_sent = harness.wire.bytes_sent_to(peer_a);
+
+    const auto offer_a = caller_a.receive(cookie_a, Clock::now());
+    REQUIRE_EQ(offer_a.size, 1U);
+    const std::size_t m1_size = offer_a.outgoing[0].size;
+    REQUIRE_EQ(m1_size, 220U);
+    harness.inject(offer_a.outgoing[0].view(), peer_a);
+
+    std::vector<std::byte> m2_a;
+    REQUIRE(harness.wire.wait_for_peer(peer_a, cursor_a, m2_a, 3000ms));
+    const std::size_t m2_size = m2_a.size();
+    REQUIRE_EQ(m2_size, 316U);
+
+    // Wait 1100 ms (initial M2 + four 250 ms retry ticks = 5 attempted M2s =
+    // 1580 bytes without cap). Only 2 M2s (632 <= 660) may be sent!
+    std::this_thread::sleep_for(1100ms);
+    const std::size_t post_cookie_sent =
+        harness.wire.bytes_sent_to(peer_a) - induction_bytes_sent;
+    REQUIRE_EQ(post_cookie_sent, 2U * m2_size);
+    REQUIRE(post_cookie_sent <= 3U * m1_size);
+
+    // Injecting an unverified M3 (invalid signature) grants zero extra
+    // amplification credit without ending the attempt.
+    const auto step_a = caller_a.receive(m2_a, Clock::now());
+    REQUIRE_EQ(step_a.size, 2U);
+    {
+        std::vector<std::byte> bad_m3(
+            step_a.outgoing[0].view().begin(), step_a.outgoing[0].view().end());
+        bad_m3[bad_m3.size() - 40] ^= std::byte {0x55};
+        harness.inject(bad_m3, peer_a);
+    }
+    std::this_thread::sleep_for(300ms);
+    REQUIRE_EQ(harness.wire.bytes_sent_to(peer_a) - induction_bytes_sent,
+        2U * m2_size);
+
+    // Injecting a byte-identical duplicate M1 (220 bytes) credits +220 bytes
+    // (budget = 3 * 440 = 1320) and emits an M2 reply (+316 -> 948 <= 1320).
+    cursor_a = harness.wire.packet_count();
+    harness.inject(offer_a.outgoing[0].view(), peer_a);
+    std::vector<std::byte> m2_dup_reply;
+    REQUIRE(harness.wire.wait_for_peer(peer_a, cursor_a, m2_dup_reply, 3000ms));
+    REQUIRE_EQ(m2_dup_reply.size(), m2_size);
+    const std::size_t after_dup_sent =
+        harness.wire.bytes_sent_to(peer_a) - induction_bytes_sent;
+    REQUIRE(after_dup_sent >= 3U * m2_size);
+    REQUIRE(after_dup_sent <= 3U * (2U * m1_size));
+
+    // Even after M2 retries were suppressed, the pending setup slot remained
+    // alive: sending valid M3 + KMREQ + KMRSP unlocks authenticated flights
+    // and completes srt_accept!
+    cursor_a = harness.wire.packet_count();
+    harness.inject(step_a.outgoing[0].view(), peer_a);
+    harness.inject(step_a.outgoing[1].view(), peer_a);
+    while (!caller_a.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(peer_a, cursor_a, pkt, 3000ms));
+        const auto next = caller_a.receive(pkt, Clock::now());
+        REQUIRE(!next.failed);
+        for (std::size_t i = 0; i < next.size; ++i) {
+            harness.inject(next.outgoing[i].view(), peer_a);
+        }
+    }
+    REQUIRE(harness.wait_accept(3000ms) != SRT_INVALID_SOCK);
+
+    // Case B: Duplicate-M1 replenishment is capped at 3 duplicate offers
+    // (1 initial + 3 duplicates = 4 * 220 = 880 bytes => <= 2640 bytes sent).
+    {
+        const IpEndpoint peer_cap = IpEndpoint::loopback(22003);
+        auto opts_cap = peer_handshake_options(true);
+        auto cfg_cap = peer_handshake_configuration(true, opts_cap);
+        cfg_cap.local_socket_id = 5103U;
+        PeerHandshake caller_cap(cfg_cap, opts_cap);
+
+        std::size_t cursor_cap = harness.wire.packet_count();
+        const auto init_cap = caller_cap.start(Clock::now(), Clock::now() + 8s);
+        harness.inject(init_cap.outgoing[0].view(), peer_cap);
+        std::vector<std::byte> cookie_cap;
+        REQUIRE(harness.wire.wait_for_peer(
+            peer_cap, cursor_cap, cookie_cap, 3000ms));
+        const std::size_t ind_cap_sent = harness.wire.bytes_sent_to(peer_cap);
+
+        const auto offer_cap = caller_cap.receive(cookie_cap, Clock::now());
+        REQUIRE_EQ(offer_cap.size, 1U);
+        REQUIRE_EQ(offer_cap.outgoing[0].size, 220U);
+        harness.inject(offer_cap.outgoing[0].view(), peer_cap);
+
+        std::vector<std::byte> m2_cap;
+        REQUIRE(
+            harness.wire.wait_for_peer(peer_cap, cursor_cap, m2_cap, 3000ms));
+
+        // Flood 8 duplicate M1s across retry ticks: total post-cookie bytes
+        // must never exceed 3 * (4 * 220) = 2640 bytes (at most 8 * 316 = 2528).
+        for (int i = 0; i < 8; ++i) {
+            harness.inject(offer_cap.outgoing[0].view(), peer_cap);
+            std::this_thread::sleep_for(120ms);
+        }
+        const std::size_t capped_sent =
+            harness.wire.bytes_sent_to(peer_cap) - ind_cap_sent;
+        REQUIRE_EQ(capped_sent, 8U * 316U);
+        REQUIRE(capped_sent <= 3U * 4U * 220U);
+    }
+
+    // Case C: Caller with large Stream ID + FEC packet filter (M1 > 700 bytes)
+    // credits full M1 wire size so initial M2 + retry fit cleanly.
+    const IpEndpoint peer_b = IpEndpoint::loopback(22002);
+    auto opts_b = peer_handshake_options(true);
+    REQUIRE_EQ(opts_b.set_packet_filter(
+                   "fec,cols:10,rows:5,layout:staircase,arq:onreq"),
+        Error::none);
+    auto cfg_b = peer_handshake_configuration(true, opts_b);
+    cfg_b.local_socket_id = 5102U;
+    std::string large_sid(480, 's');
+    REQUIRE(cfg_b.stream_id.assign(large_sid));
+    cfg_b.packet_filter_configuration = opts_b.packet_filter_configuration();
+    PeerHandshake caller_b(cfg_b, opts_b);
+
+    std::size_t cursor_b = harness.wire.packet_count();
+    const auto init_b = caller_b.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init_b.outgoing[0].view(), peer_b);
+    std::vector<std::byte> cookie_b;
+    REQUIRE(harness.wire.wait_for_peer(peer_b, cursor_b, cookie_b, 3000ms));
+    const auto offer_b = caller_b.receive(cookie_b, Clock::now());
+    REQUIRE_EQ(offer_b.size, 1U);
+    REQUIRE(offer_b.outgoing[0].size > 700U);
+    harness.inject(offer_b.outgoing[0].view(), peer_b);
+
+    std::vector<std::byte> m2_b;
+    REQUIRE(harness.wire.wait_for_peer(peer_b, cursor_b, m2_b, 3000ms));
+    const auto step_b = caller_b.receive(m2_b, Clock::now());
+    REQUIRE(!step_b.failed);
+    REQUIRE_EQ(step_b.size, 2U);
+    harness.inject(step_b.outgoing[0].view(), peer_b);
+    harness.inject(step_b.outgoing[1].view(), peer_b);
+    while (!caller_b.ready(Clock::now())) {
+        std::vector<std::byte> pkt;
+        REQUIRE(harness.wire.wait_for_peer(peer_b, cursor_b, pkt, 3000ms));
+        const auto next = caller_b.receive(pkt, Clock::now());
+        REQUIRE(!next.failed);
+        for (std::size_t i = 0; i < next.size; ++i) {
+            harness.inject(next.outgoing[i].view(), peer_b);
+        }
+    }
+    REQUIRE(harness.wait_accept(3000ms) != SRT_INVALID_SOCK);
+}
+
+TEST(peer_auth_in_memory_listener_mixed_policy_rejected_and_non_peerauth)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+
+    const auto mixed_callback = +[](void*, SRTSOCKET ns, int, const sockaddr*,
+                                     const char* streamid) -> int {
+        const std::string_view sid = streamid ? streamid : "";
+        if (sid == "reject-me") {
+            (void)srt_setrejectreason(ns, SRT_REJC_PREDEFINED + 403);
+            return -1;
+        }
+        std::array<std::byte, 32> claimed_id {};
+        int id_len = static_cast<int>(claimed_id.size());
+        if (srt_getsockflag(
+                ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED, claimed_id.data(), &id_len)
+                == 0
+            && id_len == 32) {
+            constexpr std::string_view pw = "packet adapter test passphrase";
+            const int gcm = 2;
+            const int key_len = 16;
+            const int enabled = 1;
+            if (srt_setsockflag(
+                    ns, SRTO_PASSPHRASE, pw.data(), static_cast<int>(pw.size()))
+                    != 0
+                || srt_setsockflag(ns, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)) != 0
+                || srt_setsockflag(ns, SRTO_PBKEYLEN, &key_len, sizeof(key_len))
+                    != 0
+                || srt_setsockflag(ns, SRTO_ROBOTWEAX_SESSIONAUTH, &enabled,
+                       sizeof(enabled))
+                    != 0
+                || srt_setsockflag(
+                       ns, SRTO_ROBOTWEAX_PEERAUTH_KEY, scalar(2).data(), 32)
+                    != 0
+                || srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                       public_key(1).data(), 64)
+                    != 0
+                || srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &enabled,
+                       sizeof(enabled))
+                    != 0) {
+                return -1;
+            }
+        }
+        return 0;
+    };
+
+    // Mixed listener: listener itself has PEERAUTH=OFF; callback enables
+    // PEERAUTH per child when offered, rejects "reject-me", and allows plain
+    // HSv5 for non-PEERAUTH callers.
+    InMemoryPeerAuthListener harness(6000, 8, false, mixed_callback, nullptr);
+
+    // 1. Open a pending PEERAUTH setup (held at M2) so active_setups_ is
+    //    non-empty with peer_auth_concurrent == true.
+    const IpEndpoint pending_peer = IpEndpoint::loopback(23001);
+    auto opts_pending = peer_handshake_options(true);
+    auto cfg_pending = peer_handshake_configuration(true, opts_pending);
+    cfg_pending.local_socket_id = 6101U;
+    PeerHandshake pending_caller(cfg_pending, opts_pending);
+    std::size_t cursor_pending = 0U;
+    const auto init_p = pending_caller.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init_p.outgoing[0].view(), pending_peer);
+    std::vector<std::byte> cookie_p;
+    REQUIRE(harness.wire.wait_for_peer(
+        pending_peer, cursor_pending, cookie_p, 3000ms));
+    const auto offer_p = pending_caller.receive(cookie_p, Clock::now());
+    harness.inject(offer_p.outgoing[0].view(), pending_peer);
+    std::vector<std::byte> m2_p;
+    REQUIRE(
+        harness.wire.wait_for_peer(pending_peer, cursor_pending, m2_p, 3000ms));
+
+    // 2. While pending_caller holds a PEERAUTH slot, send a policy_rejected
+    //    attempt (stream_id = "reject-me", parallel == false). It must emit
+    //    1000 + SRT_REJC_PREDEFINED + 403 (NOT fail with SRT_ESCLOSED) and keep
+    //    listening!
+    {
+        const IpEndpoint rej_peer = IpEndpoint::loopback(23002);
+        auto opts_rej = peer_handshake_options(true);
+        auto cfg_rej = peer_handshake_configuration(true, opts_rej);
+        cfg_rej.local_socket_id = 6102U;
+        REQUIRE(cfg_rej.stream_id.assign("reject-me"));
+        PeerHandshake rej_caller(cfg_rej, opts_rej);
+
+        std::size_t cursor = harness.wire.packet_count();
+        const auto init_r = rej_caller.start(Clock::now(), Clock::now() + 8s);
+        harness.inject(init_r.outgoing[0].view(), rej_peer);
+        std::vector<std::byte> cookie_r;
+        REQUIRE(harness.wire.wait_for_peer(rej_peer, cursor, cookie_r, 3000ms));
+        const auto offer_r = rej_caller.receive(cookie_r, Clock::now());
+        harness.inject(offer_r.outgoing[0].view(), rej_peer);
+
+        std::vector<std::byte> rej_reply;
+        REQUIRE(
+            harness.wire.wait_for_peer(rej_peer, cursor, rej_reply, 3000ms));
+        const auto decoded_rej = decode_handshake_datagram(rej_reply);
+        REQUIRE(decoded_rej);
+        REQUIRE_EQ(static_cast<int>(decoded_rej.message.packet.request),
+            1000 + SRT_REJC_PREDEFINED + 403);
+        REQUIRE_EQ(srt_getsockstate(harness.listener), SRTS_LISTENING);
+    }
+
+    // 3. While pending_caller STILL holds its PEERAUTH slot, connect a plain
+    //    non-PEERAUTH HSv5 caller (parallel == false). It must succeed and
+    //    publish via srt_accept, then resume parallel intake!
+    {
+        const IpEndpoint plain_peer = IpEndpoint::loopback(23003);
+        SocketOptions plain_opts {};
+        HandshakeMachine::Configuration plain_cfg {};
+        plain_cfg.role = ConnectionRole::caller;
+        plain_cfg.local_socket_id = 6103U;
+        plain_cfg.initial_sequence = SequenceNumber {100};
+        plain_cfg.extension_parameters = plain_opts.handshake_parameters();
+        plain_cfg.minimum_peer_srt_version = 0x010000;
+        REQUIRE(plain_cfg.stream_id.assign("plain"));
+        HandshakeMachine plain_caller(plain_cfg);
+
+        std::size_t cursor = harness.wire.packet_count();
+        const auto start_actions = plain_caller.start();
+        REQUIRE(start_actions.size >= 1U);
+        REQUIRE_EQ(start_actions.values[0].kind, HandshakeActionKind::send);
+        std::array<std::byte, 1500> buf {};
+        const auto enc_ind =
+            encode_handshake_datagram(start_actions.values[0], {}, 0U, buf);
+        REQUIRE(enc_ind);
+        harness.inject(
+            std::span {buf}.first(enc_ind.bytes_written), plain_peer);
+
+        std::vector<std::byte> ind_rsp;
+        REQUIRE(
+            harness.wire.wait_for_peer(plain_peer, cursor, ind_rsp, 3000ms));
+        const auto dec_ind = decode_handshake_datagram(ind_rsp);
+        REQUIRE(dec_ind);
+        const auto conc_actions = plain_caller.receive(dec_ind.message);
+        std::size_t sent = 0U;
+        for (std::size_t i = 0; i < conc_actions.size; ++i) {
+            if (conc_actions.values[i].kind == HandshakeActionKind::send) {
+                const auto enc_conc = encode_handshake_datagram(
+                    conc_actions.values[i], {}, 0U, buf);
+                REQUIRE(enc_conc);
+                harness.inject(
+                    std::span {buf}.first(enc_conc.bytes_written), plain_peer);
+                ++sent;
+            }
+        }
+        REQUIRE_EQ(sent, 1U);
+
+        std::vector<std::byte> conc_rsp;
+        REQUIRE(
+            harness.wire.wait_for_peer(plain_peer, cursor, conc_rsp, 3000ms));
+        const auto dec_conc = decode_handshake_datagram(conc_rsp);
+        REQUIRE(dec_conc);
+        (void)plain_caller.receive(dec_conc.message);
+        REQUIRE_EQ(plain_caller.state(), HandshakeState::connected);
+        REQUIRE(harness.wait_accept(3000ms) != SRT_INVALID_SOCK);
+    }
+
+    // 4. Verify parallel intake resumed cleanly by admitting a second PEERAUTH
+    //    caller AND completing both PEERAUTH callers!
+    const IpEndpoint second_peer = IpEndpoint::loopback(23004);
+    auto opts_second = peer_handshake_options(true);
+    auto cfg_second = peer_handshake_configuration(true, opts_second);
+    cfg_second.local_socket_id = 6104U;
+    PeerHandshake second_caller(cfg_second, opts_second);
+    std::size_t cursor_second = harness.wire.packet_count();
+    const auto init_s = second_caller.start(Clock::now(), Clock::now() + 8s);
+    harness.inject(init_s.outgoing[0].view(), second_peer);
+    std::vector<std::byte> cookie_s;
+    REQUIRE(harness.wire.wait_for_peer(
+        second_peer, cursor_second, cookie_s, 3000ms));
+    const auto offer_s = second_caller.receive(cookie_s, Clock::now());
+    harness.inject(offer_s.outgoing[0].view(), second_peer);
+    std::vector<std::byte> m2_s;
+    REQUIRE(
+        harness.wire.wait_for_peer(second_peer, cursor_second, m2_s, 3000ms));
+
+    const auto finish_peerauth = [&](PeerHandshake& c, IpEndpoint peer,
+                                     const std::vector<std::byte>& m2) {
+        std::size_t cur = harness.wire.packet_count();
+        const auto m3_km = c.receive(m2, Clock::now());
+        REQUIRE(!m3_km.failed);
+        REQUIRE_EQ(m3_km.size, 2U);
+        harness.inject(m3_km.outgoing[0].view(), peer);
+        harness.inject(m3_km.outgoing[1].view(), peer);
+        while (!c.ready(Clock::now())) {
+            std::vector<std::byte> pkt;
+            REQUIRE(harness.wire.wait_for_peer(peer, cur, pkt, 3000ms));
+            const auto next = c.receive(pkt, Clock::now());
+            REQUIRE(!next.failed);
+            for (std::size_t i = 0; i < next.size; ++i) {
+                harness.inject(next.outgoing[i].view(), peer);
+            }
+        }
+        REQUIRE(harness.wait_accept(3000ms) != SRT_INVALID_SOCK);
+    };
+
+    finish_peerauth(second_caller, second_peer, m2_s);
+    finish_peerauth(pending_caller, pending_peer, m2_p);
 }

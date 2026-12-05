@@ -11,6 +11,7 @@
 #include "compat/transport_runtime.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -139,6 +140,9 @@ struct ListenerConnectionSetupActorResult {
     PeerSetupObservation peer_observation {};
     std::array<PeerAuthenticationHandshake::Datagram, 2> peer_datagrams {};
     std::size_t peer_datagram_count = 0;
+    std::size_t unauthenticated_credit_bytes = 0;
+    bool peer_progress = false;
+    bool peer_proof_verified = false;
     std::vector<DatagramEnvelope> early_data {};
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     std::optional<PeerAuthenticationHandshake::PreparedProof>
@@ -188,6 +192,12 @@ public:
     [[nodiscard]] bool reject(int rejection_reason) noexcept;
     void close() noexcept;
     void stop() noexcept;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    [[nodiscard]] bool peer_proof_verified() const noexcept
+    {
+        return peer_proof_verified_.load(std::memory_order_acquire);
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     // Call before start(); the actor reads it without synchronization.
     void set_ag1_observations_for_testing(
@@ -217,8 +227,8 @@ private:
     void initialize() noexcept;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     void handle_peer_result(PeerAuthenticationHandshake::Result result,
-        bool acknowledge_inbox,
-        const ControlHeader* control = nullptr) noexcept;
+        bool acknowledge_inbox, const ControlHeader* control = nullptr,
+        std::size_t inbound_wire_bytes = 0) noexcept;
 #endif
     void drain_source() noexcept;
     void process_inbox() noexcept;
@@ -249,6 +259,7 @@ private:
     std::shared_ptr<RuntimeWorkExecutor> peer_executor_;
     std::chrono::steady_clock::time_point peer_deadline_ {};
     std::uint32_t peer_retry_milliseconds_ = 250;
+    std::atomic<bool> peer_proof_verified_ {false};
     std::vector<DatagramEnvelope> early_data_;
 #endif
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
