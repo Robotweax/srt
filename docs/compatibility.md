@@ -212,6 +212,19 @@ This behavior also applies with AES-GCM and optional session authentication.
 See the canonical [peer endpoint and NAT-rebinding contract](connect-variants.md#established-peer-endpoint-and-nat-rebinding)
 for liveness, admission and application-recovery timing.
 
+## Empty DATA payloads and File/Stream drop requests
+
+Zero-byte `DATA` packets on the wire—including tag-only zero-plaintext AEAD
+`DATA` packets and zero-length FEC recoveries—are rejected rather than buffered
+as empty application reads or premature stream EOF. Stream EOF continues to be
+signaled only by orderly peer shutdown or connection close.
+
+In File stream mode (`SRTT_FILE` with `SRTO_MESSAGEAPI=0`), an in-window
+`DROPREQ` covering one or more unreceived sequence numbers breaks the
+connection immediately rather than silently creating a byte-stream hole or
+stalling in infinite NAK retries. Malformed, out-of-window, or already-received
+`DROPREQ` ranges are ignored without breaking the stream.
+
 ## Backup and Broadcast member acknowledgements
 
 A Backup or Broadcast group's delivery cursor may retire a prefix received

@@ -12,11 +12,13 @@
 #include "robotweax/srt/socket_options.hpp"
 #include "robotweax/srt/timing.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -181,6 +183,7 @@ struct ReliabilityProcessResult {
     // of anything it held itself.
     bool receiver_member_copy_behind_group = false;
     bool receiver_filter_control_packet = false;
+    bool unrecoverable_peer_drop = false;
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept
     {
@@ -561,8 +564,9 @@ public:
     [[nodiscard]] std::uint64_t next_control_deadline(
         std::uint64_t now) const noexcept
     {
-        return pending_nak_count_ != 0U ? now
-                                        : timer_scheduler_.next_deadline(now);
+        return pending_nak_count_ != 0U
+            ? now
+            : timer_scheduler_.next_deadline(now, should_retry_window_reopen());
     }
     [[nodiscard]] bool poll_sender_retransmission_timeout(
         std::uint64_t now_microseconds) noexcept;
@@ -720,6 +724,8 @@ private:
         std::uint64_t now_microseconds, std::size_t* ranges_inspected,
         std::size_t* timestamp_slots_inspected) noexcept;
     using PendingPeerDrop = detail::PendingPeerDrop;
+    [[nodiscard]] std::int32_t
+    maximum_peer_drop_remainder_horizon() const noexcept;
     [[nodiscard]] Error apply_peer_drop_range(SequenceRange range,
         std::uint32_t message_number, bool defer_drop, std::uint64_t deadline,
         std::uint64_t now_microseconds,
@@ -731,11 +737,30 @@ private:
         ReliabilityProcessResult& result) noexcept;
 
     friend class compat::ConnectionRuntime;
+    [[nodiscard]] std::uint32_t
+    current_advertised_receive_window() const noexcept
+    {
+        const std::size_t available = packet_filter_policy_.sensor_profile()
+            ? receive_buffer_.window_available()
+            : receive_buffer_.available();
+        return static_cast<std::uint32_t>(std::min<std::size_t>(
+            available, (std::numeric_limits<std::uint32_t>::max)()));
+    }
+    [[nodiscard]] bool should_retry_window_reopen() const noexcept
+    {
+        return !last_advertised_window_explicit_ && unconfirmed_zero_window_
+            && current_advertised_receive_window() > 0U;
+    }
+    void record_full_acknowledgement_window(
+        std::uint32_t acknowledgement_number, std::uint32_t advertised_window,
+        bool explicit_window, std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] SequenceNumber limit_member_ack(
         SequenceNumber next) const noexcept;
     [[nodiscard]] ReliabilityAction make_acknowledgement(
         std::uint64_t now_microseconds,
-        AcknowledgementKind kind = AcknowledgementKind::full) noexcept;
+        AcknowledgementKind kind = AcknowledgementKind::full,
+        std::optional<std::uint32_t> explicit_available_packets =
+            std::nullopt) noexcept;
     void set_maximum_reorder_tolerance(
         std::uint32_t packets) noexcept;
     void note_reordered_packet(
@@ -761,6 +786,7 @@ private:
         bool action_slot_available, std::uint64_t now_microseconds) noexcept;
     void append_pending_drop_requests(ReliabilityActions& actions) noexcept;
     void compact_sensor_retired_prefix() noexcept;
+    void prune_peer_window_sequence() noexcept;
     void update_loss_timer(
         std::uint64_t now_microseconds) noexcept;
     void observe_tsbpd_drift(PacketTimestamp timestamp,
@@ -770,6 +796,9 @@ private:
     // Exclusive cumulative peer ACK boundary. Local TTL/TLPKTDROP advancement
     // of the send buffer is not evidence that the receiver has the sources.
     SequenceNumber peer_acknowledged_sequence_;
+    std::optional<SequenceNumber> last_peer_window_sequence_;
+    std::optional<std::uint32_t> last_peer_window_ack_number_;
+    bool peer_uses_32bit_ack_numbers_ = false;
     ReceiveBuffer receive_buffer_;
     // Construction-sized balanced identity index with subtree deadlines.
     detail::PeerDropQueue pending_peer_drops_;
@@ -786,6 +815,9 @@ private:
     // still evict records; File mode retains prompt per-packet Full ACKs.
     AcknowledgementTracker acknowledgement_tracker_ {512};
     std::uint32_t last_advertised_receive_window_packets_ = 0;
+    std::uint64_t zero_window_generation_ = 0;
+    bool unconfirmed_zero_window_ = false;
+    bool last_advertised_window_explicit_ = false;
     RttEstimator rtt_;
     ControlTimerScheduler timer_scheduler_;
     SenderRetransmissionTimer sender_retransmission_timer_;

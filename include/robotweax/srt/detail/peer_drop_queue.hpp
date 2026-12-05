@@ -150,6 +150,47 @@ public:
         free_entry_ = index;
         --size_;
     }
+    void prune_before(SequenceNumber next_sequence) noexcept
+    {
+        if (empty())
+            return;
+        const auto prune_key_range = [&](std::uint64_t key_min,
+                                         std::uint64_t key_max) noexcept {
+            for (;;) {
+                const Index index = find_in_key_range(key_min, key_max);
+                if (index == none)
+                    break;
+                const PendingPeerDrop pending = at(index);
+                erase(index);
+                if (pending.sequences.last.distance_from(next_sequence) >= 0) {
+                    const SequenceRange trimmed {
+                        .first = next_sequence,
+                        .last = pending.sequences.last,
+                    };
+                    if (!update_earlier_deadline(root_, identity(trimmed),
+                            pending.deadline_microseconds)) {
+                        (void)insert(trimmed, pending.deadline_microseconds);
+                    }
+                }
+            }
+        };
+        const std::uint32_t hi = next_sequence.value();
+        if (hi >= SequenceNumber::half_range) {
+            prune_key_range(
+                static_cast<std::uint64_t>(hi - SequenceNumber::half_range)
+                    << 32U,
+                (static_cast<std::uint64_t>(hi) << 32U) - 1U);
+        } else {
+            if (hi > 0U) {
+                prune_key_range(
+                    0U, (static_cast<std::uint64_t>(hi) << 32U) - 1U);
+            }
+            prune_key_range(
+                static_cast<std::uint64_t>(hi + SequenceNumber::half_range)
+                    << 32U,
+                std::numeric_limits<std::uint64_t>::max());
+        }
+    }
     [[nodiscard]] std::size_t initialized_slots() const noexcept
     {
         return entries_.size();
@@ -282,6 +323,47 @@ private:
         }
         return balance(node);
     }
+    [[nodiscard]] Index find_in_key_range(
+        std::uint64_t key_min, std::uint64_t key_max) const noexcept
+    {
+        Index candidate = none;
+        Index node = root_;
+        while (node != none) {
+            const auto indexed = identity(at(node).sequences);
+            if (indexed < key_min) {
+                node = entries_[node].right;
+            } else {
+                if (indexed <= key_max) {
+                    candidate = node;
+                }
+                node = entries_[node].left;
+            }
+        }
+        return candidate;
+    }
+    [[nodiscard]] bool update_earlier_deadline(
+        Index node, std::uint64_t key, std::uint64_t deadline) noexcept
+    {
+        if (node == none)
+            return false;
+        auto& entry = entries_[node];
+        const auto indexed = identity(entry.pending.sequences);
+        bool found = false;
+        if (key < indexed) {
+            found = update_earlier_deadline(entry.left, key, deadline);
+        } else if (key > indexed) {
+            found = update_earlier_deadline(entry.right, key, deadline);
+        } else {
+            if (deadline < entry.pending.deadline_microseconds) {
+                entry.pending.deadline_microseconds = deadline;
+            }
+            found = true;
+        }
+        if (found) {
+            refresh(node);
+        }
+        return found;
+    }
     std::vector<Entry> entries_;
     std::size_t size_ = 0;
     Index root_ = none;
@@ -393,6 +475,14 @@ public:
             [i](auto& q) {
                 q.erase(
                     static_cast<typename std::decay_t<decltype(q)>::Index>(i));
+            },
+            storage_);
+    }
+    void prune_before(SequenceNumber next_sequence) noexcept
+    {
+        std::visit(
+            [next_sequence](auto& q) {
+                q.prune_before(next_sequence);
             },
             storage_);
     }
