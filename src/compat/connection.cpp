@@ -873,16 +873,25 @@ void publish_group_member_state(SocketRecord& socket) noexcept
     if (record == nullptr || runtime == nullptr) {
         return fail(SRT_ECONNSETUP);
     }
-    {
-        std::lock_guard lock(record->mutex);
-        if (record->closed || record->dispatch == nullptr) {
-            return fail(SRT_ESCLOSED);
+    for (;;) {
+        std::shared_ptr<ConnectionRuntime> existing_owner;
+        {
+            std::lock_guard lock(record->mutex);
+            if (record->closed || record->dispatch == nullptr) {
+                return fail(SRT_ESCLOSED);
+            }
+            if (record->dispatch->sender) {
+                return fail(SRT_ECONNSETUP);
+            }
+            existing_owner = record->dispatch->owner_runtime.lock();
+            if (existing_owner == nullptr || existing_owner == runtime) {
+                break;
+            }
         }
-        const auto existing_owner = record->dispatch->owner_runtime.lock();
-        if (record->dispatch->sender
-            || (existing_owner != nullptr && existing_owner != runtime)) {
+        if (!existing_owner->closed() && !existing_owner->terminal()) {
             return fail(SRT_ECONNSETUP);
         }
+        GroupRegistry::instance().release_dispatch_owner(group, existing_owner);
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::StartupOptions> startup;
@@ -897,35 +906,41 @@ void publish_group_member_state(SocketRecord& socket) noexcept
             || !staged_control->register_ingress_route(
                 dispatch.group_id, runtime, PacketIngress::unicast_session))
             return fail(SRT_ECONNSETUP);
-        bool retained = false;
-        bool occupied = false;
-        {
-            std::lock_guard lock(record->mutex);
-            if (!record->closed && record->dispatch
-                && !record->dispatch->sender) {
-                const auto existing_owner =
-                    record->dispatch->owner_runtime.lock();
-                if (existing_owner != nullptr && existing_owner != runtime) {
-                    occupied = true;
+        for (;;) {
+            std::shared_ptr<ConnectionRuntime> existing_owner;
+            bool closed = false;
+            bool invalid = false;
+            {
+                std::lock_guard lock(record->mutex);
+                if (record->closed || !record->dispatch) {
+                    closed = true;
+                } else if (record->dispatch->sender) {
+                    invalid = true;
                 } else {
-                    record->dispatch->control_channel = staged_control;
-                    record->dispatch->owner_runtime = runtime;
-                    record->dispatch->ingress_group_id = dispatch.group_id;
-                    record->dispatch->multicast_group =
-                        dispatch.multicast_group;
-                    record->dispatch->multicast_interface =
-                        startup->membership.interface;
-                    record->dispatch->joined = false;
-                    retained = true;
+                    existing_owner = record->dispatch->owner_runtime.lock();
+                    if (existing_owner == nullptr
+                        || existing_owner == runtime) {
+                        record->dispatch->control_channel = staged_control;
+                        record->dispatch->owner_runtime = runtime;
+                        record->dispatch->ingress_group_id = dispatch.group_id;
+                        record->dispatch->multicast_group =
+                            dispatch.multicast_group;
+                        record->dispatch->multicast_interface =
+                            startup->membership.interface;
+                        record->dispatch->joined = false;
+                        return 0;
+                    }
                 }
             }
+            if (closed || invalid
+                || (!existing_owner->closed() && !existing_owner->terminal())) {
+                staged_control->unregister_connection(
+                    dispatch.group_id, runtime.get());
+                return fail(closed ? SRT_ESCLOSED : SRT_ECONNSETUP);
+            }
+            GroupRegistry::instance().release_dispatch_owner(
+                group, existing_owner);
         }
-        if (!retained) {
-            staged_control->unregister_connection(
-                dispatch.group_id, runtime.get());
-            return fail(occupied ? SRT_ECONNSETUP : SRT_ESCLOSED);
-        }
-        return 0;
     }
 #endif
     const IpAddressFamily family = dispatch.multicast_group.family;
@@ -999,33 +1014,39 @@ void publish_group_member_state(SocketRecord& socket) noexcept
         control->unregister_connection(dispatch.group_id, runtime.get());
         return fail(SRT_ETHREAD);
     }
-    bool attached = false;
-    bool occupied = false;
-    {
-        std::lock_guard lock(record->mutex);
-        if (!record->closed && record->dispatch != nullptr
-            && !record->dispatch->sender) {
-            const auto existing_owner = record->dispatch->owner_runtime.lock();
-            if (existing_owner != nullptr && existing_owner != runtime) {
-                occupied = true;
+    for (;;) {
+        std::shared_ptr<ConnectionRuntime> existing_owner;
+        bool closed = false;
+        bool invalid = false;
+        {
+            std::lock_guard lock(record->mutex);
+            if (record->closed || record->dispatch == nullptr) {
+                closed = true;
+            } else if (record->dispatch->sender) {
+                invalid = true;
             } else {
-                record->dispatch->receive_channel = channel;
-                record->dispatch->control_channel = control;
-                record->dispatch->owner_runtime = runtime;
-                record->dispatch->ingress_group_id = dispatch.group_id;
-                record->dispatch->multicast_group = dispatch.multicast_group;
-                record->dispatch->multicast_interface = interface;
-                record->dispatch->joined = true;
-                attached = true;
+                existing_owner = record->dispatch->owner_runtime.lock();
+                if (existing_owner == nullptr || existing_owner == runtime) {
+                    record->dispatch->receive_channel = channel;
+                    record->dispatch->control_channel = control;
+                    record->dispatch->owner_runtime = runtime;
+                    record->dispatch->ingress_group_id = dispatch.group_id;
+                    record->dispatch->multicast_group =
+                        dispatch.multicast_group;
+                    record->dispatch->multicast_interface = interface;
+                    record->dispatch->joined = true;
+                    return 0;
+                }
             }
         }
+        if (closed || invalid
+            || (!existing_owner->closed() && !existing_owner->terminal())) {
+            channel->unregister_connection(dispatch.group_id, runtime.get());
+            control->unregister_connection(dispatch.group_id, runtime.get());
+            return fail(closed ? SRT_ESCLOSED : SRT_ECONNSETUP);
+        }
+        GroupRegistry::instance().release_dispatch_owner(group, existing_owner);
     }
-    if (!attached) {
-        channel->unregister_connection(dispatch.group_id, runtime.get());
-        control->unregister_connection(dispatch.group_id, runtime.get());
-        return fail(occupied ? SRT_ECONNSETUP : SRT_ESCLOSED);
-    }
-    return 0;
 }
 
 void confirm_peer_group(SocketRecord& socket) noexcept
@@ -2472,37 +2493,8 @@ public:
             startup->close();
         }
 #endif
-        std::shared_ptr<DatagramChannel> receive_channel;
-        std::shared_ptr<DatagramChannel> control_channel;
-        std::uint32_t ingress_group_id = 0U;
         if (group_id != SRT_INVALID_SOCK && runtime != nullptr) {
-            if (const auto record = GroupRegistry::instance().find(group_id);
-                record != nullptr) {
-                std::lock_guard lock(record->mutex);
-                if (!record->closed && record->dispatch != nullptr
-                    && !record->dispatch->sender
-                    && record->dispatch->owner_runtime.lock() == runtime) {
-                    receive_channel.swap(record->dispatch->receive_channel);
-                    control_channel = record->dispatch->control_channel.lock();
-                    record->dispatch->control_channel.reset();
-                    record->dispatch->owner_runtime.reset();
-                    ingress_group_id = record->dispatch->ingress_group_id;
-                    record->dispatch->ingress_group_id = 0U;
-                    record->dispatch->joined = false;
-                }
-            }
-        }
-        if (receive_channel != nullptr) {
-            if (ingress_group_id != 0U && runtime != nullptr) {
-                receive_channel->unregister_connection(
-                    ingress_group_id, runtime.get());
-            }
-            receive_channel.reset();
-        }
-        if (control_channel != nullptr && ingress_group_id != 0U
-            && runtime != nullptr) {
-            control_channel->unregister_connection(
-                ingress_group_id, runtime.get());
+            GroupRegistry::instance().release_dispatch_owner(group_id, runtime);
         }
         if (setup_.channel != nullptr && runtime != nullptr) {
             setup_.channel->unregister_connection(socket_id, runtime.get());

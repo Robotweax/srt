@@ -480,6 +480,8 @@ public:
     // runtime is attached.
     void confirm_peer_group(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation) noexcept;
+    void release_dispatch_owner(SRTSOCKET group,
+        const std::shared_ptr<ConnectionRuntime>& runtime) noexcept;
     void close(SRTSOCKET group) noexcept;
     void clear() noexcept;
 

@@ -1034,6 +1034,344 @@ void run_multicast_receiver_clobber_case(int mode)
     control_b->set_send_hook_for_testing(accept_datagram, nullptr);
 }
 
+[[nodiscard]] bool loopback_multicast_join_available()
+{
+    using namespace robotweax::srt;
+    UdpSocket probe;
+    return probe.valid() && probe.set_reuse_address(true) == Error::none
+        && probe.bind(IpEndpoint::any(0)) == Error::none
+        && probe.join_multicast(
+               {.address = {239, 255, 133, 19}}, IpEndpoint::loopback())
+        == Error::none;
+}
+
+void run_multicast_receiver_replacement_case(bool close_first)
+{
+    using namespace robotweax::srt;
+    using namespace robotweax::srt::compat;
+    using namespace std::chrono_literals;
+
+    REQUIRE_EQ(srt_startup(), 0);
+    const auto executor = acquire_runtime_work_executor();
+    REQUIRE(executor != nullptr);
+
+    struct OutboundCapture {
+        std::mutex mutex;
+        std::vector<std::vector<std::byte>> datagrams;
+    };
+    struct Cleanup {
+        std::vector<SRTSOCKET> handles;
+        std::vector<std::shared_ptr<DatagramChannel>> hooked_channels;
+        ~Cleanup()
+        {
+            const auto noop = [](std::span<const std::byte> bytes, IpEndpoint,
+                                  void*) noexcept -> UdpIoResult {
+                return {.bytes_transferred = bytes.size()};
+            };
+            for (const auto& channel : hooked_channels) {
+                if (channel != nullptr) {
+                    channel->set_send_hook_for_testing(noop, nullptr);
+                }
+            }
+            for (const SRTSOCKET handle : handles) {
+                (void)srt_close(handle);
+            }
+            (void)srt_cleanup();
+        }
+        SRTSOCKET keep(SRTSOCKET handle)
+        {
+            REQUIRE(handle != SRT_INVALID_SOCK);
+            handles.push_back(handle);
+            return handle;
+        }
+    } cleanup;
+
+    const SRTSOCKET group =
+        cleanup.keep(srt_create_group(ROBOTWEAX_SRT_GTYPE_MULTICAST));
+    const bool independent = true;
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_MCAST_INDEPENDENT,
+                   &independent, sizeof(independent)),
+        0);
+    sockaddr_in loopback_iface {};
+    loopback_iface.sin_family = AF_INET;
+    loopback_iface.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_MCAST_IFACE,
+                   &loopback_iface, sizeof(loopback_iface)),
+        0);
+
+    const auto group_record = GroupRegistry::instance().find(group);
+    REQUIRE(group_record != nullptr);
+
+    constexpr std::uint32_t dispatch_group_id = 0x4000'8888U;
+    constexpr std::uint16_t multicast_port = 21'525;
+
+    const auto connect_member = [&](std::uint16_t peer_port,
+                                    std::uint32_t peer_socket_id)
+        -> std::pair<SRTSOCKET, std::shared_ptr<DatagramChannel>> {
+        const SRTSOCKET member = cleanup.keep(srt_create_socket());
+        const auto socket = SocketRegistry::instance().find(member);
+        REQUIRE(socket != nullptr);
+
+        sockaddr_in local_addr {};
+        local_addr.sin_family = AF_INET;
+        local_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE_EQ(
+            srt_bind(member, reinterpret_cast<const sockaddr*>(&local_addr),
+                sizeof(local_addr)),
+            0);
+
+        auto capture = std::make_shared<OutboundCapture>();
+        std::shared_ptr<DatagramChannel> control;
+        {
+            std::lock_guard lock(socket->mutex);
+            control = socket->channel;
+        }
+        REQUIRE(control != nullptr);
+        cleanup.hooked_channels.push_back(control);
+        control->set_send_hook_for_testing(
+            [](std::span<const std::byte> bytes, IpEndpoint,
+                void* opaque) noexcept -> UdpIoResult {
+                auto& cap = *static_cast<OutboundCapture*>(opaque);
+                std::lock_guard lock(cap.mutex);
+                cap.datagrams.emplace_back(bytes.begin(), bytes.end());
+                return {.bytes_transferred = bytes.size()};
+            },
+            capture.get());
+
+        const IpEndpoint peer = IpEndpoint::loopback(peer_port);
+        sockaddr_in peer_addr {};
+        peer_addr.sin_family = AF_INET;
+        peer_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        peer_addr.sin_port = htons(peer.port);
+        sockaddr_storage peer_storage {};
+        std::memcpy(&peer_storage, &peer_addr, sizeof(peer_addr));
+        std::uint64_t group_gen = 0;
+        std::uint64_t member_gen = 0;
+        REQUIRE(GroupRegistry::instance().add_member(
+            group, member, peer_storage, 0U, -1, group_gen, member_gen));
+
+        GroupRegistry::ConnectDescription desc {};
+        REQUIRE(GroupRegistry::instance().describe_connect(group, desc));
+        (void)desc;
+        {
+            std::lock_guard lock(socket->mutex);
+            socket->public_options.multicast_interface = IpEndpoint::loopback();
+            socket->public_options.multicast_interface_set = true;
+            socket->public_options.multicast_independent = true;
+            socket->public_options.receive_synchronous = false;
+            socket->public_options.connection_timeout_milliseconds = 1'000;
+            socket->group_id = group;
+            socket->group_generation = group_gen;
+            socket->member_generation = member_gen;
+            socket->group_type = ROBOTWEAX_SRT_GTYPE_MULTICAST;
+        }
+
+        REQUIRE_EQ(connect_socket(socket,
+                       reinterpret_cast<const sockaddr*>(&peer_addr),
+                       sizeof(peer_addr)),
+            0);
+
+        const auto wait_for_outbound = [&](std::size_t count) {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            for (;;) {
+                {
+                    std::lock_guard lock(capture->mutex);
+                    if (capture->datagrams.size() >= count) {
+                        return capture->datagrams[count - 1];
+                    }
+                }
+                REQUIRE(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+        };
+        const auto inject_datagram = [&](std::span<const std::byte> wire) {
+            bool delivered = false;
+            auto receive =
+                [&](std::span<std::byte> destination) noexcept -> UdpIoResult {
+                if (delivered) {
+                    return {.error = Error::would_block};
+                }
+                delivered = true;
+                std::memcpy(destination.data(), wire.data(), wire.size());
+                return {.bytes_transferred = wire.size(), .peer = peer};
+            };
+            (void)control->run_once_for_testing(receive);
+        };
+
+        const auto induction = decode_handshake_datagram(wait_for_outbound(1));
+        REQUIRE(induction);
+        HandshakeAction induction_reply {};
+        induction_reply.kind = HandshakeActionKind::send;
+        induction_reply.packet = induction.message.packet;
+        induction_reply.packet.version = handshake_version_5;
+        induction_reply.packet.extension_field = handshake_srt_magic;
+        induction_reply.packet.syn_cookie = 0x1122'3344U ^ peer_socket_id;
+        induction_reply.packet.socket_id = peer_socket_id;
+        std::array<std::byte, 512> wire {};
+        auto encoded = encode_handshake_datagram(induction_reply,
+            PacketTimestamp {100}, socket->protocol_socket_id, wire);
+        REQUIRE(encoded);
+        inject_datagram(std::span {wire}.first(encoded.bytes_written));
+
+        const auto conclusion = decode_handshake_datagram(wait_for_outbound(2));
+        REQUIRE(conclusion);
+        HandshakeAction conclusion_reply {};
+        conclusion_reply.kind = HandshakeActionKind::send;
+        conclusion_reply.packet = conclusion.message.packet;
+        conclusion_reply.packet.socket_id = peer_socket_id;
+        conclusion_reply.has_handshake_extension = true;
+        conclusion_reply.extension_type =
+            HandshakeExtensionType::handshake_response;
+        conclusion_reply.extension_parameters =
+            SocketOptions {}.handshake_parameters();
+        conclusion_reply.has_group_membership = true;
+        conclusion_reply.group_membership = {
+            .group_id = dispatch_group_id,
+            .type = GroupType::multicast,
+        };
+        conclusion_reply.has_multicast_dispatch = true;
+        conclusion_reply.multicast_dispatch.group_id = dispatch_group_id;
+        conclusion_reply.multicast_dispatch.multicast_group.family =
+            IpAddressFamily::ipv4;
+        conclusion_reply.multicast_dispatch.multicast_group.address = {
+            239, 255, 133, 19};
+        conclusion_reply.multicast_dispatch.multicast_group.port =
+            multicast_port;
+        conclusion_reply.multicast_dispatch.initial_sequence =
+            conclusion.message.packet.initial_sequence.value();
+        conclusion_reply.multicast_dispatch.time_to_live = 1;
+        conclusion_reply.has_multicast_source = true;
+        conclusion_reply.multicast_source.kind =
+            MulticastSourceKind::announcement;
+        conclusion_reply.multicast_source.group_id = dispatch_group_id;
+        conclusion_reply.multicast_source.endpoint =
+            IpEndpoint::loopback(static_cast<std::uint16_t>(peer_port + 100));
+
+        encoded = encode_handshake_datagram(conclusion_reply,
+            PacketTimestamp {200}, socket->protocol_socket_id, wire);
+        REQUIRE(encoded);
+        inject_datagram(std::span {wire}.first(encoded.bytes_written));
+
+        const auto ready_deadline = std::chrono::steady_clock::now() + 5s;
+        while (srt_getsockstate(member) == SRTS_CONNECTING
+            && std::chrono::steady_clock::now() < ready_deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        control->set_send_hook_for_testing(
+            [](std::span<const std::byte> bytes, IpEndpoint,
+                void*) noexcept -> UdpIoResult {
+                return {.bytes_transferred = bytes.size()};
+            },
+            nullptr);
+        return {member, control};
+    };
+
+    const auto [member_a, control_a] = connect_member(29'601, 0x550001U);
+    REQUIRE_EQ(srt_getsockstate(member_a), SRTS_CONNECTED);
+    const auto socket_a = SocketRegistry::instance().find(member_a);
+    REQUIRE(socket_a != nullptr);
+    std::weak_ptr<ConnectionRuntime> weak_runtime_a;
+    std::weak_ptr<DatagramChannel> weak_receive_a;
+    {
+        std::shared_ptr<ConnectionRuntime> runtime_a;
+        {
+            std::lock_guard lock(socket_a->mutex);
+            runtime_a = socket_a->runtime;
+        }
+        REQUIRE(runtime_a != nullptr);
+        weak_runtime_a = runtime_a;
+        {
+            std::lock_guard lock(group_record->mutex);
+            REQUIRE(group_record->dispatch != nullptr);
+            REQUIRE_EQ(group_record->dispatch->owner_runtime.lock(), runtime_a);
+            REQUIRE(group_record->dispatch->receive_channel != nullptr);
+            REQUIRE(group_record->dispatch->joined);
+            weak_receive_a = group_record->dispatch->receive_channel;
+        }
+        if (!close_first) {
+            runtime_a->mark_broken(0);
+        }
+    }
+
+    const auto wait_executor_idle = [&] {
+        const auto idle_deadline = std::chrono::steady_clock::now() + 5s;
+        for (;;) {
+            const auto snap = executor->snapshot();
+            if (snap.queued == 0U && snap.executing == 0U) {
+                break;
+            }
+            REQUIRE(std::chrono::steady_clock::now() < idle_deadline);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+
+    if (close_first) {
+        REQUIRE_EQ(srt_close(member_a), 0);
+        wait_executor_idle();
+        REQUIRE(weak_receive_a.expired());
+        REQUIRE(weak_runtime_a.expired());
+        {
+            std::lock_guard lock(group_record->mutex);
+            REQUIRE(group_record->dispatch != nullptr);
+            REQUIRE(group_record->dispatch->owner_runtime.expired());
+            REQUIRE(group_record->dispatch->receive_channel == nullptr);
+            REQUIRE(!group_record->dispatch->joined);
+        }
+    } else {
+        REQUIRE_EQ(srt_getsockstate(member_a), SRTS_BROKEN);
+    }
+
+    // Replacement Member B connects into the same multicast receiver group and
+    // installs fresh dispatch state instead of failing with SRT_ECONNSETUP.
+    const auto [member_b, control_b] = connect_member(29'602, 0x550002U);
+    REQUIRE_EQ(srt_getsockstate(member_b), SRTS_CONNECTED);
+    REQUIRE(weak_receive_a.expired());
+    REQUIRE(!control_a->has_ingress_route(
+        dispatch_group_id, nullptr, PacketIngress::unicast_session));
+
+    const auto socket_b = SocketRegistry::instance().find(member_b);
+    REQUIRE(socket_b != nullptr);
+    std::shared_ptr<ConnectionRuntime> runtime_b;
+    {
+        std::lock_guard lock(socket_b->mutex);
+        runtime_b = socket_b->runtime;
+    }
+    REQUIRE(runtime_b != nullptr);
+    std::shared_ptr<DatagramChannel> receive_b;
+    {
+        std::lock_guard lock(group_record->mutex);
+        REQUIRE(group_record->dispatch != nullptr);
+        REQUIRE_EQ(group_record->dispatch->owner_runtime.lock(), runtime_b);
+        receive_b = group_record->dispatch->receive_channel;
+        REQUIRE(receive_b != nullptr);
+        REQUIRE_EQ(group_record->dispatch->control_channel.lock(), control_b);
+        REQUIRE_EQ(group_record->dispatch->ingress_group_id, dispatch_group_id);
+        REQUIRE(group_record->dispatch->joined);
+    }
+    REQUIRE(receive_b->has_ingress_route(
+        dispatch_group_id, runtime_b.get(), PacketIngress::multicast_data));
+    REQUIRE(control_b->has_ingress_route(
+        dispatch_group_id, runtime_b.get(), PacketIngress::unicast_session));
+
+    if (!close_first) {
+        // Closing broken Member A after Member B already replaced it must leave
+        // Member B's active dispatch state intact and release runtime_a.
+        REQUIRE_EQ(srt_close(member_a), 0);
+        wait_executor_idle();
+        REQUIRE(weak_runtime_a.expired());
+        {
+            std::lock_guard lock(group_record->mutex);
+            REQUIRE_EQ(group_record->dispatch->owner_runtime.lock(), runtime_b);
+            REQUIRE_EQ(group_record->dispatch->receive_channel, receive_b);
+            REQUIRE(group_record->dispatch->joined);
+        }
+        REQUIRE(receive_b->has_ingress_route(
+            dispatch_group_id, runtime_b.get(), PacketIngress::multicast_data));
+        REQUIRE(control_b->has_ingress_route(dispatch_group_id, runtime_b.get(),
+            PacketIngress::unicast_session));
+    }
+}
+
 } // namespace
 
 TEST(multicast_receiver_post_attach_failure_preserves_existing_member_dispatch)
@@ -1043,4 +1381,13 @@ TEST(multicast_receiver_post_attach_failure_preserves_existing_member_dispatch)
     run_multicast_receiver_clobber_case(1);
     run_multicast_receiver_clobber_case(2);
 #endif
+}
+
+TEST(
+    multicast_receiver_replacement_member_succeeds_after_owner_closes_or_breaks)
+{
+    SKIP_UNLESS(loopback_multicast_join_available(),
+        "no loopback multicast join on this host");
+    run_multicast_receiver_replacement_case(true);
+    run_multicast_receiver_replacement_case(false);
 }

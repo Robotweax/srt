@@ -335,8 +335,25 @@ TEST(runtime_work_executor_overlapping_stops_preserve_accepted_coalesced_work)
     std::atomic_bool first_stop_done {false};
     std::atomic_bool second_stop_entered {false};
     std::atomic_bool second_stop_done {false};
+    std::thread first_stopper;
+    std::thread second_stopper;
+    struct StopperCleanup {
+        std::shared_ptr<WorkGate> gate;
+        std::thread& first;
+        std::thread& second;
+        ~StopperCleanup()
+        {
+            release_work_gate(gate);
+            if (first.joinable()) {
+                first.join();
+            }
+            if (second.joinable()) {
+                second.join();
+            }
+        }
+    } stopper_cleanup {gate, first_stopper, second_stopper};
 
-    std::thread first_stopper([&] {
+    first_stopper = std::thread([&] {
         executor->stop();
         first_stop_done.store(true, std::memory_order_release);
     });
@@ -349,7 +366,7 @@ TEST(runtime_work_executor_overlapping_stops_preserve_accepted_coalesced_work)
     }
     REQUIRE(!executor->snapshot().accepting);
 
-    std::thread second_stopper([&] {
+    second_stopper = std::thread([&] {
         second_stop_entered.store(true, std::memory_order_release);
         executor->stop();
         second_stop_done.store(true, std::memory_order_release);
