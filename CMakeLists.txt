@@ -356,7 +356,11 @@ if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
         src/compat/ag1_channel_lease.cpp
         src/compat/ag1_observer.cpp
         src/compat/ag1_configuration.cpp)
-    target_compile_definitions(robotweax_srt PUBLIC ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH)
+    # No installed header reads this macro. In-tree targets that include the
+    # library's sources still need it, so it stays in the build interface.
+    target_compile_definitions(robotweax_srt
+        PRIVATE ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        INTERFACE $<BUILD_INTERFACE:ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH>)
 endif()
 if(ROBOTWEAX_SRT_ENABLE_AG1_LOCK_DIAGNOSTICS)
     target_compile_definitions(robotweax_srt
@@ -461,10 +465,18 @@ if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_UDP_SEGMENTATION)
         INTERFACE $<BUILD_INTERFACE:ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION>)
 endif()
 if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1)
-    target_compile_definitions(robotweax_srt PUBLIC ROBOTWEAX_SRT_EXPERIMENTAL_ACP1)
+    # No installed header reads this macro. In-tree targets that include the
+    # library's sources still need it, so it stays in the build interface.
+    target_compile_definitions(robotweax_srt
+        PRIVATE ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+        INTERFACE $<BUILD_INTERFACE:ROBOTWEAX_SRT_EXPERIMENTAL_ACP1>)
 endif()
 if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL)
-    target_compile_definitions(robotweax_srt PUBLIC ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL)
+    # No installed header reads this macro. In-tree targets that include the
+    # library's sources still need it, so it stays in the build interface.
+    target_compile_definitions(robotweax_srt
+        PRIVATE ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+        INTERFACE $<BUILD_INTERFACE:ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL>)
 endif()
 if(ENABLE_AEAD_API_PREVIEW)
     target_compile_definitions(robotweax_srt
@@ -2933,15 +2945,6 @@ endif()
 set(ROBOTWEAX_SRT_PC_CFLAGS "")
 if(WIN32 AND BUILD_SHARED_LIBS)
     string(APPEND ROBOTWEAX_SRT_PC_CFLAGS " -DROBOTWEAX_SRT_SHARED -DSRT_DYNAMIC")
-endif()
-if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1)
-    string(APPEND ROBOTWEAX_SRT_PC_CFLAGS " -DROBOTWEAX_SRT_EXPERIMENTAL_ACP1")
-endif()
-if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
-    string(APPEND ROBOTWEAX_SRT_PC_CFLAGS " -DROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH")
-endif()
-if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL)
-    string(APPEND ROBOTWEAX_SRT_PC_CFLAGS " -DROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL")
 endif()
 if(ENABLE_AEAD_API_PREVIEW)
     string(APPEND ROBOTWEAX_SRT_PC_CFLAGS " -DENABLE_AEAD_API_PREVIEW")
