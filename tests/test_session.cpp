@@ -7919,9 +7919,9 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
     const std::array<std::byte, 1> payload {std::byte {'f'}};
 
     // 1. File stream mode ignores stale/far-ahead/already-received DROPREQ,
-    // rejects malformed DROPREQ without unrecoverable_peer_drop, and flags
-    // unrecoverable_peer_drop when an in-window DROPREQ covers missing bytes.
-    // File message mode still accepts DROPREQ normally.
+    // rejects malformed DROPREQ as invalid_control_payload, and returns
+    // Error::unrecoverable_peer_drop when an in-window DROPREQ covers missing
+    // bytes. File message mode still accepts DROPREQ normally.
     for (const bool message_api : {false, true}) {
         ReliabilitySession file_receiver {{
             .local_initial_sequence = SequenceNumber {1},
@@ -7945,7 +7945,6 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
             malformed_drop.payload = std::span {storage}.first(4U);
             const auto malformed = file_receiver.receive(malformed_drop, 120);
             REQUIRE_EQ(malformed.error, Error::invalid_control_payload);
-            REQUIRE(!malformed.unrecoverable_peer_drop);
 
             const auto stale = file_receiver.receive(
                 encode_and_decode(
@@ -7955,7 +7954,6 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
                     storage),
                 130);
             REQUIRE(stale);
-            REQUIRE(!stale.unrecoverable_peer_drop);
 
             const auto far_ahead = file_receiver.receive(
                 encode_and_decode(
@@ -7965,7 +7963,6 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
                     storage),
                 140);
             REQUIRE(far_ahead);
-            REQUIRE(!far_ahead.unrecoverable_peer_drop);
 
             const auto already_received = file_receiver.receive(
                 encode_and_decode(
@@ -7975,7 +7972,6 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
                     storage),
                 150);
             REQUIRE(already_received);
-            REQUIRE(!already_received.unrecoverable_peer_drop);
         }
 
         const auto drop = encode_and_decode(
@@ -7984,13 +7980,14 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
             storage);
         const auto processed = file_receiver.receive(drop, 200);
         if (!message_api) {
-            REQUIRE_EQ(processed.error, Error::invalid_control_payload);
-            REQUIRE(processed.unrecoverable_peer_drop);
+            REQUIRE_EQ(processed.error, Error::unrecoverable_peer_drop);
+            REQUIRE_EQ(describe(processed.error),
+                std::string_view {
+                    "unrecoverable peer drop on lossless stream"});
             REQUIRE_EQ(file_receiver.receive_buffer().next_ack_sequence(),
                 SequenceNumber {50});
         } else {
             REQUIRE(processed);
-            REQUIRE(!processed.unrecoverable_peer_drop);
             REQUIRE_EQ(file_receiver.receive_buffer().next_ack_sequence(),
                 SequenceNumber {51});
         }

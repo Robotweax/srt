@@ -222,8 +222,11 @@ signaled only by orderly peer shutdown or connection close.
 In File stream mode (`SRTT_FILE` with `SRTO_MESSAGEAPI=0`), an in-window
 `DROPREQ` covering one or more unreceived sequence numbers breaks the
 connection immediately rather than silently creating a byte-stream hole or
-stalling in infinite NAK retries. Malformed, out-of-window, or already-received
-`DROPREQ` ranges are ignored without breaking the stream.
+stalling in infinite NAK retries. This is an intentional stream-integrity
+deviation from Haivision `1.5.7`, which applies peer drop requests (for
+example when a stream sender uses `srt_sendmsg2` with a finite `msgttl`) and
+continues delivering a truncated byte stream. Malformed, out-of-window, or
+already-received `DROPREQ` ranges are ignored without breaking the stream.
 
 ## Backup and Broadcast member acknowledgements
 

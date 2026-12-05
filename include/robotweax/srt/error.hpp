@@ -23,6 +23,7 @@ enum class Error : std::uint8_t {
     cryptographic_failure,
     authentication_failure,
     invalid_payload_size,
+    unrecoverable_peer_drop,
 };
 
 [[nodiscard]] constexpr std::string_view describe(Error error) noexcept
@@ -47,6 +48,8 @@ enum class Error : std::uint8_t {
         return "authenticated decryption failed";
     case Error::invalid_payload_size:
         return "invalid protected payload size";
+    case Error::unrecoverable_peer_drop:
+        return "unrecoverable peer drop on lossless stream";
     }
     return "unknown error";
 }

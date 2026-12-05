@@ -183,7 +183,6 @@ struct ReliabilityProcessResult {
     // of anything it held itself.
     bool receiver_member_copy_behind_group = false;
     bool receiver_filter_control_packet = false;
-    bool unrecoverable_peer_drop = false;
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept
     {

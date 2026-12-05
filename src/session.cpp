@@ -1669,10 +1669,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             for (std::uint32_t offset = begin_offset; offset <= end_offset;
                 ++offset) {
                 if (!receive_buffer_.contains_data(floor.advanced(offset))) {
-                    return {
-                        .error = Error::invalid_control_payload,
-                        .unrecoverable_peer_drop = true,
-                    };
+                    return {.error = Error::unrecoverable_peer_drop};
                 }
             }
             return result;
