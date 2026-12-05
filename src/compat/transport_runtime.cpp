@@ -5215,8 +5215,7 @@ ConnectionRuntime::maximum_loss_ranges_for_segment_size() const noexcept
     const std::size_t segment = options_.maximum_segment_size();
     const std::size_t ranges =
         segment > overhead ? (segment - overhead) / 8U : 0U;
-    return std::clamp<std::size_t>(
-        ranges, 1U, maximum_loss_ranges_per_report);
+    return std::clamp<std::size_t>(ranges, 1U, maximum_loss_ranges_per_report);
 }
 
 bool ConnectionRuntime::report_filter_losses_locked(

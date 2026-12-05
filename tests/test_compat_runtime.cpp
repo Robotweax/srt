@@ -16363,10 +16363,11 @@ TEST(compat_runtime_splits_naks_to_fit_the_negotiated_segment_size)
         .initial_sequence = SequenceNumber {10},
         .flow_window_packets = 256,
         .options = options,
-        .negotiated_options = {
-            .periodic_nak = true,
-            .retransmit_flag = true,
-        },
+        .negotiated_options =
+            {
+                .periodic_nak = true,
+                .retransmit_flag = true,
+            },
         .origin = ConnectionRuntime::Clock::now(),
         .now_function = injected_now,
         .now_context = &now,
@@ -16403,8 +16404,10 @@ TEST(compat_runtime_splits_naks_to_fit_the_negotiated_segment_size)
         while (!loss_payload.empty()) {
             const auto loss = decode_loss_range(loss_payload);
             REQUIRE(loss);
-            reported_packets += static_cast<std::size_t>(
-                loss.range.last.distance_from(loss.range.first)) + 1U;
+            reported_packets +=
+                static_cast<std::size_t>(
+                    loss.range.last.distance_from(loss.range.first))
+                + 1U;
             loss_payload = loss_payload.subspan(loss.bytes_consumed);
         }
     }
