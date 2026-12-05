@@ -34,7 +34,7 @@ handshake, and encryption profile are separate version axes. In particular,
 release number.
 
 Version 0.3 is a pre-1.0 release. Rebuild applications and dependencies when
-moving from ABI line 0.2 to 0.3. See the [0.3.5 release notes](docs/release-notes-0.3.5.md)
+moving from ABI line 0.2 to 0.3. See the [0.3.7 release notes](docs/release-notes-0.3.7.md)
 and [0.1-to-0.2 migration guide](docs/migration-0.2.md).
 
 See the [ecosystem support matrix](docs/compatibility.md#ecosystem-build-profiles)

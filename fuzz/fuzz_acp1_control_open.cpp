@@ -16,6 +16,11 @@ struct EstablishedPair {
     bool valid = false;
 };
 
+// Setup costs two 200,000-iteration PBKDF2 derivations per pair, so the pairs
+// are established once. The control counters they keep do not make an input
+// depend on earlier ones: unauthenticated input cannot commit replay state,
+// and each sealed control is opened at once, so both counters advance in step
+// and every input takes the "one newer, then replayed" path.
 std::array<EstablishedPair, 4>& established_pairs()
 {
     static std::array<EstablishedPair, 4> pairs {};
