@@ -786,6 +786,7 @@ private:
         bool action_slot_available, std::uint64_t now_microseconds) noexcept;
     void append_pending_drop_requests(ReliabilityActions& actions) noexcept;
     void compact_sensor_retired_prefix() noexcept;
+    void prune_peer_window_sequence() noexcept;
     void update_loss_timer(
         std::uint64_t now_microseconds) noexcept;
     void observe_tsbpd_drift(PacketTimestamp timestamp,
@@ -795,6 +796,9 @@ private:
     // Exclusive cumulative peer ACK boundary. Local TTL/TLPKTDROP advancement
     // of the send buffer is not evidence that the receiver has the sources.
     SequenceNumber peer_acknowledged_sequence_;
+    std::optional<SequenceNumber> last_peer_window_sequence_;
+    std::optional<std::uint32_t> last_peer_window_ack_number_;
+    bool peer_uses_32bit_ack_numbers_ = false;
     ReceiveBuffer receive_buffer_;
     // Construction-sized balanced identity index with subtree deadlines.
     detail::PeerDropQueue pending_peer_drops_;

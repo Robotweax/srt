@@ -7687,6 +7687,158 @@ TEST(session_retries_reopened_zero_window_full_ack_until_ackack_confirms_it)
             storage),
         52'000));
     REQUIRE_EQ(receiver.poll_timers(60'500).size, 0U);
+
+    // Reordered equal-sequence Full ACKs: if the reopen Full ACK arrives at
+    // the sender before the older zero-window Full ACK (both carrying the same
+    // cumulative next_sequence), the older ACK number must not overwrite newer
+    // credit even though ACKACK stops reopen retries on the receiver.
+    ReliabilitySession reorder_sender {{
+        .local_initial_sequence = SequenceNumber {10},
+        .peer_initial_sequence = SequenceNumber {100},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+        .maximum_payload_size = 1,
+    }};
+    reorder_sender.configure_live({}, 0, PacketTimestamp {0});
+    ReliabilitySession reorder_receiver {{
+        .local_initial_sequence = SequenceNumber {100},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 2,
+    }};
+    reorder_receiver.configure_live({}, 0, PacketTimestamp {0});
+
+    for (unsigned i = 0; i < 3; ++i) {
+        REQUIRE_EQ(
+            reorder_sender.queue_message(payload, PacketTimestamp {i + 1U}),
+            Error::none);
+    }
+    PacketPacer pacer {1'000'000'000ULL, 2U};
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto outbound =
+            reorder_sender.next_paced_data_packet(pacer, 100U + i * 10U);
+        REQUIRE(outbound.has_value());
+        PacketView wire_data {
+            .kind = PacketKind::data,
+            .data = outbound->header,
+            .payload = outbound->payload,
+        };
+        REQUIRE(reorder_receiver.receive(wire_data, 200U + i * 10U));
+    }
+    REQUIRE(!reorder_sender.next_paced_data_packet(pacer, 500U).has_value());
+
+    const auto older_zero_ack = reorder_receiver.poll_timers(10'200U);
+    REQUIRE_EQ(older_zero_ack.size, 1U);
+    REQUIRE_EQ(older_zero_ack.values[0]
+                   .acknowledgement.available_receive_buffer_packets,
+        0U);
+
+    REQUIRE(reorder_receiver.pop_message(output));
+    REQUIRE(reorder_receiver.pop_message(output));
+    reorder_receiver.note_receive_buffer_released(10'500U);
+    const auto newer_reopen_ack = reorder_receiver.poll_timers(10'500U);
+    REQUIRE_EQ(newer_reopen_ack.size, 1U);
+    REQUIRE_EQ(newer_reopen_ack.values[0]
+                   .acknowledgement.available_receive_buffer_packets,
+        2U);
+    REQUIRE_EQ(newer_reopen_ack.values[0].acknowledgement.next_sequence,
+        older_zero_ack.values[0].acknowledgement.next_sequence);
+
+    // Deliver newer reopen ACK first, then older zero-window ACK second,
+    // before the sender's next paced send attempt.
+    std::array<std::byte, 64> ack_reopen_buf {};
+    std::array<std::byte, 64> ack_zero_buf {};
+    const auto first_processed = reorder_sender.receive(
+        encode_and_decode(newer_reopen_ack.values[0], ack_reopen_buf), 11'000U);
+    REQUIRE(first_processed);
+    REQUIRE_EQ(first_processed.peer_available_receive_buffer_packets,
+        std::optional<std::uint32_t> {2U});
+    pacer.set_flow_window(
+        *first_processed.peer_available_receive_buffer_packets);
+
+    const auto second_processed = reorder_sender.receive(
+        encode_and_decode(older_zero_ack.values[0], ack_zero_buf), 11'100U);
+    REQUIRE(second_processed);
+    REQUIRE(
+        !second_processed.peer_available_receive_buffer_packets.has_value());
+
+    // Deliver both ACKACKs to the receiver: reopen retries stop, and the
+    // sender still holds open flow-window credit and transmits DATA(12).
+    for (const auto* res : {&first_processed, &second_processed}) {
+        REQUIRE_EQ(res->actions.size, 1U);
+        REQUIRE(reorder_receiver.receive(
+            encode_and_decode(res->actions.values[0], storage), 12'000U));
+    }
+    REQUIRE_EQ(reorder_receiver.poll_timers(25'000U).size, 0U);
+    const auto resumed = reorder_sender.next_paced_data_packet(pacer, 12'100U);
+    REQUIRE(resumed.has_value());
+    REQUIRE_EQ(resumed->header.sequence, SequenceNumber {12});
+
+    // Also verify 32-bit (UINT32_MAX -> 1) and libsrt 31-bit (0x7fffffff -> 0)
+    // Full ACK number wraparound ordering at equal cumulative sequence.
+    for (const bool mode_32bit : {true, false}) {
+        ReliabilitySession wrap_sender {{
+            .local_initial_sequence = SequenceNumber {50},
+            .peer_initial_sequence = SequenceNumber {1},
+            .send_capacity_packets = 4,
+            .receive_capacity_packets = 4,
+            .maximum_payload_size = 1,
+        }};
+        if (mode_32bit) {
+            const ReliabilityAction seed_high_bit {
+                .kind = ReliabilityActionKind::acknowledgement,
+                .acknowledgement =
+                    {
+                        .kind = AcknowledgementKind::full,
+                        .acknowledgement_number = 0xffff'fffeU,
+                        .next_sequence = SequenceNumber {50},
+                        .available_receive_buffer_packets = 1,
+                    },
+            };
+            REQUIRE(wrap_sender.receive(
+                encode_and_decode(seed_high_bit, storage), 100U));
+        }
+        const std::uint32_t older_num = mode_32bit
+            ? std::numeric_limits<std::uint32_t>::max()
+            : 0x7fff'ffffU;
+        const std::uint32_t newer_num = mode_32bit ? 1U : 0U;
+        const Acknowledgement wrapped_newer_ack {
+            .kind = AcknowledgementKind::full,
+            .acknowledgement_number = newer_num,
+            .next_sequence = SequenceNumber {50},
+            .available_receive_buffer_packets = 4,
+        };
+        std::array<std::byte, 28> newer_payload {};
+        REQUIRE(
+            encode_acknowledgement_payload(wrapped_newer_ack, newer_payload));
+        MutablePacketView newer_wire;
+        newer_wire.kind = PacketKind::control;
+        newer_wire.control.type = ControlType::acknowledgement;
+        newer_wire.control.type_specific = newer_num;
+        newer_wire.control.destination_socket_id = 77;
+        newer_wire.payload = newer_payload;
+        std::array<std::byte, packet_header_size + 28U> newer_datagram {};
+        REQUIRE(encode_packet(newer_wire, newer_datagram));
+        const auto newer_decoded = decode_packet(newer_datagram);
+        REQUIRE(newer_decoded);
+
+        const ReliabilityAction pre_wrap_older {
+            .kind = ReliabilityActionKind::acknowledgement,
+            .acknowledgement =
+                {
+                    .kind = AcknowledgementKind::full,
+                    .acknowledgement_number = older_num,
+                    .next_sequence = SequenceNumber {50},
+                    .available_receive_buffer_packets = 0,
+                },
+        };
+        const auto newer_res = wrap_sender.receive(newer_decoded.packet, 200U);
+        REQUIRE_EQ(newer_res.peer_available_receive_buffer_packets,
+            std::optional<std::uint32_t> {4U});
+        const auto older_res = wrap_sender.receive(
+            encode_and_decode(pre_wrap_older, storage), 210U);
+        REQUIRE(!older_res.peer_available_receive_buffer_packets.has_value());
+    }
 }
 
 TEST(session_file_pacing_preserves_peer_flow_window_and_grows_slow_start)

@@ -16138,6 +16138,62 @@ TEST(compat_runtime_recovers_from_lost_zero_window_reopen_full_ack)
         receiver.process_packet(decoded.packet, sender_ep);
     }
     REQUIRE(saw_third_data);
+
+    // Second round: fill the 2-packet receive window again (502 already held,
+    // queue 503 and 504), capture the zero-window Full ACK and the immediate
+    // reopen Full ACK at the same cumulative sequence (504), and deliver them
+    // to the sender in REVERSE order before the sender's next poll().
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE_EQ(sender.queue_message(payload, 0, true, false, -1).status,
+            MessageIoStatus::success);
+    }
+    for (unsigned step = 0; step < 4; ++step) {
+        now += 2'000;
+        (void)sender.poll();
+    }
+    for (const auto& datagram : take_datagrams(sender_out)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        receiver.process_packet(decoded.packet, sender_ep);
+    }
+    now += 15'000;
+    (void)receiver.poll();
+    const auto zero_ack_datagrams = take_datagrams(receiver_out);
+    REQUIRE_EQ(zero_ack_datagrams.size(), 1U);
+
+    now += 500;
+    REQUIRE_EQ(receiver.receive_message(output, false, -1).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(receiver.receive_message(output, false, -1).status,
+        MessageIoStatus::success);
+    (void)receiver.poll();
+    const auto reopen_ack_datagrams = take_datagrams(receiver_out);
+    REQUIRE_EQ(reopen_ack_datagrams.size(), 1U);
+
+    // Deliver reopen Full ACK FIRST, then older zero-window Full ACK SECOND,
+    // before calling sender.poll().
+    const auto reopen_pkt = decode_packet(reopen_ack_datagrams.front());
+    const auto zero_pkt = decode_packet(zero_ack_datagrams.front());
+    REQUIRE(reopen_pkt);
+    REQUIRE(zero_pkt);
+    sender.process_packet(reopen_pkt.packet, receiver_ep);
+    sender.process_packet(zero_pkt.packet, receiver_ep);
+    REQUIRE_EQ(
+        sender.statistics(false, true).instantaneous.flow_window_packets, 2U);
+
+    // Deliver ACKACKs back to receiver (stopping reopen retries) and verify
+    // sender immediately transmits queued DATA(504) on poll().
+    now += 2'000;
+    (void)sender.poll();
+    bool saw_reordered_resume_data = false;
+    for (const auto& datagram : take_datagrams(sender_out)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        saw_reordered_resume_data |= decoded.packet.kind == PacketKind::data
+            && decoded.packet.data.sequence == SequenceNumber {504};
+        receiver.process_packet(decoded.packet, sender_ep);
+    }
+    REQUIRE(saw_reordered_resume_data);
 }
 
 TEST(compat_runtime_file_congestion_window_limit_blocks_without_busy_spin)
