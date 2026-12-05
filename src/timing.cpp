@@ -582,6 +582,31 @@ bool TsbpdClock::too_late(PacketTimestamp timestamp,
         && now_microseconds - delivery > tolerance_microseconds;
 }
 
+void TsbpdClock::advance_idle_epoch(std::uint64_t arrival_microseconds) noexcept
+{
+    // Keep idle connections on the local elapsed-time epoch. A control's
+    // timestamp is only a drift sample, never the epoch reference. This
+    // also avoids the half-wrap ambiguity after a long DATA-free interval.
+    const auto local_source_time =
+        static_cast<std::int64_t>(arrival_microseconds)
+        - time_base_microseconds_ - applied_drift_microseconds_;
+    if (local_source_time > 0) {
+        latest_unwrapped_timestamp_ = std::max(latest_unwrapped_timestamp_,
+            static_cast<std::uint64_t>(local_source_time));
+    }
+}
+
+void TsbpdClock::observe_idle_arrival(
+    std::uint64_t arrival_microseconds) noexcept
+{
+    if (shared_state_) {
+        std::lock_guard lock(shared_state_->mutex);
+        shared_state_->clock.observe_idle_arrival(arrival_microseconds);
+        return;
+    }
+    advance_idle_epoch(arrival_microseconds);
+}
+
 DriftUpdate TsbpdClock::observe_arrival(PacketTimestamp timestamp,
     std::uint64_t arrival_microseconds,
     std::optional<std::uint32_t> round_trip_time_microseconds,
@@ -596,18 +621,8 @@ DriftUpdate TsbpdClock::observe_arrival(PacketTimestamp timestamp,
         && round_trip_time_microseconds.has_value()) {
         first_round_trip_time_microseconds_ = round_trip_time_microseconds;
     }
-    if (!advance_epoch) {
-        // Keep idle connections on the local elapsed-time epoch. A control's
-        // timestamp is only a drift sample, never the epoch reference. This
-        // also avoids the half-wrap ambiguity after a long DATA-free interval.
-        const auto local_source_time =
-            static_cast<std::int64_t>(arrival_microseconds)
-            - time_base_microseconds_ - applied_drift_microseconds_;
-        if (local_source_time > 0) {
-            latest_unwrapped_timestamp_ = std::max(latest_unwrapped_timestamp_,
-                static_cast<std::uint64_t>(local_source_time));
-        }
-    }
+    if (!advance_epoch)
+        advance_idle_epoch(arrival_microseconds);
     const auto unwrapped =
         advance_epoch ? unwrap(timestamp) : project(timestamp);
     // An estimator's startup default is not a path-delay observation. Keep
