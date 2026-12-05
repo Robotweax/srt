@@ -1190,8 +1190,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             // A packet that was not stored must not move the clock: its
             // timestamp is only projected for the statistics.
             const std::uint64_t delivery =
-                tsbpd_clock_->control_delivery_time(
-                    packet.data.timestamp);
+                tsbpd_clock_->control_delivery_time(packet.data.timestamp);
             if (now_microseconds > delivery) {
                 result.receiver_belated_delay_microseconds =
                     now_microseconds - delivery;

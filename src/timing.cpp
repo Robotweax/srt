@@ -582,8 +582,7 @@ bool TsbpdClock::too_late(PacketTimestamp timestamp,
         && now_microseconds - delivery > tolerance_microseconds;
 }
 
-void TsbpdClock::advance_idle_epoch(
-    std::uint64_t arrival_microseconds) noexcept
+void TsbpdClock::advance_idle_epoch(std::uint64_t arrival_microseconds) noexcept
 {
     // Keep idle connections on the local elapsed-time epoch. A control's
     // timestamp is only a drift sample, never the epoch reference. This

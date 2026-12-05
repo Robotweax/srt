@@ -8152,10 +8152,12 @@ TEST(session_belated_packets_cannot_move_the_tsbpd_epoch)
         .send_capacity_packets = 8,
         .receive_capacity_packets = 8,
     }};
-    receiver.configure_live({
-        .receive_tsbpd = true,
-        .retransmit_flag = true,
-    }, 1'000, PacketTimestamp {0});
+    receiver.configure_live(
+        {
+            .receive_tsbpd = true,
+            .retransmit_flag = true,
+        },
+        1'000, PacketTimestamp {0});
 
     const std::array<std::byte, 1> payload {std::byte {'t'}};
     std::array<std::byte, 1> output {};
@@ -8196,8 +8198,8 @@ TEST(session_keepalives_keep_the_idle_epoch_without_the_drift_tracer)
         .send_capacity_packets = 8,
         .receive_capacity_packets = 8,
     }};
-    receiver.configure_live({.receive_tsbpd = true},
-        1'000'000, PacketTimestamp {0});
+    receiver.configure_live(
+        {.receive_tsbpd = true}, 1'000'000, PacketTimestamp {0});
     SocketOptions options;
     REQUIRE_EQ(options.set(SocketOption::drift_tracer, 0), Error::none);
     REQUIRE_EQ(receiver.apply_dynamic_options(options), Error::none);
@@ -8210,7 +8212,7 @@ TEST(session_keepalives_keep_the_idle_epoch_without_the_drift_tracer)
     const std::array<std::byte, 4> padding {};
     keepalive.payload = padding;
     for (std::uint64_t elapsed = 1'000'000U; elapsed < idle;
-         elapsed += 1'000'000U) {
+        elapsed += 1'000'000U) {
         keepalive.control.timestamp =
             PacketTimestamp {static_cast<std::uint32_t>(elapsed)};
         REQUIRE(receiver.receive(keepalive, 1'000'000U + elapsed));
