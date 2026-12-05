@@ -15,7 +15,9 @@ AcknowledgementTracker::AcknowledgementTracker(std::size_t capacity)
 }
 
 void AcknowledgementTracker::record(std::uint32_t acknowledgement_number,
-    std::uint64_t sent_at_microseconds) noexcept
+    std::uint64_t sent_at_microseconds,
+    std::uint32_t advertised_receive_window_packets,
+    std::uint64_t zero_window_generation) noexcept
 {
     if (acknowledgement_number == 0U) {
         return;
@@ -24,7 +26,28 @@ void AcknowledgementTracker::record(std::uint32_t acknowledgement_number,
     entry = {
         .acknowledgement_number = acknowledgement_number,
         .sent_at_microseconds = sent_at_microseconds,
+        .advertised_receive_window_packets = advertised_receive_window_packets,
+        .zero_window_generation = zero_window_generation,
         .active = true,
+    };
+}
+
+std::optional<AcknowledgementTracker::ConfirmedAcknowledgement>
+AcknowledgementTracker::peek_confirmed(std::uint32_t acknowledgement_number,
+    std::uint64_t received_at_microseconds) const noexcept
+{
+    if (acknowledgement_number == 0U) {
+        return std::nullopt;
+    }
+    const auto& entry = entries_[acknowledgement_number % entries_.size()];
+    if (!entry.active || entry.acknowledgement_number != acknowledgement_number
+        || received_at_microseconds < entry.sent_at_microseconds) {
+        return std::nullopt;
+    }
+    return ConfirmedAcknowledgement {
+        .advertised_receive_window_packets =
+            entry.advertised_receive_window_packets,
+        .zero_window_generation = entry.zero_window_generation,
     };
 }
 

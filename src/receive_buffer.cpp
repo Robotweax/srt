@@ -77,6 +77,16 @@ void ReceiveBuffer::advance_frontier(std::size_t packets) noexcept
     first_stored_sequence_ =
         first_stored_sequence_.advanced(static_cast<std::uint32_t>(packets));
     classified_loss_prefix_ -= std::min(packets, classified_loss_prefix_);
+    if (discarding_message_.has_value()) {
+        constexpr std::uint64_t maximum_discarding_message_span = 1ULL << 25U;
+        if (packets
+            >= maximum_discarding_message_span - discarding_message_span_) {
+            discarding_message_.reset();
+            discarding_message_span_ = 0U;
+        } else {
+            discarding_message_span_ += packets;
+        }
+    }
 }
 
 std::optional<std::size_t> ReceiveBuffer::next_occupied_bit(std::size_t level,
@@ -349,12 +359,16 @@ void ReceiveBuffer::trim_dropped_prefix() noexcept
                 return;
             }
             if (discarding_message_.has_value()
-                && slot.header.message_number != *discarding_message_) {
+                && (slot.header.message_number != *discarding_message_
+                    || slot.header.boundary == MessageBoundary::first
+                    || slot.header.boundary == MessageBoundary::solo)) {
                 discarding_message_.reset();
+                discarding_message_span_ = 0U;
             }
             if (!discarding_message_.has_value()
                 && message_rejected(slot.header.message_number)) {
                 discarding_message_ = slot.header.message_number;
+                discarding_message_span_ = 0U;
             }
             if (!discarding_message_.has_value()) {
                 return;
@@ -366,6 +380,7 @@ void ReceiveBuffer::trim_dropped_prefix() noexcept
             if (slot.header.boundary == MessageBoundary::last
                 || slot.header.boundary == MessageBoundary::solo) {
                 discarding_message_.reset();
+                discarding_message_span_ = 0U;
             }
         }
         index_occupied(head_, false);
@@ -396,9 +411,12 @@ void ReceiveBuffer::discard_message_payload(SequenceNumber sequence) noexcept
 
 ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
 {
-    if (packet.kind != PacketKind::data
-        || packet.payload.size() > maximum_data_payload_size) {
+    if (packet.kind != PacketKind::data) {
         return {.error = Error::invalid_packet_type};
+    }
+    if (packet.payload.empty()
+        || packet.payload.size() > maximum_data_payload_size) {
+        return {.error = Error::invalid_payload_size};
     }
     const auto sequence = packet.data.sequence;
     const std::int32_t signed_offset = sequence.distance_from(first_stored_sequence_);
@@ -1124,6 +1142,13 @@ Error ReceiveBuffer::discard_before(
     for (std::size_t index = 0; index < inspected; ++index) {
         auto& slot = slots_[(head_ + index) % capacity()];
         if (slot.occupied) {
+            if (discarding_message_.has_value()
+                && (slot.header.message_number != *discarding_message_
+                    || slot.header.boundary == MessageBoundary::last
+                    || slot.header.boundary == MessageBoundary::solo)) {
+                discarding_message_.reset();
+                discarding_message_span_ = 0U;
+            }
             buffered_payload_bytes_ -=
                 static_cast<std::size_t>(slot.payload_size)
                 - static_cast<std::size_t>(slot.payload_offset);
@@ -1132,6 +1157,7 @@ Error ReceiveBuffer::discard_before(
         }
         index_occupied((head_ + index) % capacity(), false);
         remove_rejected_message(slot);
+        clear_gap_deadline(slot);
         slot = {};
     }
     if (count >= slots_.size()) {
@@ -1140,6 +1166,9 @@ Error ReceiveBuffer::discard_before(
         }
         occupied_ = 0U;
         buffered_payload_bytes_ = 0U;
+        armed_gap_deadlines_ = 0U;
+        discarding_message_.reset();
+        discarding_message_span_ = 0U;
     }
     advance_frontier(count);
     if (next_ack_sequence_.distance_from(next_sequence) < 0) {
@@ -1148,6 +1177,13 @@ Error ReceiveBuffer::discard_before(
         // this walk, reading it later moves the frontier past the ACK point,
         // which then can never advance again.
         advance_acknowledgement();
+    }
+    if (rejected_root_ != no_rejected_node || discarding_message_.has_value()) {
+        trim_dropped_prefix();
+        if (first_stored_sequence_.distance_from(next_ack_sequence_) > 0) {
+            next_ack_sequence_ = first_stored_sequence_;
+            advance_acknowledgement();
+        }
     }
     refresh_first_buffered_timestamp();
     return Error::none;

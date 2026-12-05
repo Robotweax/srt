@@ -14926,6 +14926,7 @@ TEST(
                     header.message_number = ++discarded;
                     header.encryption_key = EncryptionKey::even;
                     header.destination_socket_id = 1;
+                    packet.payload = payload;
                     ++received;
                     const auto encoded = encode_packet(packet, storage);
                     return {.bytes_transferred = encoded.bytes_written,
@@ -15916,4 +15917,424 @@ TEST(npd_malformed_data_does_not_refresh_fec_liveness)
             }
         }
     }
+}
+
+TEST(compat_runtime_rejects_empty_plaintext_ctr_and_gcm_data_without_eof)
+{
+    const Ipv4Endpoint peer {{192, 0, 2, 91}, 15'091};
+    for (const int variant : {0, 1, 2}) {
+        SocketOptions options;
+        REQUIRE_EQ(
+            options.set(SocketOption::transmission_type, 1), Error::none);
+        std::shared_ptr<CryptoSession> sender_crypto;
+        std::shared_ptr<CryptoSession> receiver_crypto;
+        if (variant != 0) {
+            const CryptoMode mode =
+                variant == 2 ? CryptoMode::aes_gcm : CryptoMode::aes_ctr;
+            const CryptoConfiguration crypto_cfg {
+                .passphrase = "empty-data-eof-guard-passphrase",
+                .mode = mode,
+                .enable_aes_gcm = mode == CryptoMode::aes_gcm,
+                .key_length = 16,
+            };
+            sender_crypto = std::make_shared<CryptoSession>(crypto_cfg);
+            receiver_crypto = std::make_shared<CryptoSession>(crypto_cfg);
+            REQUIRE_EQ(sender_crypto->start_initiator(), Error::none);
+            REQUIRE_EQ(receiver_crypto->accept_key_material(
+                           sender_crypto->pending_key_material(), true),
+                Error::none);
+            REQUIRE_EQ(sender_crypto->acknowledge_key_material(
+                           receiver_crypto->key_material_response(), true),
+                Error::none);
+            confirm_directional_test_keys(*sender_crypto, *receiver_crypto);
+        }
+
+        std::uint64_t now = 1'000;
+        ConnectionRuntime receiver {{
+            .peer = peer,
+            .peer_socket_id = 910,
+            .initial_sequence = SequenceNumber {400},
+            .options = options,
+            .crypto = receiver_crypto,
+            .now_function = injected_now,
+            .now_context = &now,
+        }};
+
+        PacketView zero_packet;
+        zero_packet.kind = PacketKind::data;
+        zero_packet.data.sequence = SequenceNumber {400};
+        zero_packet.data.message_number = 1;
+        zero_packet.data.boundary = MessageBoundary::solo;
+        zero_packet.data.in_order = true;
+        zero_packet.data.destination_socket_id = 910;
+        std::array<std::byte, srt_gcm_authentication_tag_size> tag_only {};
+        if (variant == 1) {
+            zero_packet.data.encryption_key =
+                sender_crypto->active_sender_key();
+        } else if (variant == 2) {
+            REQUIRE_EQ(
+                sender_crypto->prepare_data_sequence(zero_packet.data.sequence),
+                Error::none);
+            zero_packet.data.encryption_key =
+                sender_crypto->active_sender_key();
+            EncryptionKey key = EncryptionKey::none;
+            REQUIRE_EQ(
+                sender_crypto->seal(zero_packet.data, {}, {}, tag_only, key),
+                Error::none);
+            zero_packet.data.encryption_key = key;
+            zero_packet.payload = tag_only;
+        }
+        receiver.process_packet(zero_packet, peer);
+
+        std::array<std::byte, 16> output {};
+        const auto after_zero = receiver.receive_stream(output, false, -1);
+        REQUIRE_EQ(after_zero.status, MessageIoStatus::would_block);
+
+        // A subsequent valid 2-byte stream packet at sequence 400 succeeds.
+        const std::array<std::byte, 2> valid_plain {
+            std::byte {'o'}, std::byte {'k'}};
+        std::array<std::byte, 2 + srt_gcm_authentication_tag_size> wire {};
+        PacketView valid_packet = zero_packet;
+        if (variant == 0) {
+            valid_packet.payload = valid_plain;
+        } else if (variant == 1) {
+            EncryptionKey key = EncryptionKey::none;
+            REQUIRE_EQ(sender_crypto->encrypt(valid_packet.data.sequence,
+                           valid_plain, std::span {wire}.first(2), key),
+                Error::none);
+            valid_packet.data.encryption_key = key;
+            valid_packet.payload = std::span {wire}.first(2);
+        } else {
+            REQUIRE_EQ(sender_crypto->prepare_data_sequence(
+                           valid_packet.data.sequence),
+                Error::none);
+            valid_packet.data.encryption_key =
+                sender_crypto->active_sender_key();
+            EncryptionKey key = EncryptionKey::none;
+            REQUIRE_EQ(sender_crypto->seal(valid_packet.data, valid_plain,
+                           std::span {wire}.first(2),
+                           std::span {wire}.subspan(2), key),
+                Error::none);
+            valid_packet.data.encryption_key = key;
+            valid_packet.payload = wire;
+        }
+        now = 1'500;
+        receiver.process_packet(valid_packet, peer);
+        const auto delivered = receiver.receive_stream(output, false, -1);
+        REQUIRE_EQ(delivered.status, MessageIoStatus::success);
+        REQUIRE_EQ(delivered.bytes, 2U);
+        REQUIRE_EQ(output[0], std::byte {'o'});
+        REQUIRE_EQ(output[1], std::byte {'k'});
+    }
+}
+
+TEST(compat_runtime_recovers_from_lost_zero_window_reopen_full_ack)
+{
+    const auto sender_channel = std::make_shared<DatagramChannel>();
+    const auto receiver_channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams sender_out;
+    CapturedDatagrams receiver_out;
+    sender_channel->set_send_hook_for_testing(capture_datagram, &sender_out);
+    receiver_channel->set_send_hook_for_testing(
+        capture_datagram, &receiver_out);
+
+    const Ipv4Endpoint sender_ep {{192, 0, 2, 92}, 15'092};
+    const Ipv4Endpoint receiver_ep {{192, 0, 2, 93}, 15'093};
+    SocketOptions receiver_opts;
+    REQUIRE_EQ(receiver_opts.set(SocketOption::receive_buffer_packets, 2),
+        Error::none);
+    SocketOptions sender_opts;
+    REQUIRE_EQ(
+        sender_opts.set(SocketOption::send_buffer_packets, 8), Error::none);
+
+    std::uint64_t now = 1'000;
+    ConnectionRuntime sender {{
+        .channel = sender_channel,
+        .peer = receiver_ep,
+        .peer_socket_id = 920,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 2,
+        .options = sender_opts,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+    ConnectionRuntime receiver {{
+        .channel = receiver_channel,
+        .peer = sender_ep,
+        .peer_socket_id = 921,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 2,
+        .options = receiver_opts,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+
+    const std::array<std::byte, 4> payload {
+        std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+    for (unsigned i = 0; i < 3; ++i) {
+        REQUIRE_EQ(sender.queue_message(payload, 0, true, false, -1).status,
+            MessageIoStatus::success);
+    }
+    for (unsigned step = 0; step < 4; ++step) {
+        now += 2'000;
+        (void)sender.poll();
+    }
+    const auto initial_flight = take_datagrams(sender_out);
+    REQUIRE_EQ(initial_flight.size(), 2U);
+    for (const auto& datagram : initial_flight) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        receiver.process_packet(decoded.packet, sender_ep);
+    }
+
+    // Emit the 10 ms Full ACK advertising available == 0 and deliver to sender.
+    now += 15'000;
+    (void)receiver.poll();
+    for (const auto& datagram : take_datagrams(receiver_out)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        sender.process_packet(decoded.packet, receiver_ep);
+    }
+    for (const auto& datagram : take_datagrams(sender_out)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        receiver.process_packet(decoded.packet, sender_ep);
+    }
+    REQUIRE_EQ(
+        sender.statistics(false, true).instantaneous.flow_window_packets, 0U);
+
+    // Drain both messages on the receiver, then DROP the expedited reopen ACK!
+    std::array<std::byte, 8> output {};
+    now += 1'000;
+    REQUIRE_EQ(receiver.receive_message(output, false, -1).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(receiver.receive_message(output, false, -1).status,
+        MessageIoStatus::success);
+    const auto after_drop_poll = receiver.poll();
+    REQUIRE_EQ(take_datagrams(receiver_out).size(), 1U); // Lost on the wire!
+    REQUIRE(after_drop_poll.next_work_delay.has_value());
+    REQUIRE_EQ(
+        *after_drop_poll.next_work_delay, std::chrono::microseconds {10'000});
+
+    // 10 ms later, receiver automatically re-emits the window-opening Full ACK!
+    now += 10'000;
+    (void)receiver.poll();
+    const auto retried_acks = take_datagrams(receiver_out);
+    REQUIRE_EQ(retried_acks.size(), 1U);
+    const auto retried_decoded = decode_packet(retried_acks.front());
+    REQUIRE(retried_decoded);
+    sender.process_packet(retried_decoded.packet, receiver_ep);
+
+    // Sender unlocks and sends ACKACK + the 3rd queued DATA packet!
+    (void)sender.poll();
+    bool saw_third_data = false;
+    for (const auto& datagram : take_datagrams(sender_out)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        saw_third_data |= decoded.packet.kind == PacketKind::data
+            && decoded.packet.data.sequence == SequenceNumber {502};
+        receiver.process_packet(decoded.packet, sender_ep);
+    }
+    REQUIRE(saw_third_data);
+
+    // Second round: fill the 2-packet receive window again (502 already held,
+    // queue 503 and 504), capture the zero-window Full ACK and the immediate
+    // reopen Full ACK at the same cumulative sequence (504), and deliver them
+    // to the sender in REVERSE order before the sender's next poll().
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE_EQ(sender.queue_message(payload, 0, true, false, -1).status,
+            MessageIoStatus::success);
+    }
+    for (unsigned step = 0; step < 4; ++step) {
+        now += 2'000;
+        (void)sender.poll();
+    }
+    for (const auto& datagram : take_datagrams(sender_out)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        receiver.process_packet(decoded.packet, sender_ep);
+    }
+    now += 15'000;
+    (void)receiver.poll();
+    const auto zero_ack_datagrams = take_datagrams(receiver_out);
+    REQUIRE_EQ(zero_ack_datagrams.size(), 1U);
+
+    now += 500;
+    REQUIRE_EQ(receiver.receive_message(output, false, -1).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(receiver.receive_message(output, false, -1).status,
+        MessageIoStatus::success);
+    (void)receiver.poll();
+    const auto reopen_ack_datagrams = take_datagrams(receiver_out);
+    REQUIRE_EQ(reopen_ack_datagrams.size(), 1U);
+
+    // Deliver reopen Full ACK FIRST, then older zero-window Full ACK SECOND,
+    // before calling sender.poll().
+    const auto reopen_pkt = decode_packet(reopen_ack_datagrams.front());
+    const auto zero_pkt = decode_packet(zero_ack_datagrams.front());
+    REQUIRE(reopen_pkt);
+    REQUIRE(zero_pkt);
+    sender.process_packet(reopen_pkt.packet, receiver_ep);
+    sender.process_packet(zero_pkt.packet, receiver_ep);
+    REQUIRE_EQ(
+        sender.statistics(false, true).instantaneous.flow_window_packets, 2U);
+
+    // Deliver ACKACKs back to receiver (stopping reopen retries) and verify
+    // sender immediately transmits queued DATA(504) on poll().
+    now += 2'000;
+    (void)sender.poll();
+    bool saw_reordered_resume_data = false;
+    for (const auto& datagram : take_datagrams(sender_out)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        saw_reordered_resume_data |= decoded.packet.kind == PacketKind::data
+            && decoded.packet.data.sequence == SequenceNumber {504};
+        receiver.process_packet(decoded.packet, sender_ep);
+    }
+    REQUIRE(saw_reordered_resume_data);
+}
+
+TEST(compat_runtime_file_congestion_window_limit_blocks_without_busy_spin)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const Ipv4Endpoint peer {{192, 0, 2, 94}, 15'094};
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::transmission_type, 1), Error::none);
+    REQUIRE_EQ(
+        options.set(SocketOption::maximum_payload_size, 16), Error::none);
+    REQUIRE_EQ(options.set(SocketOption::send_buffer_packets, 64), Error::none);
+
+    std::uint64_t now = 1'000;
+    ConnectionRuntime sender {{
+        .channel = channel,
+        .peer = peer,
+        .peer_socket_id = 940,
+        .initial_sequence = SequenceNumber {800},
+        .flow_window_packets = 25'600,
+        .options = options,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+
+    std::array<std::byte, 32 * 16> stream_bytes {};
+    stream_bytes.fill(std::byte {'z'});
+    REQUIRE_EQ(sender.queue_stream(stream_bytes, false, -1).status,
+        MessageIoStatus::success);
+
+    RuntimePollResult poll_result {};
+    for (unsigned step = 0; step < 32; ++step) {
+        now += 2'000;
+        poll_result = sender.poll();
+        if (!poll_result.immediate_work && !poll_result.next_work_delay) {
+            break;
+        }
+    }
+    const auto sent = take_datagrams(output);
+    REQUIRE_EQ(sent.size(), 16U);
+    // With 16 packets in flight == initial FileCC cwnd (16) < flow_window
+    // (25600), poll() must block on incoming ACK/RTO instead of spinning with
+    // immediate_work == true.
+    now += 10'000;
+    const auto blocked_poll = sender.poll();
+    REQUIRE(!blocked_poll.immediate_work);
+    REQUIRE(take_datagrams(output).empty());
+}
+
+TEST(
+    compat_runtime_file_stream_drop_request_breaks_only_on_missing_in_window_bytes)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const Ipv4Endpoint peer {{192, 0, 2, 95}, 15'095};
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::transmission_type, 1), Error::none);
+    REQUIRE_EQ(options.set(SocketOption::message_api, 0), Error::none);
+    REQUIRE_EQ(
+        options.set(SocketOption::receive_buffer_packets, 8), Error::none);
+
+    std::uint64_t now = 1'000;
+    ConnectionRuntime receiver {{
+        .channel = channel,
+        .peer = peer,
+        .peer_socket_id = 950,
+        .initial_sequence = SequenceNumber {300},
+        .flow_window_packets = 8,
+        .options = options,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+
+    const std::array<std::byte, 4> chunk_a {
+        std::byte {'a'}, std::byte {'b'}, std::byte {'c'}, std::byte {'d'}};
+    const std::array<std::byte, 4> chunk_c {
+        std::byte {'w'}, std::byte {'x'}, std::byte {'y'}, std::byte {'z'}};
+
+    PacketView pkt300;
+    pkt300.kind = PacketKind::data;
+    pkt300.data.sequence = SequenceNumber {300};
+    pkt300.data.message_number = 1;
+    pkt300.data.boundary = MessageBoundary::solo;
+    pkt300.data.in_order = true;
+    pkt300.payload = chunk_a;
+    receiver.process_packet(pkt300, peer);
+
+    std::array<std::byte, 4> read_out {};
+    const auto first_read = receiver.receive_stream(read_out, false, -1);
+    REQUIRE_EQ(first_read.status, MessageIoStatus::success);
+    REQUIRE_EQ(first_read.bytes, 4U);
+
+    // Deliver 302 so 301 is a missing in-window gap and 302 is already held.
+    PacketView pkt302 = pkt300;
+    pkt302.data.sequence = SequenceNumber {302};
+    pkt302.data.message_number = 3;
+    pkt302.payload = chunk_c;
+    now += 1'000;
+    receiver.process_packet(pkt302, peer);
+    (void)take_datagrams(output);
+
+    auto send_drop_request = [&](SequenceRange range) {
+        std::array<std::byte, 8> drop_payload {};
+        REQUIRE(encode_drop_request_payload({1U, range}, drop_payload));
+        PacketView drop;
+        drop.kind = PacketKind::control;
+        drop.control.type = ControlType::drop_request;
+        drop.payload = drop_payload;
+        receiver.process_packet(drop, peer);
+    };
+
+    // Malformed, stale (< 301), far-ahead (>= 301 + 8), and already-received
+    // (302) DROPREQ controls must not break a File stream connection.
+    std::array<std::byte, 7> short_payload {};
+    receiver.process_packet({.kind = PacketKind::control,
+                                .control = {.type = ControlType::drop_request},
+                                .payload = short_payload},
+        peer);
+    REQUIRE(!receiver.broken());
+
+    send_drop_request({SequenceNumber {300}, SequenceNumber {300}});
+    REQUIRE(!receiver.broken());
+
+    send_drop_request({SequenceNumber {309}, SequenceNumber {310}});
+    REQUIRE(!receiver.broken());
+
+    send_drop_request({SequenceNumber {302}, SequenceNumber {302}});
+    REQUIRE(!receiver.broken());
+
+    // In-window DROPREQ covering missing sequence 301 breaks the File stream
+    // immediately instead of stalling forever in NAK retries.
+    now += 1'000;
+    send_drop_request({SequenceNumber {301}, SequenceNumber {301}});
+    REQUIRE(receiver.broken());
+    REQUIRE_EQ(receiver.receive_stream(read_out, false, -1).status,
+        MessageIoStatus::broken);
+    now += 50'000;
+    (void)receiver.poll();
+    REQUIRE(take_datagrams(output).empty());
 }

@@ -281,6 +281,9 @@ wire format, rotation, and configuration details.
   `SRTO_MAXBW`.
 - PEERERROR is a one-shot application notification and does not automatically
   terminate the socket.
+- An in-window peer `DROPREQ` for unreceived bytes intentionally breaks a
+  File/Stream connection to preserve byte-stream integrity rather than skipping
+  missing bytes.
 - File-mode linger can keep close work active until acknowledgement drain or
   the configured deadline.
 - AES-GCM requires explicit build and peer negotiation and cannot be combined

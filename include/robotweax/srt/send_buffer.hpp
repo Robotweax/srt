@@ -352,6 +352,7 @@ private:
 
     // Fenwick counts change only on tombstone creation/removal, not DATA sends.
     [[nodiscard]] std::size_t dropped_prefix(std::size_t end) const noexcept;
+    [[nodiscard]] std::size_t first_occupied_offset() const noexcept;
     std::vector<std::uint32_t> dropped_counts_;
     detail::PayloadPool payloads_;
     std::vector<Slot> slots_;
