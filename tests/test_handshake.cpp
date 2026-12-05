@@ -1528,3 +1528,98 @@ TEST(handshake_session_auth_caller_ignores_zero_cookie_in_conclusion)
     (void)listener.receive(message_from(done.values[0]));
     REQUIRE_EQ(listener.state(), HandshakeState::connected);
 }
+
+TEST(listener_child_ignores_setup_packets_that_would_undo_its_state)
+{
+    // After the cookie is confirmed, a setup packet needs only the caller's
+    // address and socket ID to reach the listener's child.
+    std::uint32_t salt = 0x5151'5151U;
+    {
+        HandshakeMachine listener {{
+            .role = ConnectionRole::listener,
+            .local_socket_id = 200,
+            .cookie_generator = test_cookie,
+            .cookie_context = &salt,
+        }};
+        Handshake induction;
+        induction.version = handshake_version_4;
+        induction.socket_id = 100;
+        const auto induction_response = listener.receive(induction);
+        const auto cookie = induction_response.values[0].packet.syn_cookie;
+        HandshakeMessage conclusion;
+        conclusion.packet.version = handshake_version_5;
+        conclusion.packet.request = HandshakeRequest::conclusion;
+        conclusion.packet.socket_id = 100;
+        conclusion.packet.syn_cookie = cookie;
+        conclusion.has_handshake_extension = true;
+        conclusion.extension_type = HandshakeExtensionType::handshake_request;
+        (void)listener.receive(conclusion);
+        REQUIRE_EQ(listener.state(), HandshakeState::connected);
+
+        // A rejection, a late INDUCTION, an AGREEMENT and a CONCLUSION with
+        // another cookie all leave the connected child as it is.
+        HandshakeMessage noise = conclusion;
+        noise.packet.request = static_cast<HandshakeRequest>(1'007);
+        REQUIRE(listener.ignores_setup_message(noise));
+        REQUIRE_EQ(listener.receive(noise).size, 0U);
+        HandshakeMessage late_induction;
+        late_induction.packet = induction;
+        REQUIRE_EQ(listener.receive(late_induction).size, 0U);
+        noise = conclusion;
+        noise.packet.request = HandshakeRequest::agreement;
+        REQUIRE_EQ(listener.receive(noise).size, 0U);
+        noise = conclusion;
+        noise.packet.syn_cookie = cookie ^ 1U;
+        REQUIRE_EQ(listener.receive(noise).size, 0U);
+        REQUIRE_EQ(listener.state(), HandshakeState::connected);
+        // The genuine repeated CONCLUSION is still answered.
+        REQUIRE_EQ(listener.receive(conclusion).values[0].kind,
+            HandshakeActionKind::send);
+        REQUIRE_EQ(listener.state(), HandshakeState::connected);
+    }
+    {
+        SessionAuthenticationParameters offer;
+        offer.caller_nonce[0] = std::byte {1};
+        auto challenge = offer;
+        challenge.listener_nonce[0] = std::byte {2};
+        challenge.proof[0] = std::byte {3};
+        auto finish = challenge;
+        finish.proof[0] = std::byte {4};
+        HandshakeMachine caller {{.role = ConnectionRole::caller,
+            .local_socket_id = 100,
+            .require_session_authentication = true}};
+        HandshakeMachine listener {{.role = ConnectionRole::listener,
+            .local_socket_id = 200,
+            .cookie_generator = test_cookie,
+            .cookie_context = &salt,
+            .require_session_authentication = true,
+            .session_authentication = challenge,
+            .session_authentication_confirmation = finish}};
+        const auto start = caller.start();
+        const auto induction = listener.receive(message_from(start.values[0]));
+        REQUIRE_EQ(caller.set_session_authentication(offer), Error::none);
+        const auto conclusion =
+            caller.receive(message_from(induction.values[0]));
+        (void)listener.receive(message_from(conclusion.values[0]));
+        REQUIRE_EQ(listener.state(),
+            HandshakeState::awaiting_authentication_confirmation);
+
+        // A rejection that lacks the confirmed cookie or socket ID is
+        // ignored while the listener waits for the caller's proof.
+        auto rejection = message_from(conclusion.values[0]);
+        rejection.packet.request = static_cast<HandshakeRequest>(1'004);
+        auto forged = rejection;
+        forged.packet.syn_cookie ^= 1U;
+        REQUIRE_EQ(listener.receive(forged).size, 0U);
+        forged = rejection;
+        forged.packet.socket_id ^= 1U;
+        REQUIRE_EQ(listener.receive(forged).size, 0U);
+        REQUIRE_EQ(listener.state(),
+            HandshakeState::awaiting_authentication_confirmation);
+        // The caller that passed the cookie exchange may still refuse.
+        const auto refused = listener.receive(rejection);
+        REQUIRE_EQ(refused.values[0].kind, HandshakeActionKind::rejected);
+        REQUIRE_EQ(listener.state(), HandshakeState::rejected);
+        REQUIRE_EQ(listener.rejection_reason(), 4);
+    }
+}
