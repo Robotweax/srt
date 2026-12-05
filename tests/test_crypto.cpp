@@ -2,6 +2,7 @@
 #include "crypto_test_helpers.hpp"
 
 #include "robotweax/srt/crypto.hpp"
+#include "compat/random_identity.hpp"
 #include "compat/transport_runtime.hpp"
 #include "srt/srt.h"
 
@@ -4692,4 +4693,708 @@ TEST(crypto_shared_schedule_unused_advance_failure_preserves_keys_and_position)
         Error::invalid_state);
     REQUIRE_EQ(schedule.advance_unused(SequenceNumber {0}, 1), Error::none);
     REQUIRE_EQ(schedule.frontier_position(), 1U);
+}
+
+TEST(crypto_provider_aes_ctr_accepts_default_empty_spans)
+{
+    CryptoProvider& provider = default_crypto_provider();
+    std::array<std::byte, aes_block_size> iv {};
+    iv[0] = std::byte {0x42};
+    for (const std::size_t key_size :
+        {std::size_t {16}, std::size_t {24}, std::size_t {32}}) {
+        std::array<std::byte, maximum_aes_key_size> key {};
+        for (std::size_t index = 0; index < key_size; ++index) {
+            key[index] = static_cast<std::byte>(index + 1U);
+        }
+        std::unique_ptr<PayloadCipher> cipher;
+        REQUIRE_EQ(provider.make_aes_ctr_cipher(
+                       std::span {key}.first(key_size), cipher),
+            Error::none);
+        REQUIRE(cipher != nullptr);
+        const std::span<const std::byte> empty_input {};
+        const std::span<std::byte> empty_output {};
+        REQUIRE(empty_input.data() == nullptr);
+        REQUIRE(empty_output.data() == nullptr);
+        REQUIRE_EQ(
+            cipher->transform(iv, empty_input, empty_output), Error::none);
+
+        const std::array<std::byte, 19> plaintext {
+            std::byte {0x11}, std::byte {0x22}, std::byte {0x33}};
+        std::array<std::byte, 19> ciphertext {};
+        std::array<std::byte, 19> roundtrip {};
+        REQUIRE_EQ(cipher->transform(iv, plaintext, ciphertext), Error::none);
+        REQUIRE_EQ(
+            cipher->transform(iv, empty_input, empty_output), Error::none);
+        REQUIRE_EQ(cipher->transform(iv, ciphertext, roundtrip), Error::none);
+        REQUIRE_EQ(roundtrip, plaintext);
+    }
+
+    const CryptoConfiguration configuration {
+        .passphrase = "empty-span-ctr-parity",
+        .mode = CryptoMode::aes_ctr,
+        .key_length = 16,
+    };
+    CryptoSession sender {configuration};
+    CryptoSession receiver {configuration};
+    REQUIRE_EQ(sender.start_initiator(), Error::none);
+    REQUIRE_EQ(
+        receiver.accept_key_material(sender.pending_key_material(), false),
+        Error::none);
+    REQUIRE_EQ(sender.acknowledge_key_material(
+                   receiver.key_material_response(), false),
+        Error::none);
+    EncryptionKey selector = EncryptionKey::none;
+    REQUIRE_EQ(sender.encrypt(SequenceNumber {7}, std::span<const std::byte> {},
+                   std::span<std::byte> {}, selector),
+        Error::none);
+    REQUIRE_EQ(selector, EncryptionKey::even);
+    REQUIRE_EQ(receiver.decrypt(selector, SequenceNumber {7},
+                   std::span<const std::byte> {}, std::span<std::byte> {}),
+        Error::none);
+}
+
+TEST(crypto_session_retract_unsecured_receiver_failure_preserves_secured_state)
+{
+    CryptoSession sender {{.passphrase = "retract-sender-secret"}};
+    CryptoSession receiver {{.passphrase = "retract-receiver-secret"}};
+    CryptoSession wrong {{.passphrase = "different-passphrase"}};
+    REQUIRE_EQ(sender.start_initiator(), Error::none);
+    REQUIRE_EQ(wrong.start_initiator(), Error::none);
+
+    REQUIRE_EQ(receiver.accept_key_material(wrong.pending_key_material(), true),
+        Error::cryptographic_failure);
+    REQUIRE_EQ(receiver.receiver_state(), CryptoState::bad_secret);
+    receiver.retract_unsecured_receiver_failure();
+    REQUIRE_EQ(receiver.receiver_state(), CryptoState::unsecured);
+    REQUIRE(receiver.allows_plaintext_fallback());
+
+    CryptoSession matching {{.passphrase = "retract-receiver-secret"}};
+    REQUIRE_EQ(matching.start_initiator(), Error::none);
+    REQUIRE_EQ(
+        receiver.accept_key_material(matching.pending_key_material(), true),
+        Error::none);
+    REQUIRE_EQ(receiver.receiver_state(), CryptoState::secured);
+    receiver.retract_unsecured_receiver_failure();
+    REQUIRE_EQ(receiver.receiver_state(), CryptoState::secured);
+}
+
+TEST(
+    crypto_runtime_standby_discard_syncs_frontier_across_half_range_and_rotations)
+{
+    using namespace robotweax::srt::compat;
+    constexpr std::uint32_t refresh_rate = 1U << 27U;
+    constexpr std::uint32_t preannounce = 64U;
+    constexpr std::uint64_t total_skip =
+        static_cast<std::uint64_t>(SequenceNumber::half_range) + 100U;
+    constexpr std::uint32_t step_size = 1U << 25U;
+
+    for (const CryptoMode mode : {CryptoMode::aes_ctr, CryptoMode::aes_gcm}) {
+        for (const bool startup_packet_received : {false, true}) {
+            const CryptoConfiguration configuration {
+                .passphrase = "standby-failover-frontier-sync",
+                .mode = mode,
+                .enable_aes_gcm = mode == CryptoMode::aes_gcm,
+                .key_length = 16,
+                .refresh_rate_packets = refresh_rate,
+                .preannouncement_packets = preannounce,
+            };
+            CryptoSession sender {configuration};
+            auto receiver_crypto =
+                std::make_shared<CryptoSession>(configuration);
+            REQUIRE_EQ(sender.start_initiator(), Error::none);
+            REQUIRE_EQ(receiver_crypto->accept_key_material(
+                           sender.pending_key_material(), false),
+                Error::none);
+            REQUIRE_EQ(sender.acknowledge_key_material(
+                           receiver_crypto->key_material_response(), false),
+                Error::none);
+
+            const auto channel = std::make_shared<DatagramChannel>();
+            channel->set_send_hook_for_testing(
+                [](std::span<const std::byte> bytes, IpEndpoint,
+                    void*) noexcept -> UdpIoResult {
+                    return {.bytes_transferred = bytes.size()};
+                },
+                nullptr);
+            const Ipv4Endpoint peer {
+                .address = {192, 0, 2, 77}, .port = 15'200};
+            std::uint64_t now = 1'000'000;
+            SocketOptions options;
+            REQUIRE_EQ(options.set(SocketOption::receive_buffer_packets, 32),
+                Error::none);
+            const SequenceNumber initial {SequenceNumber::mask - 500U};
+            NegotiatedLiveOptions live_options {};
+            live_options.receive_tsbpd = false;
+            live_options.send_tsbpd = false;
+            ConnectionRuntime standby {{
+                .channel = channel,
+                .peer = peer,
+                .local_socket_id = 770,
+                .peer_socket_id = 771,
+                .initial_sequence = initial,
+                .options = options,
+                .negotiated_options = live_options,
+                .origin = ConnectionRuntime::Clock::now(),
+                .crypto = receiver_crypto,
+                .now_function = [](void* context) noexcept -> std::uint64_t {
+                    return *static_cast<std::uint64_t*>(context);
+                },
+                .now_context = &now,
+            }};
+
+            const auto make_wire_data = [&](SequenceNumber seq,
+                                            std::uint64_t stream_pos,
+                                            std::byte fill,
+                                            std::vector<std::byte>& storage) {
+                REQUIRE_EQ(sender.prepare_data_packet(stream_pos), Error::none);
+                const auto pending_km = sender.pending_key_material();
+                if (!pending_km.empty()) {
+                    PacketView kmreq {
+                        .kind = PacketKind::control,
+                        .control =
+                            {
+                                .type = ControlType::user_defined,
+                                .subtype = key_material_request_subtype,
+                                .destination_socket_id = 770,
+                            },
+                        .payload = pending_km,
+                    };
+                    standby.process_packet(kmreq, peer);
+                    REQUIRE_EQ(
+                        sender.acknowledge_key_material(
+                            receiver_crypto->key_material_response(), false),
+                        Error::none);
+                }
+                std::array<std::byte, 24> clear {};
+                clear.fill(fill);
+                PacketView packet {
+                    .kind = PacketKind::data,
+                    .data =
+                        {
+                            .sequence = seq,
+                            .message_number = static_cast<std::uint32_t>(
+                                (stream_pos % 1000U) + 1U),
+                            .boundary = MessageBoundary::solo,
+                            .in_order = true,
+                            .encryption_key = sender.active_sender_key(),
+                            .timestamp = PacketTimestamp {1'000U},
+                            .destination_socket_id = 770,
+                        },
+                };
+                EncryptionKey key = EncryptionKey::none;
+                if (mode == CryptoMode::aes_gcm) {
+                    storage.resize(
+                        clear.size() + srt_gcm_authentication_tag_size);
+                    REQUIRE_EQ(sender.seal(packet.data, clear,
+                                   std::span {storage}.first(clear.size()),
+                                   std::span {storage}.last(
+                                       srt_gcm_authentication_tag_size),
+                                   key),
+                        Error::none);
+                } else {
+                    storage.resize(clear.size());
+                    REQUIRE_EQ(
+                        sender.encrypt(seq, clear, storage, key), Error::none);
+                }
+                packet.data.encryption_key = key;
+                packet.payload = storage;
+                REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+                return packet;
+            };
+
+            std::uint64_t pos = 0;
+            SequenceNumber cursor = initial;
+            REQUIRE_EQ(sender.prepare_data_packet(0), Error::none);
+            if (startup_packet_received) {
+                std::vector<std::byte> wire;
+                const auto first_pkt =
+                    make_wire_data(cursor, pos, std::byte {0x11}, wire);
+                standby.process_packet(first_pkt, peer);
+                std::array<std::byte, 64> out {};
+                const auto rcv = standby.receive_message(out, false, -1);
+                REQUIRE_EQ(rcv.status, MessageIoStatus::success);
+                REQUIRE_EQ(rcv.bytes, 24U);
+                REQUIRE_EQ(out[0], std::byte {0x11});
+                ++pos;
+                cursor = cursor.next();
+            }
+
+            std::size_t rotations_observed = 0;
+            while (pos < total_skip) {
+                const std::uint64_t boundary =
+                    ((pos / refresh_rate) + 1U) * refresh_rate;
+                const std::uint64_t announce_pos = boundary - preannounce;
+                const std::uint64_t last_in_gen = boundary - 1U;
+                std::uint64_t next_pos = std::min(pos + step_size, total_skip);
+                if (pos < announce_pos && next_pos > announce_pos) {
+                    next_pos = announce_pos;
+                } else if (pos < last_in_gen && next_pos > last_in_gen) {
+                    next_pos = last_in_gen;
+                }
+                const auto delta = static_cast<std::uint32_t>(next_pos - pos);
+                pos = next_pos;
+                cursor = cursor.advanced(delta);
+                REQUIRE_EQ(sender.prepare_data_packet(pos), Error::none);
+                const auto pending_km = sender.pending_key_material();
+                if (!pending_km.empty()) {
+                    ++rotations_observed;
+                    PacketView kmreq {
+                        .kind = PacketKind::control,
+                        .control =
+                            {
+                                .type = ControlType::user_defined,
+                                .subtype = key_material_request_subtype,
+                                .destination_socket_id = 770,
+                            },
+                        .payload = pending_km,
+                    };
+                    standby.process_packet(kmreq, peer);
+                    REQUIRE_EQ(
+                        sender.acknowledge_key_material(
+                            receiver_crypto->key_material_response(), false),
+                        Error::none);
+                }
+                if (pos == last_in_gen && pos < total_skip) {
+                    REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+                    ++pos;
+                    cursor = cursor.next();
+                }
+                REQUIRE(standby.discard_received_before(cursor));
+            }
+            REQUIRE_EQ(rotations_observed, 8U);
+
+            std::vector<std::byte> failover_wire;
+            const auto failover_pkt =
+                make_wire_data(cursor, pos, std::byte {0x7e}, failover_wire);
+            standby.process_packet(failover_pkt, peer);
+            std::array<std::byte, 64> delivered {};
+            const auto result = standby.receive_message(delivered, false, -1);
+            REQUIRE_EQ(result.status, MessageIoStatus::success);
+            REQUIRE_EQ(result.bytes, 24U);
+            REQUIRE(std::all_of(
+                delivered.begin(), delivered.begin() + 24, [](std::byte b) {
+                    return b == std::byte {0x7e};
+                }));
+            REQUIRE_EQ(standby.statistics(false, true)
+                           .total.receiver_undecryptable.packets,
+                0U);
+        }
+    }
+}
+
+TEST(crypto_runtime_gcm_out_of_window_replays_never_poison_receive_positions)
+{
+    using namespace robotweax::srt::compat;
+    for (const bool with_fec : {false, true}) {
+        // 1. Overrun wraparound replay: P_0 replayed past 2^30 + 100 overrun
+        // positions must be rejected without poisoning Gen 1.
+        {
+            const CryptoConfiguration configuration {
+                .passphrase = "gcm-overrun-replay-guard",
+                .mode = CryptoMode::aes_gcm,
+                .enable_aes_gcm = true,
+                .key_length = 16,
+                .refresh_rate_packets = maximum_key_refresh_rate,
+                .preannouncement_packets = 16,
+            };
+            CryptoSession sender {configuration};
+            auto receiver_crypto =
+                std::make_shared<CryptoSession>(configuration);
+            REQUIRE_EQ(sender.start_initiator(), Error::none);
+            REQUIRE_EQ(receiver_crypto->accept_key_material(
+                           sender.pending_key_material(), false),
+                Error::none);
+            REQUIRE_EQ(sender.acknowledge_key_material(
+                           receiver_crypto->key_material_response(), false),
+                Error::none);
+
+            const auto channel = std::make_shared<DatagramChannel>();
+            channel->set_send_hook_for_testing(
+                [](std::span<const std::byte> bytes, IpEndpoint,
+                    void*) noexcept -> UdpIoResult {
+                    return {.bytes_transferred = bytes.size()};
+                },
+                nullptr);
+            const Ipv4Endpoint peer {
+                .address = {192, 0, 2, 88}, .port = 15'300};
+            std::uint64_t now = 2'000'000;
+            SocketOptions options;
+            REQUIRE_EQ(options.set(SocketOption::receive_buffer_packets, 16),
+                Error::none);
+            if (with_fec) {
+                REQUIRE_EQ(options.set_packet_filter(
+                               "fec,cols:4,rows:1,layout:staircase,arq:always"),
+                    Error::none);
+            }
+            const SequenceNumber initial {500U};
+            NegotiatedLiveOptions live_options {};
+            live_options.receive_tsbpd = false;
+            live_options.send_tsbpd = false;
+            ConnectionRuntime runtime {{
+                .channel = channel,
+                .peer = peer,
+                .local_socket_id = 880,
+                .peer_socket_id = 881,
+                .initial_sequence = initial,
+                .options = options,
+                .negotiated_options = live_options,
+                .origin = ConnectionRuntime::Clock::now(),
+                .crypto = receiver_crypto,
+                .now_function = [](void* context) noexcept -> std::uint64_t {
+                    return *static_cast<std::uint64_t*>(context);
+                },
+                .now_context = &now,
+            }};
+
+            const auto seal_packet = [&](SequenceNumber seq,
+                                         std::uint64_t stream_pos,
+                                         std::byte fill,
+                                         std::vector<std::byte>& storage) {
+                REQUIRE_EQ(sender.prepare_data_packet(stream_pos), Error::none);
+                std::array<std::byte, 16> clear {};
+                clear.fill(fill);
+                PacketView pkt {
+                    .kind = PacketKind::data,
+                    .data =
+                        {
+                            .sequence = seq,
+                            .message_number = static_cast<std::uint32_t>(
+                                (stream_pos % 1000U) + 1U),
+                            .boundary = MessageBoundary::solo,
+                            .in_order = true,
+                            .encryption_key = sender.active_sender_key(),
+                            .timestamp = PacketTimestamp {2'000U},
+                            .destination_socket_id = 880,
+                        },
+                };
+                storage.resize(clear.size() + srt_gcm_authentication_tag_size);
+                EncryptionKey key = EncryptionKey::none;
+                REQUIRE_EQ(sender.seal(pkt.data, clear,
+                               std::span {storage}.first(clear.size()),
+                               std::span {storage}.last(
+                                   srt_gcm_authentication_tag_size),
+                               key),
+                    Error::none);
+                pkt.data.encryption_key = key;
+                pkt.payload = storage;
+                REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+                return pkt;
+            };
+
+            std::vector<std::byte> p0_wire;
+            const PacketView p0 =
+                seal_packet(initial, 0U, std::byte {0xa1}, p0_wire);
+            runtime.process_packet(p0, peer);
+            std::array<std::byte, 64> out {};
+            REQUIRE_EQ(runtime.receive_message(out, false, -1).status,
+                MessageIoStatus::success);
+
+            constexpr std::uint32_t step = 1U << 25U;
+            constexpr std::uint64_t announce_at =
+                static_cast<std::uint64_t>(effective_key_refresh_cap) - 16U;
+            std::uint64_t pos = 1U;
+            SequenceNumber cursor = initial.next();
+            while (pos < announce_at) {
+                const std::uint64_t next_pos =
+                    std::min(pos + step, announce_at);
+                const auto delta = static_cast<std::uint32_t>(next_pos - pos);
+                pos = next_pos;
+                cursor = cursor.advanced(delta);
+                REQUIRE(runtime.discard_received_before(cursor));
+            }
+            REQUIRE_EQ(sender.prepare_data_packet(pos), Error::none);
+            const auto gen1_km = sender.pending_key_material();
+            REQUIRE(!gen1_km.empty());
+            std::vector<std::byte> gen1_km_copy(gen1_km.begin(), gen1_km.end());
+            runtime.process_packet(
+                {.kind = PacketKind::control,
+                    .control = {.type = ControlType::user_defined,
+                        .subtype = key_material_request_subtype,
+                        .destination_socket_id = 880},
+                    .payload = gen1_km_copy},
+                peer);
+
+            // Enter refresh_overrun without acknowledging KMRSP on sender yet.
+            const std::uint64_t overrun_pos =
+                static_cast<std::uint64_t>(SequenceNumber::half_range) + 100U;
+            const auto overrun_delta =
+                static_cast<std::uint32_t>(overrun_pos - pos);
+            pos = overrun_pos;
+            cursor = cursor.advanced(overrun_delta);
+            REQUIRE(runtime.discard_received_before(cursor));
+
+            std::vector<std::byte> overrun_wire;
+            const PacketView overrun_pkt =
+                seal_packet(cursor, pos, std::byte {0xb2}, overrun_wire);
+            REQUIRE_EQ(overrun_pkt.data.encryption_key, EncryptionKey::even);
+            runtime.process_packet(overrun_pkt, peer);
+            REQUIRE_EQ(runtime.receive_message(out, false, -1).status,
+                MessageIoStatus::success);
+            REQUIRE_EQ(out[0], std::byte {0xb2});
+
+            // Replay P_0 (initial, Gen 0 even) while first_stored_sequence is
+            // initial + 2^30 + 101: modular distance is +(2^30 - 101).
+            REQUIRE_EQ(runtime.statistics(false, true)
+                           .total.receiver_undecryptable.packets,
+                0U);
+            runtime.process_packet(p0, peer);
+            REQUIRE_EQ(runtime.statistics(false, true)
+                           .total.receiver_undecryptable.packets,
+                1U);
+
+            // Now confirm Gen 1 on sender: the next consumed packet completes
+            // the overdue switch to Gen 1 (odd), and subsequent packets carry
+            // Gen 1 (odd).
+            REQUIRE_EQ(sender.acknowledge_key_material(
+                           receiver_crypto->key_material_response(), false),
+                Error::none);
+            ++pos;
+            cursor = cursor.next();
+            std::vector<std::byte> switch_wire;
+            const PacketView switch_pkt =
+                seal_packet(cursor, pos, std::byte {0xb9}, switch_wire);
+            REQUIRE_EQ(switch_pkt.data.encryption_key, EncryptionKey::even);
+            runtime.process_packet(switch_pkt, peer);
+            REQUIRE_EQ(runtime.receive_message(out, false, -1).status,
+                MessageIoStatus::success);
+
+            ++pos;
+            cursor = cursor.next();
+            std::vector<std::byte> gen1_wire;
+            const PacketView gen1_pkt =
+                seal_packet(cursor, pos, std::byte {0xc3}, gen1_wire);
+            REQUIRE_EQ(gen1_pkt.data.encryption_key, EncryptionKey::odd);
+            runtime.process_packet(gen1_pkt, peer);
+            const auto gen1_rcv = runtime.receive_message(out, false, -1);
+            REQUIRE_EQ(gen1_rcv.status, MessageIoStatus::success);
+            REQUIRE_EQ(gen1_rcv.bytes, 16U);
+            REQUIRE_EQ(out[0], std::byte {0xc3});
+            REQUIRE_EQ(runtime.statistics(false, true)
+                           .total.receiver_undecryptable.packets,
+                1U);
+        }
+
+        // 2. Within-epoch beyond-window authentic packet + companion-lost tag
+        // disambiguation through ConnectionRuntime.
+        {
+            const CryptoConfiguration configuration {
+                .passphrase = "gcm-beyond-window-and-companion-loss",
+                .mode = CryptoMode::aes_gcm,
+                .enable_aes_gcm = true,
+                .key_length = 16,
+                .refresh_rate_packets = 16,
+                .preannouncement_packets = 4,
+            };
+            ObservedOpenProvider provider;
+            CryptoSession sender {configuration};
+            auto receiver_crypto =
+                std::make_shared<CryptoSession>(configuration, provider);
+            REQUIRE_EQ(sender.start_initiator(), Error::none);
+            REQUIRE_EQ(receiver_crypto->accept_key_material(
+                           sender.pending_key_material(), false),
+                Error::none);
+            REQUIRE_EQ(sender.acknowledge_key_material(
+                           receiver_crypto->key_material_response(), false),
+                Error::none);
+
+            const auto channel = std::make_shared<DatagramChannel>();
+            channel->set_send_hook_for_testing(
+                [](std::span<const std::byte> bytes, IpEndpoint,
+                    void*) noexcept -> UdpIoResult {
+                    return {.bytes_transferred = bytes.size()};
+                },
+                nullptr);
+            const Ipv4Endpoint peer {
+                .address = {192, 0, 2, 89}, .port = 15'301};
+            std::uint64_t now = 3'000'000;
+            SocketOptions options;
+            REQUIRE_EQ(options.set(SocketOption::receive_buffer_packets, 8),
+                Error::none);
+            if (with_fec) {
+                REQUIRE_EQ(options.set_packet_filter(
+                               "fec,cols:4,rows:1,layout:staircase,arq:always"),
+                    Error::none);
+            }
+            const SequenceNumber initial {1'000U};
+            NegotiatedLiveOptions live_options {};
+            live_options.receive_tsbpd = false;
+            live_options.send_tsbpd = false;
+            ConnectionRuntime runtime {{
+                .channel = channel,
+                .peer = peer,
+                .local_socket_id = 890,
+                .peer_socket_id = 891,
+                .initial_sequence = initial,
+                .options = options,
+                .negotiated_options = live_options,
+                .origin = ConnectionRuntime::Clock::now(),
+                .crypto = receiver_crypto,
+                .now_function = [](void* context) noexcept -> std::uint64_t {
+                    return *static_cast<std::uint64_t*>(context);
+                },
+                .now_context = &now,
+            }};
+
+            struct WirePacket {
+                DataHeader header;
+                std::vector<std::byte> payload;
+            };
+            const auto produce = [&](unsigned offset) {
+                REQUIRE_EQ(sender.prepare_data_packet(offset), Error::none);
+                const auto pending = sender.pending_key_material();
+                if (!pending.empty()) {
+                    runtime.process_packet(
+                        {.kind = PacketKind::control,
+                            .control = {.type = ControlType::user_defined,
+                                .subtype = key_material_request_subtype,
+                                .destination_socket_id = 890},
+                            .payload = pending},
+                        peer);
+                    REQUIRE_EQ(
+                        sender.acknowledge_key_material(
+                            receiver_crypto->key_material_response(), false),
+                        Error::none);
+                }
+                WirePacket wp {};
+                wp.header = {
+                    .sequence = initial.advanced(offset),
+                    .message_number = offset + 1U,
+                    .boundary = MessageBoundary::solo,
+                    .in_order = true,
+                    .encryption_key = sender.active_sender_key(),
+                    .timestamp = PacketTimestamp {3'000U + offset},
+                    .destination_socket_id = 890,
+                };
+                std::array<std::byte, 16> clear {};
+                clear.fill(static_cast<std::byte>((offset + 1U) & 0xffU));
+                wp.payload.resize(
+                    clear.size() + srt_gcm_authentication_tag_size);
+                EncryptionKey key = EncryptionKey::none;
+                REQUIRE_EQ(sender.seal(wp.header, clear,
+                               std::span {wp.payload}.first(clear.size()),
+                               std::span {wp.payload}.last(
+                                   srt_gcm_authentication_tag_size),
+                               key),
+                    Error::none);
+                wp.header.encryption_key = key;
+                REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+                return wp;
+            };
+
+            std::vector<WirePacket> packets;
+            for (unsigned i = 0; i <= 35U; ++i) {
+                packets.push_back(produce(i));
+            }
+            // Deliver 0..10 (Gen 0 even), leave 11..15 (Gen 0) and 16..31
+            // (entire Gen 1 odd!) undelivered, then send beyond-window Gen 2
+            // packet 32 while window is still [11, 19): it must NOT commit
+            // Gen 2's position while rejected as beyond_window!
+            std::array<std::byte, 64> out {};
+            for (unsigned i = 0; i <= 10U; ++i) {
+                runtime.process_packet({.kind = PacketKind::data,
+                                           .data = packets[i].header,
+                                           .payload = packets[i].payload},
+                    peer);
+                REQUIRE_EQ(runtime.receive_message(out, false, -1).status,
+                    MessageIoStatus::success);
+            }
+            REQUIRE_EQ(packets[32].header.encryption_key, EncryptionKey::even);
+            runtime.process_packet({.kind = PacketKind::data,
+                                       .data = packets[32].header,
+                                       .payload = packets[32].payload},
+                peer);
+            // If beyond-window packet 32 had committed Gen 2's position, Gen 2's
+            // accepted floor would already be set and packet 32 wouldn't retry
+            // or Gen 0 straggler 11 could still open cleanly. Verify Gen 0
+            // straggler 11 opens in 1 attempt, then advance window to 32 and
+            // verify Gen 2 packet 32 disambiguates via tag and commits!
+            provider.opens = 0;
+            runtime.process_packet({.kind = PacketKind::data,
+                                       .data = packets[11].header,
+                                       .payload = packets[11].payload},
+                peer);
+            REQUIRE_EQ(provider.opens, 1U);
+            REQUIRE_EQ(runtime.receive_message(out, false, -1).status,
+                MessageIoStatus::success);
+            REQUIRE_EQ(out[0], std::byte {12});
+
+            REQUIRE(runtime.discard_received_before(initial.advanced(32U)));
+            provider.opens = 0;
+            runtime.process_packet({.kind = PacketKind::data,
+                                       .data = packets[32].header,
+                                       .payload = packets[32].payload},
+                peer);
+            REQUIRE_EQ(provider.opens, 2U);
+            REQUIRE_EQ(runtime.receive_message(out, false, -1).status,
+                MessageIoStatus::success);
+            REQUIRE_EQ(out[0], std::byte {33});
+
+            // Once packet 32 was accepted by ReceiveBuffer and committed,
+            // packet 33 routes directly to Gen 2 in a single AEAD open!
+            provider.opens = 0;
+            runtime.process_packet({.kind = PacketKind::data,
+                                       .data = packets[33].header,
+                                       .payload = packets[33].payload},
+                peer);
+            REQUIRE_EQ(provider.opens, 1U);
+            REQUIRE_EQ(runtime.receive_message(out, false, -1).status,
+                MessageIoStatus::success);
+            REQUIRE_EQ(out[0], std::byte {34});
+        }
+    }
+}
+
+TEST(
+    random_initial_sequence_excludes_max_sequence_and_redraws_without_modulo_bias)
+{
+    using namespace robotweax::srt::compat;
+    REQUIRE(!random_initial_sequence(nullptr, nullptr).has_value());
+
+    struct ScriptedWords {
+        std::span<const std::uint32_t> words;
+        std::size_t cursor = 0;
+        static std::optional<std::uint32_t> next(void* opaque) noexcept
+        {
+            auto& self = *static_cast<ScriptedWords*>(opaque);
+            if (self.cursor >= self.words.size()) {
+                return std::nullopt;
+            }
+            return self.words[self.cursor++];
+        }
+    };
+
+    // 0xFFFFFFFF and 0x7FFFFFFF both mask to SequenceNumber::mask (0x7FFFFFFF)
+    // and must redraw rather than returning 0x7FFFFFFF or failing prematurely.
+    constexpr std::array<std::uint32_t, 6> words {
+        0xFFFFFFFFU,
+        0x7FFFFFFFU,
+        0x80000000U,
+        0xFFFFFFFFU,
+        0x7FFFFFFEU,
+        0x7FFFFFFFU,
+    };
+    ScriptedWords scripted {.words = words};
+    const auto first = random_initial_sequence(&ScriptedWords::next, &scripted);
+    REQUIRE(first.has_value());
+    REQUIRE_EQ(*first, 0U);
+    REQUIRE_EQ(scripted.cursor, 3U);
+
+    const auto second =
+        random_initial_sequence(&ScriptedWords::next, &scripted);
+    REQUIRE(second.has_value());
+    REQUIRE_EQ(*second, 0x7FFFFFFEU);
+    REQUIRE_EQ(scripted.cursor, 5U);
+
+    // Exhaustion after rejecting 0x7FFFFFFF fails closed with std::nullopt.
+    const auto exhausted =
+        random_initial_sequence(&ScriptedWords::next, &scripted);
+    REQUIRE(!exhausted.has_value());
+    REQUIRE_EQ(scripted.cursor, 6U);
+
+    REQUIRE(prepare_random_identity());
+    for (std::size_t i = 0; i < 4'096U; ++i) {
+        const auto seq = random_initial_sequence();
+        REQUIRE(seq.has_value());
+        REQUIRE(*seq < SequenceNumber::mask);
+    }
 }

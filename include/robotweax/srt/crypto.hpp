@@ -556,6 +556,10 @@ public:
         std::span<const std::byte> response,
         bool clone_for_bidirectional_receiver) noexcept;
 
+    // Retract an initial receiver state error before any receive key was
+    // installed, so an ignored forged setup packet leaves handshake state clean.
+    void retract_unsecured_receiver_failure() noexcept;
+
     // Optional encryption may fall back only before encrypted key material
     // has been accepted. A local failure preparing a direction must not erase
     // that decision at the public handshake boundary.
@@ -655,6 +659,25 @@ public:
         std::span<const std::byte> plaintext, std::span<std::byte> ciphertext,
         std::span<std::byte> authentication_tag, EncryptionKey& key) noexcept;
 
+    // Opaque token identifying the key generation whose AEAD tag verified
+    // during an uncommitted open(). Commit it through commit_receive_position()
+    // once the reliability window accepts the packet.
+    class PendingReceivePosition {
+    public:
+        constexpr PendingReceivePosition() noexcept = default;
+        [[nodiscard]] constexpr bool valid() const noexcept
+        {
+            return valid_;
+        }
+
+    private:
+        friend class CryptoSession;
+        EncryptionKey selector_ = EncryptionKey::none;
+        SequenceNumber sequence_ {};
+        std::uint64_t install_batch_ = 0;
+        bool valid_ = false;
+    };
+
     // Accepts at most maximum_data_payload_size ciphertext bytes. On failure,
     // preserves both input spans, including exact/partial destination overlap,
     // and erases destination bytes outside them. On success, writes only the
@@ -663,6 +686,13 @@ public:
         std::span<const std::byte> ciphertext,
         std::span<const std::byte> authentication_tag,
         std::span<std::byte> plaintext) noexcept;
+    [[nodiscard]] Error open(const DataHeader& header,
+        std::span<const std::byte> ciphertext,
+        std::span<const std::byte> authentication_tag,
+        std::span<std::byte> plaintext,
+        PendingReceivePosition& pending_position) noexcept;
+    void commit_receive_position(
+        const PendingReceivePosition& pending_position) noexcept;
 
     // Both accessors return session-owned storage. A returned span is invalid
     // after the next non-const session operation or session destruction.
@@ -807,6 +837,7 @@ private:
     struct ReceiveSelection {
         KeySlot* slot = nullptr;
         ReceivePositionBounds* accepted = nullptr;
+        std::uint64_t install_batch = 0;
         std::int64_t position = 0;
         // False when several retained generations remain possible and the
         // slot was chosen by policy; such acceptances never record bounds.
@@ -816,6 +847,8 @@ private:
         std::array<KeySlot*, receive_key_history_capacity> alternatives {};
         std::array<ReceivePositionBounds*, receive_key_history_capacity>
             alternative_accepted {};
+        std::array<std::uint64_t, receive_key_history_capacity>
+            alternative_batch {};
         std::size_t alternative_count = 0;
     };
 

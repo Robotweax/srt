@@ -1098,10 +1098,16 @@ private:
     [[nodiscard]] FecReceiveBatch receive_fec_packet(
         const PacketView& wire_packet) noexcept;
     void flush_receive_loss_report() noexcept;
+    struct PreauthenticatedData {
+        std::span<const std::byte> plaintext;
+        CryptoSession::PendingReceivePosition position;
+    };
+    [[nodiscard]] bool data_sequence_within_epoch_locked(
+        SequenceNumber sequence) const noexcept;
     [[nodiscard]] bool process_reliability_packet_locked(
         const PacketView& packet, std::uint64_t now_microseconds,
         ReliabilityReceiveContext context = {}, bool wire_received = true,
-        std::span<const std::byte> authenticated_plaintext = {},
+        PreauthenticatedData preauthenticated = {},
         std::optional<hybrid::DataPath> observation_path = std::nullopt,
         std::uint64_t observation_arrival_us = 0) noexcept;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_FILTERS

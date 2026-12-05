@@ -43,7 +43,10 @@ random_standby_rtt_nonce() noexcept;
 [[nodiscard]] SRTSOCKET next_registry_handle(
     HandleSpace space, std::uint32_t& index) noexcept;
 
-// Uniform over the 31-bit SRT sequence space; no uniqueness is implied.
+// Uniform over [0, SequenceNumber::mask); 0x7FFFFFFF is never returned.
 [[nodiscard]] std::optional<std::uint32_t> random_initial_sequence() noexcept;
+[[nodiscard]] std::optional<std::uint32_t> random_initial_sequence(
+    std::optional<std::uint32_t> (*draw_word)(void*) noexcept,
+    void* context) noexcept;
 
 } // namespace robotweax::srt::compat

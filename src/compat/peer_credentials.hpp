@@ -32,7 +32,7 @@ public:
         std::span<std::byte, 64> signature) const noexcept
     {
         (void)message;
-        (void)signature;
+        default_crypto_provider().secure_erase(signature);
         return Error::unsupported;
     }
 

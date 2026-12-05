@@ -187,6 +187,29 @@ CONNECTED only after its protected runtime is installed; ACTIVE is then true.
 Lost AGREEMENT is recovered by the Responder's authenticated HSRSP retry and
 the connected Initiator's cached authenticated AGREEMENT.
 
+In both version-4 Rendezvous and version-6 Group Rendezvous, the Responder
+validates and unwraps the incoming `KMREQ` before latching session
+authentication so an observer without a valid passphrase-wrapped `KMREQ` cannot
+pin a forged `caller_nonce` or abort setup on a single spoofed `CONCLUSION`. If
+an on-path observer copies a genuine Initiator `KMREQ` into a `CONCLUSION` with
+a modified `caller_nonce` that arrives first, the Responder latches that
+modified nonce (`KMREQ` does not bind `caller_nonce`), causing subsequent
+genuine retransmissions and handshake proof verification to mismatch and
+aborting the setup attempt (so an on-path observer can still force a setup
+failure, though without authenticating or learning keys). Symmetric with
+Initiator spoof resistance, up to 4 unverified, bad-passphrase, or
+incompatible-filter Responder `CONCLUSION` packets are ignored locally without
+sending a wire rejection before setup fails closed on the 5th attempt with
+`SRT_ESECFAIL` (`SRT_REJ_BADSECRET` or `SRT_REJ_FILTER`). Consequently, a
+misconfigured passphrase combined with a very short `SRTO_CONNTIMEO` (fewer than
+4 retransmissions) can end as a connection timeout (`SRT_ENOSERVER` /
+`SRT_REJ_TIMEOUT`, or `SRT_ETIMEOUT` on `srt_epoll_wait`) instead of
+`SRT_ESECFAIL`, and an honest Initiator offering an incompatible or oversized
+packet filter (or offering a packet filter to a Responder on the `control`
+congestion controller) observes a connection timeout without receiving a wire
+`SRT_REJ_FILTER` reason while the Responder fails locally after 4 ignored
+attempts.
+
 The 32-byte PBKDF result is used as the pseudorandom key for two single-block
 [HKDF-Expand](https://www.rfc-editor.org/rfc/rfc5869) operations:
 

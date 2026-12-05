@@ -451,8 +451,13 @@ bool same(
         difference |= std::to_integer<unsigned>(left[i] ^ right[i]);
 #if defined(__GNUC__) || defined(__clang__)
     asm volatile("" : "+r"(difference));
-#endif
     return difference == 0;
+#elif defined(_MSC_VER)
+    volatile unsigned sink = difference;
+    return sink == 0;
+#else
+    return difference == 0;
+#endif
 }
 bool same_record(const Record& left, const Record& right) noexcept
 {

@@ -3811,6 +3811,13 @@ public:
               + std::chrono::milliseconds {setup_.timeout_milliseconds})
         , retry_deadline_(Clock::now()
               + std::chrono::milliseconds {retry_interval_milliseconds})
+        , initial_crypto_(setup_.crypto)
+        , configured_crypto_key_length_(setup_.crypto_key_length)
+        , configured_option_key_length_(
+              setup_.options.get(SocketOption::encryption_key_length).value)
+        , configured_encryption_field_(setup_.configuration.encryption_field)
+        , configured_extension_flags_(
+              setup_.configuration.extension_parameters.flags)
     {
     }
 
@@ -3917,6 +3924,13 @@ public:
                     ? 0U
                     : key_length_for_encryption_field(advertised);
                 if (advertised != 0U && peer_key_length == 0U) {
+                    if (setup_.options.experimental_acp1()) {
+                        const int status =
+                            ignore_or_fail_authentication(SRT_REJ_BADSECRET);
+                        return status == SRT_ERROR
+                            ? std::optional<int> {SRT_ERROR}
+                            : std::nullopt;
+                    }
                     return fail_connect(
                         *socket_, SRT_ESECFAIL, 0, SRT_REJ_BADSECRET);
                 }
@@ -3924,7 +3938,7 @@ public:
                     resolved == RendezvousRole::initiator
                         && peer_key_length != 0U
                     ? peer_key_length
-                    : setup_.crypto_key_length;
+                    : configured_crypto_key_length_;
                 if (install_crypto(selected_key_length,
                         resolved == RendezvousRole::initiator)
                     == SRT_ERROR) {
@@ -3969,8 +3983,10 @@ public:
                 prepare_authentication(decoded.message, event_role);
             if (auth_status == SRT_ERROR)
                 return SRT_ERROR;
-            if (auth_status > 0)
+            if (auth_status > 0) {
+                rollback_unprepared_role();
                 return std::nullopt;
+            }
         }
         peer_maximum_segment_size_ =
             decoded.message.packet.maximum_transmission_unit;
@@ -4187,11 +4203,13 @@ private:
         }
         if (!request && !response && !agreement) {
             return message.has_session_authentication
-                ? fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE)
+                ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
                 : 0;
         }
-        const bool proof_bearing =
-            (role == RendezvousRole::initiator && response)
+        const bool allow_transient_drop =
+            machine_.role() == RendezvousRole::unresolved
+            || (role == RendezvousRole::responder && request)
+            || (role == RendezvousRole::initiator && response)
             || (role == RendezvousRole::responder && agreement);
         if (setup_.crypto == nullptr
             || setup_.crypto->session_authentication() == nullptr)
@@ -4204,14 +4222,14 @@ private:
             || (((request || response)
                     && message.packet.request != HandshakeRequest::conclusion)
                 || (agreement && message.has_handshake_extension))) {
-            return proof_bearing
+            return allow_transient_drop
                 ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
                 : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
         }
         std::array<std::byte, acp1_group_rendezvous_context_size>
             candidate_group_context {};
         const int group_status = prepare_group_authentication(message, role,
-            request, response, candidate_group_context, proof_bearing);
+            request, response, candidate_group_context, allow_transient_drop);
         if (group_status != 0)
             return group_status;
         const auto group_context = setup_.configuration.has_group_membership
@@ -4220,26 +4238,31 @@ private:
         auto* authentication = setup_.crypto->session_authentication();
         if (role == RendezvousRole::responder && request) {
             if (!message.session_authentication.is_offer()
+                || message.packet.socket_id == 0U
+                || message.packet.syn_cookie == 0U
+                || message.packet.syn_cookie
+                    == setup_.configuration.local_cookie
                 || !message.has_key_material_extension
                 || message.key_material_extension_type
                     != HandshakeExtensionType::key_material_request
                 || message.key_material.size == 0
                 || message.key_material.size
                     > message.key_material.bytes.size())
-                return fail_connect(
-                    *socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+                return ignore_or_fail_authentication(SRT_REJ_UNSECURE);
             const auto& local_cfg = machine_.configuration();
             PacketFilterConfiguration negotiated_filter {};
             if (message.has_packet_filter_extension) {
                 const auto filter = negotiate_packet_filter_configuration(
                     local_cfg.packet_filter_configuration,
                     message.packet_filter_configuration, true);
-                if (!filter
+                if (local_cfg.congestion_controller
+                        == CongestionController::control
+                    || !filter
                     || (local_cfg.receive_capacity_packets != 0U
                         && !fec_geometry_fits_receive_capacity(
                             filter.configuration,
                             local_cfg.receive_capacity_packets))) {
-                    return 0;
+                    return ignore_or_fail_authentication(SRT_REJ_FILTER);
                 }
                 negotiated_filter = filter.configuration;
             }
@@ -4252,6 +4275,36 @@ private:
                 local_cfg.extension_parameters, message.extension_parameters,
                 local_cfg.congestion_controller, false, negotiated_filter);
             if (!authentication->ready()) {
+                // Unwrap and validate KMREQ before latching session
+                // authentication so a forger without a valid passphrase-wrapped
+                // KMREQ (such as an off-passphrase WAVEAHAND observer) can
+                // neither pin a fake caller nonce nor abort the Responder
+                // handshake on a single spoofed packet. If an on-path observer
+                // copies a genuine Initiator KMREQ into a CONCLUSION with a
+                // modified caller nonce that arrives first, the Responder
+                // latches that modified nonce (KMREQ does not bind
+                // caller_nonce), causing genuine retransmissions and handshake
+                // proof verification to mismatch and aborting the setup attempt
+                // without authenticating or learning keys.
+                const auto material =
+                    decode_key_material(message.key_material.view());
+                const bool invalid_material = !material
+                    || material.key_material.key_length
+                        != setup_.crypto_key_length;
+                const Error accepted = invalid_material
+                    ? Error::invalid_key_material
+                    : setup_.crypto->accept_key_material(
+                          message.key_material.view(), true);
+                if (accepted != Error::none) {
+                    const int rejection = invalid_material
+                        ? SRT_REJ_BADSECRET
+                        : crypto_rejection_reason(
+                              *setup_.crypto, SRT_REJ_BADSECRET);
+                    const int status = ignore_or_fail_authentication(rejection);
+                    if (status > 0)
+                        setup_.crypto->retract_unsecured_receiver_failure();
+                    return status;
+                }
                 if (setup_.crypto->establish_session_authentication(
                         message.session_authentication,
                         setup_.configuration.local_socket_id,
@@ -4363,7 +4416,38 @@ private:
             peer_authenticated_ = true;
             return 0;
         }
-        return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+        return allow_transient_drop
+            ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
+            : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+    }
+
+    void rollback_unprepared_role() noexcept
+    {
+        if (machine_.role() != RendezvousRole::unresolved) {
+            return;
+        }
+        role_prepared_ = false;
+        peer_authenticated_ = false;
+        setup_.crypto = initial_crypto_;
+        setup_.crypto_key_length = configured_crypto_key_length_;
+        (void)setup_.options.set(
+            SocketOption::encryption_key_length, configured_option_key_length_);
+        group_authentication_context_ = {};
+        group_authentication_context_ready_ = false;
+        default_crypto_provider().secure_erase(
+            authentication_initial_material_.bytes);
+        authentication_initial_material_ = {};
+        acp1_caller_transcript_ = {};
+        authentication_transcript_ = {};
+        machine_.reset_uncommitted_security(
+            configured_encryption_field_, configured_extension_flags_);
+        {
+            std::lock_guard lock(socket_->mutex);
+            socket_->crypto = setup_.crypto;
+            (void)socket_->native_options.set(
+                SocketOption::encryption_key_length,
+                configured_option_key_length_);
+        }
     }
 
     [[nodiscard]] int install_crypto(
@@ -4546,6 +4630,11 @@ private:
     Clock::time_point origin_ {};
     Clock::time_point overall_deadline_ {};
     Clock::time_point retry_deadline_ {};
+    std::shared_ptr<CryptoSession> initial_crypto_;
+    std::size_t configured_crypto_key_length_ = 0;
+    std::int64_t configured_option_key_length_ = 0;
+    std::uint16_t configured_encryption_field_ = 0;
+    std::uint32_t configured_extension_flags_ = 0;
     std::uint32_t peer_socket_id_ = 0;
     std::uint32_t peer_maximum_segment_size_ = default_maximum_segment_size;
     bool role_prepared_ = false, peer_authenticated_ = false;

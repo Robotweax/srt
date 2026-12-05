@@ -59,6 +59,27 @@ void write_u32(std::byte* bytes, std::uint32_t value) noexcept
         ? EncryptionKey::odd : EncryptionKey::even;
 }
 
+[[nodiscard]] bool constant_time_equal(
+    std::span<const std::byte> left, std::span<const std::byte> right) noexcept
+{
+    if (left.size() != right.size()) {
+        return false;
+    }
+    unsigned difference = 0;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        difference |= std::to_integer<unsigned>(left[index] ^ right[index]);
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(difference));
+    return difference == 0;
+#elif defined(_MSC_VER)
+    volatile unsigned sink = difference;
+    return sink == 0;
+#else
+    return difference == 0;
+#endif
+}
+
 } // namespace
 
 KeyMaterialDecodeResult decode_key_material(
@@ -629,9 +650,7 @@ bool CryptoSession::history_contains(
     std::span<const std::byte> material) const noexcept
 {
     for (std::size_t index = 0; index < history_size; ++index) {
-        if (history[index].size == material.size()
-            && std::equal(material.begin(), material.end(),
-                history[index].bytes.begin())) {
+        if (constant_time_equal(history[index].view(), material)) {
             return true;
         }
     }
@@ -832,9 +851,9 @@ bool CryptoSession::is_retired_receive_key(EncryptionKey key_selection,
     for (std::size_t index = 0; index < history->size; ++index) {
         const KeySlot& retired = history->generations[index].slot;
         if (retired.ready() && retired.mode == mode
-            && retired.key_length == key.size()
-            && std::equal(key.begin(), key.end(), retired.key.begin())
-            && std::equal(salt.begin(), salt.end(), retired.salt.begin())) {
+            && constant_time_equal(
+                key, std::span {retired.key}.first(retired.key_length))
+            && constant_time_equal(salt, retired.salt)) {
             return true;
         }
     }
@@ -851,9 +870,9 @@ Error CryptoSession::install_receive_key(EncryptionKey key_selection,
         return Error::invalid_key_material;
     }
     if (current->ready() && current->mode == mode
-        && current->key_length == key.size()
-        && std::equal(key.begin(), key.end(), current->key.begin())
-        && std::equal(salt.begin(), salt.end(), current->salt.begin())) {
+        && constant_time_equal(
+            key, std::span {current->key}.first(current->key_length))
+        && constant_time_equal(salt, current->salt)) {
         return Error::none;
     }
 
@@ -870,9 +889,9 @@ Error CryptoSession::install_receive_key(EncryptionKey key_selection,
     for (std::size_t index = 0; index < history->size; ++index) {
         const auto& retired = history->generations[index].slot;
         if (retired.ready() && retired.mode == mode
-            && retired.key_length == key.size()
-            && std::equal(key.begin(), key.end(), retired.key.begin())
-            && std::equal(salt.begin(), salt.end(), retired.salt.begin())) {
+            && constant_time_equal(
+                key, std::span {retired.key}.first(retired.key_length))
+            && constant_time_equal(salt, retired.salt)) {
             restored = index;
             break;
         }
@@ -1428,12 +1447,12 @@ Error CryptoSession::accept_key_material(
                                       std::span<const std::byte> key) {
         const auto conflicts = [&](EncryptionKey known_selector,
                                    const KeySlot& known) {
-            return known.ready() && known.key_length == key.size()
-                && std::equal(key.begin(), key.end(), known.key.begin())
+            return known.ready()
+                && constant_time_equal(
+                    key, std::span {known.key}.first(known.key_length))
                 && (selector != known_selector
                     || known.mode != selection.effective_mode
-                    || !std::equal(
-                        salt.begin(), salt.end(), known.salt.begin()));
+                    || !constant_time_equal(salt, known.salt));
         };
         if (conflicts(EncryptionKey::even, receive_even_)
             || conflicts(EncryptionKey::odd, receive_odd_)) {
@@ -1472,9 +1491,9 @@ Error CryptoSession::accept_key_material(
         const KeySlot* current = receive_slot(selector);
         return current != nullptr && current->ready()
             && current->mode == selection.effective_mode
-            && current->key_length == key.size()
-            && std::equal(key.begin(), key.end(), current->key.begin())
-            && std::equal(salt.begin(), salt.end(), current->salt.begin());
+            && constant_time_equal(
+                key, std::span {current->key}.first(current->key_length))
+            && constant_time_equal(salt, current->salt);
     };
     const bool has_even = material.keys == EncryptionKey::even
         || material.keys == EncryptionKey::reserved;
@@ -1486,13 +1505,14 @@ Error CryptoSession::accept_key_material(
         material.key_length);
     const auto reflects_transmit_key = [&](std::span<const std::byte> key) {
         for (const auto* local : {&transmit_even_, &transmit_odd_}) {
-            if (local->ready() && local->key_length == key.size()
-                && std::equal(key.begin(), key.end(), local->key.begin()))
+            if (local->ready()
+                && constant_time_equal(
+                    key, std::span {local->key}.first(local->key_length)))
                 return true;
         }
         for (const auto& retired : retired_transmit_keys_) {
-            if (retired.length == key.size()
-                && std::equal(key.begin(), key.end(), retired.key.begin()))
+            if (constant_time_equal(
+                    key, std::span {retired.key}.first(retired.length)))
                 return true;
         }
         return false;
@@ -1509,8 +1529,7 @@ Error CryptoSession::accept_key_material(
             && !shared_current(EncryptionKey::odd, odd_key))
         || (has_even && changes_identity(EncryptionKey::even, even_key))
         || (has_odd && changes_identity(EncryptionKey::odd, odd_key))
-        || (has_even && has_odd
-            && std::equal(even_key.begin(), even_key.end(), odd_key.begin()))) {
+        || (has_even && has_odd && constant_time_equal(even_key, odd_key))) {
         provider_.secure_erase(kek);
         provider_.secure_erase(plaintext);
         provider_.secure_erase(salt);
@@ -1531,10 +1550,9 @@ Error CryptoSession::accept_key_material(
             for (std::size_t index = 0; index < history->size; ++index) {
                 const auto& known = history->generations[index].slot;
                 if (known.ready() && known.mode == selection.effective_mode
-                    && known.key_length == key.size()
-                    && std::equal(key.begin(), key.end(), known.key.begin())
-                    && std::equal(
-                        salt.begin(), salt.end(), known.salt.begin())) {
+                    && constant_time_equal(
+                        key, std::span {known.key}.first(known.key_length))
+                    && constant_time_equal(salt, known.salt)) {
                     return false;
                 }
                 if (known.received_payload) {
@@ -1629,9 +1647,7 @@ Error CryptoSession::acknowledge_key_material(
         return Error::none;
     }
     if (pending_key_material_.size == 0U
-        || response.size() != pending_key_material_.size
-        || !std::equal(response.begin(), response.end(),
-            pending_key_material_.bytes.begin())) {
+        || !constant_time_equal(response, pending_key_material_.view())) {
         if (!preserve_secured_state) {
             sender_state_ = CryptoState::bad_secret;
         }
@@ -1702,6 +1718,15 @@ Error CryptoSession::generate_next_sender_key() noexcept
     }
     provider_.secure_erase(key);
     return result;
+}
+
+void CryptoSession::retract_unsecured_receiver_failure() noexcept
+{
+    if (!receive_even_.ready() && !receive_odd_.ready()
+        && receiver_state_ != CryptoState::secured
+        && receiver_state_ != CryptoState::securing) {
+        receiver_state_ = CryptoState::unsecured;
+    }
 }
 
 Error CryptoSession::continue_without_peer_key(CryptoState reported) noexcept
@@ -2035,6 +2060,7 @@ CryptoSession::ReceiveSelection CryptoSession::select_receive_generation(
     }
     selection.slot = current;
     selection.accepted = &history->current_accepted;
+    selection.install_batch = history->current_install_batch;
     selection.unique = true;
     if (!highest_receive_sequence_known_) {
         // Nothing has been accepted, so no position separates the
@@ -2047,6 +2073,8 @@ CryptoSession::ReceiveSelection CryptoSession::select_receive_generation(
                     &generation.slot;
                 selection.alternative_accepted[selection.alternative_count] =
                     &generation.accepted;
+                selection.alternative_batch[selection.alternative_count] =
+                    generation.install_batch;
                 ++selection.alternative_count;
             }
         }
@@ -2284,6 +2312,7 @@ CryptoSession::ReceiveSelection CryptoSession::select_receive_generation(
     }
     selection.slot = candidates[chosen].slot;
     selection.accepted = candidates[chosen].accepted;
+    selection.install_batch = candidates[chosen].batch;
     selection.unique = possible_count == 1U;
     for (std::size_t index = candidate_count; index > 0U; --index) {
         const std::size_t other = index - 1U;
@@ -2292,6 +2321,8 @@ CryptoSession::ReceiveSelection CryptoSession::select_receive_generation(
                 candidates[other].slot;
             selection.alternative_accepted[selection.alternative_count] =
                 candidates[other].accepted;
+            selection.alternative_batch[selection.alternative_count] =
+                candidates[other].batch;
             ++selection.alternative_count;
         }
     }
@@ -2552,6 +2583,22 @@ Error CryptoSession::open(const DataHeader& header,
     std::span<const std::byte> authentication_tag,
     std::span<std::byte> plaintext) noexcept
 {
+    PendingReceivePosition pending;
+    const Error result =
+        open(header, ciphertext, authentication_tag, plaintext, pending);
+    if (result == Error::none) {
+        commit_receive_position(pending);
+    }
+    return result;
+}
+
+Error CryptoSession::open(const DataHeader& header,
+    std::span<const std::byte> ciphertext,
+    std::span<const std::byte> authentication_tag,
+    std::span<std::byte> plaintext,
+    PendingReceivePosition& pending_position) noexcept
+{
+    pending_position = {};
     // A failed open leaves the encrypted input available for another attempt,
     // including when the destination overlaps either input span. Destination
     // bytes outside the inputs are erased.
@@ -2650,22 +2697,60 @@ Error CryptoSession::open(const DataHeader& header,
         if (result == Error::none) {
             slot = alternative;
             selection.accepted = selection.alternative_accepted[index];
+            selection.install_batch = selection.alternative_batch[index];
         }
     }
     if (result == Error::none) {
         std::copy(output.begin(), output.end(), plaintext.begin());
-        slot->received_payload = true;
         // A verified tag identifies the generation even where the position
-        // alone left several possible.
-        selection.slot = slot;
-        selection.unique = true;
-        commit_accepted_receive_position(selection, header.sequence);
+        // alone left several possible. Callers using this overload commit the
+        // position once their receive window accepts the packet.
+        pending_position.selector_ = header.encryption_key;
+        pending_position.sequence_ = header.sequence;
+        pending_position.install_batch_ = selection.install_batch;
+        pending_position.valid_ = true;
     }
     provider_.secure_erase(output);
     if (result != Error::none) {
         return reject(result);
     }
     return result;
+}
+
+void CryptoSession::commit_receive_position(
+    const PendingReceivePosition& pending_position) noexcept
+{
+    if (!pending_position.valid_) {
+        return;
+    }
+    KeySlot* current = receive_slot(pending_position.selector_);
+    ReceiveKeyHistory* history = receive_history(pending_position.selector_);
+    ReceiveSelection selection;
+    if (current != nullptr && history != nullptr) {
+        if (current->ready()
+            && history->current_install_batch
+                == pending_position.install_batch_) {
+            selection.slot = current;
+            selection.accepted = &history->current_accepted;
+            selection.unique = true;
+        } else {
+            for (std::size_t index = 0; index < history->size; ++index) {
+                auto& generation = history->generations[index];
+                if (generation.slot.ready()
+                    && generation.install_batch
+                        == pending_position.install_batch_) {
+                    selection.slot = &generation.slot;
+                    selection.accepted = &generation.accepted;
+                    selection.unique = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (selection.slot != nullptr) {
+        selection.slot->received_payload = true;
+    }
+    commit_accepted_receive_position(selection, pending_position.sequence_);
 }
 
 std::span<const std::byte>
