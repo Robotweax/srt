@@ -1294,4 +1294,30 @@ TEST(acp1_caller_tolerates_forged_conclusion_responses_and_bounds_allowance)
         REQUIRE(!flag(caller, SRTO_ROBOTWEAX_ACP1_ACTIVE));
     }
 }
+
+TEST(acp1_control_replay_reset_restores_initial_counters)
+{
+    Provider provider;
+    SessionAuthentication caller {provider}, listener {provider};
+    establish(caller, listener);
+
+    const auto first = seal(caller, control());
+    REQUIRE(open(listener, first));
+    REQUIRE(!open(listener, first));
+
+    caller.reset_control_replay_for_testing();
+    listener.reset_control_replay_for_testing();
+
+    // After resetting both sides, the earlier counter-1 envelope is accepted
+    // once again and a freshly sealed envelope produces identical counter-1
+    // wire bytes while retaining the cached derived keys.
+    REQUIRE(open(listener, first));
+    REQUIRE(!open(listener, first));
+
+    listener.reset_control_replay_for_testing();
+    const auto second = seal(caller, control());
+    REQUIRE_EQ(second.size(), first.size());
+    REQUIRE(std::equal(second.begin(), second.end(), first.begin()));
+    REQUIRE(open(listener, second));
+}
 #endif
