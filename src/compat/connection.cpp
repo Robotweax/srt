@@ -4111,13 +4111,10 @@ private:
         const HandshakeMessage& message, RendezvousRole role, bool request,
         bool response,
         std::array<std::byte, acp1_group_rendezvous_context_size>&
-            candidate_context,
-        bool allow_transient_drop) noexcept
+            candidate_context) noexcept
     {
         const auto fail_group = [&]() noexcept -> int {
-            return allow_transient_drop
-                ? ignore_or_fail_authentication(SRT_REJ_GROUP)
-                : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_GROUP);
+            return ignore_or_fail_authentication(SRT_REJ_GROUP);
         };
         const auto& config = setup_.configuration;
         if (!config.has_group_membership)
@@ -4206,11 +4203,10 @@ private:
                 ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
                 : 0;
         }
-        const bool allow_transient_drop =
-            machine_.role() == RendezvousRole::unresolved
-            || (role == RendezvousRole::responder && request)
-            || (role == RendezvousRole::initiator && response)
-            || (role == RendezvousRole::responder && agreement);
+        // Nothing below is authenticated until a proof verifies, and every
+        // value a forger must match is cleartext in the WAVEAHAND. A packet
+        // that fails any pre-proof check, whichever role and extension type
+        // it claims, therefore only counts against the bounded allowance.
         if (setup_.crypto == nullptr
             || setup_.crypto->session_authentication() == nullptr)
             return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
@@ -4222,14 +4218,12 @@ private:
             || (((request || response)
                     && message.packet.request != HandshakeRequest::conclusion)
                 || (agreement && message.has_handshake_extension))) {
-            return allow_transient_drop
-                ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
-                : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+            return ignore_or_fail_authentication(SRT_REJ_UNSECURE);
         }
         std::array<std::byte, acp1_group_rendezvous_context_size>
             candidate_group_context {};
-        const int group_status = prepare_group_authentication(message, role,
-            request, response, candidate_group_context, allow_transient_drop);
+        const int group_status = prepare_group_authentication(
+            message, role, request, response, candidate_group_context);
         if (group_status != 0)
             return group_status;
         const auto group_context = setup_.configuration.has_group_membership
@@ -4416,9 +4410,7 @@ private:
             peer_authenticated_ = true;
             return 0;
         }
-        return allow_transient_drop
-            ? ignore_or_fail_authentication(SRT_REJ_UNSECURE)
-            : fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
+        return ignore_or_fail_authentication(SRT_REJ_UNSECURE);
     }
 
     void rollback_unprepared_role() noexcept
