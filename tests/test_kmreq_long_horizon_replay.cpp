@@ -319,6 +319,41 @@ void exchange_exact_payloads(SRTSOCKET sender, SRTSOCKET receiver,
     }
 }
 
+// A sender whose KMRSP has not arrived by the refresh point keeps its key a
+// little longer, by design. A test that counts rotations over a fixed number
+// of packets therefore lets each exchange finish before it sends on, or a
+// loaded host makes it count fewer rotations than it drove.
+class KeyExchangeSettler {
+public:
+    KeyExchangeSettler(
+        const KmWireObserver& requester, const KmWireObserver& responder)
+        : requester_(requester)
+        , responder_(responder)
+        , requests_(requester.unique_kmreq_count())
+        , responses_(responder.unique_kmrsp_count())
+    {
+    }
+
+    void settle() const
+    {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds {2};
+        while (responder_.unique_kmrsp_count() - responses_
+                < requester_.unique_kmreq_count() - requests_
+            && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {1});
+        }
+        // The response was seen leaving; let the requester take it in.
+        std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    }
+
+private:
+    const KmWireObserver& requester_;
+    const KmWireObserver& responder_;
+    std::size_t requests_;
+    std::size_t responses_;
+};
+
 void configure_common_crypto(SRTSOCKET socket, std::string_view passphrase,
     int crypto_mode, bool session_auth, bool acp1_required = false,
     std::int32_t latency_ms = 0)
@@ -470,9 +505,13 @@ TEST(kmreq_long_horizon_sessionauth_ctr_and_gcm_reject_stale_replay)
         // Drive >= 42 live rotations in both directions (KMREFRESHRATE=8),
         // evicting both bounded CryptoSession histories and cycling even/odd
         // selectors > 20 times.
+        const KeyExchangeSettler caller_keys {caller_obs, listener_obs};
+        const KeyExchangeSettler listener_keys {listener_obs, caller_obs};
         for (int round = 0; round < 44; ++round) {
             exchange_exact_payloads(pair.caller, pair.accepted, 1, c2l_seq, 8);
+            caller_keys.settle();
             exchange_exact_payloads(pair.accepted, pair.caller, 2, l2c_seq, 8);
+            listener_keys.settle();
         }
 
         REQUIRE(caller_obs.unique_kmreq_count() >= 40U);
@@ -568,8 +607,10 @@ TEST(kmreq_long_horizon_sessionauth_sequence_wrap_and_strict_negotiation)
         listener_obs.attach(socket_channel(pair.accepted));
 
         std::uint32_t seq = 1;
+        const KeyExchangeSettler caller_keys {caller_obs, listener_obs};
         for (int round = 0; round < 42; ++round) {
             exchange_exact_payloads(pair.caller, pair.accepted, 4, seq, 8);
+            caller_keys.settle();
         }
         REQUIRE(caller_obs.unique_kmreq_count() >= 38U);
         REQUIRE(listener_obs.unique_kmrsp_count() >= 38U);
@@ -762,9 +803,13 @@ TEST(acp1_kmreq_long_horizon_caller_listener_and_inner_rewrap)
 
         std::uint32_t c2l_seq = 1;
         std::uint32_t l2c_seq = 1;
+        const KeyExchangeSettler caller_keys {caller_obs, listener_obs};
+        const KeyExchangeSettler listener_keys {listener_obs, caller_obs};
         for (int round = 0; round < 42; ++round) {
             exchange_exact_payloads(pair.caller, pair.accepted, 10, c2l_seq, 8);
+            caller_keys.settle();
             exchange_exact_payloads(pair.accepted, pair.caller, 11, l2c_seq, 8);
+            listener_keys.settle();
         }
         REQUIRE(caller_obs.unique_kmreq_count() >= 38U);
         REQUIRE(listener_obs.unique_kmrsp_count() >= 38U);
