@@ -6215,7 +6215,7 @@ TEST(peer_drop_queue_balanced_admission_is_bounded_in_descending_wire_order)
         REQUIRE_EQ(queue.next_to_inspect(), detail::PeerDropQueue::none);
         REQUIRE_EQ(queue.storage_bytes(),
             static_cast<std::size_t>(capacity)
-                * (capacity <= 65535U ? 24U : 32U));
+                * (capacity <= 65535U ? 32U : 40U));
         REQUIRE(queue.insert({SequenceNumber {0}, SequenceNumber {0}}, 0));
         REQUIRE_EQ(queue.initialized_slots(), capacity);
         REQUIRE_EQ(queue.allocated_slots(), allocation);
@@ -8200,7 +8200,70 @@ TEST(session_file_message_drop_request_from_mid_message_unblocks_delivery)
         const auto popped = receiver.pop_message(output);
         REQUIRE(popped);
         REQUIRE_EQ(popped.message_number, 5U);
-        REQUIRE_EQ(receiver.receive_buffer().next_ack_sequence(),
+        REQUIRE_EQ(
+            receiver.receive_buffer().next_ack_sequence(), SequenceNumber {55});
+    }
+}
+
+TEST(session_mid_message_drop_retires_prefix_losses_on_each_delivery_path)
+{
+    enum class Timing { immediate, overtaken, grace };
+    const std::array payload {std::byte {'m'}};
+    for (const Timing timing :
+        {Timing::immediate, Timing::overtaken, Timing::grace}) {
+        ReliabilitySession receiver {
+            {.peer_initial_sequence = SequenceNumber {50},
+                .send_capacity_packets = 16,
+                .receive_capacity_packets = 16}};
+        if (timing == Timing::grace) {
+            receiver.configure_live({.receive_tsbpd = true,
+                                        .too_late_packet_drop = true,
+                                        .receive_delay_milliseconds = 100},
+                0, PacketTimestamp {0});
+        } else {
+            receiver.configure_file(true);
+        }
+        std::uint64_t now = 1000;
+        const auto receive_fragment = [&](unsigned seq, unsigned msg,
+                                          MessageBoundary boundary) {
+            PacketView data;
+            data.kind = PacketKind::data;
+            data.data.sequence = SequenceNumber {seq};
+            data.data.message_number = msg;
+            data.data.boundary = boundary;
+            data.data.timestamp = PacketTimestamp {1000};
+            data.payload = payload;
+            REQUIRE(receiver.receive(data, ++now));
+        };
+        receive_fragment(50, 4, MessageBoundary::first);
+        // Sequence 51 is missing inside the abandoned message.
+        receive_fragment(52, 4, MessageBoundary::subsequent);
+        if (timing != Timing::overtaken)
+            receive_fragment(55, 5, MessageBoundary::solo);
+        std::array<std::byte, 64> storage {};
+        const auto request = encode_and_decode(
+            {.kind = ReliabilityActionKind::drop_request,
+                .drop = {4, {SequenceNumber {53}, SequenceNumber {54}}}},
+            storage);
+        const auto processed = receiver.receive(request, ++now);
+        REQUIRE(processed);
+        if (timing == Timing::overtaken) {
+            receive_fragment(53, 4, MessageBoundary::subsequent);
+            receive_fragment(55, 5, MessageBoundary::solo);
+        } else if (timing == Timing::grace) {
+            REQUIRE_EQ(processed.receiver_drop_packets, 0U);
+            const auto expired = receiver.drop_too_late_receiver(100000);
+            REQUIRE(expired);
+            REQUIRE_EQ(expired.receiver_drop_packets, 5U);
+        } else {
+            REQUIRE_EQ(processed.receiver_drop_packets, 5U);
+        }
+        REQUIRE_EQ(receiver.receive_buffer().first_stored_sequence(),
             SequenceNumber {55});
+        REQUIRE_EQ(
+            receiver.receive_buffer().next_ack_sequence(), SequenceNumber {56});
+        std::array<std::byte, 4> output {};
+        REQUIRE_EQ(receiver.pop_message(output).message_number, 5U);
+        REQUIRE(receiver.idle_for_receive_wait());
     }
 }

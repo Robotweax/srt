@@ -804,9 +804,6 @@ private:
     // Part of a peer DROPREQ beyond the highest observed DATA sequence; it
     // is applied once later DATA proves the peer advanced that far.
     std::optional<PendingPeerDrop> peer_drop_remainder_;
-    // Message number the peer named for the remainder's first sequence, or 0
-    // once that sequence is no longer the one the request started with.
-    std::uint32_t peer_drop_remainder_message_number_ = 0;
     ReceiveLossList receive_loss_list_;
     ReceiveLossList filter_loss_list_;
     // Scratch space for receive-window clipping and deduplication of physical

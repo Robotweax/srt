@@ -1637,10 +1637,10 @@ TEST(receive_buffer_peer_drop_from_mid_message_removes_earlier_fragments)
     // A different message number in front of the range is left alone, and so
     // is a range that starts on the first fragment.
     ReceiveBuffer other {SequenceNumber {100}, 16};
-    REQUIRE(other.insert(data_packet(
-        SequenceNumber {100}, 3, MessageBoundary::solo, payload)));
-    REQUIRE(other.insert(data_packet(
-        SequenceNumber {103}, 5, MessageBoundary::solo, payload)));
+    REQUIRE(other.insert(
+        data_packet(SequenceNumber {100}, 3, MessageBoundary::solo, payload)));
+    REQUIRE(other.insert(
+        data_packet(SequenceNumber {103}, 5, MessageBoundary::solo, payload)));
     REQUIRE_EQ(other.drop_peer_requested_range(
                    {SequenceNumber {101}, SequenceNumber {102}}, 4, &dropped),
         Error::none);
@@ -1652,8 +1652,8 @@ TEST(receive_buffer_peer_drop_from_mid_message_removes_earlier_fragments)
     // A message that completed before the request arrived is preserved whole,
     // even though the range names its tail.
     ReceiveBuffer complete {SequenceNumber {200}, 16};
-    REQUIRE(complete.insert(data_packet(
-        SequenceNumber {200}, 9, MessageBoundary::first, payload)));
+    REQUIRE(complete.insert(
+        data_packet(SequenceNumber {200}, 9, MessageBoundary::first, payload)));
     REQUIRE(complete.insert(
         data_packet(SequenceNumber {201}, 9, MessageBoundary::last, payload)));
     REQUIRE_EQ(complete.drop_peer_requested_range(

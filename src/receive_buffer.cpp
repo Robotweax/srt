@@ -1302,7 +1302,7 @@ std::optional<std::size_t> ReceiveBuffer::complete_message_last_offset(
     return std::nullopt;
 }
 
-Error ReceiveBuffer::drop_range_impl(SequenceRange range,
+Error ReceiveBuffer::drop_range_impl(SequenceRange& range,
     std::uint32_t message_number, std::size_t* newly_dropped_packets,
     DropPreservation preservation) noexcept
 {
@@ -1338,6 +1338,27 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
         preservation == DropPreservation::complete_messages
         && message_number != 0U && start_offset > 0
         && first_offset < capacity();
+    const auto drop_slot = [&](std::size_t offset) {
+        auto& slot = slots_[(head_ + offset) % capacity()];
+        if (!slot.dropped && newly_dropped_packets != nullptr) {
+            ++*newly_dropped_packets;
+        }
+        if (slot.occupied) {
+            invalidate_delivery_queries();
+            buffered_payload_bytes_ -=
+                static_cast<std::size_t>(slot.payload_size)
+                - static_cast<std::size_t>(slot.payload_offset);
+            payloads_.release(slot.payload_index);
+            index_occupied((head_ + offset) % capacity(), false);
+            remove_rejected_message(slot);
+            slot.occupied = false;
+            slot.payload_size = 0;
+            slot.payload_offset = 0;
+            --occupied_;
+        }
+        slot.dropped = true;
+        clear_gap_deadline(slot);
+    };
     for (std::size_t offset = first_offset; offset <= final_offset; ++offset) {
         auto& slot = slots_[(head_ + offset) % capacity()];
         if (drop_earlier_fragments && slot.occupied
@@ -1376,26 +1397,10 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
                 continue;
             }
         }
-        if (!slot.dropped && newly_dropped_packets != nullptr) {
-            ++*newly_dropped_packets;
-        }
-        if (slot.occupied) {
-            invalidate_delivery_queries();
-            buffered_payload_bytes_ -=
-                static_cast<std::size_t>(slot.payload_size)
-                - static_cast<std::size_t>(slot.payload_offset);
-            payloads_.release(slot.payload_index);
-            index_occupied((head_ + offset) % capacity(), false);
-            remove_rejected_message(slot);
-            slot.occupied = false;
-            slot.payload_size = 0;
-            slot.payload_offset = 0;
-            --occupied_;
-        }
-        slot.dropped = true;
-        clear_gap_deadline(slot);
+        drop_slot(offset);
     }
     if (drop_earlier_fragments) {
+        std::size_t prefix = first_offset;
         for (std::size_t offset = first_offset; offset-- > 0U;) {
             auto& slot = slots_[(head_ + offset) % capacity()];
             if (!slot.occupied
@@ -1406,31 +1411,20 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange range,
                 continue;
             }
             if (slot.header.message_number != message_number
-                || slot.header.boundary == MessageBoundary::solo) {
+                || slot.header.boundary == MessageBoundary::solo
+                || slot.header.boundary == MessageBoundary::last) {
                 break;
             }
-            const bool message_start =
-                slot.header.boundary == MessageBoundary::first;
-            if (newly_dropped_packets != nullptr) {
-                ++*newly_dropped_packets;
-            }
-            invalidate_delivery_queries();
-            buffered_payload_bytes_ -=
-                static_cast<std::size_t>(slot.payload_size)
-                - static_cast<std::size_t>(slot.payload_offset);
-            payloads_.release(slot.payload_index);
-            index_occupied((head_ + offset) % capacity(), false);
-            remove_rejected_message(slot);
-            slot.occupied = false;
-            slot.payload_size = 0;
-            slot.payload_offset = 0;
-            --occupied_;
-            slot.dropped = true;
-            clear_gap_deadline(slot);
-            if (message_start) {
+            prefix = offset;
+            if (slot.header.boundary == MessageBoundary::first)
                 break;
-            }
         }
+        // Gaps between matching fragments belong to the abandoned message.
+        // Leave gaps before the earliest identified fragment recoverable.
+        for (std::size_t offset = prefix; offset < first_offset; ++offset)
+            drop_slot(offset);
+        range.first =
+            first_stored_sequence_.advanced(static_cast<std::uint32_t>(prefix));
     }
 
     advance_acknowledgement();
