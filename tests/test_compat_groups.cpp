@@ -4977,8 +4977,9 @@ TEST(compat_group_close_unblocks_a_send_waiting_for_member_capacity)
         REQUIRE(close_elapsed < std::chrono::seconds {5});
         sender.join();
         REQUIRE_EQ(send_result.load(), SRT_ERROR);
-        REQUIRE(send_error.load() == SRT_ESCLOSED
-            || send_error.load() == SRT_ENOCONN);
+        // The close is what ended the wait, whichever point of the send
+        // loop observes it.
+        REQUIRE_EQ(send_error.load(), SRT_ESCLOSED);
     }
 }
 
