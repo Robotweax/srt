@@ -2096,6 +2096,23 @@ void GroupRegistry::release_empty_mirror(
         retired = record;
         groups_.erase(entry);
     }
+    if (retired != nullptr) {
+        std::shared_ptr<GroupSendCoordinator> coordinator;
+        std::shared_ptr<DatagramChannel> transmit_channel;
+        {
+            std::lock_guard record_lock(retired->mutex);
+            (void)retired->member_native_options.set_passphrase({});
+            retired->member_native_options = {};
+            if (retired->dispatch != nullptr) {
+                coordinator = std::move(retired->dispatch->coordinator);
+                transmit_channel =
+                    std::move(retired->dispatch->transmit_channel);
+            }
+        }
+        if (coordinator != nullptr) {
+            coordinator->close();
+        }
+    }
 }
 
 bool GroupRegistry::add_member(SRTSOCKET group, SRTSOCKET socket,
@@ -2450,6 +2467,46 @@ void GroupRegistry::confirm_peer_group(SRTSOCKET group,
     }
 }
 
+void GroupRegistry::release_dispatch_owner(
+    SRTSOCKET group, const std::shared_ptr<ConnectionRuntime>& runtime) noexcept
+{
+    if (runtime == nullptr) {
+        return;
+    }
+    const auto record = find(group);
+    if (record == nullptr) {
+        return;
+    }
+    std::shared_ptr<DatagramChannel> receive_channel;
+    std::shared_ptr<DatagramChannel> control_channel;
+    std::uint32_t ingress_group_id = 0U;
+    {
+        std::lock_guard lock(record->mutex);
+        if (!record->closed && record->dispatch != nullptr
+            && !record->dispatch->sender
+            && record->dispatch->owner_runtime.lock() == runtime) {
+            receive_channel.swap(record->dispatch->receive_channel);
+            control_channel = record->dispatch->control_channel.lock();
+            record->dispatch->control_channel.reset();
+            record->dispatch->owner_runtime.reset();
+            ingress_group_id = record->dispatch->ingress_group_id;
+            record->dispatch->ingress_group_id = 0U;
+            record->dispatch->joined = false;
+        }
+    }
+    if (receive_channel != nullptr) {
+        if (ingress_group_id != 0U) {
+            receive_channel->unregister_connection(
+                ingress_group_id, runtime.get());
+        }
+        receive_channel.reset();
+    }
+    if (control_channel != nullptr && ingress_group_id != 0U) {
+        control_channel->unregister_connection(ingress_group_id, runtime.get());
+        control_channel.reset();
+    }
+}
+
 void GroupRegistry::close(SRTSOCKET group) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -2503,6 +2560,7 @@ void GroupRegistry::close(SRTSOCKET group) noexcept
             receive_channel.swap(record->dispatch->receive_channel);
             control_channel = record->dispatch->control_channel.lock();
             record->dispatch->control_channel.reset();
+            record->dispatch->owner_runtime.reset();
             ingress_group_id = record->dispatch->ingress_group_id;
             record->dispatch->joined = false;
         }

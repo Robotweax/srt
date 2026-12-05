@@ -559,6 +559,9 @@ void shutdown_record(
             static_cast<SRTSOCKET>(protocol_socket_id), member_generation,
             &group_statistics);
     }
+    if (group_id != SRT_INVALID_SOCK && runtime != nullptr) {
+        GroupRegistry::instance().release_dispatch_owner(group_id, runtime);
+    }
 
     if (listener_inbox != nullptr) {
         listener_inbox->close();

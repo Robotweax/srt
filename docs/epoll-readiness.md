@@ -36,11 +36,14 @@ to its tail, so small output arrays can make progress across all ready sockets.
 Results are no longer numerically sorted by handle. `srt_epoll_uwait` copies only
 its bounded output prefix and consumes only returned edge/UPDATE events.
 
-The legacy `srt_epoll_wait` path retains its existing behavior: all collected
-edge bits are consumed even if its fd arrays truncate output; UPDATE is consumed
-only through `uwait`. Its existing read/write counting, output validation and
-timeout return conventions are unchanged. The legacy path still visits the
-ready set to distribute events across separate read/write outputs.
+The legacy `srt_epoll_wait` path preserves Haivision's unrequested-direction
+edge clearing (`readfds == nullptr` or `writefds == nullptr`) on visited
+sockets, while stopping once the requested output arrays fill so edges omitted
+solely due to `rnum`/`wnum` truncation remain pending for subsequent waits;
+UPDATE is consumed only through `uwait`. Its existing read/write counting,
+output validation and timeout return conventions are unchanged. The legacy path
+still visits the ready set up to the requested output capacities to distribute
+events across separate read/write outputs.
 
 An indexed min-heap retains pending TSBPD read deadlines. A due subscription is
 queried again without requiring a packet arrival or a global notification.

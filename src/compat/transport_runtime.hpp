@@ -882,6 +882,7 @@ public:
         std::int32_t error_code) noexcept;
     void close() noexcept;
 
+    [[nodiscard]] bool closed() const noexcept;
     [[nodiscard]] bool broken() const noexcept;
     [[nodiscard]] bool peer_closed() const noexcept;
     [[nodiscard]] bool terminal() const noexcept;

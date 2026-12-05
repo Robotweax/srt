@@ -7225,6 +7225,12 @@ void ConnectionRuntime::finish_close() noexcept
             retirement, total);
 }
 
+bool ConnectionRuntime::closed() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return locally_closed_;
+}
+
 bool ConnectionRuntime::broken() const noexcept
 {
     std::lock_guard lock(mutex_);

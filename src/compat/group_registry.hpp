@@ -136,6 +136,7 @@ struct DispatchGroupState {
     // Caller side only: the control link's channel, which also routes the
     // dispatch group ID so unicast retransmissions reach the member.
     std::weak_ptr<DatagramChannel> control_channel;
+    std::weak_ptr<ConnectionRuntime> owner_runtime;
     std::uint32_t ingress_group_id = 0;
     bool joined = false;
     // Listener side only, when the listener encrypts: the one traffic-key
@@ -479,6 +480,8 @@ public:
     // runtime is attached.
     void confirm_peer_group(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation) noexcept;
+    void release_dispatch_owner(SRTSOCKET group,
+        const std::shared_ptr<ConnectionRuntime>& runtime) noexcept;
     void close(SRTSOCKET group) noexcept;
     void clear() noexcept;
 

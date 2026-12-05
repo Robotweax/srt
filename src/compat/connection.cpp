@@ -873,6 +873,26 @@ void publish_group_member_state(SocketRecord& socket) noexcept
     if (record == nullptr || runtime == nullptr) {
         return fail(SRT_ECONNSETUP);
     }
+    for (;;) {
+        std::shared_ptr<ConnectionRuntime> existing_owner;
+        {
+            std::lock_guard lock(record->mutex);
+            if (record->closed || record->dispatch == nullptr) {
+                return fail(SRT_ESCLOSED);
+            }
+            if (record->dispatch->sender) {
+                return fail(SRT_ECONNSETUP);
+            }
+            existing_owner = record->dispatch->owner_runtime.lock();
+            if (existing_owner == nullptr || existing_owner == runtime) {
+                break;
+            }
+        }
+        if (!existing_owner->closed() && !existing_owner->terminal()) {
+            return fail(SRT_ECONNSETUP);
+        }
+        GroupRegistry::instance().release_dispatch_owner(group, existing_owner);
+    }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::StartupOptions> startup;
     std::shared_ptr<DatagramChannel> staged_control;
@@ -886,25 +906,41 @@ void publish_group_member_state(SocketRecord& socket) noexcept
             || !staged_control->register_ingress_route(
                 dispatch.group_id, runtime, PacketIngress::unicast_session))
             return fail(SRT_ECONNSETUP);
-        bool retained = false;
-        {
-            std::lock_guard lock(record->mutex);
-            if (!record->closed && record->dispatch) {
-                record->dispatch->control_channel = staged_control;
-                record->dispatch->ingress_group_id = dispatch.group_id;
-                record->dispatch->multicast_group = dispatch.multicast_group;
-                record->dispatch->multicast_interface =
-                    startup->membership.interface;
-                record->dispatch->joined = false;
-                retained = true;
+        for (;;) {
+            std::shared_ptr<ConnectionRuntime> existing_owner;
+            bool closed = false;
+            bool invalid = false;
+            {
+                std::lock_guard lock(record->mutex);
+                if (record->closed || !record->dispatch) {
+                    closed = true;
+                } else if (record->dispatch->sender) {
+                    invalid = true;
+                } else {
+                    existing_owner = record->dispatch->owner_runtime.lock();
+                    if (existing_owner == nullptr
+                        || existing_owner == runtime) {
+                        record->dispatch->control_channel = staged_control;
+                        record->dispatch->owner_runtime = runtime;
+                        record->dispatch->ingress_group_id = dispatch.group_id;
+                        record->dispatch->multicast_group =
+                            dispatch.multicast_group;
+                        record->dispatch->multicast_interface =
+                            startup->membership.interface;
+                        record->dispatch->joined = false;
+                        return 0;
+                    }
+                }
             }
+            if (closed || invalid
+                || (!existing_owner->closed() && !existing_owner->terminal())) {
+                staged_control->unregister_connection(
+                    dispatch.group_id, runtime.get());
+                return fail(closed ? SRT_ESCLOSED : SRT_ECONNSETUP);
+            }
+            GroupRegistry::instance().release_dispatch_owner(
+                group, existing_owner);
         }
-        if (!retained) {
-            staged_control->unregister_connection(
-                dispatch.group_id, runtime.get());
-            return fail(SRT_ESCLOSED);
-        }
-        return 0;
     }
 #endif
     const IpAddressFamily family = dispatch.multicast_group.family;
@@ -970,33 +1006,47 @@ void publish_group_member_state(SocketRecord& socket) noexcept
     }
     if (!channel->register_ingress_route(dispatch.group_id, runtime,
             PacketIngress::multicast_data, multicast_source)) {
-        control->unregister_connection(dispatch.group_id);
+        control->unregister_connection(dispatch.group_id, runtime.get());
         return fail(SRT_ECONNSETUP);
     }
     if (!channel->start()) {
-        channel->unregister_connection(dispatch.group_id);
-        control->unregister_connection(dispatch.group_id);
+        channel->unregister_connection(dispatch.group_id, runtime.get());
+        control->unregister_connection(dispatch.group_id, runtime.get());
         return fail(SRT_ETHREAD);
     }
-    bool attached = false;
-    {
-        std::lock_guard lock(record->mutex);
-        if (!record->closed && record->dispatch != nullptr) {
-            record->dispatch->receive_channel = channel;
-            record->dispatch->control_channel = control;
-            record->dispatch->ingress_group_id = dispatch.group_id;
-            record->dispatch->multicast_group = dispatch.multicast_group;
-            record->dispatch->multicast_interface = interface;
-            record->dispatch->joined = true;
-            attached = true;
+    for (;;) {
+        std::shared_ptr<ConnectionRuntime> existing_owner;
+        bool closed = false;
+        bool invalid = false;
+        {
+            std::lock_guard lock(record->mutex);
+            if (record->closed || record->dispatch == nullptr) {
+                closed = true;
+            } else if (record->dispatch->sender) {
+                invalid = true;
+            } else {
+                existing_owner = record->dispatch->owner_runtime.lock();
+                if (existing_owner == nullptr || existing_owner == runtime) {
+                    record->dispatch->receive_channel = channel;
+                    record->dispatch->control_channel = control;
+                    record->dispatch->owner_runtime = runtime;
+                    record->dispatch->ingress_group_id = dispatch.group_id;
+                    record->dispatch->multicast_group =
+                        dispatch.multicast_group;
+                    record->dispatch->multicast_interface = interface;
+                    record->dispatch->joined = true;
+                    return 0;
+                }
+            }
         }
+        if (closed || invalid
+            || (!existing_owner->closed() && !existing_owner->terminal())) {
+            channel->unregister_connection(dispatch.group_id, runtime.get());
+            control->unregister_connection(dispatch.group_id, runtime.get());
+            return fail(closed ? SRT_ESCLOSED : SRT_ECONNSETUP);
+        }
+        GroupRegistry::instance().release_dispatch_owner(group, existing_owner);
     }
-    if (!attached) {
-        channel->unregister_connection(dispatch.group_id);
-        control->unregister_connection(dispatch.group_id);
-        return fail(SRT_ESCLOSED);
-    }
-    return 0;
 }
 
 void confirm_peer_group(SocketRecord& socket) noexcept
@@ -2355,9 +2405,10 @@ public:
         }
         confirm_peer_group(socket_);
         if (attach_dispatch_receiver(socket_, protocol) == SRT_ERROR) {
-            return fail_connect(socket_,
-                static_cast<SRT_ERRNO>(last_error().code),
-                last_error().system_error);
+            const ErrorState error = last_error();
+            detach_attached_runtime();
+            return fail_connect(socket_, static_cast<SRT_ERRNO>(error.code),
+                error.system_error);
         }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         if (setup_.configuration.require_multicast_source) {
@@ -2371,8 +2422,10 @@ public:
             }
             if (!runtime || !frozen
                 || !runtime->publish_hybrid_conclusions(
-                    std::move(frozen), true))
+                    std::move(frozen), true)) {
+                detach_attached_runtime();
                 return fail_connect(socket_, SRT_ECONNSETUP, 0);
+            }
         }
         std::shared_ptr<const hybrid::StartupOptions> startup;
         std::shared_ptr<ConnectionRuntime> runtime;
@@ -2388,20 +2441,22 @@ public:
                         deadline.time_since_epoch())
                         .count()));
             if (!session) {
-                if (runtime && setup_.channel)
-                    setup_.channel->unregister_connection(
-                        protocol.peer_multicast_dispatch().group_id,
-                        runtime.get());
-                close_connection_runtime(runtime);
+                detach_attached_runtime();
                 return fail_connect(socket_, SRT_ECONNSETUP, 0);
             }
+            bool closed = false;
             {
                 std::lock_guard lock(socket_.mutex);
                 if (socket_.state != SRTS_CONNECTING) {
-                    session->close();
-                    return fail(SRT_ESCLOSED);
+                    closed = true;
+                } else {
+                    socket_.hybrid_startup_session = session;
                 }
-                socket_.hybrid_startup_session = session;
+            }
+            if (closed) {
+                session->close();
+                detach_attached_runtime();
+                return fail(SRT_ESCLOSED);
             }
             startup_ = std::move(session);
             return 1;
@@ -2412,17 +2467,52 @@ public:
         publish_connected_state(socket_, SRTS_CONNECTED);
         return 0;
     }
+    void detach_attached_runtime() noexcept
+    {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+        std::shared_ptr<hybrid::StartupSession> startup = std::move(startup_);
+#endif
+        std::shared_ptr<ConnectionRuntime> runtime;
+        std::uint32_t socket_id = 0U;
+        SRTSOCKET group_id = SRT_INVALID_SOCK;
+        {
+            std::lock_guard lock(socket_.mutex);
+            socket_id = socket_.protocol_socket_id;
+            group_id = socket_.group_id;
+            runtime = std::move(socket_.runtime);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+            if (!startup) {
+                startup = std::move(socket_.hybrid_startup_session);
+            } else {
+                socket_.hybrid_startup_session.reset();
+            }
+#endif
+        }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+        if (startup != nullptr) {
+            startup->close();
+        }
+#endif
+        if (group_id != SRT_INVALID_SOCK && runtime != nullptr) {
+            GroupRegistry::instance().release_dispatch_owner(group_id, runtime);
+        }
+        if (setup_.channel != nullptr && runtime != nullptr) {
+            setup_.channel->unregister_connection(socket_id, runtime.get());
+            if (driver_.protocol().has_peer_multicast_dispatch()) {
+                setup_.channel->unregister_connection(
+                    driver_.protocol().peer_multicast_dispatch().group_id,
+                    runtime.get());
+            }
+        }
+        if (runtime != nullptr) {
+            close_connection_runtime(runtime);
+        }
+    }
     void abort_startup() noexcept
     {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         if (startup_) {
-            startup_->close();
-            std::shared_ptr<ConnectionRuntime> runtime;
-            {
-                std::lock_guard lock(socket_.mutex);
-                runtime = socket_.runtime;
-            }
-            close_connection_runtime(runtime);
+            detach_attached_runtime();
         }
 #endif
     }
@@ -2433,17 +2523,11 @@ public:
             return 0;
         const auto s = startup_->snapshot();
         if (socket_was_closed(socket_)) {
-            startup_->close();
+            detach_attached_runtime();
             return fail(SRT_ESCLOSED);
         }
         if (s.closed || s.phase == hybrid::StartupSession::Phase::failed) {
-            startup_->close();
-            std::shared_ptr<ConnectionRuntime> runtime;
-            {
-                std::lock_guard lock(socket_.mutex);
-                runtime = socket_.runtime;
-            }
-            close_connection_runtime(runtime);
+            detach_attached_runtime();
             const bool expired =
                 hybrid::NativeService::monotonic_now() >= s.not_after_us;
             return fail_connect(socket_,
@@ -2466,6 +2550,7 @@ public:
     [[nodiscard]] int fail_dispatch(
         CallerHandshakeDispatchStatus status) noexcept
     {
+        abort_startup();
         return fail_connect(socket_,
             status == CallerHandshakeDispatchStatus::full
                     || status
@@ -2998,10 +3083,12 @@ private:
             return false;
         case CallerHandshakeSourceEventKind::closed:
             (void)dispatch({.kind = CallerHandshakeEventKind::close});
+            establishment_->abort_startup();
             finish(fail_connect(*socket_, SRT_ESCLOSED, 0));
             return false;
         case CallerHandshakeSourceEventKind::overall_timeout:
             (void)dispatch({.kind = CallerHandshakeEventKind::overall_timeout});
+            establishment_->abort_startup();
             finish(fail_connect(*socket_, SRT_ENOSERVER, 0));
             return false;
         case CallerHandshakeSourceEventKind::completion_timer:
@@ -6661,6 +6748,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
 
 struct ListenerRuntime::ResultContext {
     std::weak_ptr<ListenerRuntime> owner;
+    RuntimeWorkExecutor::CoalescedNode coalesced {};
 };
 
 ListenerRuntime::ListenerRuntime(
@@ -6861,7 +6949,7 @@ void ListenerRuntime::request_result_work() noexcept
         context = result_context_;
         actor = handshake_actor_;
     }
-    const RuntimeWorkExecutor::SubmitStatus submitted =
+    RuntimeWorkExecutor::SubmitStatus submitted =
         executor != nullptr && context != nullptr
         ? executor->submit({
               .function = run_result_task,
@@ -6872,9 +6960,24 @@ void ListenerRuntime::request_result_work() noexcept
         return;
     }
     if (submitted == RuntimeWorkExecutor::SubmitStatus::full) {
-        std::lock_guard lock(mutex_);
-        result_work_scheduled_ = false;
-        return;
+        submitted = executor->submit_coalesced(context->coalesced,
+            {
+                .function = run_result_task,
+                .context = context,
+            });
+        if (submitted == RuntimeWorkExecutor::SubmitStatus::accepted) {
+            bool cancel = false;
+            {
+                std::lock_guard lock(mutex_);
+                cancel = closed_;
+            }
+            if (cancel && executor->cancel_coalesced(context->coalesced)) {
+                std::lock_guard lock(mutex_);
+                result_work_scheduled_ = false;
+                result_work_pending_ = false;
+            }
+            return;
+        }
     }
 
     std::vector<ActiveSetup> abandoned_setups;
@@ -7504,10 +7607,9 @@ bool ListenerRuntime::finish_setup_context(
         }
     }
     context->setup_route.reset();
-    if (connected) {
-        context->group_admission.commit();
-    } else {
+    if (!connected) {
         SocketRegistry::instance().close(context->accepted_handle);
+        context->group_admission.rollback();
         (void)fail_accept(error, system_error);
     }
 
@@ -7518,6 +7620,7 @@ bool ListenerRuntime::finish_setup_context(
     if (!resumed || !listener_open) {
         if (connected) {
             SocketRegistry::instance().close(context->accepted_handle);
+            context->group_admission.rollback();
         }
         return false;
     }
@@ -7525,8 +7628,10 @@ bool ListenerRuntime::finish_setup_context(
         return true;
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (context->live_ag1_selection)
+    if (context->live_ag1_selection) {
+        context->group_admission.commit();
         return true; // Committed live members use only the private watch.
+    }
 #endif
 
     IpEndpoint peer;
@@ -7535,8 +7640,10 @@ bool ListenerRuntime::finish_setup_context(
     const auto record =
         SocketRegistry::instance().find(context->accepted_handle);
     if (record == nullptr) {
+        context->group_admission.rollback();
         return true;
     }
+    context->group_admission.commit();
     {
         std::lock_guard lock(record->mutex);
         peer = record->peer_endpoint;
@@ -7589,21 +7696,29 @@ void ListenerRuntime::abandon_setup_context(
     }
     context->setup_route.reset();
     SocketRegistry::instance().close(context->accepted_handle);
+    context->group_admission.rollback();
 }
 
 void ListenerRuntime::finish_result_consumer() noexcept
 {
     std::shared_ptr<ListenerHandshakeActor> actor;
+    std::shared_ptr<RuntimeWorkExecutor> executor;
+    std::shared_ptr<ResultContext> result_context;
     std::vector<ActiveSetup> abandoned_setups;
     {
         std::lock_guard lock(mutex_);
         closed_ = true;
         admission_paused_ = false;
         actor = handshake_actor_;
+        executor = work_executor_;
+        result_context = result_context_;
         abandoned_setups = std::move(active_setups_);
     }
     if (actor != nullptr) {
         actor->clear_result_ready_handler();
+    }
+    if (executor != nullptr && result_context != nullptr) {
+        (void)executor->cancel_coalesced(result_context->coalesced);
     }
     for (const auto& abandoned : abandoned_setups) {
         abandon_setup_context(abandoned.context);
@@ -7616,6 +7731,8 @@ void ListenerRuntime::finish_result_consumer() noexcept
 void ListenerRuntime::close() noexcept
 {
     std::shared_ptr<ListenerHandshakeActor> actor;
+    std::shared_ptr<RuntimeWorkExecutor> executor;
+    std::shared_ptr<ResultContext> result_context;
     std::array<ActiveSetup, 64> closing_setups {};
     std::size_t closing_count = 0U;
     {
@@ -7623,6 +7740,8 @@ void ListenerRuntime::close() noexcept
         closed_ = true;
         admission_paused_ = false;
         actor = handshake_actor_;
+        executor = work_executor_;
+        result_context = result_context_;
         for (const auto& active : active_setups_) {
             if (closing_count < closing_setups.size()) {
                 closing_setups[closing_count++] = active;
@@ -7632,6 +7751,12 @@ void ListenerRuntime::close() noexcept
     if (actor != nullptr) {
         actor->clear_result_ready_handler();
         actor->close();
+    }
+    if (executor != nullptr && result_context != nullptr
+        && executor->cancel_coalesced(result_context->coalesced)) {
+        std::lock_guard lock(mutex_);
+        result_work_scheduled_ = false;
+        result_work_pending_ = false;
     }
     for (std::size_t index = 0U; index < closing_count; ++index) {
         if (closing_setups[index].actor != nullptr) {

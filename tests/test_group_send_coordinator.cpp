@@ -25,7 +25,7 @@ struct HybridBridgeTestAccess {
         r.hybrid_service_ = s;
         r.hybrid_attempted_ = true;
     }
-    static std::unique_lock<std::mutex> hold(ConnectionRuntime& r)
+    static auto hold(ConnectionRuntime& r)
     {
         return std::unique_lock(r.mutex_);
     }
