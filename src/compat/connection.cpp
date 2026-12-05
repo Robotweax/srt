@@ -4267,9 +4267,13 @@ private:
                 local_cfg.congestion_controller, false, negotiated_filter);
             if (!authentication->ready()) {
                 // Unwrap and validate KMREQ before latching session
-                // authentication so a forged CONCLUSION from an on-path
-                // WAVEAHAND observer can neither pin a fake caller nonce nor
-                // abort the Responder handshake on the first spoofed packet.
+                // authentication so a forger without a valid passphrase-wrapped
+                // KMREQ (such as an off-passphrase WAVEAHAND observer) can
+                // neither pin a fake caller nonce nor abort the Responder
+                // handshake on a single spoofed packet. A replayed genuine
+                // KMREQ paired with a mutated caller nonce is not rejected
+                // here (KMREQ does not bind caller_nonce) and instead fails
+                // handshake proof verification.
                 const auto material =
                     decode_key_material(message.key_material.view());
                 const bool invalid_material = !material

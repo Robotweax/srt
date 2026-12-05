@@ -4870,6 +4870,7 @@ bool ConnectionRuntime::process_reliability_packet_locked(
         } else if (crypto_ != nullptr && crypto_->enabled()) {
             if (!context.filter_supplied
                 && !data_sequence_within_epoch_locked(packet.data.sequence)) {
+                statistics_.note_receiver_undecryptable(packet.payload.size());
                 return false;
             }
             if (options_.enforced_encryption()
@@ -5839,6 +5840,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         if (packet.data.message_number != 0U && crypto_ != nullptr
             && crypto_->enabled()
             && !data_sequence_within_epoch_locked(packet.data.sequence)) {
+            statistics_.note_receiver_undecryptable(packet.payload.size());
             return;
         }
         // Read only through the destination of a successful open.
