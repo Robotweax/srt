@@ -1,4 +1,8 @@
 #include "test.hpp"
+#include "compat/group_registry.hpp"
+#include "compat/message_io.hpp"
+#include "compat/runtime_scheduler_service.hpp"
+#include "compat/runtime_work_executor_service.hpp"
 #include "compat/transport_runtime.hpp"
 #include "compat/socket_registry.hpp"
 #include "srt/srt.h"
@@ -39,8 +43,11 @@ namespace robotweax::srt::test {
 std::atomic<unsigned> runtime_allocations_until_pause {0};
 std::atomic<unsigned> runtime_allocations_observed {0};
 std::atomic_size_t fail_allocation_minimum {0};
+thread_local bool fail_all_allocations_on_thread = false;
 bool fail_allocation(std::size_t bytes) noexcept
 {
+    if (fail_all_allocations_on_thread)
+        return true;
     auto minimum = fail_allocation_minimum.load();
     return minimum != 0 && bytes >= minimum && bytes <= minimum + 256
         && fail_allocation_minimum.compare_exchange_strong(minimum, 0);
@@ -474,5 +481,125 @@ TEST(
     connection_listener_releases_accept_reservation_after_runtime_allocation_failure)
 {
     listener_recovers_after_allocation_failure(false);
+}
+
+TEST(backup_recheck_survives_allocation_failure_without_terminating)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    // Warm the scheduler and work executor before injecting OOM on this thread.
+    REQUIRE(acquire_runtime_scheduler() != nullptr);
+    REQUIRE(acquire_runtime_work_executor() != nullptr);
+
+    const auto channel = std::make_shared<DatagramChannel>();
+    channel->set_send_hook_for_testing(
+        [](std::span<const std::byte> bytes, IpEndpoint,
+            void*) noexcept -> UdpIoResult {
+            return {.bytes_transferred = bytes.size()};
+        },
+        nullptr);
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BACKUP);
+    REQUIRE(group != SRT_INVALID_SOCK);
+    struct Cleanup {
+        SRTSOCKET group;
+        ~Cleanup()
+        {
+            test::fail_all_allocations_on_thread = false;
+            (void)srt_close(group);
+            (void)srt_cleanup();
+        }
+    } cleanup {group};
+
+    const auto group_record = GroupRegistry::instance().find(group);
+    REQUIRE(group_record != nullptr);
+    const SequenceNumber initial {group_record->initial_sequence};
+    std::atomic<std::uint64_t> now_us {1'000U};
+
+    // Attach 18 members (> GroupIoSnapshotBuffer::inline_capacity == 16) so
+    // both recheck_backup_group's overflow snapshot and schedule_backup_recheck
+    // exercise their noexcept OOM boundaries.
+    for (unsigned index = 0; index < 18U; ++index) {
+        const SRTSOCKET member = srt_create_socket();
+        REQUIRE(member != SRT_INVALID_SOCK);
+        const auto socket = SocketRegistry::instance().find(member);
+        REQUIRE(socket != nullptr);
+        auto runtime = std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = channel,
+                .group = group_record,
+                .peer = IpEndpoint::loopback(
+                    static_cast<std::uint16_t>(10'000 + index)),
+                .local_socket_id = static_cast<std::uint32_t>(member),
+                .peer_socket_id = 800U + index,
+                .initial_sequence = initial,
+                .flow_window_packets = 256,
+                .options = socket->native_options,
+                .negotiated_options =
+                    {
+                        .peer_receive_delay_milliseconds = 20,
+                    },
+                .origin = ConnectionRuntime::Clock::now(),
+                .now_function =
+                    [](void* ctx) noexcept {
+                        return static_cast<std::atomic<std::uint64_t>*>(ctx)
+                            ->load(std::memory_order_relaxed);
+                    },
+                .now_context = &now_us,
+            });
+        sockaddr_storage peer_addr {};
+        peer_addr.ss_family = AF_INET;
+        std::uint64_t group_gen = 0;
+        std::uint64_t member_gen = 0;
+        const auto weight = static_cast<std::uint16_t>(100U - index);
+        REQUIRE(GroupRegistry::instance().add_member(
+            group, member, peer_addr, weight, -1, group_gen, member_gen));
+        GroupRegistry::instance().update_member(
+            group, group_gen, member, member_gen, SRTS_CONNECTED, SRT_SUCCESS);
+        GroupRegistry::instance().mark_opened(group, group_gen);
+        std::lock_guard lock(socket->mutex);
+        socket->channel = channel;
+        socket->runtime = runtime;
+        socket->state = SRTS_CONNECTED;
+        socket->group_id = group;
+        socket->group_generation = group_gen;
+        socket->member_generation = member_gen;
+        socket->group_type = SRT_GTYPE_BACKUP;
+        socket->group_weight = weight;
+    }
+
+    // Send one message normally so the active member has an unacknowledged
+    // packet, then cancel the initial scheduled flag to test OOM re-scheduling.
+    constexpr char payload[] = "oom probe";
+    REQUIRE_EQ(srt_send(group, payload, static_cast<int>(sizeof(payload))),
+        static_cast<int>(sizeof(payload)));
+    {
+        std::lock_guard lock(group_record->mutex);
+        group_record->backup_recheck_scheduled = false;
+    }
+
+    // 1. recheck_backup_group(>16 members) under OOM must not std::terminate().
+    test::fail_all_allocations_on_thread = true;
+    recheck_backup_group(group_record);
+    test::fail_all_allocations_on_thread = false;
+    {
+        std::lock_guard lock(group_record->mutex);
+        REQUIRE(!group_record->backup_recheck_scheduled);
+    }
+
+    // 2. recheck_backup_group with 2 members reaches schedule_backup_recheck;
+    // fail BackupRecheckContext allocation and verify backup_recheck_scheduled
+    // resets cleanly to false instead of terminating or sticking true.
+    {
+        std::lock_guard lock(group_record->mutex);
+        while (group_record->members.size() > 2U) {
+            group_record->members.pop_back();
+        }
+    }
+    test::fail_all_allocations_on_thread = true;
+    recheck_backup_group(group_record);
+    test::fail_all_allocations_on_thread = false;
+    {
+        std::lock_guard lock(group_record->mutex);
+        REQUIRE(!group_record->backup_recheck_scheduled);
+    }
 }
 #endif

@@ -1163,7 +1163,12 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
     if (!io_lock.owns_lock()) {
         return;
     }
-    auto members = group_members(group);
+    GroupIoSnapshotBuffer<GroupIoMember> members;
+    try {
+        members = group_members(group);
+    } catch (...) {
+        return;
+    }
     if (members.empty()) {
         return;
     }
@@ -1207,7 +1212,13 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
 
 namespace {
 
-struct BackupRecheckContext {
+struct BackupRecheckContext
+    : std::enable_shared_from_this<BackupRecheckContext> {
+    explicit BackupRecheckContext(std::weak_ptr<GroupRecord> target) noexcept
+        : group(std::move(target))
+    {
+    }
+
     std::weak_ptr<GroupRecord> group;
 };
 
@@ -1221,17 +1232,25 @@ void dispatch_backup_recheck(void* context) noexcept
 {
     // Scheduler shards must not block on group or member locks. Move the
     // decision to the process work executor.
-    const auto* recheck = static_cast<BackupRecheckContext*>(context);
+    auto* recheck = static_cast<BackupRecheckContext*>(context);
     const auto group = recheck->group.lock();
     if (group == nullptr) {
         return;
     }
-    const auto executor = acquire_runtime_work_executor();
-    auto work = std::make_shared<BackupRecheckContext>(*recheck);
-    if (executor == nullptr
-        || executor->submit(
-               {.function = run_backup_recheck, .context = std::move(work)})
-            != RuntimeWorkExecutor::SubmitStatus::accepted) {
+    bool submitted = false;
+    try {
+        const auto executor = acquire_runtime_work_executor();
+        if (executor != nullptr) {
+            submitted = executor->submit({
+                            .function = run_backup_recheck,
+                            .context = recheck->shared_from_this(),
+                        })
+                == RuntimeWorkExecutor::SubmitStatus::accepted;
+        }
+    } catch (...) {
+        submitted = false;
+    }
+    if (!submitted) {
         std::lock_guard lock(group->mutex);
         group->backup_recheck_scheduled = false;
     }
@@ -1247,20 +1266,25 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
         }
         group->backup_recheck_scheduled = true;
     }
-    const auto scheduler = acquire_runtime_scheduler();
     bool scheduled = false;
-    if (scheduler != nullptr) {
-        auto context = std::make_shared<BackupRecheckContext>(
-            BackupRecheckContext {.group = group});
-        const auto deadline = std::chrono::steady_clock::now()
-            + std::chrono::microseconds {delay_microseconds};
-        scheduled = scheduler
-                        ->schedule_at(static_cast<std::uint64_t>(group->handle),
-                            deadline,
-                            {.function = dispatch_backup_recheck,
-                                .context = std::move(context)})
-                        .status
-            == RuntimeScheduler::SubmitStatus::accepted;
+    try {
+        const auto scheduler = acquire_runtime_scheduler();
+        const auto executor = acquire_runtime_work_executor();
+        if (scheduler != nullptr && executor != nullptr) {
+            auto context = std::make_shared<BackupRecheckContext>(group);
+            const auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::microseconds {delay_microseconds};
+            scheduled =
+                scheduler
+                    ->schedule_at(static_cast<std::uint64_t>(group->handle),
+                        deadline,
+                        {.function = dispatch_backup_recheck,
+                            .context = std::move(context)})
+                    .status
+                == RuntimeScheduler::SubmitStatus::accepted;
+        }
+    } catch (...) {
+        scheduled = false;
     }
     if (!scheduled) {
         // Fail open to the send-driven decision.

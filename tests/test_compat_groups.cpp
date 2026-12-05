@@ -5385,6 +5385,110 @@ TEST(compat_backup_recheck_keeps_one_path_when_sends_are_acknowledged)
         fixture.initial);
 }
 
+TEST(compat_backup_scheduled_timer_recheck_dispatches_probe_without_new_send)
+{
+    std::atomic<std::uint64_t> atomic_now {1'000U};
+    const auto channel =
+        std::make_shared<robotweax::srt::compat::DatagramChannel>();
+    channel->set_send_hook_for_testing(accept_test_datagram, nullptr);
+
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BACKUP);
+    const SRTSOCKET primary = srt_create_socket();
+    const SRTSOCKET backup = srt_create_socket();
+    struct Cleanup {
+        SRTSOCKET group;
+        ~Cleanup()
+        {
+            (void)srt_close(group);
+        }
+    } cleanup {group};
+    const std::int32_t minimum_ms = 60;
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_GROUPMINSTABLETIMEO, &minimum_ms,
+                   sizeof(minimum_ms)),
+        0);
+    const auto group_record = GroupRegistry::instance().find(group);
+    REQUIRE(group_record != nullptr);
+    const SequenceNumber initial {group_record->initial_sequence};
+
+    const auto attach_atomic_member = [&](SRTSOCKET member,
+                                          std::uint16_t weight) {
+        const auto socket = SocketRegistry::instance().find(member);
+        REQUIRE(socket != nullptr);
+        auto runtime = std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = channel,
+                .group = group_record,
+                .peer = IpEndpoint::loopback(9'100),
+                .local_socket_id = static_cast<std::uint32_t>(member),
+                .peer_socket_id = 700,
+                .initial_sequence = initial,
+                .flow_window_packets = 256,
+                .options = socket->native_options,
+                .negotiated_options =
+                    {
+                        .peer_receive_delay_milliseconds = 20,
+                    },
+                .origin = ConnectionRuntime::Clock::now(),
+                .now_function =
+                    [](void* ctx) noexcept {
+                        return static_cast<std::atomic<std::uint64_t>*>(ctx)
+                            ->load(std::memory_order_relaxed);
+                    },
+                .now_context = &atomic_now,
+            });
+        sockaddr_storage peer_addr {};
+        peer_addr.ss_family = AF_INET;
+        std::uint64_t group_gen = 0;
+        std::uint64_t member_gen = 0;
+        REQUIRE(GroupRegistry::instance().add_member(
+            group, member, peer_addr, weight, -1, group_gen, member_gen));
+        GroupRegistry::instance().update_member(
+            group, group_gen, member, member_gen, SRTS_CONNECTED, SRT_SUCCESS);
+        GroupRegistry::instance().mark_opened(group, group_gen);
+        {
+            std::lock_guard lock(socket->mutex);
+            socket->channel = channel;
+            socket->runtime = runtime;
+            socket->state = SRTS_CONNECTED;
+            socket->group_id = group;
+            socket->group_generation = group_gen;
+            socket->member_generation = member_gen;
+            socket->group_type = SRT_GTYPE_BACKUP;
+            socket->group_weight = weight;
+        }
+        return runtime;
+    };
+
+    (void)attach_atomic_member(primary, 20);
+    const auto backup_runtime = attach_atomic_member(backup, 10);
+
+    // Advance the simulated clock immediately after scheduling so the 21 ms
+    // scheduler -> work-executor recheck sees the missed response deadline.
+    constexpr char payload[] = "scheduled recheck";
+    atomic_now.store(22'000U, std::memory_order_relaxed);
+    REQUIRE_EQ(srt_send(group, payload, static_cast<int>(sizeof(payload))),
+        static_cast<int>(sizeof(payload)));
+    atomic_now.store(50'000U, std::memory_order_relaxed);
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds {2};
+    bool probe_started = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lock(group_record->mutex);
+            probe_started = group_record->probe_send_member == backup
+                && !group_record->backup_recheck_scheduled;
+        }
+        if (probe_started) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds {2});
+    }
+    REQUIRE(probe_started);
+    REQUIRE_EQ(backup_runtime->response_health().next_send_sequence,
+        initial.advanced(1U));
+}
+
 TEST(compat_backup_sparse_cadence_with_acknowledged_sends_keeps_one_path)
 {
     // 20 ms peer latency caps the response timeout at 20 ms. A 50 ms cadence
