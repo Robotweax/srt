@@ -798,10 +798,12 @@ setups and builds without the option remain unchanged:
   setups stay within a 16 MiB RSS budget. Each pending entry pins its validated
   cookie, caps all pre-proof outbound bytes (M2 responses, M2 retries, and
   pre-proof terminal rejection packets) at `3x` verified inbound offer bytes
-  (replenished by up to **3** byte-identical duplicate M1 retransmissions and
-  silently dropping excess outbound retries or rejections once the `3x` budget
-  is exhausted), and runs its own handshake state, timer, and terminal cleanup
-  path across success, rejection, timeout, cancellation, and listener close.
+  (replenished by up to **3** byte-identical duplicate M1 retransmissions,
+  reserving **64** bytes of budget before M2 retries for a terminal rejection
+  datagram, and silently dropping excess outbound retries or rejections once the
+  budget is exhausted), and runs its own handshake state, timer, and terminal
+  cleanup path across success, rejection, timeout, cancellation, and listener
+  close.
 - **Configurable per-source cap and stale eviction.**
   `SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP` (PRE `int32_t`, default **2**,
   range **1..64**) caps concurrent pending peer-authentication setups per
@@ -832,13 +834,15 @@ setups and builds without the option remain unchanged:
   without this wait, at up to 15 percent loss. A listener on a slower path
   gets a longer wait by raising `SRTO_CONNTIMEO`, up to the limit of 3
   seconds.
-- **A late proof.** When the `3x` pre-proof amplification budget still has room
-  for the 64-byte rejection packet, a caller whose proof wait expires receives
-  the same rejection as any failed exchange (`SRT_REJ_UNSECURE`) instead of
-  running into its own timeout; if prior M2 transmissions have exhausted the
-  `3x` budget, the expired entry is retired without emitting the rejection. In
-  either case the listener keeps nothing from the attempt, and the caller's
-  next connect is handled like a first one.
+- **A late proof.** Because M2 retries keep 64 bytes of the `3x` pre-proof
+  budget in reserve (suppressing M2 retries on a single minimal 220-byte M1
+  until a duplicate M1 arrives, while allowing one M2 retry on a 240-byte M1),
+  a caller whose proof wait expires receives the same 64-byte rejection as any
+  failed exchange (`SRT_REJ_UNSECURE`) instead of running into its own timeout;
+  if the initial M2 left fewer than 64 bytes in the `3x` budget, the rejection
+  is suppressed so the `3x` bound still holds. In either case the listener
+  keeps nothing from the attempt, and the caller's next connect is handled like
+  a first one.
 - **Mixed and policy-rejected admissions.** Policy-rejected attempts and
   callback-selected non-peer-authentication connections on mixed listeners run
   alongside existing pending peer-authentication entries by pausing new

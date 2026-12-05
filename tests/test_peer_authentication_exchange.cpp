@@ -2862,7 +2862,6 @@ struct ProofWaitListener {
             REQUIRE(udp.receive_from(wire));
         auto options = peer_handshake_options(true);
         auto caller_config = peer_handshake_configuration(true, options);
-        REQUIRE(caller_config.stream_id.assign("proof-wait-test"));
         caller_config.maximum_retries = static_cast<std::uint32_t>(
             std::max<long long>(1, patience.count() / 250 + 2));
         PeerHandshake caller(caller_config, options);
@@ -13368,11 +13367,31 @@ TEST(peer_auth_in_memory_listener_unauthenticated_amplification_cap)
     //    conntimeo = 2000 ms => proof_wait = 1000 ms, per-IP cap = 1.
     {
         InMemoryPeerAuthListener expiry_harness(2000, 1);
+        const auto expiry_record =
+            compat::SocketRegistry::instance().find(expiry_harness.listener);
+        REQUIRE(expiry_record != nullptr);
+        std::shared_ptr<compat::ListenerRuntime> expiry_runtime;
+        {
+            std::lock_guard lock(expiry_record->mutex);
+            expiry_runtime = expiry_record->listener_runtime;
+        }
+        REQUIRE(expiry_runtime != nullptr);
 
-        // 1a. Single 220-byte silent M1 (budget = 660 bytes):
-        //     2 M2s (632 bytes) leave 28 bytes (< 64), so the terminal
-        //     SRT_REJ_UNSECURE at proof-wait expiration is suppressed and total
-        //     post-cookie bytes stay strictly <= 660 (632 bytes).
+        const auto wait_active_setups_drained = [&] {
+            const auto drain_deadline = Clock::now() + 5000ms;
+            while (compat::ListenerRuntimeTestAccess::active_setup_count(
+                       *expiry_runtime)
+                != 0U) {
+                REQUIRE(Clock::now() < drain_deadline);
+                std::this_thread::sleep_for(5ms);
+            }
+        };
+
+        // 1a. Single 220-byte silent M1 without Stream ID (budget = 660 bytes):
+        //     Initial M2 (316 bytes) goes out at admission; M2 retries reserve
+        //     64 bytes for terminal rejection (316 + 316 + 64 = 696 > 660), so
+        //     M2 retries are suppressed and the 64-byte SRT_REJ_UNSECURE fits
+        //     at proof-wait expiration (316 + 64 = 380 <= 660).
         const IpEndpoint peer_min = IpEndpoint::loopback(22010);
         auto opts_min = peer_handshake_options(true);
         auto cfg_min = peer_handshake_configuration(true, opts_min);
@@ -13398,18 +13417,26 @@ TEST(peer_auth_in_memory_listener_unauthenticated_amplification_cap)
             peer_min, cursor_min, m2_min, 3000ms));
         REQUIRE_EQ(m2_min.size(), 316U);
 
-        // Sleep past the 1000 ms proof wait + 250 ms retry tick so proof-wait
-        // expiration runs and retires the pending setup.
-        std::this_thread::sleep_for(1350ms);
+        std::vector<std::byte> rej_min;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_min, cursor_min, rej_min, 5000ms));
+        REQUIRE_EQ(rej_min.size(), 64U);
+        const auto dec_rej_min = decode_handshake_datagram(rej_min);
+        REQUIRE(dec_rej_min);
+        REQUIRE_EQ(static_cast<int>(dec_rej_min.message.packet.request),
+            1000 + SRT_REJ_UNSECURE);
+        REQUIRE(caller_min.receive(rej_min, Clock::now()).failed);
+        wait_active_setups_drained();
+
         const std::size_t total_min_post_cookie =
             expiry_harness.wire.bytes_sent_to(peer_min) - ind_min_sent;
-        REQUIRE_EQ(total_min_post_cookie, 2U * 316U);
+        REQUIRE_EQ(total_min_post_cookie, 316U + 64U);
         REQUIRE(total_min_post_cookie <= 3U * 220U);
         REQUIRE_EQ(expiry_harness.wire.count_sent_to(peer_min), 3U);
 
         // 1b. Single 240-byte silent M1 (with Stream ID, budget = 720 bytes):
-        //     2 M2s (632 bytes) + 1 SRT_REJ_UNSECURE (64 bytes) = 696 <= 720,
-        //     so the terminal rejection IS sent and charged within budget!
+        //     Initial M2 (316) + 1 M2 retry (316 + 316 + 64 = 696 <= 720) +
+        //     1 SRT_REJ_UNSECURE (64) = 696 <= 720.
         const IpEndpoint peer_sid = IpEndpoint::loopback(22011);
         auto opts_sid = peer_handshake_options(true);
         auto cfg_sid = peer_handshake_configuration(true, opts_sid);
@@ -13436,18 +13463,72 @@ TEST(peer_auth_in_memory_listener_unauthenticated_amplification_cap)
             peer_sid, cursor_sid, m2_sid, 3000ms));
         REQUIRE_EQ(m2_sid.size(), 316U);
 
-        std::this_thread::sleep_for(1350ms);
+        std::vector<std::byte> m2_sid_retry;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_sid, cursor_sid, m2_sid_retry, 5000ms));
+        REQUIRE_EQ(m2_sid_retry.size(), 316U);
+
+        std::vector<std::byte> rej_sid;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_sid, cursor_sid, rej_sid, 5000ms));
+        REQUIRE_EQ(rej_sid.size(), 64U);
+        const auto dec_rej_sid = decode_handshake_datagram(rej_sid);
+        REQUIRE(dec_rej_sid);
+        REQUIRE_EQ(static_cast<int>(dec_rej_sid.message.packet.request),
+            1000 + SRT_REJ_UNSECURE);
+        wait_active_setups_drained();
+
         const std::size_t total_sid_post_cookie =
             expiry_harness.wire.bytes_sent_to(peer_sid) - ind_sid_sent;
         REQUIRE_EQ(total_sid_post_cookie, 2U * 316U + 64U);
         REQUIRE(total_sid_post_cookie <= 3U * 240U);
+
+        // 1c. When fewer than 64 bytes remain in the 3x budget before terminal
+        //     rejection, allow_action_send suppresses the 64-byte rejection and
+        //     retires the setup cleanly without exceeding the 3x bound.
+        const IpEndpoint peer_exh = IpEndpoint::loopback(22012);
+        auto opts_exh = peer_handshake_options(true);
+        auto cfg_exh = peer_handshake_configuration(true, opts_exh);
+        cfg_exh.local_socket_id = 5112U;
+        PeerHandshake caller_exh(cfg_exh, opts_exh);
+
+        std::size_t cursor_exh = expiry_harness.wire.packet_count();
+        const auto init_exh = caller_exh.start(Clock::now(), Clock::now() + 8s);
+        expiry_harness.inject(init_exh.outgoing[0].view(), peer_exh);
+        std::vector<std::byte> cookie_exh;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_exh, cursor_exh, cookie_exh, 3000ms));
+        const std::size_t ind_exh_sent =
+            expiry_harness.wire.bytes_sent_to(peer_exh);
+
+        const auto offer_exh = caller_exh.receive(cookie_exh, Clock::now());
+        REQUIRE_EQ(offer_exh.size, 1U);
+        REQUIRE_EQ(offer_exh.outgoing[0].size, 220U);
+        expiry_harness.inject(offer_exh.outgoing[0].view(), peer_exh);
+
+        std::vector<std::byte> m2_exh;
+        REQUIRE(expiry_harness.wire.wait_for_peer(
+            peer_exh, cursor_exh, m2_exh, 3000ms));
+        REQUIRE_EQ(m2_exh.size(), 316U);
+
+        // Leave only 28 bytes (< 64) in the 660-byte budget and wait until the
+        // pending setup expires and is removed.
+        compat::ListenerRuntimeTestAccess::set_front_unauthenticated_bytes_sent(
+            *expiry_runtime, 632U);
+        wait_active_setups_drained();
+
+        const std::size_t total_exh_post_cookie =
+            expiry_harness.wire.bytes_sent_to(peer_exh) - ind_exh_sent;
+        REQUIRE_EQ(total_exh_post_cookie, 316U);
+        REQUIRE_EQ(expiry_harness.wire.count_sent_to(peer_exh), 2U);
     }
 
     // 2. Live setup recovery, 3-duplicate-M1 credit bound, and large M1 sizing:
     //    conntimeo = 6000 ms => proof_wait = 3000 ms.
     InMemoryPeerAuthListener harness(6000, 8);
 
-    // Case A: Minimal 220-byte M1 -> pre-proof budget = 3 * 220 = 660 bytes.
+    // Case A: Minimal 220-byte M1 -> pre-proof budget = 3 * 220 = 660 bytes
+    // (64 bytes reserved before M2 retries).
     const IpEndpoint peer_a = IpEndpoint::loopback(22001);
     auto opts_a = peer_handshake_options(true);
     auto cfg_a = peer_handshake_configuration(true, opts_a);
@@ -13473,12 +13554,13 @@ TEST(peer_auth_in_memory_listener_unauthenticated_amplification_cap)
     REQUIRE_EQ(m2_size, 316U);
 
     // Wait 1100 ms (initial M2 + four 250 ms retry ticks = 5 attempted M2s =
-    // 1580 bytes without cap). Only 2 M2s (632 <= 660) may be sent!
+    // 1580 bytes without cap). Because M2 retries reserve 64 bytes for terminal
+    // rejection (316 + 316 + 64 = 696 > 660), only the initial M2 is sent!
     std::this_thread::sleep_for(1100ms);
     const std::size_t post_cookie_sent =
         harness.wire.bytes_sent_to(peer_a) - induction_bytes_sent;
-    REQUIRE_EQ(post_cookie_sent, 2U * m2_size);
-    REQUIRE(post_cookie_sent <= 3U * m1_size);
+    REQUIRE_EQ(post_cookie_sent, 1U * m2_size);
+    REQUIRE(post_cookie_sent + 64U <= 3U * m1_size);
 
     // Injecting an unverified M3 (invalid signature) grants zero extra
     // amplification credit without ending the attempt.
@@ -13492,10 +13574,10 @@ TEST(peer_auth_in_memory_listener_unauthenticated_amplification_cap)
     }
     std::this_thread::sleep_for(300ms);
     REQUIRE_EQ(harness.wire.bytes_sent_to(peer_a) - induction_bytes_sent,
-        2U * m2_size);
+        1U * m2_size);
 
     // Injecting a byte-identical duplicate M1 (220 bytes) credits +220 bytes
-    // (budget = 3 * 440 = 1320) and emits an M2 reply (+316 -> 948 <= 1320).
+    // (budget = 3 * 440 = 1320) and emits an M2 reply (+316 -> 632 <= 1256).
     cursor_a = harness.wire.packet_count();
     harness.inject(offer_a.outgoing[0].view(), peer_a);
     std::vector<std::byte> m2_dup_reply;
@@ -13503,8 +13585,8 @@ TEST(peer_auth_in_memory_listener_unauthenticated_amplification_cap)
     REQUIRE_EQ(m2_dup_reply.size(), m2_size);
     const std::size_t after_dup_sent =
         harness.wire.bytes_sent_to(peer_a) - induction_bytes_sent;
-    REQUIRE(after_dup_sent >= 3U * m2_size);
-    REQUIRE(after_dup_sent <= 3U * (2U * m1_size));
+    REQUIRE(after_dup_sent >= 2U * m2_size);
+    REQUIRE(after_dup_sent + 64U <= 3U * (2U * m1_size));
 
     // Even after M2 retries were suppressed, the pending setup slot remained
     // alive: sending valid M3 + KMREQ + KMRSP unlocks authenticated flights

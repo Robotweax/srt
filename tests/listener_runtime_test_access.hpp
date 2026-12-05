@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 namespace robotweax::srt::compat {
 
@@ -74,6 +75,24 @@ struct ListenerRuntimeTestAccess {
         std::lock_guard lock(runtime.mutex_);
         return runtime.handshake_actor_;
     }
+
+    static std::size_t active_setup_count(ListenerRuntime& runtime)
+    {
+        std::lock_guard lock(runtime.mutex_);
+        return runtime.active_setups_.size();
+    }
+
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    static void set_front_unauthenticated_bytes_sent(
+        ListenerRuntime& runtime, std::size_t bytes)
+    {
+        while (!pause_results_with_active_setups(runtime)) {
+            std::this_thread::yield();
+        }
+        runtime.set_front_unauthenticated_bytes_sent_for_testing(bytes);
+        kick_results(runtime);
+    }
+#endif
 
     static SRT_ERRNO complete(ListenerRuntime& runtime,
         const ListenerConnectionSetupActorResult& result)

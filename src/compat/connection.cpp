@@ -643,7 +643,19 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
     return result;
 }
 
-[[nodiscard]] ActionResult send_action(
+enum class SendActionStatus : std::uint8_t {
+    sent,
+    suppressed,
+    failed,
+    io_error,
+};
+
+struct SendActionResult {
+    SendActionStatus status = SendActionStatus::sent;
+    int system_error = 0;
+};
+
+[[nodiscard]] SendActionResult send_action(
     DatagramChannel& channel, IpEndpoint peer, const HandshakeAction& action,
     std::uint32_t destination_socket_id, Clock::time_point origin
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -665,19 +677,23 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
         wire_action, timestamp_since(origin),
         destination_socket_id, datagram);
     if (!encoded) {
-        return {.outcome = ActionOutcome::failed};
+        return {.status = SendActionStatus::failed};
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (allow_send != nullptr
         && !allow_send(encoded.bytes_written, allow_send_context)) {
-        return {};
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
+        if (conclusions)
+            conclusions->invalidate();
+#endif
+        return {.status = SendActionStatus::suppressed};
     }
 #endif
     const auto sent = channel.send_datagram(
         std::span{datagram}.first(encoded.bytes_written), peer);
     if (!sent) {
         return {
-            .outcome = ActionOutcome::io_error,
+            .status = SendActionStatus::io_error,
             .system_error = sent.system_error,
         };
     }
@@ -690,7 +706,7 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
             conclusions->invalidate();
     }
 #endif
-    return {};
+    return {.status = SendActionStatus::sent};
 }
 
 // A listener that answered CONCLUSION has already admitted this caller. When
@@ -729,23 +745,26 @@ struct CallerHandshakeSendContext {
     if (context.channel == nullptr) {
         return {.status = CallerHandshakeSendStatus::failed};
     }
-    const ActionResult sent = send_action(*context.channel, context.peer,
+    const SendActionResult sent = send_action(*context.channel, context.peer,
         action, destination_socket_id, context.origin
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         ,
         context.conclusions
 #endif
     );
-    if (sent.outcome == ActionOutcome::io_error) {
+    switch (sent.status) {
+    case SendActionStatus::sent:
+        return {};
+    case SendActionStatus::io_error:
         return {
             .status = CallerHandshakeSendStatus::io_error,
             .system_error = sent.system_error,
         };
-    }
-    if (sent.outcome != ActionOutcome::running) {
+    case SendActionStatus::suppressed:
+    case SendActionStatus::failed:
         return {.status = CallerHandshakeSendStatus::failed};
     }
-    return {};
+    return {.status = CallerHandshakeSendStatus::failed};
 }
 
 [[nodiscard]] ActionResult apply_actions(
@@ -768,7 +787,7 @@ struct CallerHandshakeSendContext {
         const HandshakeAction& action = actions.values[index];
         switch (action.kind) {
         case HandshakeActionKind::send: {
-            const ActionResult sent =
+            const SendActionResult sent =
                 send_action(channel, peer, action, destination_socket_id, origin
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
                     ,
@@ -779,13 +798,23 @@ struct CallerHandshakeSendContext {
                     allow_send, allow_send_context
 #endif
                 );
-            if (sent.outcome != ActionOutcome::running) {
-                return sent;
+            switch (sent.status) {
+            case SendActionStatus::sent:
+                result.last_sent = action;
+                result.last_sent.packet.peer_address =
+                    handshake_peer_address(peer);
+                result.has_last_sent = true;
+                break;
+            case SendActionStatus::suppressed:
+                break;
+            case SendActionStatus::io_error:
+                return {
+                    .outcome = ActionOutcome::io_error,
+                    .system_error = sent.system_error,
+                };
+            case SendActionStatus::failed:
+                return {.outcome = ActionOutcome::failed};
             }
-            result.last_sent = action;
-            result.last_sent.packet.peer_address =
-                handshake_peer_address(peer);
-            result.has_last_sent = true;
             break;
         }
         case HandshakeActionKind::connected:
@@ -5585,6 +5614,9 @@ struct ListenerRuntime::SetupContext {
     std::shared_ptr<ListenerSetupOperation> operation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     static constexpr std::size_t maximum_unauthenticated_offer_credits = 3U;
+    static constexpr std::size_t terminal_rejection_reserve_bytes =
+        packet_header_size + handshake_size;
+    static_assert(terminal_rejection_reserve_bytes == 64U);
 
     std::shared_ptr<PeerAuthenticationHandshake> peer_authentication;
     std::shared_ptr<const PeerCredentials> peer_credentials;
@@ -5598,10 +5630,12 @@ struct ListenerRuntime::SetupContext {
     bool peer_auth_concurrent = false;
     std::atomic<bool> peer_proof_verified {false};
 
-    [[nodiscard]] bool can_send_unauthenticated(
-        std::size_t bytes) const noexcept
+    [[nodiscard]] bool can_send_unauthenticated(std::size_t bytes,
+        bool reserve_terminal_rejection = false) const noexcept
     {
-        return unauthenticated_bytes_sent + bytes
+        const std::size_t reserve =
+            reserve_terminal_rejection ? terminal_rejection_reserve_bytes : 0U;
+        return unauthenticated_bytes_sent + bytes + reserve
             <= 3U * unauthenticated_bytes_received;
     }
 
@@ -5632,6 +5666,17 @@ struct ListenerRuntime::SetupContext {
     bool capture_conclusions = false;
 #endif
 };
+
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+void ListenerRuntime::set_front_unauthenticated_bytes_sent_for_testing(
+    std::size_t bytes) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (!active_setups_.empty() && active_setups_.front().context != nullptr) {
+        active_setups_.front().context->unauthenticated_bytes_sent = bytes;
+    }
+}
+#endif
 
 SRTSOCKET ListenerRuntime::start_admitted_socket(
     std::shared_ptr<SocketRecord> listener,
@@ -7302,7 +7347,10 @@ bool ListenerRuntime::process_setup_result(
     for (std::size_t i = 0; i < result.peer_datagram_count; ++i) {
         const auto view = result.peer_datagrams[i].view();
         if (!proof_verified) {
-            if (!context->can_send_unauthenticated(view.size())) {
+            const bool reserve_rejection =
+                context->unauthenticated_bytes_sent > 0U;
+            if (!context->can_send_unauthenticated(
+                    view.size(), reserve_rejection)) {
                 continue;
             }
             context->note_unauthenticated_sent(view.size());
