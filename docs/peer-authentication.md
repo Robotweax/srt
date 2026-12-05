@@ -796,23 +796,33 @@ setups and builds without the option remain unchanged:
   route and deadline are installed (pausing intake only while all 64 slots are
   occupied). Setup inbox and early-data buffers allocate lazily so 64 pending
   setups stay within a 16 MiB RSS budget. Each pending entry pins its validated
-  cookie, tracks its unauthenticated amplification budget (`<= 3x` received
-  bytes before proof completion), and runs its own handshake state, timer, and
-  terminal cleanup path across success, rejection, timeout, cancellation, and
-  listener close.
-- **Configurable per-source cap.** `SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP`
-  (PRE `int32_t`, default **2**, range **1..64**) caps concurrent pending
-  peer-authentication setups per normalized source address (`/32` IPv4, `/64`
-  IPv6, normalizing IPv4-mapped IPv6 and ignoring port). When a source reaches
-  its cap, an incomplete entry from that source with at least 1 second without
-  progress is evicted through the terminal cleanup path; otherwise excess
-  claims are dropped without sending a terminal rejection.
+  cookie, caps all pre-proof outbound bytes (M2 responses, M2 retries, and
+  pre-proof terminal rejection packets) at `3x` verified inbound offer bytes
+  (replenished by up to **3** byte-identical duplicate M1 retransmissions and
+  silently dropping excess outbound retries or rejections once the `3x` budget
+  is exhausted), and runs its own handshake state, timer, and terminal cleanup
+  path across success, rejection, timeout, cancellation, and listener close.
+- **Configurable per-source cap and stale eviction.**
+  `SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP` (PRE `int32_t`, default **2**,
+  range **1..64**) caps concurrent pending peer-authentication setups per
+  normalized source address (`/32` IPv4, `/64` IPv6, normalizing IPv4-mapped
+  IPv6 and ignoring port). Outbound M2 retransmission ticks, duplicate M1s, and
+  unverified packets do **not** count as progress for stale eviction: a silent
+  M1 claim therefore becomes eligible for eviction after 1 second rather than
+  holding a per-source slot across its full M2 retry and proof-wait lifetime.
+  When a source reaches its cap, the oldest unverified pre-proof entry from
+  that source with at least 1 second without progress is evicted through the
+  terminal cleanup path; entries that have already verified M3
+  (`peer_proof_verified`) are exempt from pre-proof stale eviction and are
+  governed instead by the post-proof key-exchange wait cap (`1..3` seconds).
+  Otherwise excess claims are dropped without sending a terminal rejection.
 - **Proof wait.** After it has sent M2, each pending setup waits for M3 for
   half the connection timeout, at least 1 second and at most 3 seconds, and
   never beyond the connection deadline (1.5 seconds with the default
   `SRTO_CONNTIMEO`), checked on its 250 millisecond retry tick. After a
-  verified M3 the connection deadline applies again, so the key exchange that
-  follows is not shortened.
+  verified M3 the connection deadline applies again (bounded by the post-proof
+  key-exchange wait cap), so the key exchange that follows is not shortened by
+  the pre-proof wait.
 - **Why half the timeout.** A complete exchange needs about three round trips
   before the connection deadline, and M3 needs one of them after M2. Half the
   timeout therefore admits every round trip the connection deadline itself
@@ -822,10 +832,13 @@ setups and builds without the option remain unchanged:
   without this wait, at up to 15 percent loss. A listener on a slower path
   gets a longer wait by raising `SRTO_CONNTIMEO`, up to the limit of 3
   seconds.
-- **A late proof.** A caller whose M3 arrives after the wait receives the same
-  rejection as any failed exchange (`SRT_REJ_UNSECURE`), so its connect fails
-  at once instead of running into its own timeout. The listener keeps nothing
-  from the attempt; the caller's next connect is handled like a first one.
+- **A late proof.** When the `3x` pre-proof amplification budget still has room
+  for the 64-byte rejection packet, a caller whose proof wait expires receives
+  the same rejection as any failed exchange (`SRT_REJ_UNSECURE`) instead of
+  running into its own timeout; if prior M2 transmissions have exhausted the
+  `3x` budget, the expired entry is retired without emitting the rejection. In
+  either case the listener keeps nothing from the attempt, and the caller's
+  next connect is handled like a first one.
 - **Mixed and policy-rejected admissions.** Policy-rejected attempts and
   callback-selected non-peer-authentication connections on mixed listeners run
   alongside existing pending peer-authentication entries by pausing new

@@ -650,6 +650,11 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
     ,
     hybrid::ConclusionCapture* conclusions = nullptr
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    ,
+    bool (*allow_send)(std::size_t, void*) noexcept = nullptr,
+    void* allow_send_context = nullptr
+#endif
     ) noexcept
 {
     std::array<std::byte, 1500> datagram{};
@@ -662,6 +667,12 @@ handshake_peer_address(IpEndpoint endpoint) noexcept
     if (!encoded) {
         return {.outcome = ActionOutcome::failed};
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (allow_send != nullptr
+        && !allow_send(encoded.bytes_written, allow_send_context)) {
+        return {};
+    }
+#endif
     const auto sent = channel.send_datagram(
         std::span{datagram}.first(encoded.bytes_written), peer);
     if (!sent) {
@@ -745,6 +756,11 @@ struct CallerHandshakeSendContext {
     ,
     hybrid::ConclusionCapture* conclusions = nullptr
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    ,
+    bool (*allow_send)(std::size_t, void*) noexcept = nullptr,
+    void* allow_send_context = nullptr
+#endif
     ) noexcept
 {
     ActionResult result;
@@ -757,6 +773,10 @@ struct CallerHandshakeSendContext {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
                     ,
                     conclusions
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                    ,
+                    allow_send, allow_send_context
 #endif
                 );
             if (sent.outcome != ActionOutcome::running) {
@@ -5564,7 +5584,7 @@ struct ListenerRuntime::SetupContext {
     std::shared_ptr<ListenerConnectionSetupActor> actor;
     std::shared_ptr<ListenerSetupOperation> operation;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    static constexpr std::size_t maximum_unauthenticated_offer_credits = 12U;
+    static constexpr std::size_t maximum_unauthenticated_offer_credits = 3U;
 
     std::shared_ptr<PeerAuthenticationHandshake> peer_authentication;
     std::shared_ptr<const PeerCredentials> peer_credentials;
@@ -5583,6 +5603,11 @@ struct ListenerRuntime::SetupContext {
     {
         return unauthenticated_bytes_sent + bytes
             <= 3U * unauthenticated_bytes_received;
+    }
+
+    void note_unauthenticated_sent(std::size_t bytes) noexcept
+    {
+        unauthenticated_bytes_sent += bytes;
     }
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -6638,7 +6663,8 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                     }
                     if (entry->normalized_source == normalized) {
                         ++source_count;
-                        if (origin >= entry->last_progress
+                        if (!entry->peer_proof_verified
+                            && origin >= entry->last_progress
                             && origin - entry->last_progress
                                 >= peer_auth_stale_eviction_age
                             && (oldest_stale_index == active_setups_.size()
@@ -7243,17 +7269,22 @@ bool ListenerRuntime::process_setup_result(
     }
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    if (result.peer_progress) {
-        context->last_progress = Clock::now();
-    }
-    if (result.peer_proof_verified) {
-        context->peer_proof_verified = true;
-    } else if (result.unauthenticated_credit_bytes > 0U
-        && context->unauthenticated_offer_credits
-            < SetupContext::maximum_unauthenticated_offer_credits) {
-        context->unauthenticated_bytes_received +=
-            result.unauthenticated_credit_bytes;
-        ++context->unauthenticated_offer_credits;
+    bool proof_verified = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (result.peer_progress) {
+            context->last_progress = Clock::now();
+        }
+        if (result.peer_proof_verified) {
+            context->peer_proof_verified = true;
+        } else if (result.unauthenticated_credit_bytes > 0U
+            && context->unauthenticated_offer_credits
+                < SetupContext::maximum_unauthenticated_offer_credits) {
+            context->unauthenticated_bytes_received +=
+                result.unauthenticated_credit_bytes;
+            ++context->unauthenticated_offer_credits;
+        }
+        proof_verified = context->peer_proof_verified;
     }
     {
         std::lock_guard lock(context->accepted->mutex);
@@ -7263,11 +7294,11 @@ bool ListenerRuntime::process_setup_result(
     }
     for (std::size_t i = 0; i < result.peer_datagram_count; ++i) {
         const auto view = result.peer_datagrams[i].view();
-        if (!context->peer_proof_verified) {
+        if (!proof_verified) {
             if (!context->can_send_unauthenticated(view.size())) {
                 continue;
             }
-            context->unauthenticated_bytes_sent += view.size();
+            context->note_unauthenticated_sent(view.size());
         }
         const auto sent =
             context->channel->send_datagram(view, context->initial.peer);
@@ -7575,12 +7606,31 @@ bool ListenerRuntime::process_setup_result(
         return finish_setup_context(context, true);
     }
 
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    const bool gate_action_budget =
+        (context->peer_authentication != nullptr || context->policy_rejected)
+        && !proof_verified;
+    const auto allow_action_send =
+        +[](std::size_t bytes, void* opaque) noexcept -> bool {
+        auto* setup = static_cast<SetupContext*>(opaque);
+        if (!setup->can_send_unauthenticated(bytes)) {
+            return false;
+        }
+        setup->note_unauthenticated_sent(bytes);
+        return true;
+    };
+#endif
     const ActionResult actions = apply_actions(
         *context->channel, context->initial.peer, context->caller_socket_id,
         result.setup.hsv5_actions, context->origin, ignored_retry_deadline
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         ,
         &context->conclusions
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        ,
+        gate_action_budget ? allow_action_send : nullptr,
+        gate_action_budget ? context.get() : nullptr
 #endif
     );
     if (actions.outcome == ActionOutcome::io_error) {
