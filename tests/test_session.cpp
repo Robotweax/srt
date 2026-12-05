@@ -6347,6 +6347,13 @@ struct SessionTestAccess {
         session.file_rate_controller_.reset();
     }
 
+    static double file_sending_period(
+        const ReliabilitySession& session) noexcept
+    {
+        return session.file_rate_controller_
+            ->packet_sending_period_microseconds();
+    }
+
     static std::size_t classify_window(ReliabilitySession& session) noexcept
     {
         const auto first = session.receive_buffer_.first_stored_sequence();
@@ -8266,4 +8273,71 @@ TEST(session_mid_message_drop_retires_prefix_losses_on_each_delivery_path)
         REQUIRE_EQ(receiver.pop_message(output).message_number, 5U);
         REQUIRE(receiver.idle_for_receive_wait());
     }
+}
+
+TEST(session_file_loss_decrease_period_ends_at_the_last_sent_packet)
+{
+    using robotweax::srt::detail::SessionTestAccess;
+    const std::array<std::byte, 16> payload {};
+    std::array<std::byte, 64> storage {};
+    ReliabilitySession sender {{
+        .local_initial_sequence = SequenceNumber {200},
+        .peer_initial_sequence = SequenceNumber {1},
+        .send_capacity_packets = 64,
+        .receive_capacity_packets = 64,
+        .maximum_payload_size = 16,
+    }};
+    sender.configure_file(false);
+    // Submit 200..214. The runtime has selected 215 but UDP is blocked.
+    for (unsigned i = 0; i < 40; ++i)
+        REQUIRE(sender.queue_stream(payload, PacketTimestamp {i}, i));
+    PacketPacer pacer {1'000'000'000ULL, 64U};
+    for (unsigned i = 0; i < 15; ++i)
+        REQUIRE(sender.next_paced_data_packet(pacer, i * 100U).has_value());
+
+    const auto deferred = sender.next_paced_data_packet(pacer, 1'500U, 0, true);
+    REQUIRE(deferred.has_value());
+    REQUIRE_EQ(deferred->header.sequence, SequenceNumber {215});
+
+    const auto report_loss = [&](std::uint32_t sequence, std::uint64_t now) {
+        const ReliabilityAction nak {
+            .kind = ReliabilityActionKind::loss_report,
+            .loss = {SequenceNumber {sequence}, SequenceNumber {sequence}},
+        };
+        REQUIRE(sender.receive(encode_and_decode(nak, storage), now));
+    };
+    // The first loss ends slow start and opens a decrease period that lasts
+    // to the highest submitted packet, 214.
+    report_loss(202, 5'000U);
+    sender.note_packet_submitted(deferred->header.sequence);
+
+    const ReliabilityAction full_ack {
+        .kind = ReliabilityActionKind::acknowledgement,
+        .acknowledgement =
+            {
+                .kind = AcknowledgementKind::full,
+                .acknowledgement_number = 1,
+                .next_sequence = SequenceNumber {215},
+                .round_trip_time_microseconds = 10'000,
+                .round_trip_time_variance_microseconds = 2'000,
+                .available_receive_buffer_packets = 64,
+            },
+    };
+    REQUIRE(sender.receive(encode_and_decode(full_ack, storage), 12'000U));
+    std::uint64_t now = 1'000'000U;
+    unsigned sent = 0;
+    while (sent < 10U) {
+        if (sender.next_paced_data_packet(pacer, now).has_value())
+            ++sent;
+        now += 1'000'000U;
+        REQUIRE(now < 600'000'000U);
+    }
+
+    // Loss of 215 starts a fresh period. Counting its earlier selection as
+    // submission would keep it in the old period and skip the fifth decrease.
+    const double before = SessionTestAccess::file_sending_period(sender);
+    for (std::uint32_t sequence = 215; sequence < 220; ++sequence)
+        report_loss(sequence, now += 1'000U);
+    const double after = SessionTestAccess::file_sending_period(sender);
+    REQUIRE(after > before * 1.03 * 1.03 * 1.03 * 1.03 * 1.029);
 }
