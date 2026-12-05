@@ -49,8 +49,9 @@ The existing internal `CryptoProvider` contract is used unchanged:
 
 ## Qualification status
 
-The dedicated CI workflow builds Win32, x64 and ARM64 Release variants with OpenSSL
-discovery explicitly disabled. Win32/x64 run existing provider known-answer tests
+The `windows_bcrypt` job in `.github/workflows/ci.yml` (`Required CI gate`)
+builds x64 Release variants (and `Win32`/`ARM64` cross-builds on full
+validation) with OpenSSL discovery explicitly disabled. Win32/x64 run existing provider known-answer tests
 and crypto-session tests. ARM64 is compile/link-only. Installed C/C++ consumers
 also build without OpenSSL discovery. A separate x64 test-only executable links
 both providers for byte-for-byte comparison, including counter rollover, partial
@@ -107,8 +108,9 @@ Before recommending or making this the Windows default, complete:
 
 ### Manual runtime and performance evidence
 
-Dispatch `windows-bcrypt.yml` with `qualification=true` on the revision under
-review. This runs only the two qualification jobs, not the regular matrix:
+Dispatch `timing-diagnostics.yml` with `investigation=windows-bcrypt-qualification`
+on the revision under review. This runs only the two Windows BCrypt
+qualification jobs:
 
 - Native `windows-11-arm` builds and executes ARM64 provider/crypto tests and
   injected CNG failures in Release and Debug. This is not full ARM64 application

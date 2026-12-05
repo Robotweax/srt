@@ -955,7 +955,8 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             stale_drop_coverage stale_nak standby_rtt_native_runtime_ compat_group_connect_joins_with_unread_messages_across_rollover
             tsbpd_rtt multicast_dispatch hybrid_ hybrid_network_ hybrid_key_network_ hybrid_load_network_ hybrid_soak_network_ hybrid_harness_network_ compat_idle_readiness_ arq_transport_ npd_
             kmreq_long_horizon_
-            compat_group_ platform_timing_report)
+            compat_group_ platform_timing_report
+            peer_auth_ parallel_listener_setup_ g1_ g2_ ag1_)
     # Reports sleep and timed-wait granularity of the host. Its own gate so a
     # workflow can print it with `ctest -V -R` without repeating other cases.
     add_test(NAME robotweax_srt_platform_timing_report
@@ -981,7 +982,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
     set_tests_properties(robotweax_srt_hybrid_investigation_tests PROPERTIES
         TIMEOUT 30 RUN_SERIAL TRUE LABELS "network;integration;hybrid")
     add_test(NAME robotweax_srt_npd_tests
-        COMMAND robotweax_srt_tests --include npd_)
+        COMMAND robotweax_srt_tests --include npd_ --exclude peer_auth_)
     set_tests_properties(robotweax_srt_npd_tests PROPERTIES
         TIMEOUT 120 LABELS "network;integration;fec;npd")
     add_test(NAME robotweax_srt_arq_transport_tests
@@ -1141,6 +1142,61 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         set_tests_properties(robotweax_srt_acp1_kmreq_long_horizon_tests
             PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;acp1;key-management")
     endif()
+    if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
+        add_test(NAME robotweax_srt_peer_auth_unit_tests
+            COMMAND robotweax_srt_tests --include peer_auth_
+                --exclude peer_auth_public_ peer_auth_transport_
+                peer_auth_admission_ peer_auth_kmreq_)
+        set_tests_properties(robotweax_srt_peer_auth_unit_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_public_tests
+            COMMAND robotweax_srt_tests --include peer_auth_public_)
+        set_tests_properties(robotweax_srt_peer_auth_public_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_transport_tests
+            COMMAND robotweax_srt_tests --include peer_auth_transport_)
+        set_tests_properties(robotweax_srt_peer_auth_transport_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_admission_tests
+            COMMAND robotweax_srt_tests --include peer_auth_admission_)
+        set_tests_properties(robotweax_srt_peer_auth_admission_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_kmreq_long_horizon_tests
+            COMMAND robotweax_srt_tests --include peer_auth_kmreq_)
+        set_tests_properties(robotweax_srt_peer_auth_kmreq_long_horizon_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth;key-management")
+        add_test(NAME robotweax_srt_parallel_listener_setup_tests
+            COMMAND robotweax_srt_tests --include parallel_listener_setup_)
+        set_tests_properties(robotweax_srt_parallel_listener_setup_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_g1_tests
+            COMMAND robotweax_srt_tests --include g1_ --exclude ag1_)
+        set_tests_properties(robotweax_srt_peer_auth_g1_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth;ag1")
+        add_test(NAME robotweax_srt_peer_auth_g2_tests
+            COMMAND robotweax_srt_tests --include g2_)
+        set_tests_properties(robotweax_srt_peer_auth_g2_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth;ag1")
+        if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1)
+            add_test(NAME robotweax_srt_ag1_child_profile_tests
+                COMMAND robotweax_srt_tests --include ag1_child_profile_)
+            set_tests_properties(robotweax_srt_ag1_child_profile_tests
+                PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth;ag1")
+        endif()
+        if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
+            add_test(NAME robotweax_srt_ag1_live_tests
+                COMMAND robotweax_srt_tests --include ag1_
+                    --exclude g2_ag1_ ag1_child_profile_ ag1_key_lifetime_)
+            set_tests_properties(robotweax_srt_ag1_live_tests
+                PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth;ag1")
+            if(ROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES)
+                add_test(NAME robotweax_srt_ag1_key_lifetime_tests
+                    COMMAND robotweax_srt_tests --include ag1_key_lifetime_)
+                set_tests_properties(robotweax_srt_ag1_key_lifetime_tests
+                    PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth;ag1")
+            endif()
+        endif()
+    endif()
     # Native standby profiles each retain their own bounded 7s measurement
     # window; do not charge all profiles to the existing 30s unit partition.
     add_test(NAME robotweax_srt_standby_rtt_plain_group_tests
@@ -1224,7 +1280,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             TIMEOUT 30 LABELS "encryption;integration;profile")
     endif()
     add_test(NAME robotweax_srt_key_length_tests
-        COMMAND robotweax_srt_tests key_length)
+        COMMAND robotweax_srt_tests --include key_length --exclude peer_auth_ g2_)
     add_test(NAME robotweax_srt_delayed_key_response_tests
         COMMAND robotweax_srt_tests
             compat_runtime_keeps_live_data_flowing_while_a_key_response_is_late)

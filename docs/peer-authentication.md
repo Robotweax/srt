@@ -1112,12 +1112,16 @@ cryptographic review:
   sanitizers. This bounded smoke test does not establish exhaustive coverage or
   replace cryptographic review.
 
-The peer-authentication workflow, `.github/workflows/experimental-peerauth.yml`,
-runs enabled and default-off builds on Linux/macOS and an enabled ASan/UBSan
-build on Linux. It checks the fixed-input wire digest and runs the pinned
-upstream compatibility cases on Linux. Additional jobs exercise installed shared
-packages on Linux/macOS and seeded fuzzing on Linux. Actual workflow results must be checked
-for the candidate commit.
+Continuous integration in `.github/workflows/ci.yml` compiles and runs the
+peer-authentication and AG1 P1 unit/transport partitions under ASan and fatal
+UBSan on every C++ pull request (`sanitizers`), exercises
+`fuzz_peer_authentication` in `fuzz_smoke`, verifies the ProVerif models in
+`formal_verification` when `formal/**` or `tools/*proverif*.py` changes, and
+runs `experimental_qualification` (PeerAuth/AG1 CTest suites, fixed-input legacy
+wire SHA-256 check, and pinned upstream compatibility via
+`run_peer_authentication_compat.py`) when peer-authentication/AG1 files change
+or on full runs. Actual workflow results must be checked for the candidate
+commit.
 
 To reproduce installed-library compatibility, build
 `tests/peer_authentication_peer` with `CMAKE_PREFIX_PATH` pointing to the
