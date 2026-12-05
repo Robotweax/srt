@@ -98,6 +98,14 @@ public:
         return first_sequence_.advanced(
             static_cast<std::uint32_t>(sequence_span_));
     }
+    // The sequence the next first transmission will carry. Everything
+    // before it has been sent at least once; packets from here to
+    // next_sequence() are queued only.
+    [[nodiscard]] SequenceNumber next_unsent_sequence() const noexcept
+    {
+        return first_sequence_.advanced(
+            static_cast<std::uint32_t>(next_unsent_offset_));
+    }
     [[nodiscard]] bool synchronize_empty(
         SequenceNumber next_sequence) noexcept;
     [[nodiscard]] std::uint64_t next_sequence_position() const noexcept
