@@ -18,6 +18,7 @@ namespace robotweax::srt::detail {
 struct PendingPeerDrop {
     SequenceRange sequences {};
     std::uint64_t deadline_microseconds = 0;
+    std::uint32_t message_number = 0;
 };
 
 // A construction-sized AVL tree indexes exact wire identities. Each subtree
@@ -123,20 +124,20 @@ public:
         }
         return false;
     }
-    [[nodiscard]] bool insert(SequenceRange range, std::uint64_t deadline,
-        std::size_t* steps = nullptr) noexcept
+    [[nodiscard]] bool insert(
+        PendingPeerDrop pending, std::size_t* steps = nullptr) noexcept
     {
-        if (contains(range, steps))
+        if (contains(pending.sequences, steps))
             return true; // Keep the original grace.
         if (full())
             return false;
         Index added = free_entry_;
         if (added == none) {
             added = static_cast<Index>(entries_.size());
-            entries_.push_back({{range, deadline}, none, none, added, 1});
+            entries_.push_back({pending, none, none, added, 1});
         } else {
             free_entry_ = entries_[added].left;
-            entries_[added] = {{range, deadline}, none, none, added, 1};
+            entries_[added] = {pending, none, none, added, 1};
         }
         root_ = insert_node(root_, added, steps);
         ++size_;
@@ -169,7 +170,7 @@ public:
                     };
                     if (!update_earlier_deadline(root_, identity(trimmed),
                             pending.deadline_microseconds)) {
-                        (void)insert(trimmed, pending.deadline_microseconds);
+                        (void)insert({trimmed, pending.deadline_microseconds});
                     }
                 }
             }
@@ -372,7 +373,7 @@ private:
     Index capacity_ = 0;
 };
 
-// Compact indices keep the ordinary receive windows at the previous 24 bytes
+// Compact indices keep the ordinary receive windows at 32 bytes
 // per deferred range. Larger windows use 32-bit indices without reducing capacity.
 class PeerDropQueue {
     using Small = BasicPeerDropQueue<std::uint16_t>;
@@ -463,9 +464,14 @@ public:
     [[nodiscard]] bool insert(SequenceRange range, std::uint64_t deadline,
         std::size_t* steps = nullptr) noexcept
     {
+        return insert_pending({range, deadline}, steps);
+    }
+    [[nodiscard]] bool insert_pending(
+        PendingPeerDrop pending, std::size_t* steps = nullptr) noexcept
+    {
         return std::visit(
             [&](auto& q) {
-                return q.insert(range, deadline, steps);
+                return q.insert(pending, steps);
             },
             storage_);
     }
