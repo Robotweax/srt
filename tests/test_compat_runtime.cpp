@@ -16338,3 +16338,76 @@ TEST(
     (void)receiver.poll();
     REQUIRE(take_datagrams(output).empty());
 }
+
+TEST(compat_runtime_splits_naks_to_fit_the_negotiated_segment_size)
+{
+    // 60 two-packet gaps need 480 bytes of loss list. With an MSS of 300
+    // (272 bytes of UDP payload over IPv4) they must go out in several NAKs.
+    constexpr std::size_t segment_size = 300;
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const Ipv4Endpoint peer {
+        .address = {192, 0, 2, 27},
+        .port = 12'027,
+    };
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::maximum_segment_size,
+                   static_cast<std::int64_t>(segment_size)),
+        Error::none);
+    std::uint64_t now = 1'000;
+    ConnectionRuntime runtime {{
+        .channel = channel,
+        .peer = peer,
+        .peer_socket_id = 261,
+        .initial_sequence = SequenceNumber {10},
+        .flow_window_packets = 256,
+        .options = options,
+        .negotiated_options = {
+            .periodic_nak = true,
+            .retransmit_flag = true,
+        },
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+
+    const std::array<std::byte, 1> payload {std::byte {'m'}};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.payload = payload;
+    for (std::uint32_t gap = 0; gap < 60U; ++gap) {
+        packet.data.sequence = SequenceNumber {12U + gap * 3U};
+        packet.data.message_number = gap + 1U;
+        runtime.process_packet(packet, peer);
+        now += 10;
+    }
+    (void)take_datagrams(output);
+
+    now = 400'000;
+    (void)runtime.poll();
+    std::size_t nak_datagrams = 0;
+    std::size_t reported_packets = 0;
+    for (const auto& datagram : take_datagrams(output)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        if (decoded.packet.kind != PacketKind::control
+            || decoded.packet.control.type
+                != ControlType::negative_acknowledgement) {
+            continue;
+        }
+        ++nak_datagrams;
+        REQUIRE(datagram.size() <= segment_size - 28U);
+        auto loss_payload = decoded.packet.payload;
+        while (!loss_payload.empty()) {
+            const auto loss = decode_loss_range(loss_payload);
+            REQUIRE(loss);
+            reported_packets += static_cast<std::size_t>(
+                loss.range.last.distance_from(loss.range.first)) + 1U;
+            loss_payload = loss_payload.subspan(loss.bytes_consumed);
+        }
+    }
+    REQUIRE(nak_datagrams >= 2U);
+    REQUIRE_EQ(reported_packets, 120U);
+}
