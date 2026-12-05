@@ -282,7 +282,7 @@ jobs:
           Run cmake @('--build','build-npd','--config','Release','--parallel','2',
             '--target','robotweax_srt_tests','robotweax_srt_interop_peer')
           Run ctest @('--test-dir','build-npd','-C','Release','--output-on-failure',
-            '--no-tests=error','-R','robotweax_srt_(npd_tests|rotation_tests|transport_runtime_tests)$')
+            '--no-tests=error','-R','^robotweax_srt_(npd_tests|rotation_(ctr|gcm|transition|blackout)_tests|transport_runtime_tests)$')
           Run python @('interop/run_npd_interop.py','--robotweax-peer',
             'build-npd/Release/robotweax_srt_interop_peer.exe','--output','evidence/wire')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

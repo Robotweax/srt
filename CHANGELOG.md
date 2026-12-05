@@ -13,6 +13,23 @@ version returned by `srt_getversion()`.
   its traffic keys: it ends cleanly, with a reported reason, after 2^24
   sequence numbers (about 2 h 27 min at 20 Mb/s). Members that joined together
   end together unless the application replaces them in time.
+- Experimental peer authentication: replace the single pending listener setup
+  slot with a bounded 64-entry concurrent pending table keyed by `(peer
+  endpoint, caller socket ID)`, and add `SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP`
+  (`0x01000023`, default 2, range 1..64) to bound concurrent pending setups per
+  normalized source address.
+- Erase `SocketOptions` passphrases from connected sockets once session/crypto
+  state is established and harden constant-time comparison barriers.
+- Experimental ACP1: require `SRTO_CRYPTOMODE=2` (`AES-GCM`) fail-closed, bind
+  the canonical two-peer handshake transcript across versions 3–6, preserve
+  FIFO control counter ordering on `EAGAIN`, refuse multicast dispatch groups
+  and listeners, and add checksum-pinned ProVerif 2.05 CI verification.
+- Session authentication: require the learned cookie in the caller CONCLUSION
+  phase and ignore up to four unverified responses before failing with
+  `SRT_REJ_BADSECRET`.
+- Qualify long-horizon (`>= 36` rotations) KMREQ/KMRSP replay protection across
+  `SESSIONAUTH`, experimental `ACP1`, and experimental `PEERAUTH`, and document
+  the compatible `#112` bounded-history boundary.
 
 ## 0.3.7 — Supported opt-ins and transport fixes
 

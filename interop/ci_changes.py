@@ -34,6 +34,13 @@ PYTHON_TOOLING_FILES = {
     "interop/tests/test_ci_gate.py",
     "interop/tests/test_ci_artifact_license.py",
     "interop/tests/test_ci_build_scope.py",
+    "tools/build_proverif.py",
+    "tools/run_proverif.py",
+    "tools/run_macos_ci_tests.py",
+    "tools/verify_release_tag.py",
+    "interop/tests/test_build_proverif.py",
+    "interop/tests/test_macos_ci_batches.py",
+    "interop/tests/test_release_tag.py",
 }
 MBEDTLS_TOOLING_FILES = {
     "tools/build_mbedtls.py",
@@ -60,7 +67,28 @@ PACKAGE_FILES = {
     "tests/package_consumer/ffmpeg_configure_probe.c",
 } | {
     f"cmake/abi/robotweax-srt-{version}.txt"
-    for version in ("0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5")
+    for version in (
+        "0.1.0",
+        "0.2.0",
+        "0.2.1",
+        "0.2.2",
+        "0.2.3",
+        "0.2.4",
+        "0.2.5",
+        "0.2.6",
+        "0.2.7",
+        "0.2.8",
+        "0.2.9",
+        "0.3.0",
+        "0.3.1",
+        "0.3.2",
+        "0.3.3",
+        "0.3.4",
+        "0.3.5",
+        "0.3.6",
+        "0.3.7",
+        "development",
+    )
 }
 AEAD_CONTRACT_FILES = {
     "compat/robotweax-0.2-aead-fixtures.json",
@@ -88,6 +116,8 @@ FUZZ_TOKENS = {
     "fec",
     "handshake",
     "key_material",
+    "npd",
+    "null_packet_deletion",
     "packet",
 }
 BROAD_INTEROP_TOKENS = {

@@ -44,7 +44,7 @@ class CiBuildScopeTests(unittest.TestCase):
         body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
         for flag in ("CONTROLLERS",):
             self.assertIn(f"-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_{flag}=ON", body)
-        for target in ("fuzz_extension_controller",):
+        for target in ("fuzz_extension_controller", "fuzz_null_packet_deletion"):
             self.assertIn(f"          {target}\n", body)
             self.assertIn(f"./build/{target} -runs=10000", body)
         self.assertIn("name: Retain fuzz failure inputs", body)
