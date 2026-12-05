@@ -492,8 +492,8 @@ private:
         std::optional<std::uint64_t> lateness_microseconds,
         std::chrono::steady_clock::time_point now) noexcept;
     void dispatch(const PacketView& packet, std::span<const std::byte> datagram,
-        IpEndpoint peer,
-        std::chrono::steady_clock::time_point ingress) noexcept;
+        IpEndpoint peer, std::chrono::steady_clock::time_point ingress,
+        bool setup_only = false) noexcept;
     void mark_connections_broken(int system_error) noexcept;
     void stop() noexcept;
     void notify_work(bool receive_release) noexcept;
