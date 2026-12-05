@@ -223,7 +223,8 @@ def main() -> int:
         shutil.rmtree(source)
     with tarfile.open(archive) as bundle:
         # The pinned archive is trusted only after verifying its exact hash.
-        bundle.extractall(root)
+        # The data filter still refuses members that leave the output directory.
+        bundle.extractall(root, filter="data")
 
     subprocess.run(["./build", "-nointeract"], cwd=source, check=True)
     built_binary = source / "proverif"

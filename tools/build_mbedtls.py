@@ -57,7 +57,8 @@ def main():
         raise RuntimeError('mbedTLS archive checksum mismatch')
     with tarfile.open(archive) as bundle:
         # The pinned archive is trusted only after verifying its exact hash.
-        bundle.extractall(root)
+        # The data filter still refuses members that leave the output directory.
+        bundle.extractall(root, filter="data")
     source = root / f'mbedtls-{VERSION}'
     if args.allocation_hooks:
         subprocess.run([sys.executable,str(source/'scripts/config.py'),'set','MBEDTLS_PLATFORM_MEMORY'],check=True)
