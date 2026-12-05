@@ -225,7 +225,8 @@ private:
     void trim_dropped_prefix() noexcept;
     [[nodiscard]] std::optional<std::size_t> complete_message_last_offset(
         std::size_t offset) const noexcept;
-    [[nodiscard]] Error drop_range_impl(SequenceRange range,
+    // Return the applied range so the session retires the same losses.
+    [[nodiscard]] Error drop_range_impl(SequenceRange& range,
         std::uint32_t message_number, std::size_t* newly_dropped_packets,
         DropPreservation preservation) noexcept;
 
