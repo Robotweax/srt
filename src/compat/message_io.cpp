@@ -1163,42 +1163,49 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
     if (!io_lock.owns_lock()) {
         return;
     }
-    auto members = group_members(group);
-    if (members.empty()) {
-        return;
-    }
-    acknowledge_backup_replay(members.view(), group);
-    SequenceNumber target {};
-    {
-        std::lock_guard lock(group->mutex);
-        if (group->closed) {
+    std::uint64_t delay = 0U;
+    try {
+        GroupIoSnapshotBuffer<GroupIoMember> members = group_members(group);
+        if (members.empty()) {
             return;
         }
-        target = SequenceNumber {group->next_send_sequence};
-    }
-    const BackupSendPlan plan =
-        order_backup_members(members.view(), group, target);
-    if (plan.probe_member != SRT_INVALID_SOCK) {
-        const auto probe = std::find_if(
-            members.begin(), members.end(), [&plan](const auto& member) {
-                return member.id == plan.probe_member
-                    && member.generation == plan.probe_generation;
-            });
-        if (probe != members.end()) {
-            const auto result = prepare_backup_member(*probe, group, target);
-            if (result.status != MessageIoStatus::success
-                && result.status != MessageIoStatus::would_block) {
-                // Leave fallback to the next send, which owns member
-                // retirement; only withdraw a probe that cannot catch up.
-                std::lock_guard lock(group->mutex);
-                if (group->probe_send_member == plan.probe_member
-                    && group->probe_send_generation == plan.probe_generation) {
-                    clear_backup_probe(*group);
+        acknowledge_backup_replay(members.view(), group);
+        SequenceNumber target {};
+        {
+            std::lock_guard lock(group->mutex);
+            if (group->closed) {
+                return;
+            }
+            target = SequenceNumber {group->next_send_sequence};
+        }
+        const BackupSendPlan plan =
+            order_backup_members(members.view(), group, target);
+        if (plan.probe_member != SRT_INVALID_SOCK) {
+            const auto probe = std::find_if(
+                members.begin(), members.end(), [&plan](const auto& member) {
+                    return member.id == plan.probe_member
+                        && member.generation == plan.probe_generation;
+                });
+            if (probe != members.end()) {
+                const auto result =
+                    prepare_backup_member(*probe, group, target);
+                if (result.status != MessageIoStatus::success
+                    && result.status != MessageIoStatus::would_block) {
+                    // Leave fallback to the next send, which owns member
+                    // retirement; only withdraw a probe that cannot catch up.
+                    std::lock_guard lock(group->mutex);
+                    if (group->probe_send_member == plan.probe_member
+                        && group->probe_send_generation
+                            == plan.probe_generation) {
+                        clear_backup_probe(*group);
+                    }
                 }
             }
         }
+        delay = backup_recheck_delay(members.view(), group);
+    } catch (...) {
+        return;
     }
-    const std::uint64_t delay = backup_recheck_delay(members.view(), group);
     io_lock.unlock();
     if (delay != 0U) {
         schedule_backup_recheck(group, delay);
@@ -1207,7 +1214,13 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
 
 namespace {
 
-struct BackupRecheckContext {
+struct BackupRecheckContext
+    : std::enable_shared_from_this<BackupRecheckContext> {
+    explicit BackupRecheckContext(std::weak_ptr<GroupRecord> target) noexcept
+        : group(std::move(target))
+    {
+    }
+
     std::weak_ptr<GroupRecord> group;
 };
 
@@ -1221,17 +1234,25 @@ void dispatch_backup_recheck(void* context) noexcept
 {
     // Scheduler shards must not block on group or member locks. Move the
     // decision to the process work executor.
-    const auto* recheck = static_cast<BackupRecheckContext*>(context);
+    auto* recheck = static_cast<BackupRecheckContext*>(context);
     const auto group = recheck->group.lock();
     if (group == nullptr) {
         return;
     }
-    const auto executor = acquire_runtime_work_executor();
-    auto work = std::make_shared<BackupRecheckContext>(*recheck);
-    if (executor == nullptr
-        || executor->submit(
-               {.function = run_backup_recheck, .context = std::move(work)})
-            != RuntimeWorkExecutor::SubmitStatus::accepted) {
+    bool submitted = false;
+    try {
+        const auto executor = acquire_runtime_work_executor();
+        if (executor != nullptr) {
+            submitted = executor->submit({
+                            .function = run_backup_recheck,
+                            .context = recheck->shared_from_this(),
+                        })
+                == RuntimeWorkExecutor::SubmitStatus::accepted;
+        }
+    } catch (...) {
+        submitted = false;
+    }
+    if (!submitted) {
         std::lock_guard lock(group->mutex);
         group->backup_recheck_scheduled = false;
     }
@@ -1247,20 +1268,25 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
         }
         group->backup_recheck_scheduled = true;
     }
-    const auto scheduler = acquire_runtime_scheduler();
     bool scheduled = false;
-    if (scheduler != nullptr) {
-        auto context = std::make_shared<BackupRecheckContext>(
-            BackupRecheckContext {.group = group});
-        const auto deadline = std::chrono::steady_clock::now()
-            + std::chrono::microseconds {delay_microseconds};
-        scheduled = scheduler
-                        ->schedule_at(static_cast<std::uint64_t>(group->handle),
-                            deadline,
-                            {.function = dispatch_backup_recheck,
-                                .context = std::move(context)})
-                        .status
-            == RuntimeScheduler::SubmitStatus::accepted;
+    try {
+        const auto scheduler = acquire_runtime_scheduler();
+        const auto executor = acquire_runtime_work_executor();
+        if (scheduler != nullptr && executor != nullptr) {
+            auto context = std::make_shared<BackupRecheckContext>(group);
+            const auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::microseconds {delay_microseconds};
+            scheduled =
+                scheduler
+                    ->schedule_at(static_cast<std::uint64_t>(group->handle),
+                        deadline,
+                        {.function = dispatch_backup_recheck,
+                            .context = std::move(context)})
+                    .status
+                == RuntimeScheduler::SubmitStatus::accepted;
+        }
+    } catch (...) {
+        scheduled = false;
     }
     if (!scheduled) {
         // Fail open to the send-driven decision.
