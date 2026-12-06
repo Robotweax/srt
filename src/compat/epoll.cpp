@@ -553,13 +553,20 @@ void collect_system_events(PollRecord& record)
     }
 }
 
-[[nodiscard]] bool valid_output(
-    const void* values, const int* count) noexcept
+// libsrt 1.5.7 reports into an output only when it has both its array and
+// its count, and ignores a lone half without an error.
+template <typename Socket>
+void pair_output(Socket*& values, int*& count) noexcept
 {
-    if (count == nullptr) {
-        return values == nullptr;
+    if (values == nullptr || count == nullptr) {
+        values = nullptr;
+        count = nullptr;
     }
-    return *count >= 0 && (*count == 0 || values != nullptr);
+}
+
+[[nodiscard]] int output_capacity(const int* count) noexcept
+{
+    return count == nullptr ? 0 : std::max(*count, 0);
 }
 
 [[nodiscard]] Clock::time_point deadline_from(
@@ -789,15 +796,15 @@ int epoll_wait(
     SYSSOCKET* system_readfds, int* system_read_count,
     SYSSOCKET* system_writefds, int* system_write_count) noexcept
 {
-    if (timeout_milliseconds < -1
-        || !valid_output(readfds, read_count)
-        || !valid_output(writefds, write_count)
-        || !valid_output(system_readfds, system_read_count)
-        || !valid_output(system_writefds, system_write_count)
-        || (timeout_milliseconds < 0
-            && read_count == nullptr && write_count == nullptr
-            && system_read_count == nullptr
-            && system_write_count == nullptr)) {
+    pair_output(readfds, read_count);
+    pair_output(writefds, write_count);
+    pair_output(system_readfds, system_read_count);
+    pair_output(system_writefds, system_write_count);
+    // Any negative timeout waits without limit, as in libsrt 1.5.7. With no
+    // output to report into, such a wait could never return a result.
+    if (timeout_milliseconds < 0 && read_count == nullptr
+        && write_count == nullptr && system_read_count == nullptr
+        && system_write_count == nullptr) {
         return fail(SRT_EINVPARAM);
     }
     const auto record = find_poll(eid);
@@ -805,12 +812,10 @@ int epoll_wait(
         return fail(SRT_EINVPOLLID);
     }
 
-    const int read_capacity = read_count == nullptr ? 0 : *read_count;
-    const int write_capacity = write_count == nullptr ? 0 : *write_count;
-    const int system_read_capacity =
-        system_read_count == nullptr ? 0 : *system_read_count;
-    const int system_write_capacity =
-        system_write_count == nullptr ? 0 : *system_write_count;
+    const int read_capacity = output_capacity(read_count);
+    const int write_capacity = output_capacity(write_count);
+    const int system_read_capacity = output_capacity(system_read_count);
+    const int system_write_capacity = output_capacity(system_write_count);
     if (read_count != nullptr) {
         *read_count = 0;
     }
@@ -840,15 +845,10 @@ int epoll_wait(
             }
             if ((record->flags & SRT_EPOLL_ENABLE_OUTPUTCHECK) != 0) {
                 if ((!record->user_sockets.empty()
-                        && (readfds == nullptr
-                            || read_capacity == 0
-                            || writefds == nullptr
-                            || write_capacity == 0))
+                        && (readfds == nullptr || writefds == nullptr))
                     || (!record->system_sockets.empty()
                         && (system_readfds == nullptr
-                            || system_read_capacity == 0
-                            || system_writefds == nullptr
-                            || system_write_capacity == 0))) {
+                            || system_writefds == nullptr))) {
                     return fail(SRT_EINVPARAM);
                 }
             }
@@ -984,8 +984,7 @@ int epoll_uwait(
     int eid, SRT_EPOLL_EVENT* events, int event_count,
     std::int64_t timeout_milliseconds) noexcept
 {
-    if (timeout_milliseconds < -1 || event_count < 0
-        || (event_count > 0 && events == nullptr)) {
+    if (event_count < 0 || (event_count > 0 && events == nullptr)) {
         return fail(SRT_EINVPARAM);
     }
     const auto record = find_poll(eid);

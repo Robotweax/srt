@@ -1400,6 +1400,46 @@ TEST(compat_epoll_consumed_peer_error_clears_cached_write_readiness)
     REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
 }
 
+TEST(compat_epoll_wait_arguments_follow_the_reference)
+{
+    const int eid = srt_epoll_create();
+    REQUIRE(eid >= 0);
+    REQUIRE_EQ(srt_epoll_set(eid, SRT_EPOLL_ENABLE_EMPTY), 0);
+    std::array<SRTSOCKET, 2> sockets {};
+    const auto timed_out = [&](int result) {
+        return result == SRT_ERROR && srt_getlasterror(nullptr) == SRT_ETIMEOUT;
+    };
+
+    // libsrt 1.5.7 ignores an output that lacks its array or its count.
+    REQUIRE(timed_out(srt_epoll_wait(eid, sockets.data(), nullptr, nullptr,
+        nullptr, 0, nullptr, nullptr, nullptr, nullptr)));
+    int count = 2;
+    REQUIRE(timed_out(srt_epoll_wait(eid, nullptr, &count, nullptr, nullptr, 0,
+        nullptr, nullptr, nullptr, nullptr)));
+    REQUIRE_EQ(count, 2);
+    // A negative capacity holds nothing; it is not an argument error.
+    count = -1;
+    REQUIRE(timed_out(srt_epoll_wait(eid, sockets.data(), &count, nullptr,
+        nullptr, 0, nullptr, nullptr, nullptr, nullptr)));
+
+    // Without one complete output an unlimited wait is still refused.
+    count = 2;
+    REQUIRE_EQ(srt_epoll_wait(eid, nullptr, &count, sockets.data(), nullptr, -1,
+                   nullptr, nullptr, nullptr, nullptr),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+
+    // Every negative timeout waits without limit; the pending wake ends it.
+    REQUIRE_EQ(robotweax_srt_epoll_wake(eid), 0);
+    REQUIRE(timed_out(srt_epoll_wait(eid, sockets.data(), &count, nullptr,
+        nullptr, -5, nullptr, nullptr, nullptr, nullptr)));
+    REQUIRE_EQ(robotweax_srt_epoll_wake(eid), 0);
+    std::array<SRT_EPOLL_EVENT, 1> events {};
+    REQUIRE_EQ(srt_epoll_uwait(eid, events.data(), 1, -5), 0);
+
+    REQUIRE_EQ(srt_epoll_release(eid), 0);
+}
+
 TEST(compat_epoll_wake_extension_ends_one_empty_wait_and_stays_pending)
 {
     using Clock = std::chrono::steady_clock;
