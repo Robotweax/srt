@@ -385,6 +385,11 @@ public:
         std::size_t new_packet_wire_overhead = 0U,
         bool defer_pacing_commit = false,
         bool allow_retransmission = true) noexcept;
+    [[nodiscard]] std::span<std::byte> mutable_datagram_storage(
+        SequenceNumber sequence) noexcept
+    {
+        return send_buffer_.mutable_datagram_storage(sequence);
+    }
     [[nodiscard]] Error preserve_encrypted_payload(
         SequenceNumber sequence,
         EncryptionKey key,

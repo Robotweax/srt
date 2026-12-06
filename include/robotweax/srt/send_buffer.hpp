@@ -197,6 +197,10 @@ public:
     peek_new_packet() const noexcept;
     // A prepared UDP retry must not revive an ACKed or expired packet.
     [[nodiscard]] bool retains_packet(SequenceNumber sequence) const noexcept;
+    // Returns [16 B header headroom | maximum_data_payload_size] backing a live
+    // non-dropped slot for in-place framing and encryption. Empty if absent.
+    [[nodiscard]] std::span<std::byte> mutable_datagram_storage(
+        SequenceNumber sequence) noexcept;
     // Converts a sent slot into its immutable encrypted wire form in place.
     // Repeating the call is valid only for the same selector and ciphertext.
     [[nodiscard]] Error preserve_encrypted_payload(

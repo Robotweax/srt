@@ -597,6 +597,16 @@ bool SendBuffer::retains_packet(SequenceNumber sequence) const noexcept
                .occupied;
 }
 
+std::span<std::byte> SendBuffer::mutable_datagram_storage(
+    SequenceNumber sequence) noexcept
+{
+    Slot* slot = find(sequence);
+    if (slot == nullptr || !slot->occupied || slot->dropped) {
+        return {};
+    }
+    return payloads_.frame_capacity(slot->payload_index);
+}
+
 Error SendBuffer::preserve_encrypted_payload(
     SequenceNumber sequence,
     EncryptionKey key,
@@ -626,12 +636,13 @@ Error SendBuffer::preserve_protected_payload(SequenceNumber sequence,
         return Error::invalid_payload_size;
     }
     if (slot->header.encryption_key != EncryptionKey::none) {
+        const auto existing = payloads_.get(slot->payload_index);
         return slot->header.encryption_key == key
                 && slot->protection_mode == mode
                 && slot->payload_size == protected_payload.size()
-                && std::equal(protected_payload.begin(),
-                    protected_payload.end(),
-                    payloads_.get(slot->payload_index).begin())
+                && (protected_payload.data() == existing.data()
+                    || std::equal(protected_payload.begin(),
+                        protected_payload.end(), existing.begin()))
             ? Error::none
             : Error::invalid_state;
     }

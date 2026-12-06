@@ -4226,16 +4226,24 @@ bool ConnectionRuntime::send_data(
         // delivery, prepare another key, rewrite its destination or reseal.
         if (!group_send_state_ || !group_send_state_->binding)
             return true;
-        std::array<std::byte, DatagramEnvelope::maximum_size> bytes;
-        const auto encoded = encode_packet({.kind = PacketKind::data,
-                                               .data = packet.header,
-                                               .payload = packet.payload},
-            bytes);
-        if (!encoded) {
+        const auto frame =
+            session_.mutable_datagram_storage(packet.header.sequence);
+        if (frame.size() != srt::detail::PayloadPool::slot_stride
+            || packet.payload.size() > maximum_data_payload_size
+            || (!packet.payload.empty()
+                && packet.payload.data() != frame.data() + packet_header_size)) {
             break_locked(0);
             return false;
         }
-        return submit_datagram(std::span {bytes}.first(encoded.bytes_written),
+        const auto encoded = encode_packet(
+            {.kind = PacketKind::data, .data = packet.header},
+            frame.first(packet_header_size));
+        if (!encoded || encoded.bytes_written != packet_header_size) {
+            break_locked(0);
+            return false;
+        }
+        return submit_datagram(
+            frame.first(packet_header_size + packet.payload.size()),
             {.kind = DatagramKind::data,
                 .data = packet.header,
                 .payload_size = packet.plaintext_size,
@@ -4278,24 +4286,33 @@ bool ConnectionRuntime::send_data(
         view.data.encryption_key =
             crypto_->sender_key_for(packet.header.sequence);
     }
-    // Clear/CTR encoding writes the complete submitted prefix. GCM writes
-    // its header, ciphertext and tag before submission; every failure returns
-    // without sending. The unused tail is never submitted.
-    std::array<std::byte, 1500> datagram;
+    // Frame directly inside the SendBuffer slot's 16-byte header headroom and
+    // encrypt/seal in place to avoid staging copies and preserve copy-backs.
+    // Every failure breaks the connection immediately without submitting.
+    const auto frame =
+        session_.mutable_datagram_storage(packet.header.sequence);
+    if (frame.size() != srt::detail::PayloadPool::slot_stride
+        || packet.payload.size() > maximum_data_payload_size
+        || (!packet.payload.empty()
+            && packet.payload.data() != frame.data() + packet_header_size)) {
+        break_locked(0);
+        return false;
+    }
+    const auto header_bytes = frame.first(packet_header_size);
+    const auto payload_storage = frame.subspan(packet_header_size);
     std::size_t datagram_size = 0U;
     if (authenticated_data && !encrypted_retransmission) {
         const auto budget =
             options_.payload_budget(peer_.wire_family(), CryptoMode::aes_gcm);
         const auto prepared = prepare_protected_payload(
-            std::span {datagram}.subspan(packet_header_size),
-            packet.payload.size(), budget);
+            payload_storage, packet.payload.size(), budget);
         if (!prepared) {
             break_locked(0);
             return false;
         }
         // Encode the exact header before sealing because all canonical header
         // bytes except the retransmission flag are authenticated as AAD.
-        const auto encoded_header = encode_packet(view, datagram);
+        const auto encoded_header = encode_packet(view, header_bytes);
         EncryptionKey key = EncryptionKey::none;
         if (!encoded_header
             || encoded_header.bytes_written != packet_header_size
@@ -4307,8 +4324,8 @@ bool ConnectionRuntime::send_data(
             break_locked(0);
             return false;
         }
-        const auto protected_payload = std::span {datagram}.subspan(
-            packet_header_size, prepared.bytes_written);
+        const auto protected_payload =
+            payload_storage.first(prepared.bytes_written);
         if (session_.preserve_protected_payload(packet.header.sequence, key,
                 CryptoMode::aes_gcm, protected_payload)
             != Error::none) {
@@ -4318,15 +4335,8 @@ bool ConnectionRuntime::send_data(
         datagram_size = packet_header_size + prepared.bytes_written;
     } else if (crypto_ != nullptr && crypto_->enabled()
         && !encrypted_retransmission) {
-        if (packet.payload.size() > datagram.size() - packet_header_size) {
-            break_locked(0);
-            return false;
-        }
-        // Encode header only and encrypt out-of-place directly into datagram,
-        // avoiding an intermediate plaintext copy.
-        const auto encoded_header = encode_packet(view, datagram);
-        auto payload = std::span {datagram}.subspan(
-            packet_header_size, packet.payload.size());
+        const auto encoded_header = encode_packet(view, header_bytes);
+        const auto payload = payload_storage.first(packet.payload.size());
         EncryptionKey key = EncryptionKey::none;
         if (!encoded_header
             || encoded_header.bytes_written != packet_header_size
@@ -4345,13 +4355,13 @@ bool ConnectionRuntime::send_data(
         }
         datagram_size = packet_header_size + packet.payload.size();
     } else {
-        view.payload = packet.payload;
-        const auto encoded = encode_packet(view, datagram);
-        if (!encoded) {
+        const auto encoded_header = encode_packet(view, header_bytes);
+        if (!encoded_header
+            || encoded_header.bytes_written != packet_header_size) {
             break_locked(0);
             return false;
         }
-        datagram_size = encoded.bytes_written;
+        datagram_size = packet_header_size + packet.payload.size();
     }
     const std::size_t application_payload_size = authenticated_data
             && encrypted_retransmission
@@ -4405,7 +4415,7 @@ bool ConnectionRuntime::send_data(
             break_locked(0);
             return false;
         }
-        const auto bytes = std::span {datagram}.first(datagram_size);
+        const auto bytes = frame.first(datagram_size);
         const auto sent =
             channel->send_datagram(bytes, group_data_egress_.destination);
         if (repeat_decision.multicast) {
@@ -4443,8 +4453,7 @@ bool ConnectionRuntime::send_data(
             || group_data_egress_.mode == GroupDataEgress::Mode::redirect)) {
         completion.unicast_repeat_state = group_data_egress_.transmit;
     }
-    return submit_datagram(
-        std::span {datagram}.first(datagram_size), completion, now);
+    return submit_datagram(frame.first(datagram_size), completion, now);
 }
 
 bool ConnectionRuntime::send_filter_control(
