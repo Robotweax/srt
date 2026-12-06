@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include "peer_authentication.hpp"
+#include "robotweax/srt/connection_group.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
+#include "robotweax/srt/handshake_extensions.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <span>
 
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
 namespace {
@@ -132,6 +137,322 @@ void fuzz_ag1_exchange(robotweax::srt::CryptoProvider& provider,
 } // namespace
 #endif
 
+// Two-sided exchange: one step per input, chosen by the first byte, so a run
+// pays for one P-256 exchange at most. Steps that start from a genuine flight
+// also state the property: an unchanged flight is accepted and a flight with
+// any changed byte is refused.
+namespace {
+namespace xsrt = robotweax::srt;
+namespace xpa = robotweax::srt::peer_authentication;
+
+enum class Profile : std::uint8_t { ordinary, ag1, create };
+
+[[noreturn]] void broken(const char* what) noexcept
+{
+    std::fputs("fuzz_peer_authentication: ", stderr);
+    std::fputs(what, stderr);
+    std::fputc('\n', stderr);
+    std::abort();
+}
+
+struct ExchangeKeys {
+    std::array<std::byte, 32> caller_scalar {};
+    std::array<std::byte, 32> listener_scalar {};
+    std::array<std::byte, 64> caller_public {};
+    std::array<std::byte, 64> listener_public {};
+
+    explicit ExchangeKeys(xsrt::CryptoProvider& provider) noexcept
+    {
+        caller_scalar[31] = std::byte {2};
+        listener_scalar[31] = std::byte {1};
+        std::unique_ptr<xsrt::P256Key> key;
+        if (provider.import_p256_key(caller_scalar, key) != xsrt::Error::none
+            || !key || key->public_key(caller_public) != xsrt::Error::none)
+            broken("caller key");
+        key.reset();
+        if (provider.import_p256_key(listener_scalar, key) != xsrt::Error::none
+            || !key || key->public_key(listener_public) != xsrt::Error::none)
+            broken("listener key");
+    }
+};
+
+struct ExchangeFlight {
+    std::array<std::byte, xpa::maximum_payload_size> bytes {};
+    std::size_t size = 0;
+
+    [[nodiscard]] std::span<std::byte> view() noexcept
+    {
+        return std::span {bytes}.first(size);
+    }
+    void assign(std::span<const std::byte> input) noexcept
+    {
+        size = std::min(input.size(), bytes.size());
+        std::copy_n(input.begin(), size, bytes.begin());
+    }
+};
+
+constexpr std::uint32_t exchange_caller_group = 0x4000'0011U;
+constexpr std::uint32_t exchange_listener_group = 0x4000'0022U;
+constexpr std::size_t ag1_extension_size = xsrt::extension_header_size + 80;
+
+xpa::Ag1Binding exchange_binding(Profile profile) noexcept
+{
+    xpa::Ag1Binding binding {};
+    for (std::size_t i = 0; i < binding.context.size(); ++i)
+        binding.context[i] = std::byte(0x90U + i);
+    if (profile == Profile::ag1)
+        for (std::size_t i = 0; i < binding.incarnation.size(); ++i)
+            binding.incarnation[i] = std::byte(i + 1U);
+    binding.caller_group = exchange_caller_group;
+    binding.listener_group = exchange_listener_group;
+    return binding;
+}
+
+// The handshake payload one side sends for `record`: HSv5 header, the
+// ordinary extensions, for the AG1 profiles the group record and the private
+// 0x7f17 binding, and the PEERAUTH record last.
+void build_flight(const xpa::Exchange& sender, const xpa::Record& record,
+    Profile profile, ExchangeFlight& flight) noexcept
+{
+    const bool response = record.message == xpa::Message::response;
+    const bool confirmation = record.message == xpa::Message::confirmation;
+    std::span<std::byte> tail = flight.bytes;
+    xsrt::Handshake header {};
+    header.encryption_field = 4;
+    header.extension_field = xsrt::handshake_extension_flag_config;
+    if (!confirmation)
+        header.extension_field |= xsrt::handshake_extension_flag_handshake;
+    header.initial_sequence = xsrt::SequenceNumber {response ? 200U : 100U};
+    header.socket_id = response ? 1002U : 1001U;
+    header.syn_cookie = 0x12345678;
+    header.request = confirmation ? xsrt::HandshakeRequest::agreement
+                                  : xsrt::HandshakeRequest::conclusion;
+    if (xsrt::encode_handshake(header, tail.first(xsrt::handshake_size))
+        != xsrt::Error::none)
+        broken("handshake header");
+    tail = tail.subspan(xsrt::handshake_size);
+    const auto advance = [&tail](const xsrt::ExtensionEncodeResult& result) {
+        if (!result)
+            broken("extension");
+        tail = tail.subspan(result.bytes_written);
+    };
+    if (!confirmation) {
+        xsrt::HandshakeExtensionParameters parameters;
+        parameters.flags = 0x3f;
+        advance(xsrt::encode_handshake_parameters(response
+                ? xsrt::HandshakeExtensionType::handshake_response
+                : xsrt::HandshakeExtensionType::handshake_request,
+            parameters, tail));
+        advance(xsrt::encode_stream_id("fuzz-exchange", tail));
+        advance(xsrt::encode_extension_text(
+            xsrt::HandshakeExtensionType::congestion, "live", tail));
+    }
+    if (profile != Profile::ordinary) {
+        const auto binding = exchange_binding(profile);
+        advance(xsrt::encode_group_membership(
+            {.group_id =
+                    response ? binding.listener_group : binding.caller_group,
+                .type = xsrt::GroupType::backup,
+                .flags = 0,
+                .weight = 0},
+            tail));
+        auto ag1 = tail.first(ag1_extension_size);
+        std::ranges::fill(ag1, std::byte {});
+        ag1[0] = std::byte {0x7f};
+        ag1[1] = std::byte {0x17};
+        ag1[3] = std::byte {20};
+        ag1[5] = std::byte {1}; // Revision.
+        ag1[6] = std::byte(static_cast<unsigned>(record.message));
+        ag1[7] = std::byte {2};
+        ag1[8] = std::byte {2}; // Backup.
+        ag1[9] = std::byte(binding.slot);
+        std::ranges::copy(binding.incarnation, ag1.begin() + 28);
+        ag1[45] = std::byte {32};
+        std::ranges::copy(binding.context, ag1.begin() + 52);
+        if (profile == Profile::create) {
+            const auto ids = sender.ag1_create_ids(record.message);
+            if (!ids)
+                broken("create ids");
+            ag1[7] = std::byte {1};
+            std::ranges::copy(ids->creation, ag1.begin() + 12);
+            std::ranges::copy(ids->incarnation, ag1.begin() + 28);
+        }
+        tail = tail.subspan(ag1_extension_size);
+    }
+    std::array<std::byte, 232> content {};
+    std::size_t content_size = 0;
+    if (xpa::encode_record(record, content, content_size) != xsrt::Error::none)
+        broken("record");
+    advance(xsrt::encode_extension(
+        xsrt::HandshakeExtensionType::peer_authentication,
+        std::span {content}.first(content_size), tail));
+    flight.size = flight.bytes.size() - tail.size();
+}
+
+// Applies (offset high, offset low, value) triples as XOR and reports whether
+// any byte of the flight differs afterwards.
+bool overlay(
+    ExchangeFlight& flight, std::span<const std::byte> changes) noexcept
+{
+    const auto original = flight;
+    constexpr std::size_t maximum_changes = 8;
+    for (std::size_t i = 0; i + 3 <= changes.size() && i < 3 * maximum_changes;
+        i += 3) {
+        const auto offset = (std::to_integer<std::size_t>(changes[i]) << 8U)
+            | std::to_integer<std::size_t>(changes[i + 1]);
+        flight.bytes[offset % flight.size] ^= changes[i + 2];
+    }
+    return !std::equal(original.bytes.begin(),
+        original.bytes.begin() + static_cast<std::ptrdiff_t>(flight.size),
+        flight.bytes.begin());
+}
+
+struct ExchangePair {
+    xpa::Exchange caller;
+    xpa::Exchange listener;
+    Profile profile;
+    ExchangeFlight m1, m2, m3;
+
+    ExchangePair(xsrt::CryptoProvider& provider, const ExchangeKeys& keys,
+        Profile selected) noexcept
+        : caller(provider, true)
+        , listener(provider, false)
+        , profile(selected)
+    {
+        const auto configure = [this](xpa::Exchange& side,
+                                   std::span<const std::byte, 32> identity,
+                                   std::span<const std::byte> pin) {
+            const auto binding = exchange_binding(profile);
+            switch (profile) {
+            case Profile::ag1:
+                return side.configure_ag1(identity, pin, binding);
+            case Profile::create:
+                return side.configure_ag1_create(identity, pin, binding);
+            case Profile::ordinary:
+                break;
+            }
+            return side.configure(identity, pin);
+        };
+        if (configure(caller, keys.caller_scalar, keys.listener_public)
+                != xsrt::Error::none
+            || configure(listener, keys.listener_scalar, keys.caller_public)
+                != xsrt::Error::none)
+            broken("configure");
+        xpa::Record record;
+        if (caller.prepare_offer(32, record) != xsrt::Error::none)
+            broken("prepare offer");
+        build_flight(caller, record, profile, m1);
+        if (caller.bind_offer(m1.view()) != xsrt::Error::none)
+            broken("bind offer");
+    }
+
+    // `genuine` says the offer is M1 as the caller sent it. An AG1 response
+    // repeats the offer's stream ID, so after a changed offer the listener may
+    // also refuse the response this harness framed for the unchanged one.
+    [[nodiscard]] bool respond(
+        std::span<const std::byte> offer, bool genuine = true) noexcept
+    {
+        xpa::Record record;
+        if (listener.prepare_response(offer, 32, record) != xsrt::Error::none)
+            return false;
+        build_flight(listener, record, profile, m2);
+        if (listener.seal_response(m2.view()) != xsrt::Error::none) {
+            if (genuine)
+                broken("seal response");
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool confirm(std::span<const std::byte> response) noexcept
+    {
+        xpa::Record record;
+        if (caller.prepare_confirmation(response, record) != xsrt::Error::none)
+            return false;
+        build_flight(caller, record, profile, m3);
+        if (caller.seal_confirmation(m3.view(), exchange_passphrase())
+            != xsrt::Error::none)
+            broken("seal confirmation");
+        return true;
+    }
+
+    [[nodiscard]] bool accept(std::span<const std::byte> confirmation) noexcept
+    {
+        return listener.accept_confirmation(confirmation, exchange_passphrase())
+            == xsrt::Error::none;
+    }
+
+    static std::span<const std::byte> exchange_passphrase() noexcept
+    {
+        static constexpr char text[] = "fuzz exchange passphrase";
+        return std::as_bytes(std::span {text, sizeof(text) - 1});
+    }
+};
+
+void fuzz_exchange(
+    xsrt::CryptoProvider& provider, std::span<const std::byte> input) noexcept
+{
+    static const ExchangeKeys keys(provider);
+    if (input.empty())
+        return;
+    const auto selector = std::to_integer<std::uint8_t>(input[0]);
+    const auto body = input.subspan(1);
+    auto profile = Profile::ordinary;
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
+    if ((selector & 3U) == 1U)
+        profile = Profile::ag1;
+    else if ((selector & 3U) == 2U)
+        profile = Profile::create;
+#endif
+    ExchangePair pair(provider, keys, profile);
+    switch ((selector >> 2U) % 5U) {
+    case 0: // Caller that sent M1 receives the input as M2.
+        (void)pair.confirm(body);
+        break;
+    case 1: { // Genuine M2 with the input laid over it.
+        if (!pair.respond(pair.m1.view()))
+            broken("genuine offer refused");
+        const bool changed = overlay(pair.m2, body);
+        if (pair.confirm(pair.m2.view()) == changed)
+            broken(changed ? "changed response accepted"
+                           : "genuine response refused");
+        break;
+    }
+    case 2: // Listener that sent M2 receives the input as M3.
+        if (!pair.respond(pair.m1.view()))
+            broken("genuine offer refused");
+        (void)pair.accept(body);
+        break;
+    case 3: { // Genuine M3 with the input laid over it.
+        if (!pair.respond(pair.m1.view()) || !pair.confirm(pair.m2.view()))
+            broken("genuine exchange refused");
+        const bool changed = overlay(pair.m3, body);
+        if (pair.accept(pair.m3.view()) == changed)
+            broken(changed ? "changed confirmation accepted"
+                           : "genuine confirmation refused");
+        if (!changed
+            && (!pair.caller.ready_for_key_exchange()
+                || !pair.listener.ready_for_key_exchange()))
+            broken("completed exchange is not ready");
+        break;
+    }
+    default: { // M1 changed in transit: the caller must notice at M2.
+        auto offer = pair.m1;
+        const bool changed = overlay(offer, body);
+        if (!pair.respond(offer.view(), !changed)) {
+            if (!changed)
+                broken("genuine offer refused");
+            break;
+        }
+        if (pair.confirm(pair.m2.view()) == changed)
+            broken(changed ? "changed offer went unnoticed"
+                           : "genuine response refused");
+        break;
+    }
+    }
+}
+} // namespace
+
 extern "C" int LLVMFuzzerTestOneInput(
     const std::uint8_t* data, std::size_t size)
 {
@@ -175,6 +496,7 @@ extern "C" int LLVMFuzzerTestOneInput(
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
     fuzz_ag1_exchange(provider, input);
 #endif
+    fuzz_exchange(provider, input);
     if (size < 4)
         return 0;
     const auto first = (std::size_t(data[0]) << 8U) | data[1];

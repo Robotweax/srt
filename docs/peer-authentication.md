@@ -1115,9 +1115,16 @@ cryptographic review:
   operations for all five PEERAUTH options. Seven public API compatibility
   scenarios cover legacy and SESSIONAUTH success, REQUIRED rejection against
   disabled peers, and authenticated success.
-- A deterministic corpus of eleven synthetic record, datagram, transcript and
-  curve-input seeds completes 50,000 libFuzzer iterations with seed 385 under
-  sanitizers. This bounded smoke test does not establish exhaustive coverage or
+- A deterministic corpus of 41 synthetic record, datagram, transcript,
+  curve-input, `0x7f17` binding and exchange seeds completes 50,000 libFuzzer
+  iterations with seed 385 under sanitizers. Besides the decoders and the
+  listener's M1 handling, the target runs both sides of an exchange for the
+  ordinary, AG1 join and AG1 create profiles. One step per input: the caller
+  receives the input as M2, the listener receives it as M3, or the input is
+  laid over a genuine M1, M2 or M3. For the genuine flights the target aborts
+  unless the unchanged flight is accepted and a flight with any changed byte is
+  refused, and unless a changed M1 that the listener accepted makes the caller
+  refuse M2. This bounded smoke test does not establish exhaustive coverage or
   replace cryptographic review.
 
 Continuous integration in `.github/workflows/ci.yml` compiles and runs the
