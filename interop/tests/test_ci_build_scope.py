@@ -26,6 +26,20 @@ def preparation_script() -> str:
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"),
                      "reference preparation runs in POSIX bash")
 class CiBuildScopeTests(unittest.TestCase):
+    def test_experimental_provider_sources_compile_with_their_own_backend(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        for job, provider in (("mbedtls_backend", "mbedtls"), ("windows_bcrypt", "bcrypt")):
+            with self.subTest(provider=provider):
+                body = workflow.split(f"  {job}:\n", 1)[1]
+                body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
+                step = body.split(f"- name: Compile experimental peer authentication with {provider}\n", 1)[1]
+                step = step.split("      - name:", 1)[0]
+                self.assertIn("needs.changes.outputs.experimental == 'true'", step)
+                self.assertIn(f"-DROBOTWEAX_SRT_CRYPTO_BACKEND={provider}", step)
+                self.assertIn("-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON", step)
+                self.assertIn(f"cmake --build {provider}-peerauth", step)
+                self.assertIn("--target robotweax_srt", step)
+
     def test_provider_execution_contracts_run_in_thread_sanitizer_job(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         body = workflow.split("  thread_sanitizer:\n", 1)[1]
