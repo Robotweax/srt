@@ -347,6 +347,44 @@ TEST(caller_retransmits_induction_until_retry_budget_is_exhausted)
     REQUIRE_EQ(caller.state(), HandshakeState::failed);
 }
 
+TEST(listener_replies_with_the_negotiated_mss_in_both_orderings)
+{
+    std::uint32_t salt = 123;
+    for (const auto caller_mss : {1'360U, 1'500U}) {
+        const auto listener_mss = caller_mss == 1'360U ? 1'500U : 1'360U;
+        HandshakeMachine caller {{
+            .role = ConnectionRole::caller,
+            .local_socket_id = 100,
+            .maximum_transmission_unit = caller_mss,
+        }};
+        HandshakeMachine listener {{
+            .role = ConnectionRole::listener,
+            .local_socket_id = 200,
+            .maximum_transmission_unit = listener_mss,
+            .cookie_generator = test_cookie,
+            .cookie_context = &salt,
+        }};
+        const auto induction = caller.start();
+        const auto challenge =
+            listener.receive(message_from(induction.values[0]));
+        const auto request = caller.receive(message_from(challenge.values[0]));
+        auto conclusion = message_from(request.values[0]);
+        REQUIRE_EQ(conclusion.packet.maximum_transmission_unit, caller_mss);
+        const auto response = listener.receive(conclusion);
+        REQUIRE_EQ(response.values[0].kind, HandshakeActionKind::send);
+        REQUIRE_EQ(
+            response.values[0].packet.request, HandshakeRequest::conclusion);
+        REQUIRE_EQ(response.values[0].packet.maximum_transmission_unit, 1'360U);
+        REQUIRE_EQ(listener.state(), HandshakeState::connected);
+
+        // A retry cannot renegotiate an established connection.
+        conclusion.packet.maximum_transmission_unit = 1'400U;
+        const auto replay = listener.receive(conclusion);
+        REQUIRE_EQ(replay.values[0].kind, HandshakeActionKind::send);
+        REQUIRE_EQ(replay.values[0].packet.maximum_transmission_unit, 1'360U);
+    }
+}
+
 TEST(connected_listener_replies_to_repeated_conclusion)
 {
     std::uint32_t cookie_salt = 0x9e37'79b9U;

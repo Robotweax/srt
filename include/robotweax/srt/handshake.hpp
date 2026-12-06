@@ -431,6 +431,7 @@ private:
     std::uint32_t peer_flow_window_ = 0;
     std::uint32_t cookie_ = 0;
     std::uint32_t retry_count_ = 0;
+    std::uint32_t negotiated_mss_ = 0;
     SequenceNumber negotiated_initial_sequence_{};
     SequenceNumber peer_initial_sequence_ {};
     HandshakeExtensionParameters peer_extension_parameters_{};

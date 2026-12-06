@@ -445,6 +445,8 @@ TEST(acp1_file_stream_transfer_and_authenticated_remote_close)
                        static_cast<int>(secret.size())),
             0);
     }
+    // The listener must authenticate the same negotiated MSS it sends.
+    set(caller, SRTO_MSS, 1'360);
     sockaddr_in address {};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
