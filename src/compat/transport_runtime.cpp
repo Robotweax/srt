@@ -2778,7 +2778,7 @@ MessageIoResult ConnectionRuntime::queue_group_message(
 MessageIoResult ConnectionRuntime::skip_group_sequences(
     SequenceNumber next_sequence) noexcept
 {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (locally_closed_) {
         return {.status = MessageIoStatus::local_closed};
     }
@@ -2791,6 +2791,7 @@ MessageIoResult ConnectionRuntime::skip_group_sequences(
             .system_error = system_error_,
         };
     }
+    const auto previous = session_.send_buffer().next_sequence();
     const Error skipped = session_.skip_group_sequences(next_sequence);
     if (skipped == Error::buffer_too_small) {
         return {.status = MessageIoStatus::would_block};
@@ -2798,6 +2799,9 @@ MessageIoResult ConnectionRuntime::skip_group_sequences(
     if (skipped != Error::none) {
         return {.status = MessageIoStatus::invalid_state};
     }
+    lock.unlock();
+    if (next_sequence != previous)
+        notify_channel_send_work();
     return {
         .status = MessageIoStatus::success,
         .next_sequence = next_sequence,
@@ -5104,8 +5108,9 @@ bool ConnectionRuntime::process_reliability_packet_locked(
             || packet.payload.size() > maximum_data_payload_size)) {
         return false;
     }
-    const std::size_t send_size_before =
-        session_.send_buffer().size();
+    const auto span_before = session_.send_buffer().sequence_span();
+    const auto ranges_before =
+        session_.send_buffer().pending_range_drop_count();
     // Readiness edges observed by blocked receivers and epoll: the next
     // delivery deadline, data readiness and send capacity. A packet that
     // changes none of them (the common in-order DATA arrival behind an
@@ -5432,7 +5437,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
     const bool receive_edge = readable_now != last_readable_state_
         || readable_now != readable_before || delivery_now != delivery_before
         || processed.receiver_drop_packets != 0U;
-    const bool send_edge = session_.send_buffer().size() < send_size_before;
+    const bool send_edge = session_.send_buffer().sequence_span() < span_before
+        || session_.send_buffer().pending_range_drop_count() < ranges_before;
     bool terminal_edge = false;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     // A receiving member is reported as ended only after its buffer has
@@ -6497,7 +6503,11 @@ RuntimePollResult ConnectionRuntime::poll(std::size_t& remaining_send_attempts,
     poll_send_budget_ = &remaining_send_attempts;
     DatagramChannel* const previous_channel =
         std::exchange(active_channel_, active_channel);
+    const auto ranges_before =
+        session_.send_buffer().pending_range_drop_count();
     auto result = poll_locked();
+    if (session_.send_buffer().pending_range_drop_count() < ranges_before)
+        notify_readiness();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     service_ag1_key_lifetime_locked(result);
 #endif
@@ -6594,6 +6604,7 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         }
         notify_readiness();
     }
+    const auto span_before_drop = session_.send_buffer().sequence_span();
     const std::size_t send_size_before_drop =
         session_.send_buffer().size();
     // Like the reference sender, evaluate the too-late deadline while new
@@ -6610,6 +6621,9 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
     }
     if (session_.send_buffer().size() < send_size_before_drop) {
         sample_sender_buffer_statistics(now);
+    }
+    if (session_.send_buffer().sequence_span() < span_before_drop
+        || session_.send_buffer().size() < send_size_before_drop) {
         send_ready_.notify_all();
         notify_readiness();
     }

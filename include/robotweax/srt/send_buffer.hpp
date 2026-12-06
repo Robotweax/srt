@@ -284,7 +284,8 @@ public:
     [[nodiscard]] bool has_retained_drop() const noexcept;
     // A no-ARQ owner can move this contiguous tombstone prefix into its
     // bounded retirement state, freeing payload slots for fresh DATA.
-    [[nodiscard]] std::optional<SequenceRange> retired_prefix() const noexcept;
+    [[nodiscard]] std::optional<SequenceRange> retired_prefix(
+        std::uint32_t* first_message_number = nullptr) const noexcept;
     void release_retired_prefix() noexcept;
     // Conservative wakeup bound; acknowledgement can leave an earlier bound
     // until the next expiry scan refines it. Never later than an active TTL.
@@ -295,6 +296,10 @@ public:
     void compact_retransmission_queue_for_testing() noexcept
     {
         compact_retransmission_queue();
+    }
+    [[nodiscard]] std::size_t pending_range_drop_count() const noexcept
+    {
+        return range_drop_request_queue_.size();
     }
     // Queues sequence-only DROPREQ replies for NAK ranges that predate the
     // sender buffer. Overlapping/adjacent coverage is coalesced, with at most

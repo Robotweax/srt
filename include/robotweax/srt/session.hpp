@@ -911,6 +911,7 @@ private:
     void append_pending_loss_report(ReliabilityActions& actions,
         bool action_slot_available, std::uint64_t now_microseconds) noexcept;
     void append_pending_drop_requests(ReliabilityActions& actions) noexcept;
+    void compact_file_retired_prefix() noexcept;
     void compact_sensor_retired_prefix() noexcept;
     void prune_peer_window_sequence() noexcept;
     void update_loss_timer(
@@ -1019,6 +1020,7 @@ private:
     std::uint64_t tail_probes_fired_total_ = 0;
     PacketFilterPolicy packet_filter_policy_{};
     std::uint64_t next_sensor_retirement_repeat_microseconds_ = 0;
+    std::optional<DropRequest> file_retired_prefix_;
     // Expired contiguous prefix detached from the payload ring. Constant
     // storage, bounded sequence distance, single-sequence wire retirements.
     std::optional<SequenceRange> sensor_retired_prefix_;
