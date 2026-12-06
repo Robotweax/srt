@@ -446,8 +446,9 @@ RowFecDecoder::RowFecDecoder(
     }
     const std::size_t group_count = resources.usage.group_slots;
     groups_.resize(group_count);
-    recovery_payloads_.resize(
-        group_count * maximum_payload_size_);
+    recovery_payload_bytes_ = group_count * maximum_payload_size_;
+    recovery_payloads_ =
+        detail::allocate_payload_storage(recovery_payload_bytes_);
     received_words_per_group_ =
         (columns_ + 63U) / 64U;
     received_source_words_.resize(
@@ -503,8 +504,7 @@ FecResourceEstimate RowFecDecoder::estimate_resources(
 FecResourceUsage RowFecDecoder::resource_usage() const noexcept
 {
     return measured_usage(groups_.capacity(),
-        groups_.capacity() * sizeof(Group),
-        recovery_payloads_.capacity() * sizeof(std::byte),
+        groups_.capacity() * sizeof(Group), recovery_payload_bytes_,
         received_source_words_.capacity() * sizeof(std::uint64_t),
         irrecoverable_losses_.capacity() * sizeof(SequenceRange), 0U);
 }
@@ -631,9 +631,8 @@ std::span<std::byte> RowFecDecoder::recovery_payload(
 {
     const std::size_t group_index =
         static_cast<std::size_t>(&group - groups_.data());
-    return std::span{recovery_payloads_}.subspan(
-        group_index * maximum_payload_size_,
-        maximum_payload_size_);
+    return {recovery_payloads_.get() + group_index * maximum_payload_size_,
+        maximum_payload_size_};
 }
 
 std::span<std::uint64_t>
@@ -1043,9 +1042,10 @@ ColumnFecEncoder::ColumnFecEncoder(
     matrix_size_ =
         static_cast<std::uint64_t>(columns_) * rows_;
     groups_.resize(columns_);
-    recovery_payloads_.resize(
-        static_cast<std::size_t>(columns_)
-        * maximum_payload_size_);
+    recovery_payload_bytes_ =
+        static_cast<std::size_t>(columns_) * maximum_payload_size_;
+    recovery_payloads_ =
+        detail::allocate_payload_storage(recovery_payload_bytes_);
 }
 
 std::optional<std::uint64_t>
@@ -1111,9 +1111,8 @@ ColumnFecEncoder::recovery_payload(
     const std::size_t index =
         static_cast<std::size_t>(
             &group - groups_.data());
-    return std::span{recovery_payloads_}.subspan(
-        index * maximum_payload_size_,
-        maximum_payload_size_);
+    return {recovery_payloads_.get() + index * maximum_payload_size_,
+        maximum_payload_size_};
 }
 
 void ColumnFecEncoder::reset_group(
@@ -1275,8 +1274,9 @@ ColumnFecDecoder::ColumnFecDecoder(
         static_cast<std::uint64_t>(columns_) * rows_;
     const std::size_t group_count = resources.usage.group_slots;
     groups_.resize(group_count);
-    recovery_payloads_.resize(
-        group_count * maximum_payload_size_);
+    recovery_payload_bytes_ = group_count * maximum_payload_size_;
+    recovery_payloads_ =
+        detail::allocate_payload_storage(recovery_payload_bytes_);
     received_words_per_group_ =
         (rows_ + 63U) / 64U;
     received_source_words_.resize(
@@ -1364,8 +1364,7 @@ FecResourceEstimate ColumnFecDecoder::estimate_resources(
 FecResourceUsage ColumnFecDecoder::resource_usage() const noexcept
 {
     return measured_usage(groups_.capacity(),
-        groups_.capacity() * sizeof(Group),
-        recovery_payloads_.capacity() * sizeof(std::byte),
+        groups_.capacity() * sizeof(Group), recovery_payload_bytes_,
         received_source_words_.capacity() * sizeof(std::uint64_t),
         loss_indices_.capacity() * sizeof(std::uint64_t)
             + irrecoverable_losses_.capacity() * sizeof(SequenceRange),
@@ -1591,9 +1590,8 @@ ColumnFecDecoder::recovery_payload(
     const std::size_t index =
         static_cast<std::size_t>(
             &group - groups_.data());
-    return std::span{recovery_payloads_}.subspan(
-        index * maximum_payload_size_,
-        maximum_payload_size_);
+    return {recovery_payloads_.get() + index * maximum_payload_size_,
+        maximum_payload_size_};
 }
 
 std::span<std::uint64_t>
@@ -2144,9 +2142,10 @@ MatrixFecDecoder::MatrixFecDecoder(ValidatedResources,
 {
     reconstructed_packets_.resize(
         receive_capacity_packets);
-    reconstructed_payloads_.resize(
-        receive_capacity_packets
-        * maximum_payload_size_);
+    reconstructed_payload_bytes_ =
+        receive_capacity_packets * maximum_payload_size_;
+    reconstructed_payloads_ =
+        detail::allocate_payload_storage(reconstructed_payload_bytes_);
     irrecoverable_losses_.resize(
         receive_capacity_packets * 2U);
 }
@@ -2246,7 +2245,7 @@ FecResourceUsage MatrixFecDecoder::resource_usage() const noexcept
     const auto own = measured_usage(0U, 0U, 0U, 0U,
         irrecoverable_losses_.capacity() * sizeof(SequenceRange),
         reconstructed_packets_.capacity() * sizeof(PacketView)
-            + reconstructed_payloads_.capacity() * sizeof(std::byte));
+            + reconstructed_payload_bytes_);
     if (!append_resource_usage(usage, own)) {
         usage.dynamic_bytes = std::numeric_limits<std::size_t>::max();
     }
@@ -2289,10 +2288,9 @@ Error MatrixFecDecoder::append_reconstructed(
     }
     const std::size_t index =
         reconstructed_packet_count_++;
-    auto payload =
-        std::span{reconstructed_payloads_}.subspan(
-            index * maximum_payload_size_,
-            maximum_payload_size_);
+    auto payload = std::span<std::byte> {
+        reconstructed_payloads_.get() + index * maximum_payload_size_,
+        maximum_payload_size_};
     std::copy(
         packet.payload.begin(), packet.payload.end(),
         payload.begin());

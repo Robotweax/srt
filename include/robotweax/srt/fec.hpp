@@ -1,6 +1,7 @@
 #pragma once
 
 #include "robotweax/srt/packet_filter.hpp"
+#include "robotweax/srt/payload_pool.hpp"
 #include "robotweax/srt/send_buffer.hpp"
 
 #include <array>
@@ -246,7 +247,8 @@ private:
     std::size_t maximum_payload_size_ = 0;
     std::size_t received_words_per_group_ = 0;
     std::vector<Group> groups_;
-    std::vector<std::byte> recovery_payloads_;
+    detail::PayloadStorage recovery_payloads_;
+    std::size_t recovery_payload_bytes_ = 0;
     std::vector<std::uint64_t> received_source_words_;
     std::vector<SequenceRange> irrecoverable_losses_;
     std::array<std::byte, maximum_data_payload_size>
@@ -334,7 +336,8 @@ private:
     PacketFilterLayout layout_ =
         PacketFilterLayout::staircase;
     std::vector<Group> groups_;
-    std::vector<std::byte> recovery_payloads_;
+    detail::PayloadStorage recovery_payloads_;
+    std::size_t recovery_payload_bytes_ = 0;
     DataHeader control_header_{};
     std::array<std::byte, maximum_data_payload_size>
         control_payload_{};
@@ -481,7 +484,8 @@ private:
     PacketFilterArqLevel arq_ =
         PacketFilterArqLevel::always;
     std::vector<Group> groups_;
-    std::vector<std::byte> recovery_payloads_;
+    detail::PayloadStorage recovery_payloads_;
+    std::size_t recovery_payload_bytes_ = 0;
     std::vector<std::uint64_t> received_source_words_;
     std::vector<std::uint64_t> loss_indices_;
     std::vector<SequenceRange> irrecoverable_losses_;
@@ -589,7 +593,8 @@ private:
     ColumnFecDecoder column_;
     std::size_t maximum_payload_size_ = 0;
     std::vector<PacketView> reconstructed_packets_;
-    std::vector<std::byte> reconstructed_payloads_;
+    detail::PayloadStorage reconstructed_payloads_;
+    std::size_t reconstructed_payload_bytes_ = 0;
     std::vector<SequenceRange> irrecoverable_losses_;
     std::size_t reconstructed_packet_count_ = 0;
     std::size_t irrecoverable_loss_count_ = 0;

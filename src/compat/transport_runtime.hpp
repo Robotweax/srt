@@ -164,6 +164,7 @@ private:
     ::robotweax::srt::compat::lks::Mutex<> mutex_;
     ::robotweax::srt::compat::lks::ConditionVariable ready_;
     std::vector<HandshakeEnvelope> entries_;
+    std::size_t capacity_ = 0;
     std::size_t head_ = 0;
     std::size_t size_ = 0;
     ReadyFunction ready_handler_ = nullptr;

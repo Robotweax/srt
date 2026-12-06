@@ -266,7 +266,7 @@ std::size_t HandshakeRouteKeyHash::operator()(
 }
 
 HandshakeInbox::HandshakeInbox(std::size_t capacity)
-    : entries_(std::max<std::size_t>(capacity, 1U))
+    : capacity_(std::max<std::size_t>(capacity, 1U))
 {
 }
 
@@ -276,8 +276,24 @@ bool HandshakeInbox::push(const HandshakeEnvelope& envelope) noexcept
     std::shared_ptr<void> handler_context;
     {
         std::lock_guard lock(mutex_);
-        if (closed_ || size_ == entries_.size()) {
+        if (closed_ || size_ == capacity_) {
             return false;
+        }
+        if (size_ == entries_.size()) {
+            const std::size_t next_size = entries_.empty()
+                ? std::min<std::size_t>(capacity_, 16U)
+                : std::min<std::size_t>(capacity_, entries_.size() * 2U);
+            try {
+                std::vector<HandshakeEnvelope> grown(next_size);
+                for (std::size_t i = 0U; i < size_; ++i) {
+                    grown[i] =
+                        std::move(entries_[(head_ + i) % entries_.size()]);
+                }
+                entries_ = std::move(grown);
+                head_ = 0U;
+            } catch (...) {
+                return false;
+            }
         }
         const bool became_ready = size_ == 0U;
         entries_[(head_ + size_) % entries_.size()] = envelope;
