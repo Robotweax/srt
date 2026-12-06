@@ -547,7 +547,8 @@ std::optional<OutboundPacket> SendBuffer::next_packet(
                 slot.unicast_selected = true;
             } else {
                 --ordinary_unsent_count_;
-                slot.submitted = !defer_retransmission_commit;
+                if (!defer_retransmission_commit)
+                    record_submission(slot);
                 slot.first_send_microseconds = now_microseconds;
             }
             return OutboundPacket {
@@ -659,11 +660,20 @@ bool SendBuffer::has_pending_retransmission() noexcept
     return false;
 }
 
+void SendBuffer::record_submission(Slot& slot) noexcept
+{
+    slot.submitted = true;
+    if (!highest_submitted_
+        || slot.sequence_position > highest_submitted_->sequence_position)
+        highest_submitted_ = GroupOriginalSubmission {
+            slot.header.sequence, slot.sequence_position};
+}
+
 void SendBuffer::note_packet_submitted(SequenceNumber sequence) noexcept
 {
     if (auto* slot = find(sequence);
         slot != nullptr && slot->sent && !slot->external_original) {
-        slot->submitted = true;
+        record_submission(*slot);
     }
 }
 
@@ -706,7 +716,7 @@ void SendBuffer::record_group_submission(
         ++packets_in_flight_;
     }
     slot.first_send_microseconds = now_microseconds;
-    slot.submitted = true;
+    record_submission(slot);
     --external_unsubmitted_count_;
 }
 

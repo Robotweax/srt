@@ -110,6 +110,9 @@ struct SocketReadinessSnapshot {
     std::uint64_t update_version = 0;
     std::optional<std::chrono::steady_clock::time_point> read_wakeup;
     bool exists = false;
+    // The handle's record is gone: it was closed and released. An epoll
+    // subscription reports this once and is then removed.
+    bool released = false;
     std::shared_ptr<ReadinessSource> source;
 };
 

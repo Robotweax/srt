@@ -6,6 +6,11 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Epoll: a closed socket or group no longer reports `SRT_EPOLL_ERR` on every
+  wait for ever. Its subscription reports the error once, if it watches for
+  errors, and is then removed, close to Haivision SRT 1.5.7, which removes it
+  at `srt_close`. Applications that relied on the repeated report, or on a
+  closed handle keeping the set non-empty, must adapt.
 - Add an experimental authenticated Backup group profile for synthetic testing
   on macOS and Linux. A listener can authenticate a CREATE or JOIN request
   and explicitly commit the member before it can deliver media. Group

@@ -3365,8 +3365,16 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
         + std::min(remaining, peer_idle_timeout_microseconds_ + 1U));
     if (const auto deadline = session_.next_sender_retirement_deadline())
         bound(*deadline);
-    if (const auto deadline = session_.next_receive_delivery_time())
-        bound(*deadline);
+    if (const auto deadline = session_.next_receive_delivery_time()) {
+        // A delivery that is already due stays due until the application
+        // reads it, and nothing here advances that. Keep the short poll, as
+        // quiet_receive_wait does, instead of reporting immediate work for
+        // as long as the budget holds the datagram.
+        if (*deadline > now)
+            bound(*deadline);
+        else
+            delay = std::min(delay, std::chrono::microseconds {1'000});
+    }
     if (const auto deadline = session_.next_tail_probe_due())
         bound(*deadline);
     return {.immediate_work = delay.count() == 0, .next_work_delay = delay};
@@ -4035,7 +4043,7 @@ bool ConnectionRuntime::send_actions(
             ? (options_.maximum_segment_size() - 48U
                   - authenticated_control_overhead - packet_header_size)
                 / 8U
-            : maximum_loss_ranges_per_report;
+            : maximum_loss_ranges_for_segment_size();
         do {
             const auto count = std::min(losses.size(), maximum_ranges);
             // Only the encoded prefix is submitted.
@@ -5202,6 +5210,20 @@ bool ConnectionRuntime::process_reliability_packet_locked(
         notify_readiness();
     }
     return true;
+}
+
+std::size_t
+ConnectionRuntime::maximum_loss_ranges_for_segment_size() const noexcept
+{
+    // The negotiated MSS counts the IP and UDP headers. A range takes at
+    // most two 32-bit words; at least one range always goes out.
+    const std::size_t network_headers =
+        peer_.wire_family() == IpAddressFamily::ipv6 ? 48U : 28U;
+    const std::size_t overhead = network_headers + packet_header_size;
+    const std::size_t segment = options_.maximum_segment_size();
+    const std::size_t ranges =
+        segment > overhead ? (segment - overhead) / 8U : 0U;
+    return std::clamp<std::size_t>(ranges, 1U, maximum_loss_ranges_per_report);
 }
 
 bool ConnectionRuntime::report_filter_losses_locked(
