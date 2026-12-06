@@ -273,7 +273,10 @@ workflows, and two manual release/diagnostic workflows):
    when timer/scheduler files change), `udp_batching` (targeted UDP, multicast,
    and transport partitions on socket/UDP/multicast/epoll changes),
    `mbedtls_backend` (Linux Mbed TLS 3.6 targeted crypto/auth/package checks on
-   crypto or package changes), `windows_bcrypt` (supported Windows x64 BCrypt
+   crypto or package changes), `openssl_floor` (session-authentication and ACP1
+   unit tests built against Ubuntu 22.04's OpenSSL 3.0.2 in a container, on the
+   same changes; the other Linux jobs link the runner's current OpenSSL),
+   `windows_bcrypt` (supported Windows x64 BCrypt
    static, differential comparison, shared consumers, and OpenSSL/Haivision
    encrypted interop on crypto or package changes), `multicast_qualification`
    (5-leg backend matrix on multicast/group/UDP/crypto changes),

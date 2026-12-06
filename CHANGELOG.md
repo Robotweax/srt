@@ -6,6 +6,13 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Session authentication: fix wrong HMAC-SHA256 tags with early OpenSSL 3.0
+  releases (3.0.2, as shipped by Ubuntu 22.04). The reusable keyed HMAC
+  context added by the hot-path optimizations is restarted with a null key,
+  which those releases accept without restarting the HMAC; every tag after
+  the first was wrong, so authenticated FEC parity and ACP1 control packets
+  were refused. The OpenSSL backend now probes this once and uses the
+  one-shot HMAC where the restart does not work.
 - Epoll: a closed socket or group no longer reports `SRT_EPOLL_ERR` on every
   wait for ever. Its subscription reports the error once, if it watches for
   errors, and is then removed, close to Haivision SRT 1.5.7, which removes it
