@@ -539,6 +539,25 @@ private:
         ConnectionRoute* next = nullptr;
     };
     std::unordered_map<std::uint32_t, ConnectionRoute> routes_;
+    std::atomic<std::uint64_t> routes_version_ {1};
+    // Slice-local 1-entry route cache owned exclusively by the active receive
+    // slice thread and cleared in finish_receive_slice().
+    struct SliceRouteCache {
+        std::uint64_t version = 0;
+        std::uint32_t destination_socket_id = 0;
+        std::shared_ptr<ConnectionRuntime> runtime;
+        bool ingress_only = false;
+        PacketIngress provenance = PacketIngress::unicast_session;
+        std::shared_ptr<const MulticastIngressBinding> multicast_binding;
+        void clear() noexcept
+        {
+            runtime.reset();
+            multicast_binding.reset();
+            destination_socket_id = 0;
+            version = 0;
+        }
+    };
+    SliceRouteCache slice_route_cache_;
     std::atomic<std::uint64_t> unrouted_datagrams_ {0};
     std::atomic<std::uint64_t> routed_datagrams_ {0};
     // unordered_map rehash preserves element addresses. Erasure unlinks the
@@ -878,13 +897,15 @@ public:
         PacketIngress provenance = PacketIngress::unicast_session,
         const std::shared_ptr<const MulticastIngressBinding>&
             multicast_binding = {},
-        bool* recheck_gap = nullptr) noexcept;
+        bool* recheck_gap = nullptr,
+        DatagramChannel* active_channel = nullptr) noexcept;
     [[nodiscard]] bool process_handshake(
         const HandshakeMessage& message,
         IpEndpoint peer) noexcept;
     [[nodiscard]] RuntimePollResult poll() noexcept;
     [[nodiscard]] RuntimePollResult poll(
-        std::size_t& remaining_send_attempts) noexcept;
+        std::size_t& remaining_send_attempts,
+        DatagramChannel* active_channel = nullptr) noexcept;
     void apply_options(const SocketOptions& options) noexcept;
     void mark_broken(int system_error) noexcept;
     // Break an established connection from this side and tell the peer once
@@ -1002,10 +1023,56 @@ private:
     };
 
     struct PendingDatagram {
-        std::array<std::byte, DatagramEnvelope::maximum_size> bytes {};
+        // Leave payload bytes uninitialized; callers always copy [0, size).
+        PendingDatagram() noexcept {}
+        std::array<std::byte, DatagramEnvelope::maximum_size> bytes;
         std::size_t size = 0;
         DatagramCompletion completion {};
         std::unique_ptr<PendingDatagram> next;
+    };
+
+    struct ChannelPin {
+        std::shared_ptr<DatagramChannel> owned;
+        DatagramChannel* raw = nullptr;
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+            return raw != nullptr;
+        }
+        [[nodiscard]] DatagramChannel& operator*() const noexcept
+        {
+            return *raw;
+        }
+        [[nodiscard]] DatagramChannel* operator->() const noexcept
+        {
+            return raw;
+        }
+    };
+    [[nodiscard]] ChannelPin pin_channel_locked() const noexcept
+    {
+        if (active_channel_ != nullptr && active_channel_ == channel_raw_
+            && !channel_.expired()) {
+            return {.raw = active_channel_};
+        }
+        auto owned = channel_.lock();
+        DatagramChannel* const raw = owned.get();
+        return {.owned = std::move(owned), .raw = raw};
+    }
+
+    // Lazily allocated on the first AES-GCM FEC recovery so reconstructed
+    // packets validated inside receive_fec_packet() are not decrypted twice.
+    struct FecAuthenticatedEntry {
+        FecAuthenticatedEntry() noexcept {}
+        SequenceNumber sequence {};
+        EncryptionKey key = EncryptionKey::none;
+        std::uint16_t size = 0;
+        bool valid = false;
+        CryptoSession::PendingReceivePosition position {};
+        std::array<std::byte, maximum_data_payload_size> plaintext;
+    };
+    struct FecAuthenticatedCache {
+        static constexpr std::size_t capacity = 4;
+        std::array<FecAuthenticatedEntry, capacity> entries;
+        std::size_t count = 0;
     };
 
     // DATA/FEC preparation stops on the first deferred send. Incoming control
@@ -1197,6 +1264,8 @@ private:
     ::robotweax::srt::compat::lks::ConditionVariable receive_ready_;
     ::robotweax::srt::compat::lks::ConditionVariable send_ready_;
     std::weak_ptr<DatagramChannel> channel_;
+    DatagramChannel* const channel_raw_ = nullptr;
+    DatagramChannel* active_channel_ = nullptr;
     GroupDataEgress group_data_egress_ {};
     // Allocated only on explicit internal external-original binding. Ownership
     // remains latched after revocation: ordinary member send cannot become an
@@ -1318,6 +1387,7 @@ private:
     std::unique_ptr<MatrixFecDecoder> matrix_fec_decoder_;
     std::array<PacketView, 1>
         single_fec_reconstructed_packet_{};
+    std::unique_ptr<FecAuthenticatedCache> fec_auth_cache_;
     std::optional<std::uint64_t> last_key_material_send_microseconds_;
     void observe_key_sequence_position(
         std::uint64_t position, std::uint64_t now) noexcept;

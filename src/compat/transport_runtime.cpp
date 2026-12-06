@@ -733,6 +733,7 @@ bool DatagramChannel::register_connection_locked(
         route.next->previous = &route;
     }
     ++poll_route_count_;
+    routes_version_.fetch_add(1U, std::memory_order_release);
     return true;
 }
 
@@ -886,6 +887,7 @@ bool DatagramChannel::register_ingress_route(std::uint32_t protocol_socket_id,
                     return false;
                 }
             }
+            routes_version_.fetch_add(1U, std::memory_order_release);
         }
         // The identity this registration superseded still has a route on the
         // channel that published it. Retire it now, after this channel's
@@ -999,6 +1001,7 @@ void DatagramChannel::unregister_connection(std::uint32_t protocol_socket_id,
     if (node.next == nullptr) {
         // Ingress-only route: never in the poll ring, no replay key.
         routes_.erase(route);
+        routes_version_.fetch_add(1U, std::memory_order_release);
         return;
     }
     const auto replay_key = route->second.runtime->handshake_replay_key();
@@ -1016,6 +1019,7 @@ void DatagramChannel::unregister_connection(std::uint32_t protocol_socket_id,
     }
     --poll_route_count_;
     routes_.erase(route);
+    routes_version_.fetch_add(1U, std::memory_order_release);
 }
 
 bool DatagramChannel::replay_established_handshake(
@@ -1653,7 +1657,10 @@ void DatagramChannel::dispatch(const PacketView& packet,
         packet.kind == PacketKind::data
         ? packet.data.destination_socket_id
         : packet.control.destination_socket_id;
-    std::shared_ptr<ConnectionRuntime> runtime;
+    const std::shared_ptr<ConnectionRuntime>* runtime_slot = nullptr;
+    const std::shared_ptr<const MulticastIngressBinding>* binding_slot = nullptr;
+    std::shared_ptr<ConnectionRuntime> owned_runtime;
+    std::shared_ptr<const MulticastIngressBinding> owned_binding;
     std::shared_ptr<DatagramInbox> setup_inbox;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     bool live_setup = false;
@@ -1663,19 +1670,42 @@ void DatagramChannel::dispatch(const PacketView& packet,
 #endif
     bool ingress_only = false;
     PacketIngress provenance = PacketIngress::unicast_session;
-    std::shared_ptr<const MulticastIngressBinding> multicast_binding;
-    {
+    if (!setup_only && slice_route_cache_.runtime != nullptr
+        && slice_route_cache_.destination_socket_id == destination_socket_id
+        && routes_version_.load(std::memory_order_acquire)
+            == slice_route_cache_.version) {
+        runtime_slot = &slice_route_cache_.runtime;
+        ingress_only = slice_route_cache_.ingress_only;
+        provenance = slice_route_cache_.provenance;
+        binding_slot = &slice_route_cache_.multicast_binding;
+    } else {
         std::lock_guard lock(routes_mutex_);
-        const auto route = routes_.find(
-            destination_socket_id);
+        const auto version = routes_version_.load(std::memory_order_relaxed);
+        const auto route = routes_.find(destination_socket_id);
         if (route != routes_.end()) {
-            runtime = route->second.runtime;
-            ingress_only = route->second.next == nullptr;
-            provenance = route->second.provenance;
-            multicast_binding = route->second.multicast_binding;
+            if (!setup_only) {
+                slice_route_cache_.version = version;
+                slice_route_cache_.destination_socket_id =
+                    destination_socket_id;
+                slice_route_cache_.runtime = route->second.runtime;
+                slice_route_cache_.ingress_only = route->second.next == nullptr;
+                slice_route_cache_.provenance = route->second.provenance;
+                slice_route_cache_.multicast_binding =
+                    route->second.multicast_binding;
+                runtime_slot = &slice_route_cache_.runtime;
+                ingress_only = slice_route_cache_.ingress_only;
+                provenance = slice_route_cache_.provenance;
+                binding_slot = &slice_route_cache_.multicast_binding;
+            } else {
+                owned_runtime = route->second.runtime;
+                ingress_only = route->second.next == nullptr;
+                provenance = route->second.provenance;
+                owned_binding = route->second.multicast_binding;
+                runtime_slot = &owned_runtime;
+                binding_slot = &owned_binding;
+            }
         } else {
-            const auto setup = setup_routes_.find(
-                destination_socket_id);
+            const auto setup = setup_routes_.find(destination_socket_id);
             if (setup != setup_routes_.end()
                 && setup->second.peer == peer) {
                 setup_inbox = setup->second.inbox;
@@ -1688,20 +1718,22 @@ void DatagramChannel::dispatch(const PacketView& packet,
             }
         }
     }
-    if (runtime != nullptr) {
+    if (runtime_slot != nullptr && *runtime_slot != nullptr) {
         if (setup_only) {
             return;
         }
+        const auto& runtime = *runtime_slot;
         routed_datagrams_.fetch_add(1U, std::memory_order_relaxed);
         bool recheck = false;
         runtime->process_packet(packet, peer, ingress, provenance,
-            multicast_binding,
+            *binding_slot,
             ingress_only || gap_runtime_
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
                     || runtime->live_ag1_
 #endif
                 ? nullptr
-                : &recheck);
+                : &recheck,
+            ingress_only ? nullptr : this);
         if (recheck) {
             gap_runtime_ = runtime;
             gap_destination_ = destination_socket_id;
@@ -1766,15 +1798,20 @@ void DatagramChannel::dispatch(const PacketView& packet,
 void DatagramChannel::mark_connections_broken(int system_error) noexcept
 {
     std::lock_guard lock(routes_mutex_);
+    bool erased = false;
     for (auto route = routes_.begin(); route != routes_.end();) {
         if (route->second.multicast_binding
             && route->second.runtime->lose_multicast_ingress(
                 route->second.multicast_binding)) {
             route = routes_.erase(route);
+            erased = true;
         } else {
             route->second.runtime->mark_broken(system_error);
             ++route;
         }
+    }
+    if (erased) {
+        routes_version_.fetch_add(1U, std::memory_order_release);
     }
 }
 
@@ -1844,6 +1881,7 @@ void ConnectionRuntime::flush_receive_loss_report() noexcept
 RuntimePollResult DatagramChannel::finish_receive_slice(
     std::size_t received_count) noexcept
 {
+    slice_route_cache_.clear();
     if (gap_runtime_)
         flush_gap_recheck();
     for (std::size_t i = 0; i < pending_ingress_wake_count_; ++i) {
@@ -1929,6 +1967,8 @@ RuntimePollResult DatagramChannel::poll_connections(
             : injected_now.has_value() ? *injected_now
                                        : std::chrono::steady_clock::now();
     };
+    std::size_t remaining_send_attempts = maximum_send_batch;
+    std::shared_ptr<ConnectionRuntime> first_runtime;
     {
         std::lock_guard lock(routes_mutex_);
         if (poll_round_remaining_ == 0U) {
@@ -1937,13 +1977,25 @@ RuntimePollResult DatagramChannel::poll_connections(
             poll_round_receive_wait_safe_ = true;
             poll_round_deadline_.reset();
         }
+        if (next_poll_route_ == nullptr) {
+            poll_round_remaining_ = 0U;
+        } else if (poll_round_remaining_ != 0U && maximum_connection_polls != 0U
+            && remaining_send_attempts != 0U) {
+            first_runtime = next_poll_route_->runtime;
+            next_poll_route_ = next_poll_route_->next;
+            --poll_round_remaining_;
+        }
     }
-    std::size_t remaining_send_attempts = maximum_send_batch;
     for (std::size_t visited = 0;
         visited < maximum_connection_polls && remaining_send_attempts != 0U;
         ++visited) {
         std::shared_ptr<ConnectionRuntime> runtime;
-        {
+        if (visited == 0U) {
+            runtime = std::move(first_runtime);
+            if (runtime == nullptr) {
+                break;
+            }
+        } else {
             std::lock_guard lock(routes_mutex_);
             if (next_poll_route_ == nullptr) {
                 poll_round_remaining_ = 0U;
@@ -1957,7 +2009,7 @@ RuntimePollResult DatagramChannel::poll_connections(
         }
         // Keep the runtime alive through a concurrent unregister, without
         // holding the route table across protocol work or nonblocking sends.
-        const auto result = runtime->poll(remaining_send_attempts);
+        const auto result = runtime->poll(remaining_send_attempts, this);
         poll_round_immediate_ |= result.immediate_work;
         const bool quiet_wait = slice_quiet_ && !result.receive_wait_safe
             && result.quiet_receive_wait.has_value()
@@ -1980,14 +2032,15 @@ RuntimePollResult DatagramChannel::poll_connections(
                   std::chrono::duration_cast<std::chrono::microseconds>(
                       idle_wait_));
         // Store an absolute deadline: each continuation must not restart an
-        // earlier connection's pacing/backpressure/idle wait.
-        const auto relative_deadline = current_time() + delay;
-        const auto deadline = !quiet_wait && !injected_now.has_value()
-                && clock == nullptr && result.next_work_deadline.has_value()
-            ? (can_wait
-                      ? *result.next_work_deadline
-                      : std::min(*result.next_work_deadline, relative_deadline))
-            : relative_deadline;
+        // earlier connection's pacing/backpressure/idle wait. Avoid reading the
+        // clock when an exact absolute deadline is already available.
+        const bool has_exact_deadline = !quiet_wait && !injected_now.has_value()
+            && clock == nullptr && result.next_work_deadline.has_value();
+        const auto deadline = has_exact_deadline && can_wait
+            ? *result.next_work_deadline
+            : has_exact_deadline
+            ? std::min(*result.next_work_deadline, current_time() + delay)
+            : current_time() + delay;
         if (!poll_round_deadline_.has_value()
             || deadline < *poll_round_deadline_) {
             poll_round_deadline_ = deadline;
@@ -2001,9 +2054,10 @@ RuntimePollResult DatagramChannel::poll_connections(
     if (can_wait && !poll_round_deadline_.has_value()) {
         return {.receive_wait_safe = true};
     }
+    std::optional<std::chrono::steady_clock::time_point> end_now;
     const auto delay = poll_round_deadline_.has_value()
         ? std::chrono::duration_cast<std::chrono::microseconds>(
-              *poll_round_deadline_ - current_time())
+              *poll_round_deadline_ - *(end_now = current_time()))
         : std::chrono::duration_cast<std::chrono::microseconds>(idle_wait_);
 #if ROBOTWEAX_SRT_SUBMILLISECOND_TIMER_PACING
     if (delay <= std::chrono::microseconds::zero()) {
@@ -2019,7 +2073,10 @@ RuntimePollResult DatagramChannel::poll_connections(
 #if !ROBOTWEAX_SRT_MOBILE_TIMER_PACING
     if (coarse_timer_mode_.load(std::memory_order_relaxed)
         && delay < std::chrono::milliseconds {1}) {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = end_now.has_value() && !injected_now.has_value()
+                && clock == nullptr
+            ? *end_now
+            : std::chrono::steady_clock::now();
         std::lock_guard lifecycle_lock(lifecycle_mutex_);
         if (now < next_coarse_timer_probe_) {
             return {.immediate_work = true};
@@ -2053,6 +2110,7 @@ RuntimePollResult DatagramChannel::poll_connections(
 
 ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     : channel_(std::move(configuration.channel))
+    , channel_raw_(channel_.lock().get())
     , peer_(configuration.peer)
     , peer_socket_id_(configuration.peer_socket_id)
     , npd_enabled_(configuration.npd_enabled)
@@ -3374,7 +3432,7 @@ bool ConnectionRuntime::flush_group_budget_datagram(std::uint64_t now) noexcept
 #endif
     if (pending_datagram_size_ || (poll_send_budget_ && !*poll_send_budget_))
         return true;
-    auto channel = channel_.lock();
+    const auto channel = pin_channel_locked();
     if (!channel) {
         break_locked(0);
         return false;
@@ -3521,8 +3579,8 @@ bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
         }
     }
 #endif
-    const auto channel = channel_.lock();
-    if (channel == nullptr || bytes.empty()
+    const auto channel = pin_channel_locked();
+    if (!channel || bytes.empty()
         || bytes.size() > DatagramEnvelope::maximum_size) {
         break_locked(0);
         return false;
@@ -3744,8 +3802,8 @@ bool ConnectionRuntime::flush_send_stage() noexcept
             stage.entries[index].completion = {};
         }
     };
-    const auto channel = channel_.lock();
-    if (channel == nullptr) {
+    const auto channel = pin_channel_locked();
+    if (!channel) {
         release();
         break_locked(0);
         return false;
@@ -3984,8 +4042,8 @@ bool ConnectionRuntime::flush_pending_datagrams(std::uint64_t now) noexcept
         || now < next_datagram_retry_microseconds_) {
         return true;
     }
-    const auto channel = channel_.lock();
-    if (channel == nullptr) {
+    const auto channel = pin_channel_locked();
+    if (!channel) {
         break_locked(0);
         return false;
     }
@@ -4404,10 +4462,10 @@ bool ConnectionRuntime::send_data(
     if (multicast_path) {
         // All multicast originals and aggregated repairs use the same source.
         // The independent channel is send-only and never owns member routes.
-        const auto channel = group_data_egress_.transmit_channel
-            ? group_data_egress_.transmit_channel
-            : channel_.lock();
-        if (channel == nullptr) {
+        const auto pinned = group_data_egress_.transmit_channel
+            ? ChannelPin {.raw = group_data_egress_.transmit_channel.get()}
+            : pin_channel_locked();
+        if (!pinned) {
             if (repeat_decision.multicast) {
                 group_data_egress_.transmit->complete_repeat(
                     packet.header.sequence, repeat_decision.attempt, false);
@@ -4417,7 +4475,7 @@ bool ConnectionRuntime::send_data(
         }
         const auto bytes = frame.first(datagram_size);
         const auto sent =
-            channel->send_datagram(bytes, group_data_egress_.destination);
+            pinned->send_datagram(bytes, group_data_egress_.destination);
         if (repeat_decision.multicast) {
             group_data_egress_.transmit->complete_repeat(packet.header.sequence,
                 repeat_decision.attempt,
@@ -4565,16 +4623,42 @@ bool ConnectionRuntime::authenticate_fec_recovery(
         return false;
     const auto protected_payload = decode_protected_payload(packet.payload,
         options_.payload_budget(peer_.wire_family(), CryptoMode::aes_gcm));
-    // crypto_->open() writes the plaintext prefix or erases it on rejection.
+    if (!protected_payload || protected_payload.payload.ciphertext.empty()) {
+        statistics_.note_receiver_undecryptable(packet.payload.size());
+        return false;
+    }
+    if (fec_auth_cache_ == nullptr) {
+        fec_auth_cache_.reset(new (std::nothrow) FecAuthenticatedCache);
+    }
+    if (fec_auth_cache_ != nullptr
+        && fec_auth_cache_->count < FecAuthenticatedCache::capacity) {
+        auto& entry = fec_auth_cache_->entries[fec_auth_cache_->count];
+        const auto destination = std::span {entry.plaintext}.first(
+            protected_payload.payload.ciphertext.size());
+        if (crypto_->open(packet.data, protected_payload.payload.ciphertext,
+                protected_payload.payload.authentication_tag, destination,
+                entry.position)
+            != Error::none) {
+            statistics_.note_receiver_undecryptable(packet.payload.size());
+            return false;
+        }
+        entry.sequence = packet.data.sequence;
+        entry.key = packet.data.encryption_key;
+        entry.size = static_cast<std::uint16_t>(destination.size());
+        entry.valid = true;
+        ++fec_auth_cache_->count;
+        return true;
+    }
+    // Deep matrix chain (> capacity) or allocation fallback: verify directly
+    // and let process_reconstructed() perform its own open().
     std::array<std::byte, maximum_data_payload_size> plaintext;
     CryptoSession::PendingReceivePosition unused_position;
-    if (!protected_payload || protected_payload.payload.ciphertext.empty()
-        || crypto_->open(packet.data, protected_payload.payload.ciphertext,
-               protected_payload.payload.authentication_tag,
-               std::span {plaintext}.first(
-                   protected_payload.payload.ciphertext.size()),
-               unused_position)
-            != Error::none) {
+    if (crypto_->open(packet.data, protected_payload.payload.ciphertext,
+            protected_payload.payload.authentication_tag,
+            std::span {plaintext}.first(
+                protected_payload.payload.ciphertext.size()),
+            unused_position)
+        != Error::none) {
         statistics_.note_receiver_undecryptable(packet.payload.size());
         return false;
     }
@@ -5565,7 +5649,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
     IpEndpoint peer, std::optional<Clock::time_point> ingress,
     PacketIngress provenance,
     const std::shared_ptr<const MulticastIngressBinding>& multicast_binding,
-    bool* recheck_gap) noexcept
+    bool* recheck_gap, DatagramChannel* active_channel) noexcept
 {
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     // Declared before any lock in this function, so the record is written
@@ -5715,6 +5799,27 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         reject_multicast();
         return;
     }
+    struct ActiveChannelScope {
+        ConnectionRuntime& runtime;
+        DatagramChannel* previous = nullptr;
+        bool active = true;
+        ActiveChannelScope(ConnectionRuntime& owner, DatagramChannel* channel) noexcept
+            : runtime(owner)
+            , previous(std::exchange(owner.active_channel_, channel))
+        {
+        }
+        void reset() noexcept
+        {
+            if (active) {
+                runtime.active_channel_ = previous;
+                active = false;
+            }
+        }
+        ~ActiveChannelScope()
+        {
+            reset();
+        }
+    } active_channel_scope {*this, active_channel};
     if (multicast) {
         // Revocation, replacement and admission serialize on this mutex.
         // Reject stale identities before even source/liveness counters change.
@@ -5747,6 +5852,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                         false, incoming_packet.payload, material)) {
                     if (!std::ranges::equal(
                             material, live_ag1_->initial_request.view())) {
+                        active_channel_scope.reset();
                         lock.unlock();
                         if (live_ag1_->member) {
                             (void)live_ag1_->member->cancel();
@@ -5763,6 +5869,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         if (live_ag1_->member
             && live_ag1_->member->published_generation() == 0) {
             if (control.type == ControlType::shutdown) {
+                active_channel_scope.reset();
                 lock.unlock();
                 (void)live_ag1_->member->cancel();
                 live_ag1_->member->retire_socket();
@@ -6048,6 +6155,18 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             // path, while recovered packets still undergo their own open.
             preauthenticated.plaintext = destination;
         }
+        struct FecAuthCacheGuard {
+            std::unique_ptr<FecAuthenticatedCache>& cache;
+            ~FecAuthCacheGuard()
+            {
+                if (cache != nullptr) {
+                    cache->count = 0U;
+                }
+            }
+        } fec_auth_guard {fec_auth_cache_};
+        if (fec_auth_cache_ != nullptr) {
+            fec_auth_cache_->count = 0U;
+        }
         const auto filtered =
             receive_fec_packet(packet);
         if (!filtered) {
@@ -6062,11 +6181,42 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             }
             return;
         }
+        const auto take_cached_fec_auth =
+            [&](const PacketView& recovered) noexcept -> PreauthenticatedData {
+            if (fec_auth_cache_ == nullptr || fec_auth_cache_->count == 0U) {
+                return {};
+            }
+            for (std::size_t slot = 0; slot < fec_auth_cache_->count; ++slot) {
+                auto& entry = fec_auth_cache_->entries[slot];
+                if (entry.valid && entry.sequence == recovered.data.sequence
+                    && entry.key == recovered.data.encryption_key
+                    && recovered.payload.size()
+                        == static_cast<std::size_t>(entry.size)
+                            + srt_gcm_authentication_tag_size) {
+                    entry.valid = false;
+                    return {
+                        .plaintext = std::span {entry.plaintext}.first(
+                            entry.size),
+                        .position = entry.position,
+                    };
+                }
+            }
+            return {};
+        };
         const auto process_reconstructed =
             [&](std::span<const PacketView> packets)
                 noexcept {
                 for (std::size_t index = 0;
                      index < packets.size(); ++index) {
+                    const auto recovered_auth =
+                        take_cached_fec_auth(packets[index]);
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                    if (recovered_auth.position.valid()
+                        && !note_ag1_authenticated_position_locked(
+                            packets[index].data.sequence)) {
+                        return false;
+                    }
+#endif
                     if (!process_reliability_packet_locked(
                             packets[index], now,
                             {
@@ -6075,7 +6225,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                                     index + 1U
                                         < packets.size(),
                             },
-                            false)) {
+                            false, recovered_auth)) {
                         return false;
                     }
                     last_peer_activity_microseconds_ = now;
@@ -6284,13 +6434,16 @@ RuntimePollResult ConnectionRuntime::poll() noexcept
 }
 
 RuntimePollResult ConnectionRuntime::poll(
-    std::size_t& remaining_send_attempts) noexcept
+    std::size_t& remaining_send_attempts,
+    DatagramChannel* active_channel) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     Ag1EndFlush ag1_end_flush {*this};
 #endif
     std::lock_guard lock(mutex_);
     poll_send_budget_ = &remaining_send_attempts;
+    DatagramChannel* const previous_channel =
+        std::exchange(active_channel_, active_channel);
     auto result = poll_locked();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     service_ag1_key_lifetime_locked(result);
@@ -6310,6 +6463,7 @@ RuntimePollResult ConnectionRuntime::poll(
             }
         }
     }
+    active_channel_ = previous_channel;
     poll_send_budget_ = nullptr;
     return result;
 }
