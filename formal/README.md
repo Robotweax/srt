@@ -2,7 +2,7 @@
 
 This directory contains executable [ProVerif 2.05](https://proverif.inria.fr/)
 symbolic protocol models for Robotweax SRT's experimental authenticated
-runtime-control profile (`ACP1`, Caller/Listener `v3` and `v5`), mutual peer authentication
+runtime-control profile (`ACP1`, Caller/Listener `v3` and `v5` and Rendezvous `v4` and `v6`), mutual peer authentication
 (`PEERAUTH`, `0x7f16`), and authenticated Backup-group member (`AG1`, `0x7f17`)
 profiles, together with negative regression mutants that check non-vacuity.
 
@@ -20,7 +20,20 @@ profiles, together with negative regression mutants that check non-vacuity.
      control injection.
    - Injective freshness and session binding of runtime `KMREQ` key rotations
      (`#112`).
-2. **`peer_authentication_ag1.pv`** (`5` correspondence and secrecy queries):
+   - A `0x7f04` `KMRSP` the Caller accepts answers a rotation that this
+     Listener accepted (non-injective).
+   - Authenticity of `FEC` parity in each direction, bound to its counter and
+     complete header; the role byte keeps a peer's own parity from being
+     reflected to it (non-injective).
+2. **`acp1_rendezvous.pv`** (`ACP1`, Rendezvous `v4` and `v6`, `6` queries):
+   - Confidentiality of DATA in both directions.
+   - Mutual injective agreement between Initiator and Responder on
+     `(version, both socket IDs, both cookies, both nonces, KM_0,
+     two_peer_transcript, group_context)`; the Responder is confirmed only by
+     the Initiator's final `AGREEMENT` proof.
+   - Authenticity and directional separation of `0x7f05` runtime controls in
+     both directions.
+3. **`peer_authentication_ag1.pv`** (`5` correspondence and secrecy queries):
    - Models `PEERAUTH` (`"RWSRT-PEERAUTH-1"`) and `AG1` (`"RWSRT-AG1-PEERAUTH-1"`)
      executing concurrently over one network under identical pinned P-256 ECDSA
      identities (`Alice`, `Bob`, `Listener`) and one shared passphrase.
@@ -29,13 +42,13 @@ profiles, together with negative regression mutants that check non-vacuity.
      deferred listener passphrase confirmation via initial `0x7f03`/`0x7f04`
      `KMREQ`/`KMRSP`, cross-profile domain separation (`CRYPTO-11`), and
      same-principal `verified_key_id` enforcement on AG1 `JOIN` (`CRYPTO-03`).
-3. **`peer_authentication_pfs.pv`** (`4` two-phase forward-secrecy queries):
+4. **`peer_authentication_pfs.pv`** (`4` two-phase forward-secrecy queries):
    - Models sessions established in `phase 0` followed by total compromise in
      `phase 1` of **both** peers' long-term ECDSA signing scalars **and** the
      shared passphrase (`out(io, (sk_caller, sk_listener, shared_passphrase))`).
    - Proves `not attacker_p1(...)` for both caller-to-listener and
      listener-to-caller `AES-GCM` media in `PEERAUTH` and `AG1`.
-4. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
+5. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
    - Declares `weaksecret weak_passphrase.` and proves that an active network
      adversary without a pinned ECDSA private key obtains **zero** offline
      dictionary / passphrase-guessing oracle from `M1`, `M2`, or rejected `M3`
@@ -49,7 +62,10 @@ profiles, together with negative regression mutants that check non-vacuity.
      verifies that ProVerif derives a concrete active MITM counterexample
      (`RESULT ... is false.`), confirming the positive model's queries are
      reachable and non-vacuous.
-2. **`mutants/ag1_join_missing_key_id_mutant.pv`** (`CRYPTO-03`):
+2. **`mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv`**:
+   - The Rendezvous model with both handshake proofs covering only `KM_0`.
+     ProVerif must refute both agreement queries.
+3. **`mutants/ag1_join_missing_key_id_mutant.pv`** (`CRYPTO-03`):
    - Reproduces the pre-fix `GroupRegistry::reserve_live_member` check that
      verified `incarnation` on `JOIN` without checking `verified_key_id`.
    - `tools/run_proverif.py` asserts that ProVerif derives `Bob`'s concrete
@@ -64,11 +80,15 @@ before it verifies the pinned signature on `M2`
 on `M3` before it evaluates the passphrase-dependent tag
 (`Exchange::accept_confirmation`).
 
-`acp1_session_auth.pv` models the Caller/Listener handshake only. It does not
-model the Rendezvous handshake (`v4`, `v6`), the `0x7f04` `KMRSP` reply, or the
-authenticated `FEC` configuration; the `dom_kmrsp` and `dom_fec` constants are
-declared but no process uses them. No claim in this directory covers those
-paths.
+The two ACP1 models do not keep counters as state. The replay rules (the
+64-packet windows for controls and `FEC`, the echoed `KMRSP` counter) are
+therefore outside the claims, and the `KMRSP` and `FEC` queries are
+non-injective. `acp1_rendezvous.pv` does not model role resolution: a peer may
+take either role against any nonzero cookie different from its own, which
+allows more behaviour than the cookie comparison in the code. It also leaves
+out the bounded allowance for ignored `CONCLUSION` packets and retries, so it
+makes no claim about availability; the documented way an on-path observer can
+force a setup failure is not a property these queries express.
 
 Symbolic verification idealizes P-256 group operations, ECDSA, `SHA-256`,
 `HMAC-SHA256`, `PBKDF2`, AES key wrap, and `AES-GCM` under the Dolev-Yao model.
@@ -93,10 +113,12 @@ python3 tools/build_proverif.py --output build-proverif
 python3 tools/run_proverif.py \
   --proverif build-proverif/bin/proverif \
   --model formal/acp1_session_auth.pv \
+  --model formal/acp1_rendezvous.pv \
   --model formal/peer_authentication_ag1.pv \
   --model formal/peer_authentication_pfs.pv \
   --model formal/peer_authentication_weaksecret.pv \
   --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
+  --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
   --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
   --output build-proverif/results.json
 ```

@@ -1,0 +1,195 @@
+(* SPDX-License-Identifier: MIT *)
+(* Formal Dolev-Yao model of Robotweax SRT Experimental ACP1 Rendezvous,      *)
+(* versions v4 and v6 (Initiator in the caller position, Responder in the     *)
+(* listener position).                                                        *)
+(* Covers the cookie-bound root (both cookies and both socket IDs in the      *)
+(* PBKDF salt), the two-peer handshake transcript in both proofs, the         *)
+(* Responder unwrapping KMREQ before it latches the session, the Initiator    *)
+(* requiring a KMRSP equal to its KMREQ, the final AGREEMENT proof, and       *)
+(* directional 0x7f05 runtime controls and AES-GCM DATA in both directions.   *)
+(* Not modelled: role resolution. A peer may take either role against any     *)
+(* nonzero peer cookie different from its own, which allows more behaviour    *)
+(* than the cookie comparison in the code. Also not modelled: the bounded     *)
+(* allowance for ignored CONCLUSIONs, retries, and counters as state.         *)
+
+free io: channel.
+
+type key.
+type nonce.
+type sockid.
+type cookie.
+type version.
+type domain.
+type role.
+
+const v_acp1_rendezvous: version [data].
+const v_acp1_group_rendezvous: version [data].
+
+const dom_transcript: domain [data].
+const dom_handshake_v3_v6: domain [data].
+const dom_acp1_ctrl: domain [data].
+
+(* The Initiator uses the caller role byte, the Responder the listener one. *)
+const role_caller: role [data].
+const role_listener: role [data].
+
+const zero_cookie: cookie [data].
+const ctr_0: bitstring [data].
+const ctype_ack: bitstring [data].
+
+fun pbkdf2_root(bitstring, version, nonce, nonce, sockid, sockid, cookie, cookie, bitstring): key.
+fun pbkdf2_kek(bitstring, nonce): key.
+fun aes_wrap(key, key): bitstring.
+reduc forall kek: key, sek: key; aes_unwrap(kek, aes_wrap(kek, sek)) = sek.
+
+fun hmac(key, bitstring): bitstring.
+fun hkdf_expand_ctrl(key, role): key.
+
+fun aead_enc(key, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: key, iv: bitstring, aad: bitstring, m: bitstring;
+    aead_dec(k, iv, aad, aead_enc(k, iv, aad, m)) = m.
+
+free secret_payload_initiator: bitstring [private].
+free secret_payload_responder: bitstring [private].
+
+(* version, initiator id, responder id, initiator cookie, responder cookie, *)
+(* nonces, initial key material, transcript, group context                   *)
+event ResponderChallenged(version, sockid, sockid, cookie, cookie, nonce, nonce, bitstring, bitstring, bitstring).
+event InitiatorConfirmed(version, sockid, sockid, cookie, cookie, nonce, nonce, bitstring, bitstring, bitstring).
+event ResponderConfirmed(version, sockid, sockid, cookie, cookie, nonce, nonce, bitstring, bitstring, bitstring).
+event InitiatorSentControl(sockid, sockid, key, bitstring, bitstring).
+event ResponderAcceptedControl(sockid, sockid, key, bitstring, bitstring).
+event ResponderSentControl(sockid, sockid, key, bitstring, bitstring).
+event InitiatorAcceptedControl(sockid, sockid, key, bitstring, bitstring).
+
+query attacker(secret_payload_initiator).
+query attacker(secret_payload_responder).
+
+query v: version, ii: sockid, ir: sockid, ci: cookie, cr: cookie, ni: nonce, nr: nonce,
+      km: bitstring, tr: bitstring, gc: bitstring;
+    inj-event(InitiatorConfirmed(v, ii, ir, ci, cr, ni, nr, km, tr, gc))
+        ==> inj-event(ResponderChallenged(v, ii, ir, ci, cr, ni, nr, km, tr, gc)).
+
+query v: version, ii: sockid, ir: sockid, ci: cookie, cr: cookie, ni: nonce, nr: nonce,
+      km: bitstring, tr: bitstring, gc: bitstring;
+    inj-event(ResponderConfirmed(v, ii, ir, ci, cr, ni, nr, km, tr, gc))
+        ==> inj-event(InitiatorConfirmed(v, ii, ir, ci, cr, ni, nr, km, tr, gc)).
+
+query ii: sockid, ir: sockid, k: key, ctr: bitstring, body: bitstring;
+    event(ResponderAcceptedControl(ii, ir, k, ctr, body))
+        ==> event(InitiatorSentControl(ii, ir, k, ctr, body)).
+
+query ii: sockid, ir: sockid, k: key, ctr: bitstring, body: bitstring;
+    event(InitiatorAcceptedControl(ii, ir, k, ctr, body))
+        ==> event(ResponderSentControl(ii, ir, k, ctr, body)).
+
+let Initiator(passphrase: bitstring, v: version, isn: bitstring,
+              transport: bitstring, group_ctx: bitstring) =
+    new id_i: sockid;
+    new ck_i: cookie;
+    (* WAVEAHAND: both cookies travel in the clear. *)
+    out(io, (id_i, ck_i));
+    (* CONCLUSION with HSREQ, nonce offer and initial KMREQ *)
+    new ni: nonce;
+    new km_salt0: nonce;
+    new sek0: key;
+    let km0 = (km_salt0, aes_wrap(pbkdf2_kek(passphrase, km_salt0), sek0)) in
+    let initiator_half = (isn, transport, ck_i) in
+    out(io, (id_i, ck_i, isn, transport, group_ctx, v, ni, km0));
+
+    (* CONCLUSION with HSRSP: Responder nonce, proof, and a KMRSP that must *)
+    (* equal the KMREQ. The peer cookie is the one this packet carries.     *)
+    in(io, (id_r: sockid, ck_r: cookie, resp_isn: bitstring, resp_transport: bitstring,
+            =group_ctx, =v, =ni, nr: nonce, proof_r: bitstring, =km0));
+    if ck_r <> zero_cookie && ck_r <> ck_i then
+    let full_transcript = (initiator_half, (resp_isn, resp_transport, ck_r)) in
+    let root = pbkdf2_root(passphrase, v, ni, nr, id_i, id_r, ck_i, ck_r, group_ctx) in
+    let td_r = hmac(root, (dom_transcript, role_listener, full_transcript)) in
+    if proof_r = hmac(root, (dom_handshake_v3_v6, role_listener, td_r, km0)) then
+    let td_i = hmac(root, (dom_transcript, role_caller, full_transcript)) in
+    let proof_i = hmac(root, (dom_handshake_v3_v6, role_caller, td_i, km0)) in
+    event InitiatorConfirmed(v, id_i, id_r, ck_i, ck_r, ni, nr, km0, full_transcript, group_ctx);
+    (* AGREEMENT with the final proof *)
+    out(io, (id_i, id_r, v, ni, nr, proof_i));
+
+    let k_initiator = hkdf_expand_ctrl(root, role_caller) in
+    let k_responder = hkdf_expand_ctrl(root, role_listener) in
+    (
+        new ack_seq: bitstring;
+        let body = (ctype_ack, ack_seq) in
+        event InitiatorSentControl(id_i, id_r, k_initiator, ctr_0, body);
+        out(io, (id_r, ctr_0, body, hmac(k_initiator, (dom_acp1_ctrl, id_r, ctr_0, body))))
+    ) | (
+        new data_iv: bitstring;
+        let aad = (isn, id_r) in
+        out(io, (aad, data_iv, aead_enc(sek0, data_iv, aad, secret_payload_initiator)))
+    ) | (
+        in(io, (=id_i, rx_ctr: bitstring, rx_body: bitstring, rx_tag: bitstring));
+        if rx_tag = hmac(k_responder, (dom_acp1_ctrl, id_i, rx_ctr, rx_body)) then
+        event InitiatorAcceptedControl(id_i, id_r, k_responder, rx_ctr, rx_body)
+    ).
+
+let Responder(passphrase: bitstring, v: version, isn: bitstring,
+              transport: bitstring, expected_gc: bitstring) =
+    new id_r: sockid;
+    new ck_r: cookie;
+    out(io, (id_r, ck_r));
+    (* CONCLUSION with HSREQ. The Initiator cookie is the one it carries. *)
+    in(io, (id_i: sockid, ck_i: cookie, init_isn: bitstring,
+            init_transport: bitstring, =expected_gc, =v, ni: nonce, km0: bitstring));
+    if ck_i <> zero_cookie && ck_i <> ck_r then
+    (* KMREQ is unwrapped before the session is latched. *)
+    let (km_salt0: nonce, wrapped_sek0: bitstring) = km0 in
+    let sek0 = aes_unwrap(pbkdf2_kek(passphrase, km_salt0), wrapped_sek0) in
+    new nr: nonce;
+    let full_transcript = ((init_isn, init_transport, ck_i), (isn, transport, ck_r)) in
+    let root = pbkdf2_root(passphrase, v, ni, nr, id_i, id_r, ck_i, ck_r, expected_gc) in
+    let td_r = hmac(root, (dom_transcript, role_listener, full_transcript)) in
+    let proof_r = hmac(root, (dom_handshake_v3_v6, role_listener, td_r, km0)) in
+    event ResponderChallenged(v, id_i, id_r, ck_i, ck_r, ni, nr, km0, full_transcript, expected_gc);
+    out(io, (id_r, ck_r, isn, transport, expected_gc, v, ni, nr, proof_r, km0));
+
+    (* AGREEMENT: nothing else substitutes for the final proof. *)
+    in(io, (=id_i, =id_r, =v, =ni, =nr, proof_i: bitstring));
+    let td_i = hmac(root, (dom_transcript, role_caller, full_transcript)) in
+    if proof_i = hmac(root, (dom_handshake_v3_v6, role_caller, td_i, km0)) then
+    event ResponderConfirmed(v, id_i, id_r, ck_i, ck_r, ni, nr, km0, full_transcript, expected_gc);
+
+    let k_initiator = hkdf_expand_ctrl(root, role_caller) in
+    let k_responder = hkdf_expand_ctrl(root, role_listener) in
+    (
+        in(io, (=id_r, rx_ctr: bitstring, rx_body: bitstring, rx_tag: bitstring));
+        if rx_tag = hmac(k_initiator, (dom_acp1_ctrl, id_r, rx_ctr, rx_body)) then
+        event ResponderAcceptedControl(id_i, id_r, k_initiator, rx_ctr, rx_body)
+    ) | (
+        new ack_seq: bitstring;
+        let body = (ctype_ack, ack_seq) in
+        event ResponderSentControl(id_i, id_r, k_responder, ctr_0, body);
+        out(io, (id_i, ctr_0, body, hmac(k_responder, (dom_acp1_ctrl, id_i, ctr_0, body))))
+    ) | (
+        (* Reverse DATA uses the Responder's own transmit key, announced in a *)
+        (* runtime KMREQ; here it is a fresh key wrapped for the same peer.   *)
+        new km_salt_r: nonce;
+        new sek_r: key;
+        new data_iv: bitstring;
+        let aad = (isn, id_i) in
+        out(io, ((km_salt_r, aes_wrap(pbkdf2_kek(passphrase, km_salt_r), sek_r)),
+                 aad, data_iv, aead_enc(sek_r, data_iv, aad, secret_payload_responder)))
+    ).
+
+process
+    new shared_passphrase: bitstring;
+    new isn_a: bitstring;
+    new isn_b: bitstring;
+    new transport_a: bitstring;
+    new transport_b: bitstring;
+    new group_ctx: bitstring;
+    out(io, (isn_a, isn_b, transport_a, transport_b, group_ctx));
+    (
+        (!Initiator(shared_passphrase, v_acp1_rendezvous, isn_a, transport_a, group_ctx))
+      | (!Responder(shared_passphrase, v_acp1_rendezvous, isn_b, transport_b, group_ctx))
+      | (!Initiator(shared_passphrase, v_acp1_rendezvous, isn_b, transport_b, group_ctx))
+      | (!Responder(shared_passphrase, v_acp1_rendezvous, isn_a, transport_a, group_ctx))
+      | (!Initiator(shared_passphrase, v_acp1_group_rendezvous, isn_a, transport_a, group_ctx))
+      | (!Responder(shared_passphrase, v_acp1_group_rendezvous, isn_b, transport_b, group_ctx))
+    )

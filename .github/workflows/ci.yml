@@ -1266,6 +1266,69 @@ jobs:
           -R robotweax_srt_package_consumer_tests
           --no-tests=error --output-on-failure
 
+      # Every shared build above sets the AES-GCM preview. This is the
+      # configuration a packager gets without options.
+      - name: Test default-configuration shared library (Linux)
+        if: runner.os == 'Linux' && (needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-default-shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
+          cmake --build build-default-shared --parallel 4 \
+            --target robotweax_srt_shared_lifecycle_tests \
+            robotweax_srt_global_lifecycle_tests \
+            robotweax_srt_late_cleanup_tests \
+            robotweax_srt_c_api_test \
+            robotweax_srt_compatible_header_test
+          ctest --test-dir build-default-shared -C Release \
+            -L shared-library --no-tests=error --output-on-failure --timeout 120
+      # The export manifest must hold with peer authentication compiled in
+      # and compiled out, and the installed C API must refuse the options
+      # when the feature is off.
+      - name: Test shared library with and without peer authentication (Linux)
+        if: runner.os == 'Linux' && (needs.changes.outputs.aead_platform == 'true' || needs.changes.outputs.shared == 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/peerauth-shared"
+          mkdir -p "$evidence"
+          for mode in ON OFF; do
+            cmake -S . -B "build-peerauth-shared-$mode" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=ON \
+              -DENABLE_AEAD_API_PREVIEW=ON \
+              "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=$mode" \
+              -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
+              -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
+              -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+              -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+            cmake --build "build-peerauth-shared-$mode" --parallel 4
+            cmake --install "build-peerauth-shared-$mode" \
+              --prefix "$RUNNER_TEMP/peerauth-shared-$mode-stage"
+            cmake -S tests/peer_authentication_peer \
+              -B "$RUNNER_TEMP/peerauth-shared-$mode-peer" \
+              -DCMAKE_BUILD_TYPE=Release \
+              "-DCMAKE_PREFIX_PATH=$RUNNER_TEMP/peerauth-shared-$mode-stage"
+            cmake --build "$RUNNER_TEMP/peerauth-shared-$mode-peer" --parallel 4
+            python3 tests/verify_shared_library_exports.py \
+              --library "$RUNNER_TEMP/peerauth-shared-$mode-stage/lib/librobotweax-srt.so" \
+              --manifest cmake/public-symbols.txt \
+              --header include/robotweax_srt.h --header include/srt/srt.h \
+              --tool nm | tee "$evidence/exports-$mode.log"
+          done
+          "$RUNNER_TEMP/peerauth-shared-OFF-peer/peer_authentication_peer" \
+            caller 0 unavailable | tee "$evidence/options-unavailable.log"
+          python3 interop/run_peer_authentication_compat.py \
+            --enabled-peer "$RUNNER_TEMP/peerauth-shared-ON-peer/peer_authentication_peer" \
+            --legacy-peer "$RUNNER_TEMP/peerauth-shared-OFF-peer/peer_authentication_peer" \
+            --legacy-session-auth \
+            --legacy-revision "feature-disabled-shared-$GITHUB_SHA" \
+            --output "$evidence/shared-compatibility.json"
+
       # Native tests require internal symbols unavailable in shared builds.
       - name: Configure static retransmission limit profile
         if: needs.changes.outputs.aead_platform == 'true' && runner.os == 'Linux'
@@ -1330,6 +1393,8 @@ jobs:
           -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON
           -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON
           -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON
+          -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE=ON
+          -DROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES=ON
       - name: Verify fatal UBSan enforcement
         run: |
           cmake --build build --target robotweax_srt_ubsan_canary
@@ -1338,8 +1403,14 @@ jobs:
         # An unbounded Make job count exhausts the hosted runner's memory
         # with sanitizer instrumentation and the runner is shut down.
         run: cmake --build build --parallel 4
+      # The AG1 key-lifetime partition has a 60 second CTest budget sized for
+      # an uninstrumented build. Its cases run below without that budget.
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: >-
+          ctest --test-dir build --output-on-failure
+          -E "^robotweax_srt_ag1_key_lifetime_tests$"
+      - name: Test AG1 key lifetime under sanitizers
+        run: ./build/robotweax_srt_tests --include ag1_key_lifetime_
 
   thread_sanitizer:
     name: Thread sanitizer
@@ -1435,6 +1506,7 @@ jobs:
           fuzz_aead_packet_open
           fuzz_extension_filter
           fuzz_null_packet_deletion
+          fuzz_hybrid_control_decode
           fuzz_acp1_control_open
           fuzz_peer_authentication
           robotweax_srt_c_api_test
@@ -1461,6 +1533,8 @@ jobs:
         run: ./build/fuzz_extension_filter -runs=10000
       - name: Exercise null packet deletion codec path
         run: ./build/fuzz_null_packet_deletion -runs=10000
+      - name: Exercise hybrid control and exchange codecs
+        run: ./build/fuzz_hybrid_control_decode -runs=10000
       - name: Exercise ACP1 authenticated control open path
         run: |
           mkdir -p "$RUNNER_TEMP/acp1-corpus"
@@ -1469,7 +1543,7 @@ jobs:
       - name: Exercise peer-authentication record and transcript path
         run: |
           python3 fuzz/peer_authentication_corpus.py "$RUNNER_TEMP/peerauth-corpus"
-          ./build/fuzz_peer_authentication "$RUNNER_TEMP/peerauth-corpus" -runs=10000 -max_len=4500 -timeout=5
+          ./build/fuzz_peer_authentication "$RUNNER_TEMP/peerauth-corpus" -runs=50000 -seed=385 -max_len=4500 -timeout=5
 
       - name: Retain fuzz failure inputs
         if: failure()
@@ -2455,7 +2529,9 @@ jobs:
           python3 tools/run_proverif.py \
             --proverif proverif-tool/bin/proverif \
             --model formal/acp1_session_auth.pv \
+            --model formal/acp1_rendezvous.pv \
             --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
+            --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/acp1-proverif.json"
       - name: Verify PEERAUTH and AG1 models and CRYPTO-03 non-vacuity mutant
         run: |
@@ -2584,6 +2660,7 @@ jobs:
         if: >-
           runner.os == 'Linux'
           && (needs.changes.outputs.experimental_interop == 'true'
+          || needs.changes.outputs.mbedtls == 'true'
           || needs.changes.outputs.full == 'true')
         shell: bash
         run: |
@@ -2595,11 +2672,16 @@ jobs:
             -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
             -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
             -DENABLE_AEAD_API_PREVIEW=ON \
-            -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
+            -DROBOTWEAX_SRT_BUILD_TESTS=ON \
             -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
             -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
             -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
-          cmake --build build-acp1-mbedtls --parallel 4
+          # The ACP1 unit tests run on Mbed TLS here: no other Mbed TLS
+          # build enables ACP1.
+          cmake --build build-acp1-mbedtls --parallel 4 \
+            --target robotweax_srt robotweax_srt_tests
+          ctest --test-dir build-acp1-mbedtls -C Release \
+            --no-tests=error --output-on-failure -R acp1
           cmake --install build-acp1-mbedtls --prefix "$RUNNER_TEMP/acp1-mbedtls-stage"
           cmake -S tests/crypto_provider_peer -B "$RUNNER_TEMP/acp1-mbedtls-peer" \
             -DCMAKE_BUILD_TYPE=Release \
@@ -2624,6 +2706,10 @@ jobs:
               --mbedtls-peer "$RUNNER_TEMP/acp1-mbedtls-peer/crypto_session_peer" \
               --openssl-peer "$RUNNER_TEMP/acp1-openssl-peer/crypto_session_peer" \
               --output "$RUNNER_TEMP/experimental-evidence/acp1-$group.json"
+            python3 interop/run_mbedtls_peers.py --acp1 --rendezvous --group "$group" \
+              --mbedtls-peer "$RUNNER_TEMP/acp1-mbedtls-peer/crypto_session_peer" \
+              --openssl-peer "$RUNNER_TEMP/acp1-openssl-peer/crypto_session_peer" \
+              --output "$RUNNER_TEMP/experimental-evidence/acp1-$group-rendezvous.json"
           done
           git init -q "$RUNNER_TEMP/peerauth-ref-src"
           git -C "$RUNNER_TEMP/peerauth-ref-src" fetch --depth 1 https://github.com/Haivision/srt.git "$REFERENCE_SRT_COMMIT"

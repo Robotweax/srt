@@ -1387,7 +1387,6 @@ struct InMemoryRendezvousBridge {
     static void deliver_one(compat::DatagramChannel& channel, IpEndpoint sender,
         std::span<const std::byte> payload)
     {
-        std::lock_guard lock(channel.receive_mutex);
         bool delivered = false;
         auto receive =
             [&](std::span<std::byte> buffer) noexcept -> UdpIoResult {
@@ -1739,7 +1738,6 @@ struct InMemoryRendezvousBridge {
                 }
                 for (auto& channel : channels) {
                     if (channel) {
-                        std::lock_guard lock(channel->receive_mutex);
                         (void)channel->poll_connections_for_testing();
                     }
                 }

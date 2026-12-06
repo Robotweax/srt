@@ -1,10 +1,15 @@
 (* SPDX-License-Identifier: MIT *)
 (* Formal Dolev-Yao model of Robotweax SRT Experimental ACP1, Caller/Listener *)
-(* versions v3 and v5. Rendezvous (v4, v6), KMRSP and FEC are not modelled.   *)
+(* versions v3 and v5. Rendezvous (v4, v6) is in acp1_rendezvous.pv.          *)
 (* Covers canonical two-peer handshake transcript binding (CRYPTO-01), *)
 (* cookie-bound transactional establishment (CRYPTO-02), directional *)
 (* 0x7f05 runtime control envelopes, #112 inner/outer KM rotation, *)
-(* and mandatory AES-GCM (SRTO_CRYPTOMODE=2, CRYPTO-07). *)
+(* the 0x7f04 KMRSP reply inside the Listener's 0x7f05 envelope, the         *)
+(* authenticated FEC parity envelope in both directions,                      *)
+(* and mandatory AES-GCM (SRTO_CRYPTOMODE=2, CRYPTO-07).                      *)
+(* Not modelled: counters as state. The KMRSP and FEC replay rules (echoed    *)
+(* counter, 64-packet window) are therefore outside the claims; the KMRSP and *)
+(* FEC queries are non-injective.                                             *)
 
 free io: channel.
 
@@ -36,6 +41,8 @@ const ctr_1: bitstring [data].
 const km_ctr_1: bitstring [data].
 const ctype_ack: bitstring [data].
 const ctype_kmreq: bitstring [data].
+const ctype_kmrsp: bitstring [data].
+const fec_ctr_1: bitstring [data].
 
 (* Cryptographic primitives *)
 fun pbkdf2_root(bitstring, version, nonce, nonce, sockid, sockid, cookie, cookie, bitstring): key.
@@ -65,6 +72,13 @@ event CallerSentControl(sockid, sockid, key, bitstring, bitstring).
 event ListenerAcceptedControl(sockid, sockid, key, bitstring, bitstring).
 event CallerSentRotation(sockid, sockid, key, bitstring).
 event ListenerAcceptedRotation(sockid, sockid, key, bitstring).
+event ListenerSentControl(sockid, sockid, key, bitstring, bitstring).
+event CallerAcceptedControl(sockid, sockid, key, bitstring, bitstring).
+event CallerAcceptedResponse(sockid, sockid, key, bitstring).
+event CallerSentFec(sockid, sockid, key, bitstring, bitstring, bitstring).
+event ListenerAcceptedFec(sockid, sockid, key, bitstring, bitstring, bitstring).
+event ListenerSentFec(sockid, sockid, key, bitstring, bitstring, bitstring).
+event CallerAcceptedFec(sockid, sockid, key, bitstring, bitstring, bitstring).
 
 (* Security queries *)
 query attacker(secret_payload_initial).
@@ -85,6 +99,25 @@ query ic: sockid, il: sockid, kc: key, ctr: bitstring, body: bitstring;
 query ic: sockid, il: sockid, root: key, km1: bitstring;
     inj-event(ListenerAcceptedRotation(ic, il, root, km1))
         ==> inj-event(CallerSentRotation(ic, il, root, km1)).
+
+(* Listener-to-Caller 0x7f05 controls are authentic under K_listener. *)
+query ic: sockid, il: sockid, kl: key, ctr: bitstring, body: bitstring;
+    event(CallerAcceptedControl(ic, il, kl, ctr, body))
+        ==> event(ListenerSentControl(ic, il, kl, ctr, body)).
+
+(* A KMRSP the Caller accepts answers a rotation this Listener accepted. *)
+query ic: sockid, il: sockid, root: key, km1: bitstring;
+    event(CallerAcceptedResponse(ic, il, root, km1))
+        ==> event(ListenerAcceptedRotation(ic, il, root, km1)).
+
+(* FEC parity is authentic in each direction and bound to its header. *)
+query ic: sockid, il: sockid, root: key, ctr: bitstring, hdr: bitstring, par: bitstring;
+    event(ListenerAcceptedFec(ic, il, root, ctr, hdr, par))
+        ==> event(CallerSentFec(ic, il, root, ctr, hdr, par)).
+
+query ic: sockid, il: sockid, root: key, ctr: bitstring, hdr: bitstring, par: bitstring;
+    event(CallerAcceptedFec(ic, il, root, ctr, hdr, par))
+        ==> event(ListenerSentFec(ic, il, root, ctr, hdr, par)).
 
 let Caller(passphrase: bitstring, v: version, caller_isn: bitstring,
            caller_transport: bitstring, group_ctx: bitstring) =
@@ -142,9 +175,35 @@ let Caller(passphrase: bitstring, v: version, caller_isn: bitstring,
     let outer_km_tag = hmac(k_caller, (dom_acp1_ctrl, id_l, ctr_1, inner_km_pkt)) in
     out(io, (id_l, ctr_1, inner_km_pkt, outer_km_tag));
 
-    new data_iv1: bitstring;
-    let aad1 = (resp_isn, id_l) in
-    out(io, (aad1, data_iv1, aead_enc(sek1, data_iv1, aad1, secret_payload_rotated))).
+    (
+        new data_iv1: bitstring;
+        let aad1 = (resp_isn, id_l) in
+        out(io, (aad1, data_iv1, aead_enc(sek1, data_iv1, aad1, secret_payload_rotated)))
+    ) | (
+        (* KMRSP (0x7f04): the Listener echoes the request counter and body; *)
+        (* the reply arrives inside the Listener's 0x7f05 envelope.          *)
+        let k_listener = hkdf_expand_ctrl(root, role_listener) in
+        in(io, (=id_c, rsp_outer_ctr: bitstring,
+                (=ctype_kmrsp, =km_ctr_1, =km1, rsp_inner_tag: bitstring),
+                rsp_outer_tag: bitstring));
+        let rsp_inner = (ctype_kmrsp, km_ctr_1, km1, rsp_inner_tag) in
+        if rsp_outer_tag = hmac(k_listener, (dom_acp1_ctrl, id_c, rsp_outer_ctr, rsp_inner)) then
+        event CallerAcceptedControl(id_c, id_l, k_listener, rsp_outer_ctr, rsp_inner);
+        if rsp_inner_tag = hmac(root, (dom_kmrsp, role_listener, km_ctr_1, km1)) then
+        event CallerAcceptedResponse(id_c, id_l, root, km1)
+    ) | (
+        (* FEC parity sent by the Caller: counter, complete header, body. *)
+        new fec_hdr_c: bitstring;
+        new parity_c: bitstring;
+        event CallerSentFec(id_c, id_l, root, fec_ctr_1, fec_hdr_c, parity_c);
+        out(io, (fec_hdr_c, fec_ctr_1, parity_c,
+                 hmac(root, (dom_fec, role_caller, fec_ctr_1, fec_hdr_c, parity_c))))
+    ) | (
+        (* FEC parity received from the Listener. *)
+        in(io, (rx_hdr: bitstring, rx_fec_ctr: bitstring, rx_parity: bitstring, rx_fec_tag: bitstring));
+        if rx_fec_tag = hmac(root, (dom_fec, role_listener, rx_fec_ctr, rx_hdr, rx_parity)) then
+        event CallerAcceptedFec(id_c, id_l, root, rx_fec_ctr, rx_hdr, rx_parity)
+    ).
 
 let Listener(passphrase: bitstring, cookie_secret: key, v: version,
              listener_transport: bitstring, expected_gc: bitstring) =
@@ -178,6 +237,19 @@ let Listener(passphrase: bitstring, cookie_secret: key, v: version,
     if proof_c = expected_proof_c then
     event ListenerConfirmed(v, id_c, id_l, nc, nl, km0, full_transcript, gc_in);
 
+    (
+        (* FEC parity sent by the Listener. *)
+        new fec_hdr_l: bitstring;
+        new parity_l: bitstring;
+        event ListenerSentFec(id_c, id_l, root, fec_ctr_1, fec_hdr_l, parity_l);
+        out(io, (fec_hdr_l, fec_ctr_1, parity_l,
+                 hmac(root, (dom_fec, role_listener, fec_ctr_1, fec_hdr_l, parity_l))))
+    ) | (
+        (* FEC parity received from the Caller. *)
+        in(io, (rx_hdr: bitstring, rx_fec_ctr: bitstring, rx_parity: bitstring, rx_fec_tag: bitstring));
+        if rx_fec_tag = hmac(root, (dom_fec, role_caller, rx_fec_ctr, rx_hdr, rx_parity)) then
+        event ListenerAcceptedFec(id_c, id_l, root, rx_fec_ctr, rx_hdr, rx_parity)
+    ) | (
     (* Runtime control reception *)
     let k_caller = hkdf_expand_ctrl(root, role_caller) in
     in(io, (=id_l, rx_ctr: bitstring, rx_body: bitstring, rx_tag: bitstring));
@@ -194,7 +266,15 @@ let Listener(passphrase: bitstring, cookie_secret: key, v: version,
        && rx_km_inner_tag = hmac(root, (dom_kmreq, role_caller, rx_km_inner_ctr, km1_in)) then
     let (km_salt1: nonce, wrapped_sek1: bitstring) = km1_in in
     let sek1 = aes_unwrap(pbkdf2_kek(passphrase, km_salt1), wrapped_sek1) in
-    event ListenerAcceptedRotation(id_c, id_l, root, km1_in).
+    event ListenerAcceptedRotation(id_c, id_l, root, km1_in);
+    (* KMRSP (0x7f04): echo of the accepted counter and body, sent inside *)
+    (* the Listener's own 0x7f05 envelope.                                *)
+    let k_listener = hkdf_expand_ctrl(root, role_listener) in
+    let rsp_inner_tag = hmac(root, (dom_kmrsp, role_listener, rx_km_inner_ctr, km1_in)) in
+    let rsp_inner = (ctype_kmrsp, rx_km_inner_ctr, km1_in, rsp_inner_tag) in
+    event ListenerSentControl(id_c, id_l, k_listener, ctr_0, rsp_inner);
+    out(io, (id_c, ctr_0, rsp_inner, hmac(k_listener, (dom_acp1_ctrl, id_c, ctr_0, rsp_inner))))
+    ).
 
 process
     new shared_passphrase: bitstring;

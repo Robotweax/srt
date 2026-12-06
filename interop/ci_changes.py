@@ -976,12 +976,14 @@ def classify(
             change_set.python = True
             change_set.experimental = True
             change_set.experimental_interop = True
+            change_set.aead_platform = True
             continue
         if path.startswith("tests/peer_authentication_peer/"):
             suffix = PurePosixPath(path).suffix.lower()
             change_set.code = True
             change_set.experimental = True
             change_set.experimental_interop = True
+            change_set.aead_platform = True
             change_set.format |= suffix in CPP_SUFFIXES
             continue
         if path.startswith("interop/gosrt/") or path in GOSRT_TOOLING_FILES:
@@ -1111,6 +1113,8 @@ def classify(
         change_set.enable_broad_validation(include_formal=True)
         change_set.mbedtls_macos = True
 
+    # The Linux experimental job owns the cross-provider ACP1 checks.
+    change_set.experimental |= change_set.mbedtls
     return change_set
 
 
