@@ -7613,6 +7613,91 @@ TEST(session_rejects_empty_wire_data_without_advancing_horizon_or_remainder)
         receiver.receive_buffer().next_ack_sequence(), SequenceNumber {14});
 }
 
+TEST(session_repeats_full_ack_while_the_sender_window_may_be_spent)
+{
+    const std::array<std::byte, 1> payload {std::byte {'d'}};
+    std::array<std::byte, 64> storage {};
+    // The peer holds a window of three after the confirmed Full ACK. With
+    // `arrivals` further packets its lite-ACK accounting reaches zero only
+    // when all three arrived.
+    for (const std::uint32_t arrivals : {3U, 1U}) {
+        ReliabilitySession receiver {{
+            .local_initial_sequence = SequenceNumber {100},
+            .peer_initial_sequence = SequenceNumber {10},
+            .send_capacity_packets = 4,
+            .receive_capacity_packets = 4,
+        }};
+        receiver.configure_live({}, 0, PacketTimestamp {0});
+        PacketView packet;
+        packet.kind = PacketKind::data;
+        packet.data.boundary = MessageBoundary::solo;
+        packet.payload = payload;
+        packet.data.sequence = SequenceNumber {10};
+        packet.data.message_number = 1;
+        REQUIRE(receiver.receive(packet, 100));
+        const auto first = receiver.poll_timers(10'000);
+        REQUIRE_EQ(first.size, 1U);
+        REQUIRE_EQ(
+            first.values[0].acknowledgement.available_receive_buffer_packets,
+            3U);
+        REQUIRE(receiver.receive(
+            encode_and_decode(
+                {.kind = ReliabilityActionKind::acknowledgement_of_ack,
+                    .acknowledgement_number =
+                        first.values[0].acknowledgement.acknowledgement_number},
+                storage),
+            11'000));
+
+        for (std::uint32_t index = 0; index < arrivals; ++index) {
+            packet.data.sequence = SequenceNumber {11U + index};
+            packet.data.message_number = 2U + index;
+            REQUIRE(receiver.receive(packet, 11'100 + index));
+        }
+        // The application reads, so the window never closes on this side.
+        std::array<std::byte, 1> output {};
+        REQUIRE(receiver.pop_message(output));
+        REQUIRE(receiver.pop_message(output));
+        receiver.note_receive_buffer_released(11'200);
+        const auto second = receiver.poll_timers(20'000);
+        REQUIRE_EQ(second.size, 1U);
+        REQUIRE(
+            second.values[0].acknowledgement.available_receive_buffer_packets
+            != 0U);
+
+        // That Full ACK is lost and no DATA follows. Nothing repeats before
+        // an ACKACK had time to arrive.
+        REQUIRE_EQ(receiver.poll_timers(22'000).size, 0U);
+        const auto deadline = receiver.next_control_deadline(22'000);
+        if (arrivals < 3U) {
+            // The peer still holds window: only the keepalive is due.
+            REQUIRE_EQ(deadline, 1'000'000U);
+            continue;
+        }
+        REQUIRE(deadline > 22'000U);
+        REQUIRE(deadline < 1'000'000U);
+        const auto repeated = receiver.poll_timers(deadline);
+        REQUIRE_EQ(repeated.size, 1U);
+        REQUIRE(
+            repeated.values[0].kind == ReliabilityActionKind::acknowledgement);
+        REQUIRE_EQ(repeated.values[0].acknowledgement.next_sequence,
+            SequenceNumber {14});
+        REQUIRE(
+            repeated.values[0].acknowledgement.available_receive_buffer_packets
+            != 0U);
+
+        // Its ACKACK ends the repeats.
+        REQUIRE(receiver.receive(
+            encode_and_decode(
+                {.kind = ReliabilityActionKind::acknowledgement_of_ack,
+                    .acknowledgement_number = repeated.values[0]
+                        .acknowledgement.acknowledgement_number},
+                storage),
+            deadline + 1'000));
+        REQUIRE_EQ(
+            receiver.next_control_deadline(deadline + 2'000), 1'000'000U);
+    }
+}
+
 TEST(session_retries_reopened_zero_window_full_ack_until_ackack_confirms_it)
 {
     ReliabilitySession receiver {{
