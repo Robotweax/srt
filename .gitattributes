@@ -14,3 +14,7 @@
 
 *.pcap binary
 *.pcapng binary
+
+# Review records and logs of past qualification rounds. They stay in the
+# repository but are left out of source archives.
+.github/reviews/** export-ignore

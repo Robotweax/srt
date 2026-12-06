@@ -8,7 +8,7 @@ are provisional.
 **Qualification and provenance ([issue #190](https://github.com/Robotweax/srt/issues/190)):**
 Symbolic protocol properties—confidentiality of initial and rotated `AES-GCM`
 keys, mutual injective agreement on the canonical two-peer handshake transcript
-(`v3`–`v6`), directional `0x7f05` runtime-control authenticity, and `#112`
+(Caller/Listener `v3` and `v5`; Rendezvous `v4` and `v6` are not modelled), directional `0x7f05` runtime-control authenticity, and `#112`
 key-rotation binding, paired with a negative non-vacuity mutant
 (`formal/mutants/acp1_unauthenticated_transcript_mutant.pv`)—are machine-checked
 in CI with checksum-pinned ProVerif 2.05 (`formal/acp1_session_auth.pv`,

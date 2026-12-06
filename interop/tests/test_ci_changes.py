@@ -1081,6 +1081,27 @@ class CiChangeClassifierTests(unittest.TestCase):
         self.assertTrue(timing.timing)
         self.assertFalse(timing.core_tests)
 
+    def test_interop_script_selects_every_job_that_runs_it(self) -> None:
+        workflow = (INTEROP_DIRECTORY.parent / ".github/workflows/ci.yml").read_text()
+        jobs = re.split(r"\n  (?=[a-z_0-9]+:\n)", workflow.split("\njobs:\n", 1)[1])
+        checked = 0
+        for job in jobs:
+            name = job.split(":", 1)[0].strip()
+            condition = re.search(
+                r"needs\.changes\.outputs\.([a-z_]+) == 'true'",
+                job.split("steps:", 1)[0])
+            if condition is None:
+                continue
+            flag = condition.group(1)
+            for script in sorted(set(re.findall(r"interop/run_[a-z_]+\.py", job))):
+                with self.subTest(job=name, script=script):
+                    result = ci_changes.classify([script])
+                    self.assertIs(getattr(result, flag), True)
+                    checked += 1
+        self.assertGreater(checked, 10)
+        for script in ci_changes.BCRYPT_INTEROP_SCRIPTS:
+            self.assertTrue((INTEROP_DIRECTORY.parent / script).is_file(), script)
+
     def test_narrow_internal_sources_skip_redundant_platform_matrices(self) -> None:
         for path in ("src/statistics.cpp", "src/fec.cpp", "src/compat/error_state.cpp"):
             with self.subTest(path=path):
