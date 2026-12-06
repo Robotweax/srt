@@ -284,10 +284,6 @@ public:
     DatagramChannel& operator=(const DatagramChannel&) = delete;
 
     UdpSocket socket;
-    // Serialises a receive/poll slice. The scheduled task holds it for each
-    // slice; a test that drives a slice of a running channel from its own
-    // thread must hold it too, because the slice state has no other lock.
-    ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
 
     [[nodiscard]] UdpIoResult send_datagram(
         std::span<const std::byte> bytes,
@@ -397,6 +393,7 @@ public:
     // Drive one complete receive/poll slice without starting the scheduler.
     [[nodiscard]] RuntimePollResult run_once_for_testing() noexcept
     {
+        std::lock_guard slice_lock(receive_mutex);
         return run_once();
     }
     // Exercise the same slice with a deterministic datagram source. The native
@@ -405,6 +402,7 @@ public:
     [[nodiscard]] RuntimePollResult run_once_for_testing(
         Receive& receive) noexcept
     {
+        std::lock_guard slice_lock(receive_mutex);
         return run_receive_slice(receive);
     }
     // Drive the connection slice without socket I/O or a running scheduler.
@@ -414,6 +412,7 @@ public:
             void*) noexcept = nullptr,
         void* clock_context = nullptr) noexcept
     {
+        std::lock_guard slice_lock(receive_mutex);
         return poll_connections(now, clock, clock_context);
     }
     [[nodiscard]] bool running() const noexcept
@@ -456,6 +455,8 @@ private:
     void run_scheduled(const ScheduledWorkContext* context,
         std::optional<std::chrono::steady_clock::time_point> idle_wake =
             std::nullopt) noexcept;
+    // Scheduled and test-driven slices share the channel's polling state.
+    ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
     [[nodiscard]] RuntimePollResult run_once() noexcept;
     template <typename Receive>
     [[nodiscard]] RuntimePollResult run_receive_slice(
