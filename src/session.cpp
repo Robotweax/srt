@@ -902,16 +902,52 @@ SequenceNumber ReliabilitySession::limit_member_ack(
 
 void ReliabilitySession::record_full_acknowledgement_window(
     std::uint32_t acknowledgement_number, std::uint32_t advertised_window,
-    bool explicit_window, std::uint64_t now_microseconds) noexcept
+    bool explicit_window, std::uint64_t now_microseconds,
+    SequenceNumber acknowledged_sequence) noexcept
 {
     last_advertised_receive_window_packets_ = advertised_window;
     last_advertised_window_explicit_ = explicit_window;
+    last_full_acknowledgement_number_ = acknowledgement_number;
+    last_full_acknowledgement_microseconds_ = now_microseconds;
     if (advertised_window == 0U) {
         unconfirmed_zero_window_ = true;
         ++zero_window_generation_;
     }
     acknowledgement_tracker_.record(acknowledgement_number, now_microseconds,
-        advertised_window, zero_window_generation_);
+        advertised_window, zero_window_generation_,
+        acknowledged_sequence.value());
+}
+
+bool ReliabilitySession::peer_window_may_be_spent() const noexcept
+{
+    if (!confirmed_full_acknowledgement_.has_value()
+        || last_advertised_window_explicit_
+        || confirmed_full_acknowledgement_->acknowledgement_number
+            == last_full_acknowledgement_number_
+        || current_advertised_receive_window() == 0U) {
+        return false;
+    }
+    const auto progress =
+        limit_member_ack(receive_buffer_.next_ack_sequence())
+            .distance_from(
+                confirmed_full_acknowledgement_->acknowledged_sequence);
+    return progress >= 0
+        && static_cast<std::uint32_t>(progress)
+        >= confirmed_full_acknowledgement_->advertised_window;
+}
+
+std::uint64_t ReliabilitySession::spent_window_retry_deadline() const noexcept
+{
+    const auto maximum = std::numeric_limits<std::uint64_t>::max();
+    if (!peer_window_may_be_spent()) {
+        return maximum;
+    }
+    // As in libsrt 1.5.7, leave the ACKACK time to arrive before repeating.
+    const std::uint64_t wait =
+        static_cast<std::uint64_t>(rtt_.smoothed_microseconds())
+        + 4ULL * rtt_.variation_microseconds();
+    return last_full_acknowledgement_microseconds_
+        + std::min(wait, maximum - last_full_acknowledgement_microseconds_);
 }
 
 ReliabilityAction ReliabilitySession::make_acknowledgement(
@@ -941,7 +977,8 @@ ReliabilityAction ReliabilitySession::make_acknowledgement(
         record_full_acknowledgement_window(
             acknowledgement.acknowledgement_number,
             acknowledgement.available_receive_buffer_packets,
-            explicit_available_packets.has_value(), now_microseconds);
+            explicit_available_packets.has_value(), now_microseconds,
+            acknowledgement.next_sequence);
     }
     return {
         .kind = ReliabilityActionKind::acknowledgement,
@@ -1610,6 +1647,21 @@ ReliabilityProcessResult ReliabilitySession::receive(
             && confirmed->zero_window_generation == zero_window_generation_
             && confirmed->advertised_receive_window_packets > 0U) {
             unconfirmed_zero_window_ = false;
+        }
+        // Full-ACK numbers only grow, so a later number is the newer ACK.
+        if (confirmed.has_value()
+            && (!confirmed_full_acknowledgement_.has_value()
+                || static_cast<std::int32_t>(acknowledgement_number
+                       - confirmed_full_acknowledgement_
+                           ->acknowledgement_number)
+                    > 0)) {
+            confirmed_full_acknowledgement_ = {
+                .acknowledgement_number = acknowledgement_number,
+                .advertised_window =
+                    confirmed->advertised_receive_window_packets,
+                .acknowledged_sequence =
+                    SequenceNumber {confirmed->acknowledged_sequence},
+            };
         }
         // Number 0 is never emitted here, so the tracker yields no sample;
         // a peer echoing it is still a well-formed ACKACK.
@@ -2504,8 +2556,8 @@ ReliabilityActions ReliabilitySession::poll_timers(
         next_sensor_retirement_repeat_microseconds_ =
             now_microseconds + sensor_retirement_repeat_interval_microseconds;
     }
-    const auto due =
-        timer_scheduler_.poll(now_microseconds, should_retry_window_reopen());
+    const auto due = timer_scheduler_.poll(
+        now_microseconds, should_retry_full_acknowledgement(now_microseconds));
     const std::size_t reserved_for_timers =
         std::min(due.size, actions.values.size());
     append_pending_loss_report(actions,

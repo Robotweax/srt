@@ -48,6 +48,9 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--allocation-hooks',action='store_true')
     args = parser.parse_args()
+    if not hasattr(tarfile, "data_filter"):
+        parser.error("safe archive extraction requires tarfile.data_filter "
+                     "(Python 3.10.12+, 3.11.4+, or a vendor backport)")
     root = args.output.resolve()
     root.mkdir(parents=True,exist_ok=True)
     archive = root / f'mbedtls-{VERSION}.tar.bz2'
@@ -57,7 +60,8 @@ def main():
         raise RuntimeError('mbedTLS archive checksum mismatch')
     with tarfile.open(archive) as bundle:
         # The pinned archive is trusted only after verifying its exact hash.
-        bundle.extractall(root)
+        # The data filter still refuses members that leave the output directory.
+        bundle.extractall(root, filter="data")
     source = root / f'mbedtls-{VERSION}'
     if args.allocation_hooks:
         subprocess.run([sys.executable,str(source/'scripts/config.py'),'set','MBEDTLS_PLATFORM_MEMORY'],check=True)

@@ -306,7 +306,8 @@ jobs:
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/clang-format-venv"
           "$RUNNER_TEMP/clang-format-venv/bin/pip" \
-            install --disable-pip-version-check clang-format==22.1.8
+            install --disable-pip-version-check --require-hashes \
+            -r tools/requirements/clang-format.txt
           echo "$RUNNER_TEMP/clang-format-venv/bin" >> "$GITHUB_PATH"
       - name: Check changed C++ lines
         shell: bash
@@ -786,7 +787,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake git python3-venv ninja-build pkg-config libglib2.0-dev libssl-dev flex bison
           python3 -m venv "$RUNNER_TEMP/gst-tools"
-          "$RUNNER_TEMP/gst-tools/bin/pip" install meson==1.9.1
+          "$RUNNER_TEMP/gst-tools/bin/pip" install --require-hashes -r tools/requirements/meson.txt
           echo "$RUNNER_TEMP/gst-tools/bin" >> "$GITHUB_PATH"
       - name: Build and qualify both providers and FFmpeg
         run: >-
@@ -851,7 +852,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build git pkg-config python3-venv libssl-dev libglib2.0-dev flex bison extra-cmake-modules libsimde-dev uthash-dev libjansson-dev uuid-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xinput-dev libgl1-mesa-dev libegl1-mesa-dev libdrm-dev libva-dev libpci-dev librist-dev libx264-dev xvfb xauth libgl1-mesa-dri zlib1g-dev qt6-base-dev qt6-base-private-dev libqt6svg6-dev libcurl4-openssl-dev nlohmann-json3-dev libxkbcommon-dev xdotool
           python3 -m venv "$RUNNER_TEMP/obs-tools"
-          "$RUNNER_TEMP/obs-tools/bin/pip" install meson==1.9.1
+          "$RUNNER_TEMP/obs-tools/bin/pip" install --require-hashes -r tools/requirements/meson.txt
           echo "$RUNNER_TEMP/obs-tools/bin" >> "$GITHUB_PATH"
       - name: Build and qualify OBS with Robotweax SRT
         run: >-
@@ -1130,7 +1131,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake git python3-venv ninja-build pkg-config libglib2.0-dev libssl-dev flex bison autoconf automake libtool gettext autopoint libmpeg2-4-dev libdvbpsi-dev
           python3 -m venv "$RUNNER_TEMP/vlc-tools"
-          "$RUNNER_TEMP/vlc-tools/bin/pip" install meson==1.9.1
+          "$RUNNER_TEMP/vlc-tools/bin/pip" install --require-hashes -r tools/requirements/meson.txt
           echo "$RUNNER_TEMP/vlc-tools/bin" >> "$GITHUB_PATH"
       - name: Build and qualify VLC with Robotweax SRT
         run: >-
