@@ -1149,6 +1149,7 @@ TEST(compat_runtime_short_ttl_queue_wakes_timed_channel_when_flow_blocked)
     REQUIRE(scheduler->start());
 
     auto channel = std::make_shared<DatagramChannel>();
+    REQUIRE_EQ(channel->socket.bind(IpEndpoint::loopback()), Error::none);
     channel->set_idle_wait_for_testing(std::chrono::milliseconds {5'000});
     CapturedDatagrams output;
     channel->set_send_hook_for_testing(capture_datagram, &output);
