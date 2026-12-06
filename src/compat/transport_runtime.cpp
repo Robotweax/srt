@@ -3365,8 +3365,16 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
         + std::min(remaining, peer_idle_timeout_microseconds_ + 1U));
     if (const auto deadline = session_.next_sender_retirement_deadline())
         bound(*deadline);
-    if (const auto deadline = session_.next_receive_delivery_time())
-        bound(*deadline);
+    if (const auto deadline = session_.next_receive_delivery_time()) {
+        // A delivery that is already due stays due until the application
+        // reads it, and nothing here advances that. Keep the short poll, as
+        // quiet_receive_wait does, instead of reporting immediate work for
+        // as long as the budget holds the datagram.
+        if (*deadline > now)
+            bound(*deadline);
+        else
+            delay = std::min(delay, std::chrono::microseconds {1'000});
+    }
     if (const auto deadline = session_.next_tail_probe_due())
         bound(*deadline);
     return {.immediate_work = delay.count() == 0, .next_work_delay = delay};
