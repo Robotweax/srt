@@ -1,5 +1,6 @@
 (* SPDX-License-Identifier: MIT *)
-(* Formal Dolev-Yao model of Robotweax SRT Experimental ACP1 (v3..v6) *)
+(* Formal Dolev-Yao model of Robotweax SRT Experimental ACP1, Caller/Listener *)
+(* versions v3 and v5. Rendezvous (v4, v6), KMRSP and FEC are not modelled.   *)
 (* Covers canonical two-peer handshake transcript binding (CRYPTO-01), *)
 (* cookie-bound transactional establishment (CRYPTO-02), directional *)
 (* 0x7f05 runtime control envelopes, #112 inner/outer KM rotation, *)
