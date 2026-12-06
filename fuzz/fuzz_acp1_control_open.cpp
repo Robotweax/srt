@@ -3,6 +3,7 @@
 #include "../tests/session_authentication_test_access.hpp"
 #include "robotweax/srt/session_authentication.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +63,83 @@ std::array<EstablishedPair, 4>& established_pairs()
     (void)initialized;
     return pairs;
 }
+// The authenticated key-material (0x7f03 request, 0x7f04 response) and FEC
+// parity paths: the raw input, then a genuine sealed record with one bit
+// damaged, then the genuine record twice. A damaged record must not open,
+// and what opens must be what was sealed.
+void open_key_material_and_fec(
+    EstablishedPair& fixture, std::span<const std::byte> input)
+{
+    SessionAuthenticationTestAccess::reset_material_replay(fixture.caller);
+    SessionAuthenticationTestAccess::reset_material_replay(fixture.listener);
+    std::span<const std::byte> opened;
+    (void)fixture.listener.open(false, input, opened);
+    (void)fixture.caller.open(true, input, opened);
+    const auto raw = decode_packet(input);
+    if (raw && raw.packet.kind == PacketKind::data) {
+        (void)fixture.listener.open_fec(
+            raw.packet.data, raw.packet.payload, opened);
+    }
+    SessionAuthenticationTestAccess::reset_material_replay(fixture.listener);
+    SessionAuthenticationTestAccess::reset_material_replay(fixture.caller);
+    if (input.size() < 2U) {
+        return;
+    }
+    const auto damage = std::to_integer<std::size_t>(input[0]);
+    const auto body =
+        input.subspan(1, std::min<std::size_t>(input.size() - 1U, 1024U));
+    std::array<std::byte, 1500> wire {};
+    std::size_t written = 0;
+
+    if (fixture.caller.seal(false, body, wire, written) == Error::none) {
+        auto damaged = wire;
+        damaged[damage % written] ^= std::byte {1};
+        if (fixture.listener.open(
+                false, std::span {damaged}.first(written), opened)) {
+            std::abort();
+        }
+        const auto sealed = std::span<const std::byte> {wire}.first(written);
+        if (!fixture.listener.open(false, sealed, opened)
+            || !std::equal(
+                opened.begin(), opened.end(), body.begin(), body.end())) {
+            std::abort();
+        }
+        (void)fixture.listener.open(false, sealed, opened);
+        std::array<std::byte, 1500> response {};
+        std::size_t response_size = 0;
+        if (fixture.listener.seal(true, body, response, response_size)
+            == Error::none) {
+            (void)fixture.caller.open(
+                true, std::span {response}.first(response_size), opened);
+        }
+    }
+
+    const DataHeader header {
+        // Parity packets carry message number zero.
+        .sequence = SequenceNumber {static_cast<std::uint32_t>(damage)},
+        .message_number = 0,
+        .timestamp = PacketTimestamp {7},
+        .destination_socket_id = 102,
+    };
+    if (fixture.caller.seal_fec(header, body, wire, written) == Error::none) {
+        auto damaged = wire;
+        damaged[damage % written] ^= std::byte {1};
+        if (fixture.listener.open_fec(
+                header, std::span {damaged}.first(written), opened)) {
+            std::abort();
+        }
+        const auto sealed = std::span<const std::byte> {wire}.first(written);
+        if (!fixture.listener.open_fec(header, sealed, opened)
+            || !std::equal(
+                opened.begin(), opened.end(), body.begin(), body.end())) {
+            std::abort();
+        }
+        // A replay of the same parity record is refused.
+        if (fixture.listener.open_fec(header, sealed, opened)) {
+            std::abort();
+        }
+    }
+}
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(
@@ -93,6 +171,7 @@ extern "C" int LLVMFuzzerTestOneInput(
                 (void)fixture.listener.open_control(decoded.packet, opened);
             }
         }
+        open_key_material_and_fec(fixture, input);
     }
     return 0;
 }

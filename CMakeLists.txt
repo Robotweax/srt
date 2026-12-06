@@ -2844,6 +2844,19 @@ if(ROBOTWEAX_SRT_BUILD_FUZZERS)
     target_link_options(fuzz_null_packet_deletion
         PRIVATE -fsanitize=fuzzer,address,undefined)
 
+    # The hybrid control codecs are compiled into every build; only their
+    # use is behind the experimental option.
+    add_executable(fuzz_hybrid_control_decode
+        fuzz/fuzz_hybrid_control_decode.cpp)
+    target_include_directories(fuzz_hybrid_control_decode PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(fuzz_hybrid_control_decode
+        PRIVATE RobotweaxSRT::srt)
+    target_compile_options(fuzz_hybrid_control_decode
+        PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_options(fuzz_hybrid_control_decode
+        PRIVATE -fsanitize=fuzzer,address,undefined)
+
     if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_CONTROLLERS)
         add_executable(fuzz_extension_controller fuzz/fuzz_extension_controller.cpp)
         target_include_directories(fuzz_extension_controller PRIVATE

@@ -260,7 +260,7 @@ workflows, and two manual release/diagnostic workflows):
    Linux), GCC 15 `-Werror` epoll checks, unified `sanitizers` (ASan + fatal
    UBSan with AEAD, Controllers, Filters, ACP1, Hybrid Control, PeerAuth, and
    AG1 P1 enabled), concurrency-scoped `thread_sanitizer`, and unified
-   `fuzz_smoke` building and exercising all 11 libFuzzer targets.
+   `fuzz_smoke` building and exercising all 12 libFuzzer targets.
 2. **Tier 2 (subsystem path-scoped gates)**: `formal_verification` (both ACP1
    and PeerAuth/AG1 ProVerif models when `formal/**` or `tools/*proverif*.py`
    changes), `experimental_qualification` (targeted ACP1, `-L hybrid` + soak,
