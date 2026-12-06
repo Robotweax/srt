@@ -79,6 +79,12 @@ public:
     // not matter.
     [[nodiscard]] bool can_insert_all_sorted(
         std::span<const SequenceRange> ranges) const noexcept;
+    // Transactional batch sorted insert matching can_insert_all_sorted() +
+    // insert_sorted() for each element, merging strictly sorted disjoint
+    // batches in O(L + B) time.
+    [[nodiscard]] bool insert_sorted_batch(
+        std::span<const SequenceRange> ranges,
+        std::uint32_t initial_ttl) noexcept;
     [[nodiscard]] ReceiveLossRemoval remove(
         SequenceNumber sequence) noexcept;
     void remove_through(SequenceNumber last) noexcept;

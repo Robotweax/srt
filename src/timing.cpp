@@ -182,7 +182,12 @@ TimerActions ControlTimerScheduler::poll(
     } else if (acknowledgement_dirty_
         && packets_since_full_ack_ >= next_lite_ack_threshold_) {
         actions.push(TimerActionKind::lite_acknowledgement);
-        next_lite_ack_threshold_ += configuration_.lite_acknowledgement_packet_interval;
+        const auto step = configuration_.lite_acknowledgement_packet_interval;
+        if (step != 0U) {
+            const auto excess =
+                packets_since_full_ack_ - next_lite_ack_threshold_;
+            next_lite_ack_threshold_ += ((excess / step) + 1U) * step;
+        }
     }
     if (has_loss_ && now_microseconds >= next_nak_microseconds_) {
         actions.push(TimerActionKind::periodic_loss_report);

@@ -108,7 +108,7 @@ Error SendBuffer::enqueue_message(
             : (first ? MessageBoundary::first
                      : (last ? MessageBoundary::last : MessageBoundary::subsequent));
 
-        slot.sequence_position = next_sequence_position_++;
+        ++next_sequence_position_;
         slot.header = {
             .sequence = first_sequence_.advanced(
                 static_cast<std::uint32_t>(sequence_span_)),
@@ -203,7 +203,7 @@ Error SendBuffer::import_group_original(const DataHeader& header,
     auto& slot = slots_[wrap(head_, sequence_span_)];
     slot = Slot {};
     slot.header = header;
-    slot.sequence_position = next_sequence_position_++;
+    ++next_sequence_position_;
     slot.payload_index = payloads_.acquire(wire_payload);
     slot.payload_size = static_cast<std::uint16_t>(wire_payload.size());
     slot.plaintext_size = static_cast<std::uint16_t>(plaintext_size);
@@ -285,6 +285,8 @@ void SendBuffer::discard_slot(
     if (slot.occupied) {
         if (!slot.external_original && !slot.sent)
             --ordinary_unsent_count_;
+        if (!slot.external_original && slot.sent && !slot.submitted)
+            --ordinary_unsubmitted_sent_count_;
         if (slot.unicast_pending || slot.unicast_selected)
             --pending_group_unicast_count_;
         if (slot.external_original && !slot.submitted)
@@ -499,7 +501,7 @@ std::optional<OutboundPacket> SendBuffer::peek_new_packet() const noexcept
         if (slot.occupied && (!slot.sent || slot.unicast_pending)) {
             return OutboundPacket {.header = slot.header,
                 .payload = payloads_.get(slot.payload_index),
-                .sequence_position = slot.sequence_position,
+                .sequence_position = sequence_position_at(offset),
                 .canonical_group = slot.external_original,
                 .plaintext_size = slot.plaintext_size};
         }
@@ -527,14 +529,15 @@ std::optional<OutboundPacket> SendBuffer::next_packet(
         return OutboundPacket {
             .header = header,
             .payload = payloads_.get(slot->payload_index),
-            .sequence_position = slot->sequence_position,
+            .sequence_position = sequence_position_of(*slot),
             .canonical_group = slot->external_original,
             .plaintext_size = slot->plaintext_size,
         };
     }
 
     while (next_unsent_offset_ < sequence_span_) {
-        auto& slot = slots_[wrap(head_, next_unsent_offset_)];
+        const auto offset = next_unsent_offset_;
+        auto& slot = slots_[wrap(head_, offset)];
         ++next_unsent_offset_;
         if (slot.occupied && (!slot.sent || slot.unicast_pending)) {
             if (!slot.sent)
@@ -545,6 +548,7 @@ std::optional<OutboundPacket> SendBuffer::next_packet(
                 slot.unicast_selected = true;
             } else {
                 --ordinary_unsent_count_;
+                ++ordinary_unsubmitted_sent_count_;
                 if (!defer_retransmission_commit)
                     record_submission(slot);
                 slot.first_send_microseconds = now_microseconds;
@@ -552,7 +556,7 @@ std::optional<OutboundPacket> SendBuffer::next_packet(
             return OutboundPacket {
                 .header = slot.header,
                 .payload = payloads_.get(slot.payload_index),
-                .sequence_position = slot.sequence_position,
+                .sequence_position = sequence_position_at(offset),
                 .canonical_group = slot.external_original,
                 .plaintext_size = slot.plaintext_size,
             };
@@ -570,7 +574,7 @@ std::optional<OutboundPacket> SendBuffer::peek_retransmission_packet() noexcept
             header.retransmitted = true;
             return OutboundPacket {.header = header,
                 .payload = payloads_.get(slot->payload_index),
-                .sequence_position = slot->sequence_position,
+                .sequence_position = sequence_position_of(*slot),
                 .canonical_group = slot->external_original,
                 .plaintext_size = slot->plaintext_size};
         }
@@ -671,11 +675,15 @@ bool SendBuffer::has_pending_retransmission() noexcept
 
 void SendBuffer::record_submission(Slot& slot) noexcept
 {
+    if (!slot.submitted && !slot.external_original) {
+        --ordinary_unsubmitted_sent_count_;
+    }
     slot.submitted = true;
+    const auto position = sequence_position_of(slot);
     if (!highest_submitted_
-        || slot.sequence_position > highest_submitted_->sequence_position)
+        || position > highest_submitted_->sequence_position)
         highest_submitted_ = GroupOriginalSubmission {
-            slot.header.sequence, slot.sequence_position};
+            slot.header.sequence, position};
 }
 
 void SendBuffer::note_packet_submitted(SequenceNumber sequence) noexcept
@@ -692,11 +700,11 @@ SendBuffer::group_original_submission(SequenceNumber sequence) const noexcept
     const auto offset = sequence.distance_from(first_sequence_);
     if (offset < 0 || static_cast<std::size_t>(offset) >= sequence_span_)
         return std::nullopt;
-    const auto& slot =
-        slots_[wrap(head_, static_cast<std::size_t>(offset))];
+    const auto index = static_cast<std::size_t>(offset);
+    const auto& slot = slots_[wrap(head_, index)];
     if (!slot.occupied || !slot.external_original)
         return std::nullopt;
-    return GroupOriginalSubmission {sequence, slot.sequence_position};
+    return GroupOriginalSubmission {sequence, sequence_position_at(index)};
 }
 
 bool SendBuffer::note_group_original_submitted(
@@ -704,7 +712,7 @@ bool SendBuffer::note_group_original_submitted(
 {
     if (auto* slot = find(submission.sequence); slot != nullptr
         && slot->external_original
-        && slot->sequence_position == submission.sequence_position
+        && sequence_position_of(*slot) == submission.sequence_position
         && slot->multicast_pending) {
         slot->multicast_pending = false;
         record_group_submission(*slot, now_microseconds);
@@ -733,7 +741,7 @@ bool SendBuffer::note_group_unicast_submitted(
     GroupOriginalSubmission token, std::uint64_t now) noexcept
 {
     if (auto* slot = find(token.sequence); slot && slot->external_original
-        && slot->sequence_position == token.sequence_position
+        && sequence_position_of(*slot) == token.sequence_position
         && slot->unicast_selected) {
         slot->unicast_selected = false;
         --pending_group_unicast_count_;
@@ -765,7 +773,7 @@ SendBuffer::first_pending_group_unicast() const noexcept
         if (slot.occupied && (slot.unicast_pending || slot.unicast_selected))
             return OutboundPacket {.header = slot.header,
                 .payload = payloads_.get(slot.payload_index),
-                .sequence_position = slot.sequence_position,
+                .sequence_position = sequence_position_at(offset),
                 .canonical_group = true,
                 .plaintext_size = slot.plaintext_size};
     }
@@ -833,6 +841,12 @@ Error SendBuffer::acknowledge_submitted_before(SequenceNumber sequence) noexcept
         return Error::invalid_control_payload;
     }
     auto count = static_cast<std::size_t>(signed_count);
+    // Steady-state fast path: when no sent slot awaits submission, every slot
+    // before next_unsent_offset_ is either already submitted or a drop marker.
+    if (count <= next_unsent_offset_ && ordinary_unsubmitted_sent_count_ == 0U
+        && external_unsubmitted_count_ == 0U) {
+        return acknowledge_before(sequence);
+    }
     // Validate the whole prefix before retiring any data. Dropped messages
     // remain valid cumulative ACK progress, even if never transmitted.
     for (std::size_t index = 0; index < count; ++index) {

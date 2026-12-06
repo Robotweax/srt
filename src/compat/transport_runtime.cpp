@@ -5193,14 +5193,26 @@ bool ConnectionRuntime::process_reliability_packet_locked(
     npd::Result restoration;
     if (npd_enabled_ && packet.kind == PacketKind::data
         && !consume_filter_control && !context.discard_payload) {
-        restoration = npd::decode_payload(clear_packet.payload, npd_restored);
-        if (!restoration) {
-            ++npd_malformed_payloads_;
-            statistics_.note_receiver_undecryptable(packet.payload.size());
-            return false;
+        if (clear_packet.payload.size() >= 2U
+            && clear_packet.payload[0] == std::byte {0}) {
+            // Fast path: bitmap == 0 carries unmodified payload bytes after
+            // the 1-byte prefix; slice directly without copying into stack.
+            clear_packet.payload = clear_packet.payload.subspan(1);
+            restoration = {
+                .bytes_written = clear_packet.payload.size(),
+                .null_units = 0U,
+            };
+        } else {
+            restoration =
+                npd::decode_payload(clear_packet.payload, npd_restored);
+            if (!restoration) {
+                ++npd_malformed_payloads_;
+                statistics_.note_receiver_undecryptable(packet.payload.size());
+                return false;
+            }
+            clear_packet.payload =
+                std::span {npd_restored}.first(restoration.bytes_written);
         }
-        clear_packet.payload =
-            std::span {npd_restored}.first(restoration.bytes_written);
     }
     const SequenceNumber first_unacknowledged =
         session_.send_buffer().first_sequence();

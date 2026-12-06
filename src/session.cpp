@@ -784,10 +784,9 @@ bool ReliabilitySession::add_unsettled_receive_losses(SequenceRange range,
     // recorded later losses already; insert into that list without resetting
     // the TTL or retry cadence of any existing loss.
     if (!receive_loss_list_.add_all(filter_loss_ranges_, initial_ttl)) {
-        if (!receive_loss_list_.can_insert_all_sorted(filter_loss_ranges_))
+        if (!receive_loss_list_.insert_sorted_batch(
+                filter_loss_ranges_, initial_ttl))
             return false;
-        for (const auto& loss : filter_loss_ranges_)
-            (void)receive_loss_list_.insert_sorted(loss, initial_ttl);
     }
     added_packets += count;
     if (end >= begin)
@@ -2572,11 +2571,8 @@ ReliabilitySession::report_filter_losses(
             ++result.receiver_filter_loss_packets;
         }
     }
-    if (!filter_loss_list_.can_insert_all_sorted(filter_loss_ranges_)) {
+    if (!filter_loss_list_.insert_sorted_batch(filter_loss_ranges_, 0U)) {
         return {.error = Error::buffer_too_small};
-    }
-    for (const auto& loss : filter_loss_ranges_) {
-        (void)filter_loss_list_.insert_sorted(loss, 0U);
     }
     append_pending_loss_report(result.actions, true, now_microseconds);
     update_loss_timer(now_microseconds);
@@ -2598,16 +2594,45 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
         pending_naks_[kept++] = range;
     }
     pending_nak_count_ = kept;
+    const SequenceNumber removed_sentinel =
+        floor.advanced(SequenceNumber::mask);
+    const std::uint64_t minimum_repeat = efficient_retransmission_
+            && (peer_periodic_nak_ || live_options_.peer_periodic_nak
+                || live_options_.periodic_nak)
+        ? rtt_.smoothed_microseconds()
+        : 0U;
+    std::size_t alive = pending_nak_count_;
+    const auto compact_removed = [&]() noexcept {
+        if (alive == pending_nak_count_) {
+            return;
+        }
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < pending_nak_count_; ++i) {
+            if (pending_naks_[i].last.distance_from(floor) >= 0) {
+                pending_naks_[write++] = pending_naks_[i];
+            }
+        }
+        pending_nak_count_ = write;
+    };
+    std::size_t index = 0;
+    if (alive != 0U && pending_nak_cursor_.distance_from(floor) >= 0) {
+        const auto cursor_offset = pending_nak_cursor_.distance_from(floor);
+        std::size_t low = 0;
+        std::size_t high = pending_nak_count_;
+        while (low < high) {
+            const std::size_t mid = low + (high - low) / 2U;
+            if (pending_naks_[mid].last.distance_from(floor) < cursor_offset) {
+                low = mid + 1U;
+            } else {
+                high = mid;
+            }
+        }
+        index = low == pending_nak_count_ ? 0U : low;
+    }
     std::size_t budget = 256;
-    while (budget != 0U && pending_nak_count_ != 0U) {
-        std::size_t index = 0;
-        if (pending_nak_cursor_.distance_from(floor) >= 0) {
-            while (index < pending_nak_count_
-                && pending_naks_[index].last.distance_from(floor)
-                    < pending_nak_cursor_.distance_from(floor))
-                ++index;
-            if (index == pending_nak_count_)
-                index = 0;
+    while (budget != 0U && alive != 0U) {
+        while (pending_naks_[index].last.distance_from(floor) < 0) {
+            index = index + 1U == pending_nak_count_ ? 0U : index + 1U;
         }
         auto range = pending_naks_[index];
         auto begin = range.first;
@@ -2618,14 +2643,10 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
             static_cast<std::size_t>(range.last.distance_from(begin)) + 1U);
         const auto end = begin.advanced(static_cast<std::uint32_t>(count - 1U));
         std::size_t packets = 0, bytes = 0;
-        const auto error = send_buffer_.request_retransmission({begin, end},
-            &packets, &bytes, now_microseconds,
-            efficient_retransmission_
-                    && (peer_periodic_nak_ || live_options_.peer_periodic_nak
-                        || live_options_.periodic_nak)
-                ? rtt_.smoothed_microseconds()
-                : 0U);
+        const auto error = send_buffer_.request_retransmission(
+            {begin, end}, &packets, &bytes, now_microseconds, minimum_repeat);
         if (error != Error::none) {
+            compact_removed();
             result.error = error;
             return result;
         }
@@ -2636,21 +2657,35 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
         // Keep both unprocessed pieces when a new report extends a partially
         // serviced range backwards. This must not starve its remaining tail.
         if (begin != range.first) {
-            pending_naks_[index].last = begin.advanced(SequenceNumber::mask);
+            const SequenceNumber trimmed_last =
+                begin.advanced(SequenceNumber::mask);
+            pending_naks_[index].last = trimmed_last;
             if (end != range.last) {
+                if (pending_nak_count_ == pending_naks_.size()) {
+                    compact_removed();
+                    for (index = 0; index < pending_nak_count_; ++index) {
+                        if (pending_naks_[index].last == trimmed_last) {
+                            break;
+                        }
+                    }
+                }
                 for (auto i = pending_nak_count_; i > index + 1U; --i)
                     pending_naks_[i] = pending_naks_[i - 1U];
                 pending_naks_[index + 1U] = {end.next(), range.last};
                 ++pending_nak_count_;
+                ++alive;
+            } else {
+                index = index + 1U == pending_nak_count_ ? 0U : index + 1U;
             }
         } else if (end != range.last) {
             pending_naks_[index].first = end.next();
         } else {
-            for (auto i = index + 1U; i < pending_nak_count_; ++i)
-                pending_naks_[i - 1U] = pending_naks_[i];
-            --pending_nak_count_;
+            pending_naks_[index].last = removed_sentinel;
+            --alive;
+            index = index + 1U == pending_nak_count_ ? 0U : index + 1U;
         }
     }
+    compact_removed();
     append_pending_drop_requests(result.actions);
     return result;
 }

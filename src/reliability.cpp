@@ -194,6 +194,24 @@ namespace {
     return left_starts_by_right_end && right_starts_by_left_end;
 }
 
+[[nodiscard]] bool is_strictly_sorted_disjoint(
+    std::span<const SequenceRange> ranges, bool& has_invalid_range) noexcept
+{
+    has_invalid_range = false;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        if (ranges[index].last.distance_from(ranges[index].first) < 0) {
+            has_invalid_range = true;
+            return false;
+        }
+        if (index != 0U
+            && ranges[index].first.distance_from(ranges[index - 1U].last)
+                <= 0) {
+            return false;
+        }
+    }
+    return ranges.back().last.distance_from(ranges.front().first) >= 0;
+}
+
 } // namespace
 
 bool ReceiveLossList::can_insert_all_sorted(
@@ -204,6 +222,54 @@ bool ReceiveLossList::can_insert_all_sorted(
     }
     if (size_ > admission_capacity_
         || ranges.size() > admission_capacity_ - size_) {
+        return false;
+    }
+    bool has_invalid = false;
+    if (is_strictly_sorted_disjoint(ranges, has_invalid)) {
+        if (size_ == 0U) {
+            return true;
+        }
+        const SequenceNumber min_first =
+            entries_[0].range.first.distance_from(ranges.front().first) <= 0
+            ? entries_[0].range.first
+            : ranges.front().first;
+        const SequenceNumber max_last =
+            entries_[size_ - 1U].range.last.distance_from(ranges.back().last)
+                    >= 0
+            ? entries_[size_ - 1U].range.last
+            : ranges.back().last;
+        if (max_last.distance_from(min_first) >= 0) {
+            const auto first_offset =
+                ranges.front().first.distance_from(min_first);
+            std::size_t low = 0;
+            std::size_t high = size_;
+            while (low < high) {
+                const std::size_t mid = low + (high - low) / 2U;
+                if (entries_[mid].range.last.distance_from(min_first)
+                    < first_offset) {
+                    low = mid + 1U;
+                } else {
+                    high = mid;
+                }
+            }
+            std::size_t entry = low;
+            for (const SequenceRange& range : ranges) {
+                const auto range_first = range.first.distance_from(min_first);
+                const auto range_last = range.last.distance_from(min_first);
+                while (entry < size_
+                    && entries_[entry].range.last.distance_from(min_first)
+                        < range_first) {
+                    ++entry;
+                }
+                if (entry < size_
+                    && entries_[entry].range.first.distance_from(min_first)
+                        <= range_last) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } else if (has_invalid) {
         return false;
     }
     for (std::size_t index = 0; index < ranges.size(); ++index) {
@@ -221,6 +287,104 @@ bool ReceiveLossList::can_insert_all_sorted(
                 return false;
             }
         }
+    }
+    return true;
+}
+
+bool ReceiveLossList::insert_sorted_batch(
+    std::span<const SequenceRange> ranges, std::uint32_t initial_ttl) noexcept
+{
+    if (ranges.empty()) {
+        return true;
+    }
+    if (size_ > admission_capacity_
+        || ranges.size() > admission_capacity_ - size_) {
+        return false;
+    }
+    bool has_invalid = false;
+    if (is_strictly_sorted_disjoint(ranges, has_invalid)) {
+        if (size_ == 0U) {
+            for (std::size_t i = 0; i < ranges.size(); ++i) {
+                entries_[i] = {
+                    .range = ranges[i],
+                    .ttl = initial_ttl,
+                    .fresh = initial_ttl != 0U,
+                    .initial_report_pending = initial_ttl == 0U,
+                };
+                note_added(entries_[i]);
+            }
+            size_ = ranges.size();
+            return true;
+        }
+        const SequenceNumber min_first =
+            entries_[0].range.first.distance_from(ranges.front().first) <= 0
+            ? entries_[0].range.first
+            : ranges.front().first;
+        const SequenceNumber max_last =
+            entries_[size_ - 1U].range.last.distance_from(ranges.back().last)
+                    >= 0
+            ? entries_[size_ - 1U].range.last
+            : ranges.back().last;
+        if (max_last.distance_from(min_first) >= 0) {
+            const auto first_offset =
+                ranges.front().first.distance_from(min_first);
+            std::size_t low = 0;
+            std::size_t high = size_;
+            while (low < high) {
+                const std::size_t mid = low + (high - low) / 2U;
+                if (entries_[mid].range.last.distance_from(min_first)
+                    < first_offset) {
+                    low = mid + 1U;
+                } else {
+                    high = mid;
+                }
+            }
+            std::size_t entry = low;
+            for (const SequenceRange& range : ranges) {
+                const auto range_first = range.first.distance_from(min_first);
+                const auto range_last = range.last.distance_from(min_first);
+                while (entry < size_
+                    && entries_[entry].range.last.distance_from(min_first)
+                        < range_first) {
+                    ++entry;
+                }
+                if (entry < size_
+                    && entries_[entry].range.first.distance_from(min_first)
+                        <= range_last) {
+                    return false;
+                }
+            }
+            std::size_t read_e = size_;
+            std::size_t read_r = ranges.size();
+            std::size_t write = size_ + ranges.size();
+            while (read_r > 0U) {
+                if (read_e > 0U
+                    && entries_[read_e - 1U].range.first.distance_from(
+                           min_first)
+                        > ranges[read_r - 1U].first.distance_from(min_first)) {
+                    entries_[--write] = entries_[--read_e];
+                } else {
+                    Entry created {
+                        .range = ranges[--read_r],
+                        .ttl = initial_ttl,
+                        .fresh = initial_ttl != 0U,
+                        .initial_report_pending = initial_ttl == 0U,
+                    };
+                    note_added(created);
+                    entries_[--write] = created;
+                }
+            }
+            size_ += ranges.size();
+            return true;
+        }
+    } else if (has_invalid) {
+        return false;
+    }
+    if (!can_insert_all_sorted(ranges)) {
+        return false;
+    }
+    for (const SequenceRange& range : ranges) {
+        (void)insert_sorted(range, initial_ttl);
     }
     return true;
 }
