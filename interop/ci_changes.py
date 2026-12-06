@@ -1099,6 +1099,8 @@ def classify(
         change_set.enable_broad_validation(include_formal=True)
         change_set.mbedtls_macos = True
 
+    # The Linux experimental job owns the cross-provider ACP1 checks.
+    change_set.experimental |= change_set.mbedtls
     return change_set
 
 

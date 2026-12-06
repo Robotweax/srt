@@ -1099,6 +1099,14 @@ class CiChangeClassifierTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(ci_changes.classify([path]).aead_platform)
 
+    def test_mbedtls_changes_select_the_parent_of_the_acp1_provider_step(self) -> None:
+        for path in ("src/crypto_mbedtls_config.hpp", "tools/build_mbedtls.py",
+                     "tests/test_mbedtls_configuration.py"):
+            with self.subTest(path=path):
+                result = ci_changes.classify([path])
+                self.assertTrue(result.mbedtls)
+                self.assertTrue(result.experimental)
+
     def test_sources_with_gated_experimental_code_select_the_experimental_build(self) -> None:
         for path in (
             "src/compat/transport_runtime.cpp",
