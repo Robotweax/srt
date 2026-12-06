@@ -667,7 +667,7 @@ BufferedMessageCopies ReceiveBuffer::copy_complete_messages(
 }
 
 ReceivedMessageResult ReceiveBuffer::pop_message(
-    std::span<std::byte> destination) noexcept
+    std::span<std::byte> destination, ShortMessageBuffer short_buffer) noexcept
 {
     const auto* first = find(first_stored_sequence_);
     if (first == nullptr) {
@@ -711,7 +711,8 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
             return {.error = Error::invalid_state};
         }
     }
-    if (destination.size() < total_size) {
+    if (destination.size() < total_size
+        && short_buffer == ShortMessageBuffer::retain_message) {
         return {.error = Error::buffer_too_small};
     }
 
@@ -719,10 +720,11 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
     std::size_t written = 0;
     for (std::size_t index = 0; index < packet_count; ++index) {
         auto& slot = slots_[(head_ + index) % capacity()];
-        std::copy_n(payloads_.get(slot.payload_index).begin(),
-            slot.payload_size,
+        const auto count = std::min<std::size_t>(
+            slot.payload_size, destination.size() - written);
+        std::copy_n(payloads_.get(slot.payload_index).begin(), count,
             destination.begin() + static_cast<std::ptrdiff_t>(written));
-        written += slot.payload_size;
+        written += count;
         buffered_payload_bytes_ -= slot.payload_size;
         payloads_.release(slot.payload_index);
         index_occupied((head_ + index) % capacity(), false);

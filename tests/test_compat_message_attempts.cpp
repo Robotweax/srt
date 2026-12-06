@@ -177,6 +177,41 @@ TEST(compat_message_attempt_fragmented_send_is_atomic_and_owns_payload)
     REQUIRE_EQ(data_count, 3U);
 }
 
+TEST(compat_file_message_short_read_consumes_the_entire_fragmented_message)
+{
+    MessageAttemptFixture fixture;
+    fixture.socket.public_options.transmission_type = SRTT_FILE;
+    std::array<char, 2 * MessageAttemptFixture::payload_size> first;
+    first.fill('b');
+    std::fill_n(first.begin(), MessageAttemptFixture::payload_size, 'a');
+    fixture.publish_message(std::as_bytes(std::span {first}));
+
+    const std::array<char, 4> next {'n', 'e', 'x', 't'};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.sequence =
+        SequenceNumber {MessageAttemptFixture::first_sequence + 2};
+    packet.data.message_number = 8;
+    packet.data.in_order = true;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.payload = std::as_bytes(std::span {next});
+    fixture.socket.runtime->process_packet(packet, fixture.peer);
+
+    std::array<char, MessageAttemptFixture::payload_size + 1> prefix {};
+    SRT_MSGCTRL control = srt_msgctrl_default;
+    REQUIRE_EQ(receive_message(
+                   &fixture.socket, prefix.data(), prefix.size(), &control),
+        static_cast<int>(prefix.size()));
+    REQUIRE(std::equal(prefix.begin(), prefix.end(), first.begin()));
+    REQUIRE_EQ(control.msgno, 7);
+    std::array<char, 4> received {};
+    REQUIRE_EQ(receive_message(
+                   &fixture.socket, received.data(), received.size(), &control),
+        static_cast<int>(received.size()));
+    REQUIRE(received == next);
+    REQUIRE_EQ(control.msgno, 8);
+}
+
 TEST(compat_message_attempt_receive_timeout_does_not_retain_caller_storage)
 {
     MessageAttemptFixture fixture;

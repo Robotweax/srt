@@ -841,9 +841,10 @@ public:
         bool blocking,
         std::int32_t timeout_milliseconds) noexcept;
     [[nodiscard]] MessageIoResult receive_message(
-        std::span<std::byte> destination,
-        bool blocking,
-        std::int32_t timeout_milliseconds) noexcept;
+        std::span<std::byte> destination, bool blocking,
+        std::int32_t timeout_milliseconds,
+        ShortMessageBuffer short_buffer =
+            ShortMessageBuffer::retain_message) noexcept;
     [[nodiscard]] std::optional<SequenceNumber>
     next_readable_message_sequence() noexcept;
     [[nodiscard]] bool discard_received_before(
@@ -1071,7 +1072,8 @@ private:
         std::int32_t ttl_milliseconds) noexcept;
     [[nodiscard]] std::size_t live_input_framing_per_packet() const noexcept;
     [[nodiscard]] MessageIoResult try_receive_message_locked(
-        std::span<std::byte> destination, std::uint64_t now) noexcept;
+        std::span<std::byte> destination, std::uint64_t now,
+        ShortMessageBuffer short_buffer) noexcept;
     [[nodiscard]] RuntimePollResult poll_locked() noexcept;
     [[nodiscard]] std::uint64_t now_microseconds() const noexcept;
     [[nodiscard]] PacketTimestamp packet_timestamp(

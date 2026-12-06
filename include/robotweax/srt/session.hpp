@@ -500,8 +500,9 @@ public:
         PacketTimestamp handshake_timestamp,
         std::uint32_t delay_microseconds) noexcept;
     [[nodiscard]] ReceivedMessageResult pop_message_at(
-        std::span<std::byte> destination,
-        std::uint64_t now_microseconds) noexcept;
+        std::span<std::byte> destination, std::uint64_t now_microseconds,
+        ShortMessageBuffer short_buffer =
+            ShortMessageBuffer::retain_message) noexcept;
     [[nodiscard]] std::optional<TsbpdClock>
     receive_clock_snapshot() const noexcept
     {
