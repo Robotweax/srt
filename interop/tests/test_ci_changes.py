@@ -1081,6 +1081,27 @@ class CiChangeClassifierTests(unittest.TestCase):
         self.assertTrue(timing.timing)
         self.assertFalse(timing.core_tests)
 
+    def test_interop_script_selects_every_job_that_runs_it(self) -> None:
+        workflow = (INTEROP_DIRECTORY.parent / ".github/workflows/ci.yml").read_text()
+        jobs = re.split(r"\n  (?=[a-z_0-9]+:\n)", workflow.split("\njobs:\n", 1)[1])
+        checked = 0
+        for job in jobs:
+            name = job.split(":", 1)[0].strip()
+            condition = re.search(
+                r"needs\.changes\.outputs\.([a-z_]+) == 'true'",
+                job.split("steps:", 1)[0])
+            if condition is None:
+                continue
+            flag = condition.group(1)
+            for script in sorted(set(re.findall(r"interop/run_[a-z_]+\.py", job))):
+                with self.subTest(job=name, script=script):
+                    result = ci_changes.classify([script])
+                    self.assertIs(getattr(result, flag), True)
+                    checked += 1
+        self.assertGreater(checked, 10)
+        for script in ci_changes.BCRYPT_INTEROP_SCRIPTS:
+            self.assertTrue((INTEROP_DIRECTORY.parent / script).is_file(), script)
+
     def test_narrow_internal_sources_skip_redundant_platform_matrices(self) -> None:
         for path in ("src/statistics.cpp", "src/fec.cpp", "src/compat/error_state.cpp"):
             with self.subTest(path=path):
@@ -1098,6 +1119,47 @@ class CiChangeClassifierTests(unittest.TestCase):
                      "src/compat/transport_runtime.cpp"):
             with self.subTest(path=path):
                 self.assertTrue(ci_changes.classify([path]).aead_platform)
+
+    def test_sources_with_gated_experimental_code_select_the_experimental_build(self) -> None:
+        for path in (
+            "src/compat/transport_runtime.cpp",
+            "src/compat/connection.cpp",
+            "src/compat/message_io.cpp",
+            "src/crypto.cpp",
+            "include/robotweax/srt/handshake.hpp",
+        ):
+            with self.subTest(path=path):
+                result = ci_changes.classify([path])
+                self.assertTrue(result.experimental)
+                self.assertFalse(result.experimental_interop)
+                output = dict(line.split("=", 1) for line in result.output_lines())
+                self.assertEqual(
+                    json.loads(output["experimental_platforms"]), ["ubuntu-26.04"]
+                )
+
+    def test_gated_source_list_matches_the_tree(self) -> None:
+        root = INTEROP_DIRECTORY.parent
+        pattern = re.compile(ci_changes.EXPERIMENTAL_BUILD_MACRO_PATTERN)
+        tokens = (
+            ci_changes.ACP1_TOKENS
+            + ci_changes.PEERAUTH_TOKENS
+            + ci_changes.HYBRID_TOKENS
+        )
+        gated = set()
+        for directory in ("src", "include"):
+            for file in sorted((root / directory).rglob("*")):
+                if not file.is_file():
+                    continue
+                relative = file.relative_to(root).as_posix()
+                if any(token in relative.lower() for token in tokens):
+                    continue
+                if pattern.search(file.read_text(encoding="utf-8", errors="replace")):
+                    gated.add(relative)
+        self.assertEqual(
+            gated,
+            set(ci_changes.EXPERIMENTAL_GATED_SOURCES),
+            "update EXPERIMENTAL_GATED_SOURCES in interop/ci_changes.py",
+        )
 
     def test_formal_experimental_and_gosrt_gates_are_strictly_path_scoped(self) -> None:
         formal = ci_changes.classify(["formal/acp1_session_auth.pv"])
@@ -1149,10 +1211,12 @@ class CiChangeClassifierTests(unittest.TestCase):
 
         bcrypt_only = ci_changes.classify(["src/crypto_bcrypt.cpp"])
         self.assertTrue(bcrypt_only.bcrypt)
+        self.assertTrue(bcrypt_only.experimental)
         self.assertFalse(bcrypt_only.mbedtls)
 
         mbedtls_only = ci_changes.classify(["src/crypto_mbedtls.cpp"])
         self.assertTrue(mbedtls_only.mbedtls)
+        self.assertTrue(mbedtls_only.experimental)
         self.assertFalse(mbedtls_only.bcrypt)
 
         shared_crypto = ci_changes.classify(["src/crypto.cpp"])
