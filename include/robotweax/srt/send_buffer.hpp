@@ -71,7 +71,10 @@ public:
     SendBuffer& operator=(SendBuffer&&) noexcept = default;
     SendBuffer& operator=(const SendBuffer& other);
 
-    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] std::size_t capacity() const noexcept
+    {
+        return capacity_;
+    }
     [[nodiscard]] std::size_t maximum_payload_size() const noexcept
     {
         return maximum_payload_size_;

@@ -684,8 +684,8 @@ Error SessionAuthentication::fec_mac(bool caller, std::uint64_t counter,
 #endif
     header_bytes[prefix] = std::byte {4};
     header_bytes[prefix + 1U] = static_cast<std::byte>(caller ? 1U : 2U);
-    put64(std::span {header_bytes}.subspan(prefix + 2U, 8U).first<8>(),
-        counter);
+    put64(
+        std::span {header_bytes}.subspan(prefix + 2U, 8U).first<8>(), counter);
     header_bytes[prefix + 10U] = std::byte(parity.size() >> 8U);
     header_bytes[prefix + 11U] = std::byte(parity.size());
     MutablePacketView packet;
@@ -814,10 +814,22 @@ Error SessionAuthentication::control_mac(bool caller,
     // Keys already separate session, profile and direction. This domain
     // additionally separates envelope tags from key expansion.
     static constexpr std::array<std::byte, 16> label_bytes {
-        std::byte {'R'}, std::byte {'W'}, std::byte {'S'}, std::byte {'R'},
-        std::byte {'T'}, std::byte {'-'}, std::byte {'A'}, std::byte {'C'},
-        std::byte {'P'}, std::byte {'1'}, std::byte {'-'}, std::byte {'M'},
-        std::byte {'A'}, std::byte {'C'}, std::byte {0}, std::byte {0},
+        std::byte {'R'},
+        std::byte {'W'},
+        std::byte {'S'},
+        std::byte {'R'},
+        std::byte {'T'},
+        std::byte {'-'},
+        std::byte {'A'},
+        std::byte {'C'},
+        std::byte {'P'},
+        std::byte {'1'},
+        std::byte {'-'},
+        std::byte {'M'},
+        std::byte {'A'},
+        std::byte {'C'},
+        std::byte {0},
+        std::byte {0},
     };
     const auto& context =
         caller ? caller_control_mac_context_ : listener_control_mac_context_;

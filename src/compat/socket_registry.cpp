@@ -699,8 +699,7 @@ void SocketRegistry::retire_at_exit() noexcept
 
 SRTSOCKET SocketRegistry::create() noexcept
 {
-    if (clearing_.load(std::memory_order_acquire)
-        || process_state_retiring()) {
+    if (clearing_.load(std::memory_order_acquire) || process_state_retiring()) {
         return SRT_INVALID_SOCK;
     }
     try {

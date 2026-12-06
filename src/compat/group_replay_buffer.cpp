@@ -40,7 +40,8 @@ const GroupReplayBuffer::Entry& GroupReplayBuffer::entry_at(
     std::size_t index) const noexcept
 {
     const std::size_t slot = entry_head_ + index;
-    return entries_[slot >= message_capacity_ ? slot - message_capacity_ : slot];
+    return entries_[slot >= message_capacity_ ? slot - message_capacity_
+                                              : slot];
 }
 
 void GroupReplayBuffer::discard_front() noexcept

@@ -369,7 +369,10 @@ public:
     OpenSslHmacSha256(const OpenSslHmacSha256&) = delete;
     OpenSslHmacSha256& operator=(const OpenSslHmacSha256&) = delete;
 
-    [[nodiscard]] bool valid() const noexcept { return valid_; }
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return valid_;
+    }
 
     Error compute(std::span<const std::span<const std::byte>> chunks,
         std::span<std::byte, 32> output) noexcept override

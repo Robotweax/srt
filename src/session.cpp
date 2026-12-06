@@ -802,8 +802,7 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
 
 void ReliabilitySession::compact_sensor_retired_prefix() noexcept
 {
-    if (is_sensor_profile_
-        && send_buffer_.available() == 0U) {
+    if (is_sensor_profile_ && send_buffer_.available() == 0U) {
         if (const auto prefix = send_buffer_.retired_prefix()) {
             const auto first = sensor_retired_prefix_.has_value()
                 ? sensor_retired_prefix_->first
@@ -868,9 +867,8 @@ void ReliabilitySession::append_pending_drop_requests(
             .kind = ReliabilityActionKind::drop_request,
             .drop =
                 {
-                    .message_number = is_sensor_profile_
-                        ? 0U
-                        : dropped->first_message_number,
+                    .message_number =
+                        is_sensor_profile_ ? 0U : dropped->first_message_number,
                     .sequences = sequences,
                 },
         });
@@ -1542,8 +1540,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
 
         has_received_data_ = true;
         timer_scheduler_.on_data_received(now_microseconds);
-        if (!context.filter_supplied
-            && result.receiver_packet_accepted_unique
+        if (!context.filter_supplied && result.receiver_packet_accepted_unique
             && receive_loss_list_.has_fresh()) {
             receive_loss_list_.age_fresh();
         }
@@ -1622,8 +1619,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                     sensor_prefix_repeat_cursor_ = boundary;
             }
         }
-        if (is_sensor_profile_
-            && !send_buffer_.has_retained_drop()
+        if (is_sensor_profile_ && !send_buffer_.has_retained_drop()
             && !sensor_retired_prefix_.has_value()) {
             next_sensor_retirement_repeat_microseconds_ = 0U;
         }
@@ -2469,9 +2465,8 @@ ReliabilityProcessResult ReliabilitySession::expire_sensor_receive_gaps(
 std::optional<std::uint64_t>
 ReliabilitySession::next_sensor_receive_gap_deadline() const noexcept
 {
-    return is_sensor_profile_
-        ? receive_buffer_.next_gap_deadline()
-        : std::nullopt;
+    return is_sensor_profile_ ? receive_buffer_.next_gap_deadline()
+                              : std::nullopt;
 }
 
 ReliabilityProcessResult

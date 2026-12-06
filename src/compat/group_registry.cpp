@@ -1394,10 +1394,10 @@ bool GroupRegistry::note_receive_activity(SRTSOCKET group,
     return member->public_data.sockstate == SRTS_CONNECTED;
 }
 
-void GroupRegistry::note_io_result(
-    GroupRecord& record, std::uint64_t group_generation,
-    SRTSOCKET socket, std::uint64_t member_generation,
-    SRT_MEMBERSTATUS state, int result) noexcept
+void GroupRegistry::note_io_result(GroupRecord& record,
+    std::uint64_t group_generation, SRTSOCKET socket,
+    std::uint64_t member_generation, SRT_MEMBERSTATUS state,
+    int result) noexcept
 {
     std::lock_guard lock(record.mutex);
     if (record.closed || record.generation != group_generation) {
@@ -1419,10 +1419,10 @@ void GroupRegistry::note_io_result(
     }
 }
 
-void GroupRegistry::note_io_result(
-    SRTSOCKET group, std::uint64_t group_generation,
-    SRTSOCKET socket, std::uint64_t member_generation,
-    SRT_MEMBERSTATUS state, int result) noexcept
+void GroupRegistry::note_io_result(SRTSOCKET group,
+    std::uint64_t group_generation, SRTSOCKET socket,
+    std::uint64_t member_generation, SRT_MEMBERSTATUS state,
+    int result) noexcept
 {
     const auto record = find(group);
     if (record == nullptr) {

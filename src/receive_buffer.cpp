@@ -79,9 +79,8 @@ void ReceiveBuffer::index_occupied(
 
 void ReceiveBuffer::advance_frontier(std::size_t packets) noexcept
 {
-    head_ = packets <= capacity_
-        ? wrap(head_, packets)
-        : (head_ + packets) % capacity_;
+    head_ = packets <= capacity_ ? wrap(head_, packets)
+                                 : (head_ + packets) % capacity_;
     first_stored_sequence_ =
         first_stored_sequence_.advanced(static_cast<std::uint32_t>(packets));
     classified_loss_prefix_ -= std::min(packets, classified_loss_prefix_);
@@ -164,7 +163,8 @@ const ReceiveBuffer::Slot* ReceiveBuffer::find(SequenceNumber sequence) const no
     if (signed_offset < 0 || static_cast<std::size_t>(signed_offset) >= capacity()) {
         return nullptr;
     }
-    const auto& slot = slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
+    const auto& slot =
+        slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
     return slot.occupied && !slot.rejected_payload
             && slot.header.sequence == sequence
         ? &slot
@@ -177,8 +177,7 @@ bool ReceiveBuffer::is_settled(SequenceNumber sequence) const noexcept
     if (offset < 0 || static_cast<std::size_t>(offset) >= capacity()) {
         return false;
     }
-    const auto& slot =
-        slots_[wrap(head_, static_cast<std::size_t>(offset))];
+    const auto& slot = slots_[wrap(head_, static_cast<std::size_t>(offset))];
     // A dropped empty slot may have no DATA header; its logical sequence is
     // already fixed by the receive-window position.
     return slot.dropped || (slot.occupied && slot.header.sequence == sequence);
@@ -493,8 +492,8 @@ ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
         advance_acknowledgement();
         const std::int32_t ack_advance =
             next_ack_sequence_.distance_from(previous_ack);
-        result.contiguous_advance = ack_advance > 0
-            ? static_cast<std::uint32_t>(ack_advance) : 0U;
+        result.contiguous_advance =
+            ack_advance > 0 ? static_cast<std::uint32_t>(ack_advance) : 0U;
     }
     if (rejected_root_ != no_rejected_node || discarding_message_.has_value()) {
         trim_dropped_prefix();
@@ -711,8 +710,8 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
             return {.error = Error::buffer_too_small};
         }
         invalidate_delivery_queries();
-        std::copy_n(
-            payloads_.get(first.payload_index).begin(), size, destination.begin());
+        std::copy_n(payloads_.get(first.payload_index).begin(), size,
+            destination.begin());
         buffered_payload_bytes_ -= size;
         payloads_.release(first.payload_index);
         index_occupied(head_, false);
@@ -1019,8 +1018,7 @@ std::optional<SequenceNumber> ReceiveBuffer::next_expired_gap(
     const auto limit = std::min(remaining_inspections, stop - offset);
     for (std::size_t i = 0; i < limit; ++i) {
         const auto& slot = slots_[wrap(head_, offset + i)];
-        if (!slot.occupied && !slot.dropped
-            && slot.has_gap_deadline
+        if (!slot.occupied && !slot.dropped && slot.has_gap_deadline
             && slot.timing.gap_deadline_microseconds <= now_microseconds) {
             const auto sequence =
                 cursor.advanced(static_cast<std::uint32_t>(i));

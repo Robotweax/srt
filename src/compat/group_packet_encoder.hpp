@@ -73,7 +73,7 @@ public:
     private:
         friend class GroupPacketEncoder;
         // Leave bytes_ uninitialized; prepare() writes exact [0, size_).
-        Packet() noexcept {}
+        Packet() noexcept { }
         std::array<std::byte, maximum_datagram_size> bytes_;
         std::size_t size_ = 0;
         DataHeader header_ {};

@@ -1077,8 +1077,8 @@ void GroupSendCoordinator::drive() noexcept
         --completed_count_;
         auto& frame = *frames_[frame_index];
         for (std::size_t step = 0;
-             step < frame.count && attempts < configuration_.fanout_batch;
-             ++step) {
+            step < frame.count && attempts < configuration_.fanout_batch;
+            ++step) {
             const std::size_t recipient_index = frame.next_recipient;
             frame.next_recipient =
                 recipient_index + 1U == frame.count ? 0U : recipient_index + 1U;
@@ -1184,8 +1184,7 @@ void GroupSendCoordinator::drive() noexcept
             != RuntimeScheduler::SubmitStatus::accepted)
         fail();
     const bool changed = state_.closed != was_closed
-        || state_.failed != was_failed
-        || state_.inflight_frames != was_inflight
+        || state_.failed != was_failed || state_.inflight_frames != was_inflight
         || state_.active_members != was_active
         || state_.detached_members != was_detached
         || state_.unicast_reservations != was_unicast_reservations

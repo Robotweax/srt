@@ -235,7 +235,7 @@ bool ReceiveLossList::can_insert_all_sorted(
             : ranges.front().first;
         const SequenceNumber max_last =
             entries_[size_ - 1U].range.last.distance_from(ranges.back().last)
-                    >= 0
+                >= 0
             ? entries_[size_ - 1U].range.last
             : ranges.back().last;
         if (max_last.distance_from(min_first) >= 0) {
@@ -322,7 +322,7 @@ bool ReceiveLossList::insert_sorted_batch(
             : ranges.front().first;
         const SequenceNumber max_last =
             entries_[size_ - 1U].range.last.distance_from(ranges.back().last)
-                    >= 0
+                >= 0
             ? entries_[size_ - 1U].range.last
             : ranges.back().last;
         if (max_last.distance_from(min_first) >= 0) {

@@ -194,13 +194,13 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
     const std::size_t capacity = configuration_.packet_capacity;
     std::size_t slot = capacity;
     for (std::size_t probe = 0; probe < capacity; ++probe) {
-        const std::size_t candidate =
-            next_packet_slot_ + probe >= capacity
+        const std::size_t candidate = next_packet_slot_ + probe >= capacity
             ? next_packet_slot_ + probe - capacity
             : next_packet_slot_ + probe;
         if (!packets_[candidate] || packets_[candidate].use_count() == 1) {
             slot = candidate;
-            next_packet_slot_ = candidate + 1U == capacity ? 0U : candidate + 1U;
+            next_packet_slot_ =
+                candidate + 1U == capacity ? 0U : candidate + 1U;
             break;
         }
     }
@@ -242,9 +242,9 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
                 SharedTransmitKeySchedule::selector_of(
                     packet->generation_->index);
         }
-        const auto encoded = encode_packet(
-            {.kind = PacketKind::data, .data = packet->header_},
-            std::span {packet->bytes_}.first(packet_header_size));
+        const auto encoded =
+            encode_packet({.kind = PacketKind::data, .data = packet->header_},
+                std::span {packet->bytes_}.first(packet_header_size));
         if (!encoded) {
             packet->generation_.reset();
             state_.failure = encoded.error;
@@ -318,8 +318,8 @@ GroupPacketEncoder::Snapshot GroupPacketEncoder::snapshot() const noexcept
     auto result = state_;
     result.prepared = pending_ != nullptr;
     for (std::size_t i = 0; i < configuration_.packet_capacity; ++i)
-        result.live_packets +=
-            static_cast<std::size_t>(packets_[i] && packets_[i].use_count() > 1);
+        result.live_packets += static_cast<std::size_t>(
+            packets_[i] && packets_[i].use_count() > 1);
     for (const auto& generation : generations_)
         result.cached_generations += generation != nullptr;
     return result;

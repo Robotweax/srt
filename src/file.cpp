@@ -326,8 +326,7 @@ void FileRateController::refresh_cached_outputs() noexcept
         / static_cast<long double>(
             std::max(packet_sending_period_microseconds(), 1.0));
     cached_pacing_rate_bytes_per_second_ =
-        static_cast<std::uint64_t>(std::clamp<long double>(
-            rate, 1.0L,
+        static_cast<std::uint64_t>(std::clamp<long double>(rate, 1.0L,
             static_cast<long double>(
                 std::numeric_limits<std::uint64_t>::max())));
 }

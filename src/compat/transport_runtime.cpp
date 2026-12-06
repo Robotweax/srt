@@ -1674,7 +1674,8 @@ void DatagramChannel::dispatch(const PacketView& packet,
         ? packet.data.destination_socket_id
         : packet.control.destination_socket_id;
     const std::shared_ptr<ConnectionRuntime>* runtime_slot = nullptr;
-    const std::shared_ptr<const MulticastIngressBinding>* binding_slot = nullptr;
+    const std::shared_ptr<const MulticastIngressBinding>* binding_slot =
+        nullptr;
     std::shared_ptr<ConnectionRuntime> owned_runtime;
     std::shared_ptr<const MulticastIngressBinding> owned_binding;
     std::shared_ptr<DatagramInbox> setup_inbox;
@@ -2089,8 +2090,8 @@ RuntimePollResult DatagramChannel::poll_connections(
 #if !ROBOTWEAX_SRT_MOBILE_TIMER_PACING
     if (coarse_timer_mode_.load(std::memory_order_relaxed)
         && delay < std::chrono::milliseconds {1}) {
-        const auto now = end_now.has_value() && !injected_now.has_value()
-                && clock == nullptr
+        const auto now =
+            end_now.has_value() && !injected_now.has_value() && clock == nullptr
             ? *end_now
             : std::chrono::steady_clock::now();
         std::lock_guard lifecycle_lock(lifecycle_mutex_);
@@ -2380,8 +2381,8 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
         if (matrix_fec_decoder_)
             matrix_fec_decoder_->set_recovery_validator(validator);
     }
-    session_.configure_packet_filter(
-        filter, static_cast<bool>(row_fec_decoder_)
+    session_.configure_packet_filter(filter,
+        static_cast<bool>(row_fec_decoder_)
             || static_cast<bool>(column_fec_decoder_)
             || static_cast<bool>(matrix_fec_decoder_));
     // ARQ-first FEC is re-checked against the negotiated filter and the
@@ -2733,13 +2734,12 @@ MessageIoResult ConnectionRuntime::queue_group_message(
             now, source_time_microseconds,
             origin_epoch_microseconds_, ttl_milliseconds);
     const bool had_unsent = session_.send_buffer().has_ordinary_unsent();
-    const auto previous_retirement = had_unsent
-        ? session_.next_sender_retirement_deadline()
-        : std::nullopt;
-    const Error queued = session_.queue_group_message(message, first_sequence,
-        message_number, packet_timestamp(source_time_microseconds, now),
-        in_order, now, expiration_microseconds,
-        live_input_framing_per_packet());
+    const auto previous_retirement =
+        had_unsent ? session_.next_sender_retirement_deadline() : std::nullopt;
+    const Error queued =
+        session_.queue_group_message(message, first_sequence, message_number,
+            packet_timestamp(source_time_microseconds, now), in_order, now,
+            expiration_microseconds, live_input_framing_per_packet());
     if (queued == Error::buffer_too_small) {
         note_not_ready(SRT_EPOLL_OUT);
         return {.status = MessageIoStatus::would_block};
@@ -2753,9 +2753,8 @@ MessageIoResult ConnectionRuntime::queue_group_message(
     if (became_full) {
         note_not_ready(SRT_EPOLL_OUT);
     }
-    const auto updated_retirement = had_unsent
-        ? session_.next_sender_retirement_deadline()
-        : std::nullopt;
+    const auto updated_retirement =
+        had_unsent ? session_.next_sender_retirement_deadline() : std::nullopt;
     const bool earlier_retirement = updated_retirement.has_value()
         && (!previous_retirement.has_value()
             || *updated_retirement < *previous_retirement);
@@ -3119,8 +3118,8 @@ MessageIoResult ConnectionRuntime::queue_stream(
         const auto previous_retirement = had_unsent
             ? session_.next_sender_retirement_deadline()
             : std::nullopt;
-        const auto queued = session_.queue_stream(
-            bytes, packet_timestamp(0, now), now, live_input_framing_per_packet());
+        const auto queued = session_.queue_stream(bytes,
+            packet_timestamp(0, now), now, live_input_framing_per_packet());
         if (queued) {
             statistics_.update_send_duration(now, true);
             sample_sender_buffer_statistics(now);
@@ -4332,13 +4331,14 @@ bool ConnectionRuntime::send_data(
         if (frame.size() != srt::detail::PayloadPool::slot_stride
             || packet.payload.size() > maximum_data_payload_size
             || (!packet.payload.empty()
-                && packet.payload.data() != frame.data() + packet_header_size)) {
+                && packet.payload.data()
+                    != frame.data() + packet_header_size)) {
             break_locked(0);
             return false;
         }
-        const auto encoded = encode_packet(
-            {.kind = PacketKind::data, .data = packet.header},
-            frame.first(packet_header_size));
+        const auto encoded =
+            encode_packet({.kind = PacketKind::data, .data = packet.header},
+                frame.first(packet_header_size));
         if (!encoded || encoded.bytes_written != packet_header_size) {
             break_locked(0);
             return false;
@@ -4644,9 +4644,8 @@ ConnectionRuntime::fec_control_packet() const noexcept
     if (column_fec_encoder_) {
         return column_fec_encoder_->control_packet();
     }
-    return matrix_fec_encoder_
-        ? matrix_fec_encoder_->control_packet()
-        : std::nullopt;
+    return matrix_fec_encoder_ ? matrix_fec_encoder_->control_packet()
+                               : std::nullopt;
 }
 
 void ConnectionRuntime::consume_fec_control() noexcept
@@ -5019,8 +5018,8 @@ bool ConnectionRuntime::service_key_rotation(
         const std::uint64_t horizon =
             std::min<std::uint64_t>(peer_idle_timeout_microseconds_,
                 (rtt_has_sample ? rtt_smoothed : 100'000U)
-                    + 2U * cached_key_retry_interval_
-                    + 4ULL * rtt_variation + 10'000U);
+                    + 2U * cached_key_retry_interval_ + 4ULL * rtt_variation
+                    + 10'000U);
         const auto maximum = std::numeric_limits<std::uint64_t>::max();
         const auto scaled = key_peak_sequence_rate_ > maximum / horizon
             ? maximum
@@ -5859,7 +5858,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         ConnectionRuntime& runtime;
         DatagramChannel* previous = nullptr;
         bool active = true;
-        ActiveChannelScope(ConnectionRuntime& owner, DatagramChannel* channel) noexcept
+        ActiveChannelScope(
+            ConnectionRuntime& owner, DatagramChannel* channel) noexcept
             : runtime(owner)
             , previous(std::exchange(owner.active_channel_, channel))
         {
@@ -6251,8 +6251,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                             + srt_gcm_authentication_tag_size) {
                     entry.valid = false;
                     return {
-                        .plaintext = std::span {entry.plaintext}.first(
-                            entry.size),
+                        .plaintext =
+                            std::span {entry.plaintext}.first(entry.size),
                         .position = entry.position,
                     };
                 }
@@ -6273,13 +6273,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                         return false;
                     }
 #endif
-                    if (!process_reliability_packet_locked(
-                            packets[index], now,
+                    if (!process_reliability_packet_locked(packets[index], now,
                             {
                                 .filter_supplied = true,
-                                .defer_feedback =
-                                    index + 1U
-                                        < packets.size(),
+                                .defer_feedback = index + 1U < packets.size(),
                             },
                             false, recovered_auth)) {
                         return false;
@@ -6489,8 +6486,7 @@ RuntimePollResult ConnectionRuntime::poll() noexcept
     return poll(remaining_send_attempts);
 }
 
-RuntimePollResult ConnectionRuntime::poll(
-    std::size_t& remaining_send_attempts,
+RuntimePollResult ConnectionRuntime::poll(std::size_t& remaining_send_attempts,
     DatagramChannel* active_channel) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE

@@ -904,8 +904,7 @@ public:
         const HandshakeMessage& message,
         IpEndpoint peer) noexcept;
     [[nodiscard]] RuntimePollResult poll() noexcept;
-    [[nodiscard]] RuntimePollResult poll(
-        std::size_t& remaining_send_attempts,
+    [[nodiscard]] RuntimePollResult poll(std::size_t& remaining_send_attempts,
         DatagramChannel* active_channel = nullptr) noexcept;
     void apply_options(const SocketOptions& options) noexcept;
     void mark_broken(int system_error) noexcept;
@@ -1025,7 +1024,7 @@ private:
 
     struct PendingDatagram {
         // Leave payload bytes uninitialized; callers always copy [0, size).
-        PendingDatagram() noexcept {}
+        PendingDatagram() noexcept { }
         std::array<std::byte, DatagramEnvelope::maximum_size> bytes;
         std::size_t size = 0;
         DatagramCompletion completion {};
@@ -1062,7 +1061,7 @@ private:
     // Lazily allocated on the first AES-GCM FEC recovery so reconstructed
     // packets validated inside receive_fec_packet() are not decrypted twice.
     struct FecAuthenticatedEntry {
-        FecAuthenticatedEntry() noexcept {}
+        FecAuthenticatedEntry() noexcept { }
         SequenceNumber sequence {};
         EncryptionKey key = EncryptionKey::none;
         std::uint16_t size = 0;
@@ -1147,8 +1146,8 @@ private:
         std::int32_t ttl_milliseconds) noexcept;
     [[nodiscard]] std::size_t live_input_framing_per_packet() const noexcept;
     [[nodiscard]] MessageIoResult try_receive_message_locked(
-        std::span<std::byte> destination, std::uint64_t now,
-        bool& wake_channel, bool& became_not_ready) noexcept;
+        std::span<std::byte> destination, std::uint64_t now, bool& wake_channel,
+        bool& became_not_ready) noexcept;
     [[nodiscard]] RuntimePollResult poll_locked() noexcept;
     [[nodiscard]] std::uint64_t now_microseconds() const noexcept;
     [[nodiscard]] PacketTimestamp packet_timestamp(

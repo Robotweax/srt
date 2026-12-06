@@ -119,8 +119,8 @@ private:
     static std::size_t checked_bytes(std::size_t capacity)
     {
         if (capacity == 0U || capacity >= SequenceNumber::half_range
-            || capacity > std::numeric_limits<std::size_t>::max()
-                    / slot_stride) {
+            || capacity
+                > std::numeric_limits<std::size_t>::max() / slot_stride) {
             throw std::invalid_argument("invalid payload-pool capacity");
         }
         return capacity * slot_stride;

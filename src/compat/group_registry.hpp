@@ -386,17 +386,16 @@ public:
     [[nodiscard]] int set_io_option(
         SRTSOCKET group, SRT_SOCKOPT option,
         const void* value, int value_size) noexcept;
-    bool note_receive_activity(SRTSOCKET group,
-        std::uint64_t group_generation, SRTSOCKET socket,
-        std::uint64_t member_generation) noexcept;
+    bool note_receive_activity(SRTSOCKET group, std::uint64_t group_generation,
+        SRTSOCKET socket, std::uint64_t member_generation) noexcept;
     void note_io_result(
         SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation,
         SRT_MEMBERSTATUS state, int result) noexcept;
-    static void note_io_result(
-        GroupRecord& record, std::uint64_t group_generation,
-        SRTSOCKET socket, std::uint64_t member_generation,
-        SRT_MEMBERSTATUS state, int result) noexcept;
+    static void note_io_result(GroupRecord& record,
+        std::uint64_t group_generation, SRTSOCKET socket,
+        std::uint64_t member_generation, SRT_MEMBERSTATUS state,
+        int result) noexcept;
     // Bilateral extensions negotiated for the member being admitted. Every
     // member of one mirror carries the same setting, so a listener with an
     // IF_OFFERED policy never mixes labeled and unlabeled members.

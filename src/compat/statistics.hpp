@@ -206,10 +206,9 @@ private:
         [[nodiscard]] bool should_sample(
             std::uint64_t now_microseconds) const noexcept
         {
-            return !initialized_
-                || now_microseconds < last_sample_microseconds_
+            return !initialized_ || now_microseconds < last_sample_microseconds_
                 || now_microseconds - last_sample_microseconds_
-                    >= sampling_period_microseconds;
+                >= sampling_period_microseconds;
         }
         void sample(
             std::uint64_t now_microseconds,

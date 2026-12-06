@@ -106,7 +106,10 @@ public:
         std::uint64_t now_microseconds = 0) noexcept;
     [[nodiscard]] std::optional<SequenceRange> take_pending_report(
         std::uint64_t now_microseconds = 0) noexcept;
-    [[nodiscard]] bool has_fresh() const noexcept { return fresh_count_ != 0U; }
+    [[nodiscard]] bool has_fresh() const noexcept
+    {
+        return fresh_count_ != 0U;
+    }
     [[nodiscard]] bool has_pending_report() const noexcept
     {
         return pending_count_ != 0U;

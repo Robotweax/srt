@@ -172,12 +172,11 @@ namespace {
 }
 
 void xor_bytes(std::byte* ROBOTWEAX_SRT_RESTRICT destination,
-    const std::byte* ROBOTWEAX_SRT_RESTRICT source,
-    std::size_t count) noexcept
+    const std::byte* ROBOTWEAX_SRT_RESTRICT source, std::size_t count) noexcept
 {
     std::size_t index = 0;
     for (; index + sizeof(std::uint64_t) <= count;
-         index += sizeof(std::uint64_t)) {
+        index += sizeof(std::uint64_t)) {
         std::uint64_t a = 0;
         std::uint64_t b = 0;
         std::memcpy(&a, destination + index, sizeof(a));
@@ -387,12 +386,9 @@ Error RowFecEncoder::feed_source(
             wire_packet.payload.size());
     timestamp_recovery_ ^=
         wire_packet.data.timestamp.value();
-    accumulate_payload(
-        std::span{control_payload_}.subspan(
-            fec_filter_header_size,
-            maximum_payload_size_),
-        accumulated_size_,
-        wire_packet.payload);
+    accumulate_payload(std::span {control_payload_}.subspan(
+                           fec_filter_header_size, maximum_payload_size_),
+        accumulated_size_, wire_packet.payload);
     ++collected_;
 
     if (position == columns_ - 1U) {
@@ -751,8 +747,8 @@ RowFecReceiveResult RowFecDecoder::try_reconstruct(
         return {.error = Error::invalid_control_payload};
     }
     const auto payload = recovery_payload(group);
-    const std::size_t copied = std::min<std::size_t>(
-        group.length_recovery, group.accumulated_size);
+    const std::size_t copied =
+        std::min<std::size_t>(group.length_recovery, group.accumulated_size);
     if (copied != 0U) {
         std::memcpy(reconstructed_payload_.data(), payload.data(), copied);
     }
@@ -1221,9 +1217,7 @@ Error ColumnFecEncoder::feed_source(
     group.timestamp_recovery ^=
         wire_packet.data.timestamp.value();
     accumulate_payload(
-        recovery_payload(group),
-        group.accumulated_size,
-        wire_packet.payload);
+        recovery_payload(group), group.accumulated_size, wire_packet.payload);
     ++group.collected;
     if (group.collected == rows_) {
         finish_group(
@@ -1710,8 +1704,8 @@ ColumnFecDecoder::try_reconstruct(
               group.missing_position_xor)
             * columns_;
     const auto payload = recovery_payload(group);
-    const std::size_t copied = std::min<std::size_t>(
-        group.length_recovery, group.accumulated_size);
+    const std::size_t copied =
+        std::min<std::size_t>(group.length_recovery, group.accumulated_size);
     if (copied != 0U) {
         std::memcpy(reconstructed_payload_.data(), payload.data(), copied);
     }
@@ -1783,8 +1777,7 @@ void ColumnFecDecoder::update_next_expiry_index() noexcept
 {
     const std::uint32_t column = expiry_order_[expire_order_pos_];
     const std::uint64_t offset =
-        first_base(column)
-        + static_cast<std::uint64_t>(rows_ - 1U) * columns_;
+        first_base(column) + static_cast<std::uint64_t>(rows_ - 1U) * columns_;
     const std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
     if (expire_series_ > (maximum - offset) / matrix_size_) {
         next_expiry_index_ = maximum;
@@ -1809,7 +1802,7 @@ void ColumnFecDecoder::expire_group(
         } else if (group->collected < rows_) {
             const auto words = received_words(*group);
             for (std::size_t word_index = 0; word_index < words.size();
-                 ++word_index) {
+                ++word_index) {
                 const std::uint32_t word_base =
                     static_cast<std::uint32_t>(word_index * 64U);
                 const std::uint32_t remaining = rows_ - word_base;
@@ -2013,8 +2006,7 @@ ColumnFecReceiveResult ColumnFecDecoder::receive(const PacketView& wire_packet,
             return finish_result({
                 .consume_control_packet = true});
         }
-        const Error error = clip_control(
-            *group, wire_packet, control);
+        const Error error = clip_control(*group, wire_packet, control);
         if (error != Error::none) {
             return {
                 .error = error,

@@ -76,7 +76,10 @@ public:
     ReceiveBuffer& operator=(ReceiveBuffer&&) noexcept = default;
     ReceiveBuffer& operator=(const ReceiveBuffer& other);
 
-    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] std::size_t capacity() const noexcept
+    {
+        return capacity_;
+    }
     [[nodiscard]] std::size_t occupied() const noexcept { return occupied_; }
     [[nodiscard]] std::size_t available() const noexcept { return capacity() - occupied_; }
     // Sequence space available beyond the furthest received or resolved slot.
@@ -173,8 +176,8 @@ private:
     [[nodiscard]] std::optional<BufferedMessageInfo>
     query_first_buffered_packet(std::size_t* inspected) const noexcept;
 
-    void update_bit_index(std::span<std::uint64_t> index,
-        std::size_t position, bool occupied) noexcept;
+    void update_bit_index(std::span<std::uint64_t> index, std::size_t position,
+        bool occupied) noexcept;
     void index_occupied(
         std::size_t position, bool occupied, bool storage = true) noexcept;
     // Precondition: base < capacity_ and offset <= capacity_.

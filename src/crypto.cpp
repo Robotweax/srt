@@ -373,9 +373,8 @@ SharedTransmitKeySchedule::SharedTransmitKeySchedule(
             (configuration_.refresh_rate_packets - 1U) / 2U);
     announcement_threshold_ = configuration_.refresh_rate_packets
         - configuration_.preannouncement_packets;
-    refresh_is_power_of_two_ =
-        (configuration_.refresh_rate_packets
-            & (configuration_.refresh_rate_packets - 1U))
+    refresh_is_power_of_two_ = (configuration_.refresh_rate_packets
+                                   & (configuration_.refresh_rate_packets - 1U))
         == 0U;
     if (refresh_is_power_of_two_) {
         refresh_mask_ = configuration_.refresh_rate_packets - 1U;
@@ -2725,17 +2724,19 @@ Error CryptoSession::open(const DataHeader& header,
     // a failed attempt leaves encrypted input untouched. When disjoint (the
     // common runtime path), decrypt directly into plaintext and erase the full
     // destination via reject() on any failure before returning.
-    const auto overlaps_output = [&](std::span<const std::byte> input) noexcept {
-        if (input.empty() || ciphertext.empty()) {
-            return false;
-        }
-        const auto begin = reinterpret_cast<std::uintptr_t>(plaintext.data());
-        const auto end = begin + ciphertext.size();
-        const auto input_begin =
-            reinterpret_cast<std::uintptr_t>(input.data());
-        const auto input_end = input_begin + input.size();
-        return std::max(begin, input_begin) < std::min(end, input_end);
-    };
+    const auto overlaps_output =
+        [&](std::span<const std::byte> input) noexcept {
+            if (input.empty() || ciphertext.empty()) {
+                return false;
+            }
+            const auto begin =
+                reinterpret_cast<std::uintptr_t>(plaintext.data());
+            const auto end = begin + ciphertext.size();
+            const auto input_begin =
+                reinterpret_cast<std::uintptr_t>(input.data());
+            const auto input_end = input_begin + input.size();
+            return std::max(begin, input_begin) < std::min(end, input_end);
+        };
     const bool use_scratch =
         overlaps_output(ciphertext) || overlaps_output(authentication_tag);
     std::array<std::byte, maximum_data_payload_size> scratch;

@@ -28,7 +28,7 @@ constexpr auto canonical_null = [] {
     std::uint64_t all_ones = ~std::uint64_t {0};
     const std::byte* cursor = unit + 4U;
     for (std::size_t word = 0; word < (unit_size - 4U) / sizeof(std::uint64_t);
-         ++word) {
+        ++word) {
         std::uint64_t value = 0;
         std::memcpy(&value, cursor + word * sizeof(std::uint64_t),
             sizeof(std::uint64_t));

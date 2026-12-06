@@ -1158,8 +1158,8 @@ TEST(compat_runtime_short_ttl_queue_wakes_timed_channel_when_flow_blocked)
     };
     SocketOptions options;
     REQUIRE_EQ(options.set(SocketOption::too_late_packet_drop, 0), Error::none);
-    auto runtime = std::make_shared<ConnectionRuntime>(
-        ConnectionRuntime::Configuration {
+    auto runtime =
+        std::make_shared<ConnectionRuntime>(ConnectionRuntime::Configuration {
             .channel = channel,
             .peer = {.address = {192, 0, 2, 22}, .port = 10'022},
             .peer_socket_id = 0x3402U,

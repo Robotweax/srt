@@ -76,7 +76,7 @@ inline constexpr std::size_t maximum_loss_ranges_per_report =
     maximum_data_payload_size / (2U * sizeof(std::uint32_t));
 
 struct ReliabilityActions {
-    struct UninitializedStorage {};
+    struct UninitializedStorage { };
     static constexpr std::size_t value_capacity = 4;
 
     struct ActionStorage {
@@ -166,8 +166,7 @@ struct ReliabilityActions {
             std::construct_at(&loss_range_storage_);
             loss_range_storage_active_ = true;
         }
-        return std::span {loss_range_storage_}.subspan(
-            loss_range_storage_size);
+        return std::span {loss_range_storage_}.subspan(loss_range_storage_size);
     }
 
     void commit_loss_report(std::size_t range_count) noexcept
@@ -188,8 +187,8 @@ struct ReliabilityActions {
         });
     }
 
-    [[nodiscard]] std::span<const SequenceRange>
-    loss_ranges(const ReliabilityAction& action) const noexcept
+    [[nodiscard]] std::span<const SequenceRange> loss_ranges(
+        const ReliabilityAction& action) const noexcept
     {
         if (action.loss_range_count == 0U) {
             return action.kind == ReliabilityActionKind::loss_report
@@ -217,8 +216,8 @@ private:
 
     void copy_loss_ranges(const ReliabilityActions& other) noexcept
     {
-        const std::size_t count = std::min(
-            loss_range_storage_size, maximum_loss_ranges_per_report);
+        const std::size_t count =
+            std::min(loss_range_storage_size, maximum_loss_ranges_per_report);
         if (count == 0U || !other.loss_range_storage_active_) {
             loss_range_storage_size = 0U;
             return;

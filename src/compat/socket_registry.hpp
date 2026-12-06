@@ -227,8 +227,7 @@ private:
 #endif
     [[nodiscard]] Shard& shard_for(SRTSOCKET socket) noexcept
     {
-        const auto mixed =
-            static_cast<std::uint32_t>(socket) * 2654435761U;
+        const auto mixed = static_cast<std::uint32_t>(socket) * 2654435761U;
         return shards_[mixed >> 27U];
     }
 

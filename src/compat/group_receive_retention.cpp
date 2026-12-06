@@ -121,7 +121,7 @@ void GroupReceiveRetention::retain(
         identities.reserve(packets_);
         for (const auto& existing : batches_) {
             for (std::size_t i = existing.head;
-                 i < existing.copies.messages.size(); ++i) {
+                i < existing.copies.messages.size(); ++i) {
                 const auto& retained = existing.copies.messages[i];
                 identities.emplace_back(retained.first_sequence.value(),
                     retained.next_sequence.value());
@@ -204,7 +204,7 @@ RuntimeReceiveSnapshot GroupReceiveRetention::snapshot(
     const BufferedMessageCopy* selected = nullptr;
     for (auto& batch : batches_) {
         for (std::size_t i = batch.head; i < batch.copies.messages.size();
-             ++i) {
+            ++i) {
             const auto& message = batch.copies.messages[i];
             if (message.first_sequence.distance_from(expected) < 0) {
                 continue;
