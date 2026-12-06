@@ -2547,12 +2547,21 @@ MessageIoResult ConnectionRuntime::queue_message(
         : Clock::time_point{};
     for (;;) {
         const bool had_unsent = session_.send_buffer().has_ordinary_unsent();
+        const auto previous_retirement = had_unsent
+            ? session_.next_sender_retirement_deadline()
+            : std::nullopt;
         const auto result = try_queue_message_locked(
             message, source_time_microseconds, in_order, ttl_milliseconds);
         if (result.status == MessageIoStatus::success) {
             const bool became_full = session_.send_buffer().available() == 0U;
+            const auto updated_retirement = had_unsent
+                ? session_.next_sender_retirement_deadline()
+                : std::nullopt;
+            const bool earlier_retirement = updated_retirement.has_value()
+                && (!previous_retirement.has_value()
+                    || *updated_retirement < *previous_retirement);
             lock.unlock();
-            if (!had_unsent) {
+            if (!had_unsent || earlier_retirement) {
                 notify_channel_send_work();
             }
             if (became_full) {
@@ -2724,6 +2733,9 @@ MessageIoResult ConnectionRuntime::queue_group_message(
             now, source_time_microseconds,
             origin_epoch_microseconds_, ttl_milliseconds);
     const bool had_unsent = session_.send_buffer().has_ordinary_unsent();
+    const auto previous_retirement = had_unsent
+        ? session_.next_sender_retirement_deadline()
+        : std::nullopt;
     const Error queued = session_.queue_group_message(message, first_sequence,
         message_number, packet_timestamp(source_time_microseconds, now),
         in_order, now, expiration_microseconds,
@@ -2741,6 +2753,12 @@ MessageIoResult ConnectionRuntime::queue_group_message(
     if (became_full) {
         note_not_ready(SRT_EPOLL_OUT);
     }
+    const auto updated_retirement = had_unsent
+        ? session_.next_sender_retirement_deadline()
+        : std::nullopt;
+    const bool earlier_retirement = updated_retirement.has_value()
+        && (!previous_retirement.has_value()
+            || *updated_retirement < *previous_retirement);
     const MessageIoResult result {
         .status = MessageIoStatus::success,
         .bytes = message.size(),
@@ -2749,7 +2767,7 @@ MessageIoResult ConnectionRuntime::queue_group_message(
         .next_sequence = session_.send_buffer().next_sequence(),
     };
     lock.unlock();
-    if (!had_unsent) {
+    if (!had_unsent || earlier_retirement) {
         notify_channel_send_work();
     }
     if (became_full) {
@@ -3098,6 +3116,9 @@ MessageIoResult ConnectionRuntime::queue_stream(
         const std::uint32_t message_number =
             session_.next_message_number();
         const bool had_unsent = session_.send_buffer().has_ordinary_unsent();
+        const auto previous_retirement = had_unsent
+            ? session_.next_sender_retirement_deadline()
+            : std::nullopt;
         const auto queued = session_.queue_stream(
             bytes, packet_timestamp(0, now), now, live_input_framing_per_packet());
         if (queued) {
@@ -3107,13 +3128,19 @@ MessageIoResult ConnectionRuntime::queue_stream(
             if (became_full) {
                 note_not_ready(SRT_EPOLL_OUT);
             }
+            const auto updated_retirement = had_unsent
+                ? session_.next_sender_retirement_deadline()
+                : std::nullopt;
+            const bool earlier_retirement = updated_retirement.has_value()
+                && (!previous_retirement.has_value()
+                    || *updated_retirement < *previous_retirement);
             const MessageIoResult result {
                 .status = MessageIoStatus::success,
                 .bytes = queued.bytes_accepted,
                 .message_number = message_number,
             };
             lock.unlock();
-            if (!had_unsent) {
+            if (!had_unsent || earlier_retirement) {
                 notify_channel_send_work();
             }
             if (became_full) {
@@ -4479,7 +4506,8 @@ bool ConnectionRuntime::send_data(
         // All multicast originals and aggregated repairs use the same source.
         // The independent channel is send-only and never owns member routes.
         const auto pinned = group_data_egress_.transmit_channel
-            ? ChannelPin {.raw = group_data_egress_.transmit_channel.get()}
+            ? ChannelPin {.owned = {},
+                  .raw = group_data_egress_.transmit_channel.get()}
             : pin_channel_locked();
         if (!pinned) {
             if (repeat_decision.multicast) {

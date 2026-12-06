@@ -156,6 +156,10 @@ public:
     [[nodiscard]] Snapshot snapshot() const noexcept;
 
 private:
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
     struct alignas(64) Shard {
         struct TimerSlot {
             Task task;
@@ -216,6 +220,9 @@ private:
         bool stop_requested = false;
         std::thread worker;
     };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
     void run(std::size_t shard_index) noexcept;
 

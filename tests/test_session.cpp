@@ -5191,11 +5191,9 @@ TEST(live_session_periodic_nak_late_ack_does_not_duplicate_delivered_data)
                     REQUIRE(received);
                     REQUIRE(received.receiver_packet_accepted_unique);
                     REQUIRE_EQ(received.receiver_loss_packets, 0U);
-                    for (const auto& action :
-                        std::span {received.actions.values}.first(
-                            received.actions.size)) {
-                        REQUIRE(
-                            action.kind != ReliabilityActionKind::loss_report);
+                    for (std::size_t i = 0; i < received.actions.size; ++i) {
+                        REQUIRE(received.actions.values[i].kind
+                            != ReliabilityActionKind::loss_report);
                     }
                     std::array<std::byte, 1> output {};
                     REQUIRE(receiver.pop_message(output));
@@ -5816,8 +5814,8 @@ TEST(session_low_rtt_loss_reports_do_not_apply_a_second_timer_floor)
         }
         const auto reports = receiver.poll_timers(20'100);
         std::size_t reported_ranges = 0;
-        for (const auto& action :
-            std::span {reports.values}.first(reports.size)) {
+        for (std::size_t i = 0; i < reports.size; ++i) {
+            const auto& action = reports.values[i];
             if (action.kind == ReliabilityActionKind::loss_report) {
                 reported_ranges += reports.loss_ranges(action).size();
             }
@@ -7045,9 +7043,7 @@ StageAStream run_stage_a_live_stream(const SocketOptions& options)
             const auto ranges =
                 action.kind == ReliabilityActionKind::loss_report
                     && action.loss_range_count != 0U
-                ? std::span<const SequenceRange> {actions.loss_range_storage}
-                      .subspan(
-                          action.loss_range_offset, action.loss_range_count)
+                ? actions.loss_ranges(action)
                 : std::span<const SequenceRange> {};
             const auto encoded = ranges.empty()
                 ? encode_reliability_action(action,
@@ -8514,4 +8510,47 @@ TEST(session_keepalives_keep_the_idle_epoch_without_the_drift_tracer)
     // Before its own time the packet is held; at its time it is delivered.
     REQUIRE(!receiver.pop_message_at(output, 1'000'000U + idle - 1U));
     REQUIRE(receiver.pop_message_at(output, 1'000'000U + idle));
+}
+
+TEST(reliability_actions_lazy_storage_copies_and_assigns_cleanly)
+{
+    ReliabilityActions empty;
+    const ReliabilityActions empty_copy {empty};
+    REQUIRE_EQ(empty_copy.size, 0U);
+    REQUIRE_EQ(empty_copy.loss_range_storage_size, 0U);
+
+    ReliabilityActions single;
+    single.push({.kind = ReliabilityActionKind::keepalive});
+    ReliabilityActions single_copy {single};
+    REQUIRE_EQ(single_copy.size, 1U);
+    REQUIRE_EQ(single_copy.values[0].kind, ReliabilityActionKind::keepalive);
+    REQUIRE(single_copy.loss_ranges(single_copy.values[0]).empty());
+
+    // Calling commit_loss_report before activating loss-range storage is a no-op.
+    single.commit_loss_report(1U);
+    REQUIRE_EQ(single.size, 1U);
+
+    ReliabilityActions with_losses;
+    const auto storage = with_losses.available_loss_range_storage();
+    REQUIRE(storage.size() >= 2U);
+    storage[0] = {SequenceNumber {10U}, SequenceNumber {12U}};
+    storage[1] = {SequenceNumber {20U}, SequenceNumber {20U}};
+    with_losses.commit_loss_report(2U);
+    REQUIRE_EQ(with_losses.size, 1U);
+    REQUIRE_EQ(with_losses.loss_range_storage_size, 2U);
+
+    const ReliabilityActions loss_copy {with_losses};
+    REQUIRE_EQ(loss_copy.size, 1U);
+    const auto copied_ranges = loss_copy.loss_ranges(loss_copy.values[0]);
+    REQUIRE_EQ(copied_ranges.size(), 2U);
+    REQUIRE_EQ(copied_ranges[0].first, SequenceNumber {10U});
+    REQUIRE_EQ(copied_ranges[0].last, SequenceNumber {12U});
+    REQUIRE_EQ(copied_ranges[1].first, SequenceNumber {20U});
+
+    // Assigning back to empty resets reported counts without touching inactive storage.
+    single_copy = with_losses;
+    REQUIRE_EQ(single_copy.loss_ranges(single_copy.values[0]).size(), 2U);
+    single_copy = empty;
+    REQUIRE_EQ(single_copy.size, 0U);
+    REQUIRE_EQ(single_copy.loss_range_storage_size, 0U);
 }

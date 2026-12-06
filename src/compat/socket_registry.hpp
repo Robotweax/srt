@@ -211,6 +211,10 @@ private:
     void retire_at_exit() noexcept;
 
     static constexpr std::size_t shard_count = 32;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
     struct alignas(64) Shard {
         ::robotweax::srt::compat::lks::Mutex<
             ::robotweax::srt::compat::lks::Kind::socket_registry>
@@ -218,6 +222,9 @@ private:
         std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>> sockets;
         bool clearing = false;
     };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     [[nodiscard]] Shard& shard_for(SRTSOCKET socket) noexcept
     {
         const auto mixed =

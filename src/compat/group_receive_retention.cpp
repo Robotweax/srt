@@ -76,7 +76,7 @@ void GroupReceiveRetention::discard_before_locked(
             packets_ -= static_cast<std::size_t>(
                 message.next_sequence.distance_from(message.first_sequence));
             bytes_ -= message.payload.size();
-            message.payload = {};
+            std::vector<std::byte> {}.swap(message.payload);
             ++batch.head;
         }
         auto tail_begin =
@@ -286,7 +286,7 @@ MessageIoResult GroupReceiveRetention::receive_message(
                 message.next_sequence.distance_from(message.first_sequence));
             bytes_ -= message.payload.size();
             if (i == batch.head) {
-                message.payload = {};
+                std::vector<std::byte> {}.swap(message.payload);
                 ++batch.head;
             } else {
                 messages.erase(

@@ -115,6 +115,7 @@ private:
     std::size_t byte_size_ = 0;
     std::size_t entry_head_ = 0;
     std::size_t entry_size_ = 0;
+    bool ordered_ = true;
 };
 
 } // namespace robotweax::srt::compat

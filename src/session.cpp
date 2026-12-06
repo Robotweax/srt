@@ -22,29 +22,6 @@
 #endif
 
 namespace robotweax::srt {
-namespace {
-
-template <std::size_t N>
-struct UninitializedRangeArray {
-    struct Empty {};
-    union {
-        Empty uninitialized_;
-        std::array<SequenceRange, N> data;
-    };
-    UninitializedRangeArray() noexcept
-        : uninitialized_()
-    {
-    }
-    ~UninitializedRangeArray() = default;
-    [[nodiscard]] constexpr std::size_t size() const noexcept { return N; }
-    SequenceRange& operator[](std::size_t index) noexcept
-    {
-        return data[index];
-    }
-    SequenceRange* begin() noexcept { return data.data(); }
-};
-
-} // namespace
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
 void extensions::SessionControllerDeleter::operator()(
     ControllerInstance* instance) const noexcept
@@ -1074,9 +1051,9 @@ ReliabilitySession::receive_negative_acknowledgement(
         }
         return;
     }
-    UninitializedRangeArray<maximum_loss_words_per_packet> stale_ranges;
+    std::array<SequenceRange, maximum_loss_words_per_packet> stale_ranges {};
     std::size_t stale_range_count = 0;
-    UninitializedRangeArray<maximum_loss_words_per_packet> current_ranges;
+    std::array<SequenceRange, maximum_loss_words_per_packet> current_ranges {};
     std::size_t current_range_count = 0;
 
     // A canonical group original can be lost on the wire, and reported,
@@ -1120,8 +1097,7 @@ ReliabilitySession::receive_negative_acknowledgement(
                 current_sorted = false;
             }
             previous_current_first = dist;
-            std::construct_at(
-                &current_ranges[current_range_count++], *slices.current);
+            current_ranges[current_range_count++] = *slices.current;
         }
         if (slices.stale.has_value()) {
             auto stale = *slices.stale;
@@ -1136,7 +1112,7 @@ ReliabilitySession::receive_negative_acknowledgement(
                     fail(Error::buffer_too_small);
                     return;
                 }
-                std::construct_at(&stale_ranges[stale_range_count++], stale);
+                stale_ranges[stale_range_count++] = stale;
             }
         }
         validation_payload = validation_payload.subspan(loss.bytes_consumed);
@@ -1144,7 +1120,7 @@ ReliabilitySession::receive_negative_acknowledgement(
     // Normalize relative to the send window, not raw wire values: the
     // window may cross sequence rollover. Duplicate/overlapping ranges
     // must not multiply slot scans or congestion-loss accounting.
-    auto current = std::span {current_ranges.data}.first(current_range_count);
+    auto current = std::span {current_ranges}.first(current_range_count);
     if (!current_sorted) {
         std::sort(current.begin(), current.end(),
             [first](const auto& a, const auto& b) {
@@ -1180,7 +1156,7 @@ ReliabilitySession::receive_negative_acknowledgement(
             return;
         }
         if (!send_buffer_.queue_range_drop_requests(
-                std::span {stale_ranges.data}.first(stale_range_count))) {
+                std::span {stale_ranges}.first(stale_range_count))) {
             fail(Error::buffer_too_small);
             return;
         }
@@ -1190,9 +1166,9 @@ ReliabilitySession::receive_negative_acknowledgement(
     } else {
         // Preview the union transactionally. Storage is bounded independently
         // of the peer's expanded sequence count. Old ACKed work is discarded.
-        UninitializedRangeArray<
+        std::array<SequenceRange,
             pending_nak_capacity + maximum_loss_words_per_packet + 1U>
-            merged;
+            merged {};
         std::size_t merged_count = 0;
         for (std::size_t i = 0; i < pending_nak_count_; ++i) {
             auto range = pending_naks_[i];
@@ -1200,10 +1176,10 @@ ReliabilitySession::receive_negative_acknowledgement(
                 continue;
             if (range.first.distance_from(first) < 0)
                 range.first = first;
-            std::construct_at(&merged[merged_count++], range);
+            merged[merged_count++] = range;
         }
         for (const auto range : current)
-            std::construct_at(&merged[merged_count++], range);
+            merged[merged_count++] = range;
         std::sort(merged.begin(), merged.begin() + merged_count,
             [first](const auto& a, const auto& b) {
                 return a.first.distance_from(first)
@@ -1226,7 +1202,7 @@ ReliabilitySession::receive_negative_acknowledgement(
             return;
         }
         if (!send_buffer_.queue_range_drop_requests(
-                std::span {stale_ranges.data}.first(stale_range_count))) {
+                std::span {stale_ranges}.first(stale_range_count))) {
             fail(Error::buffer_too_small);
             return;
         }

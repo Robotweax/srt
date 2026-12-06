@@ -1138,6 +1138,90 @@ TEST(compat_dispatcher_rearms_a_timed_channel_for_send_work_notification)
     scheduler->stop();
 }
 
+TEST(compat_runtime_short_ttl_queue_wakes_timed_channel_when_flow_blocked)
+{
+    auto scheduler =
+        std::make_shared<RuntimeScheduler>(RuntimeScheduler::Configuration {
+            .shard_count = 1,
+            .queue_capacity_per_shard = 8,
+            .timer_capacity_per_shard = 8,
+        });
+    REQUIRE(scheduler->start());
+
+    auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    std::atomic<std::uint64_t> now {1'000'000U};
+    const auto atomic_now = [](void* context) noexcept -> std::uint64_t {
+        return static_cast<const std::atomic<std::uint64_t>*>(context)->load(
+            std::memory_order_acquire);
+    };
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::too_late_packet_drop, 0), Error::none);
+    auto runtime = std::make_shared<ConnectionRuntime>(
+        ConnectionRuntime::Configuration {
+            .channel = channel,
+            .peer = {.address = {192, 0, 2, 22}, .port = 10'022},
+            .peer_socket_id = 0x3402U,
+            .initial_sequence = SequenceNumber {100U},
+            .flow_window_packets = 1U,
+            .options = options,
+            .origin = ConnectionRuntime::Clock::now(),
+            .now_function = atomic_now,
+            .now_context = &now,
+        });
+    REQUIRE(channel->register_connection(78U, runtime));
+    REQUIRE(channel->start(scheduler, 0U));
+
+    const std::array<std::byte, 4> payload {
+        std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+    // Message 1 fills the 1-packet flow window; message 2 stays unsent with a
+    // long TTL so has_ordinary_unsent() is already true when message 3 arrives.
+    REQUIRE_EQ(runtime->queue_message(payload, 0, true, false, 0, 5'000).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(runtime->queue_message(payload, 0, true, false, 0, 5'000).status,
+        MessageIoStatus::success);
+
+    const auto parked_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds {2};
+    RuntimeScheduler::Snapshot parked {};
+    while (std::chrono::steady_clock::now() < parked_deadline) {
+        parked = scheduler->snapshot();
+        std::size_t sent = 0;
+        {
+            std::lock_guard lock(output.mutex);
+            sent = output.values.size();
+        }
+        if (sent >= 1U && parked.timers == 1U) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    REQUIRE_EQ(parked.timers, 1U);
+
+    // Enqueueing a shorter-TTL message advances next_sender_retirement_deadline
+    // and must cancel the long timer to rearm the channel immediately.
+    REQUIRE_EQ(runtime->queue_message(payload, 0, true, false, 0, 20).status,
+        MessageIoStatus::success);
+
+    const auto wake_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds {200};
+    RuntimeScheduler::Snapshot woke = scheduler->snapshot();
+    while ((woke.timers_canceled <= parked.timers_canceled
+               || woke.completed <= parked.completed)
+        && std::chrono::steady_clock::now() < wake_deadline) {
+        std::this_thread::yield();
+        woke = scheduler->snapshot();
+    }
+    REQUIRE(woke.timers_canceled > parked.timers_canceled);
+    REQUIRE(woke.completed > parked.completed);
+
+    channel->unregister_connection(78U);
+    runtime.reset();
+    channel.reset();
+    scheduler->stop();
+}
+
 TEST(compat_dispatcher_many_channels_share_fixed_scheduler_shards)
 {
     constexpr std::size_t channel_count = 64U;

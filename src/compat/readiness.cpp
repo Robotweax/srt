@@ -228,6 +228,10 @@ bool ReadinessWatch::bind(std::shared_ptr<ReadinessSource> source) noexcept
 
 namespace {
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct SignalState {
     ::robotweax::srt::compat::lks::Mutex<> mutex;
     ::robotweax::srt::compat::lks::ConditionVariable changed;
@@ -237,6 +241,9 @@ struct SignalState {
     alignas(64) std::atomic<std::size_t> waiters {0};
     void retire_at_exit() noexcept { }
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 [[nodiscard]] SignalState& signal_state()
 {

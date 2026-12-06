@@ -1033,7 +1033,7 @@ private:
     };
 
     struct ChannelPin {
-        std::shared_ptr<DatagramChannel> owned;
+        std::shared_ptr<DatagramChannel> owned {};
         DatagramChannel* raw = nullptr;
         [[nodiscard]] explicit operator bool() const noexcept
         {
@@ -1052,7 +1052,7 @@ private:
     {
         if (active_channel_ != nullptr && active_channel_ == channel_raw_
             && !channel_.expired()) {
-            return {.raw = active_channel_};
+            return {.owned = {}, .raw = active_channel_};
         }
         auto owned = channel_.lock();
         DatagramChannel* const raw = owned.get();

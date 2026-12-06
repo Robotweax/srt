@@ -90,4 +90,52 @@ TEST(compat_group_replay_buffer_is_bounded_and_wraps_payload_storage)
     REQUIRE_EQ(replay.size(), 0U);
 }
 
+TEST(compat_group_replay_buffer_finds_out_of_order_and_duplicate_entries)
+{
+    GroupReplayBuffer replay {1024U, 16U};
+    const std::array<std::byte, 4> payload {
+        std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+    const auto append = [&](std::uint32_t seq, std::uint32_t msgno) {
+        return replay.append(payload,
+            {.first_sequence = SequenceNumber {seq},
+                .next_sequence = SequenceNumber {seq}.next(),
+                .message_number = msgno});
+    };
+
+    REQUIRE_EQ(append(10U, 1U), GroupReplayBuffer::AppendResult::success);
+    REQUIRE_EQ(append(30U, 2U), GroupReplayBuffer::AppendResult::success);
+    REQUIRE_EQ(append(20U, 3U), GroupReplayBuffer::AppendResult::success);
+
+    GroupReplayBuffer::Cursor cursor;
+    std::array<std::byte, 4> copied {};
+    GroupReplayMessage metadata;
+    std::size_t copied_size = 0;
+    REQUIRE(replay.begin_at(SequenceNumber {30U}, cursor));
+    REQUIRE(replay.copy_next(cursor, copied, metadata, copied_size));
+    REQUIRE_EQ(metadata.message_number, 2U);
+    REQUIRE(replay.begin_at(SequenceNumber {20U}, cursor));
+    REQUIRE(replay.copy_next(cursor, copied, metadata, copied_size));
+    REQUIRE_EQ(metadata.message_number, 3U);
+    REQUIRE(!replay.begin_at(SequenceNumber {25U}, cursor));
+
+    // Draining down to a single entry restores ordered binary search.
+    REQUIRE_EQ(append(40U, 4U), GroupReplayBuffer::AppendResult::success);
+    replay.acknowledge_before(SequenceNumber {31U});
+    REQUIRE_EQ(replay.size(), 1U);
+    REQUIRE_EQ(append(50U, 5U), GroupReplayBuffer::AppendResult::success);
+    REQUIRE_EQ(append(60U, 6U), GroupReplayBuffer::AppendResult::success);
+    REQUIRE(replay.begin_at(SequenceNumber {50U}, cursor));
+    REQUIRE(!replay.begin_at(SequenceNumber {55U}, cursor));
+
+    // Spanning >= half the 31-bit sequence space falls back to linear scan.
+    replay.clear();
+    REQUIRE_EQ(append(10U, 1U), GroupReplayBuffer::AppendResult::success);
+    REQUIRE_EQ(
+        append(0x4000'0000U, 2U), GroupReplayBuffer::AppendResult::success);
+    REQUIRE_EQ(
+        append(0x7fff'fff0U, 3U), GroupReplayBuffer::AppendResult::success);
+    REQUIRE(replay.begin_at(SequenceNumber {0x4000'0000U}, cursor));
+    REQUIRE(replay.begin_at(SequenceNumber {0x7fff'fff0U}, cursor));
+}
+
 } // namespace
