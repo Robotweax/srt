@@ -1533,8 +1533,12 @@ TEST(compat_group_coordinator_full_send_does_not_self_wake_readiness_observer)
     REQUIRE(watch.bind(f.actor->readiness_source()));
 
     REQUIRE_EQ(f.send(), Status::accepted);
+    const auto before_fill = observer.arm_wait();
     REQUIRE_EQ(f.send(), Status::accepted);
     REQUIRE(!f.actor->snapshot().writable);
+    // Transitioning writable true -> false must dirty observers so epoll clears
+    // cached SRT_EPOLL_OUT immediately.
+    REQUIRE(observer.generation() != before_fill);
     const auto low_before = f.actor->readiness_source()->low_epochs().out;
     REQUIRE(low_before >= 1U);
 

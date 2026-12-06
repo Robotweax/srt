@@ -790,7 +790,7 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
     case PacketFilterArqLevel::never:
         return;
     }
-    if (!losses->has_pending_report()) {
+    if (losses == nullptr || !losses->has_pending_report()) {
         return;
     }
     const std::size_t range_count = losses->take_pending_reports(

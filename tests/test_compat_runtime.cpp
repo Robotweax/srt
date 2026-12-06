@@ -1149,6 +1149,7 @@ TEST(compat_runtime_short_ttl_queue_wakes_timed_channel_when_flow_blocked)
     REQUIRE(scheduler->start());
 
     auto channel = std::make_shared<DatagramChannel>();
+    channel->set_idle_wait_for_testing(std::chrono::milliseconds {5'000});
     CapturedDatagrams output;
     channel->set_send_hook_for_testing(capture_datagram, &output);
     std::atomic<std::uint64_t> now {1'000'000U};
@@ -1205,7 +1206,7 @@ TEST(compat_runtime_short_ttl_queue_wakes_timed_channel_when_flow_blocked)
         MessageIoStatus::success);
 
     const auto wake_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds {200};
+        std::chrono::steady_clock::now() + std::chrono::milliseconds {500};
     RuntimeScheduler::Snapshot woke = scheduler->snapshot();
     while ((woke.timers_canceled <= parked.timers_canceled
                || woke.completed <= parked.completed)

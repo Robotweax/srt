@@ -900,7 +900,7 @@ void GroupSendCoordinator::update_readiness(bool force_notify) noexcept
                 && source_writable()));
     if (!state_.writable)
         readiness_->note_not_ready(SRT_EPOLL_OUT);
-    if (force_notify || (state_.writable && !was_writable))
+    if (force_notify || state_.writable != was_writable)
         ReadinessSignal::notify(*readiness_);
 }
 GroupSendCoordinator::Snapshot GroupSendCoordinator::snapshot() const noexcept

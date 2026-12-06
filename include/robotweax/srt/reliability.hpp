@@ -143,6 +143,9 @@ private:
     // report pending. Both let the per-packet paths skip a full walk.
     std::size_t fresh_count_ = 0;
     std::size_t pending_count_ = 0;
+    // True while all entries advance monotonically within one half-range from
+    // entries_[0].range.first, permitting single-origin binary search/merge.
+    bool single_epoch_ = true;
 };
 
 } // namespace robotweax::srt

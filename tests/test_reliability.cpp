@@ -603,6 +603,67 @@ TEST(receive_loss_list_sorted_batch_rejects_overlap_without_mutation)
     REQUIRE(!losses.take_pending_report().has_value());
 }
 
+TEST(receive_loss_list_sorted_batch_rejects_full_space_wraparound_overlap)
+{
+    ReceiveLossList losses {8};
+    const std::array wrapped_duplicate {
+        SequenceRange {SequenceNumber {0}, SequenceNumber {0}},
+        SequenceRange {
+            SequenceNumber {900'000'000U}, SequenceNumber {900'000'000U}},
+        SequenceRange {
+            SequenceNumber {1'800'000'000U}, SequenceNumber {1'800'000'000U}},
+        SequenceRange {SequenceNumber {0}, SequenceNumber {0}},
+    };
+    REQUIRE(!losses.can_insert_all_sorted(wrapped_duplicate));
+    REQUIRE(!losses.insert_sorted_batch(wrapped_duplicate, 0));
+    REQUIRE_EQ(losses.size(), 0U);
+
+    // Invalid range after a cross-half-range step must also fail closed.
+    const std::array wrapped_invalid {
+        SequenceRange {SequenceNumber {0}, SequenceNumber {0}},
+        SequenceRange {
+            SequenceNumber {900'000'000U}, SequenceNumber {900'000'000U}},
+        SequenceRange {
+            SequenceNumber {1'800'000'000U}, SequenceNumber {1'800'000'000U}},
+        SequenceRange {SequenceNumber {20}, SequenceNumber {10}},
+    };
+    REQUIRE(!losses.can_insert_all_sorted(wrapped_invalid));
+    REQUIRE(!losses.insert_sorted_batch(wrapped_invalid, 0));
+    REQUIRE_EQ(losses.size(), 0U);
+
+    // A batch that fits inside one half-range on its own, combined with an
+    // existing entry outside that shared half-range, must fall back instead of
+    // wrapping max_last against min_first.
+    REQUIRE(losses.insert_sorted({SequenceNumber {0}, SequenceNumber {0}}, 0));
+    const std::array cross_epoch_batch {
+        SequenceRange {
+            SequenceNumber {900'000'000U}, SequenceNumber {900'000'000U}},
+        SequenceRange {
+            SequenceNumber {1'900'000'000U}, SequenceNumber {1'900'000'000U}},
+    };
+    REQUIRE(losses.can_insert_all_sorted(cross_epoch_batch));
+    REQUIRE(losses.insert_sorted_batch(cross_epoch_batch, 0));
+    REQUIRE_EQ(losses.size(), 3U);
+    const std::array overlapping_after_cross_epoch {
+        SequenceRange {
+            SequenceNumber {1'950'000'000U}, SequenceNumber {1'950'000'000U}},
+        SequenceRange {
+            SequenceNumber {900'000'000U}, SequenceNumber {900'000'000U}},
+    };
+    REQUIRE(!losses.can_insert_all_sorted(overlapping_after_cross_epoch));
+    REQUIRE(!losses.insert_sorted_batch(overlapping_after_cross_epoch, 0));
+    REQUIRE_EQ(losses.size(), 3U);
+
+    const auto first = losses.take_pending_report();
+    const auto second = losses.take_pending_report();
+    const auto third = losses.take_pending_report();
+    REQUIRE(first.has_value() && second.has_value() && third.has_value());
+    REQUIRE_EQ(first->first, SequenceNumber {1'900'000'000U});
+    REQUIRE_EQ(second->first, SequenceNumber {0});
+    REQUIRE_EQ(third->first, SequenceNumber {900'000'000U});
+    REQUIRE(!losses.take_pending_report().has_value());
+}
+
 TEST(
     receive_loss_list_keeps_retry_times_when_ranges_split_and_reports_are_bounded)
 {

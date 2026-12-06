@@ -108,6 +108,69 @@ std::size_t ReceiveLossList::lower_bound(SequenceNumber sequence) const noexcept
     return low;
 }
 
+namespace {
+
+[[nodiscard]] bool ranges_overlap(
+    const SequenceRange& left, const SequenceRange& right) noexcept
+{
+    const bool left_starts_by_right_end =
+        left.first.distance_from(right.last) <= 0;
+    const bool right_starts_by_left_end =
+        right.first.distance_from(left.last) <= 0;
+    return left_starts_by_right_end && right_starts_by_left_end;
+}
+
+[[nodiscard]] bool is_strictly_sorted_disjoint(
+    std::span<const SequenceRange> ranges, bool& has_invalid_range) noexcept
+{
+    has_invalid_range = false;
+    if (ranges.empty()) {
+        return true;
+    }
+    const SequenceNumber origin = ranges.front().first;
+    std::int32_t previous_last = 0;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        if (ranges[index].last.distance_from(ranges[index].first) < 0) {
+            has_invalid_range = true;
+            return false;
+        }
+        const std::int32_t first_offset =
+            ranges[index].first.distance_from(origin);
+        const std::int32_t last_offset =
+            ranges[index].last.distance_from(origin);
+        if (first_offset < 0 || last_offset < first_offset) {
+            return false;
+        }
+        if (index != 0U && first_offset <= previous_last) {
+            return false;
+        }
+        previous_last = last_offset;
+    }
+    return true;
+}
+
+// Given two valid sequences that are each monotonic within one half-range from
+// their own first endpoint, verify whether both fit monotonically within one
+// half-range from their shared earliest endpoint `origin`.
+[[nodiscard]] bool shares_single_sequence_origin(SequenceRange left_first_range,
+    SequenceRange left_last_range, SequenceRange right_first_range,
+    SequenceRange right_last_range, SequenceNumber& origin) noexcept
+{
+    origin = left_first_range.first.distance_from(right_first_range.first) <= 0
+        ? left_first_range.first
+        : right_first_range.first;
+    const std::int32_t left_first =
+        left_first_range.first.distance_from(origin);
+    const std::int32_t left_last = left_last_range.last.distance_from(origin);
+    const std::int32_t right_first =
+        right_first_range.first.distance_from(origin);
+    const std::int32_t right_last = right_last_range.last.distance_from(origin);
+    return left_first >= 0 && left_last >= left_first && right_first >= 0
+        && right_last >= right_first;
+}
+
+} // namespace
+
 bool ReceiveLossList::add(
     SequenceRange range, std::uint32_t initial_ttl) noexcept
 {
@@ -122,6 +185,11 @@ bool ReceiveLossList::add_all(
     }
 
     for (const auto& range : ranges) {
+        if (size_ != 0U && single_epoch_) {
+            SequenceNumber origin {};
+            single_epoch_ = shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, range, range, origin);
+        }
         entries_[size_] = {
             .range = range,
             .ttl = initial_ttl,
@@ -140,17 +208,31 @@ bool ReceiveLossList::insert_sorted(
     if (range.last.distance_from(range.first) < 0) {
         return false;
     }
-    std::size_t low = 0;
-    std::size_t high = size_;
-    while (low < high) {
-        const std::size_t middle = low + (high - low) / 2U;
-        if (entries_[middle].range.first.distance_from(range.first) < 0) {
-            low = middle + 1U;
-        } else {
-            high = middle;
+    std::size_t position = 0;
+    SequenceNumber origin {};
+    const bool keep_single_epoch = size_ == 0U
+        || (single_epoch_
+            && shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, range, range, origin));
+    if (size_ != 0U && keep_single_epoch) {
+        const std::int32_t target = range.first.distance_from(origin);
+        std::size_t low = 0;
+        std::size_t high = size_;
+        while (low < high) {
+            const std::size_t middle = low + (high - low) / 2U;
+            if (entries_[middle].range.first.distance_from(origin) < target) {
+                low = middle + 1U;
+            } else {
+                high = middle;
+            }
+        }
+        position = low;
+    } else {
+        while (position < size_
+            && entries_[position].range.first.distance_from(range.first) < 0) {
+            ++position;
         }
     }
-    const std::size_t position = low;
     // Skip fully covered ranges, but reject partial overlaps without mutation.
     if (position > 0U) {
         const SequenceRange& previous = entries_[position - 1U].range;
@@ -168,6 +250,7 @@ bool ReceiveLossList::insert_sorted(
     if (size_ >= admission_capacity_) {
         return false;
     }
+    single_epoch_ = keep_single_epoch;
     for (std::size_t source = size_; source > position; --source) {
         entries_[source] = entries_[source - 1U];
     }
@@ -181,38 +264,6 @@ bool ReceiveLossList::insert_sorted(
     ++size_;
     return true;
 }
-
-namespace {
-
-[[nodiscard]] bool ranges_overlap(
-    const SequenceRange& left, const SequenceRange& right) noexcept
-{
-    const bool left_starts_by_right_end =
-        left.first.distance_from(right.last) <= 0;
-    const bool right_starts_by_left_end =
-        right.first.distance_from(left.last) <= 0;
-    return left_starts_by_right_end && right_starts_by_left_end;
-}
-
-[[nodiscard]] bool is_strictly_sorted_disjoint(
-    std::span<const SequenceRange> ranges, bool& has_invalid_range) noexcept
-{
-    has_invalid_range = false;
-    for (std::size_t index = 0; index < ranges.size(); ++index) {
-        if (ranges[index].last.distance_from(ranges[index].first) < 0) {
-            has_invalid_range = true;
-            return false;
-        }
-        if (index != 0U
-            && ranges[index].first.distance_from(ranges[index - 1U].last)
-                <= 0) {
-            return false;
-        }
-    }
-    return ranges.back().last.distance_from(ranges.front().first) >= 0;
-}
-
-} // namespace
 
 bool ReceiveLossList::can_insert_all_sorted(
     std::span<const SequenceRange> ranges) const noexcept
@@ -229,16 +280,11 @@ bool ReceiveLossList::can_insert_all_sorted(
         if (size_ == 0U) {
             return true;
         }
-        const SequenceNumber min_first =
-            entries_[0].range.first.distance_from(ranges.front().first) <= 0
-            ? entries_[0].range.first
-            : ranges.front().first;
-        const SequenceNumber max_last =
-            entries_[size_ - 1U].range.last.distance_from(ranges.back().last)
-                >= 0
-            ? entries_[size_ - 1U].range.last
-            : ranges.back().last;
-        if (max_last.distance_from(min_first) >= 0) {
+        SequenceNumber min_first {};
+        if (single_epoch_
+            && shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, ranges.front(), ranges.back(),
+                min_first)) {
             const auto first_offset =
                 ranges.front().first.distance_from(min_first);
             std::size_t low = 0;
@@ -314,18 +360,14 @@ bool ReceiveLossList::insert_sorted_batch(
                 note_added(entries_[i]);
             }
             size_ = ranges.size();
+            single_epoch_ = true;
             return true;
         }
-        const SequenceNumber min_first =
-            entries_[0].range.first.distance_from(ranges.front().first) <= 0
-            ? entries_[0].range.first
-            : ranges.front().first;
-        const SequenceNumber max_last =
-            entries_[size_ - 1U].range.last.distance_from(ranges.back().last)
-                >= 0
-            ? entries_[size_ - 1U].range.last
-            : ranges.back().last;
-        if (max_last.distance_from(min_first) >= 0) {
+        SequenceNumber min_first {};
+        if (single_epoch_
+            && shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, ranges.front(), ranges.back(),
+                min_first)) {
             const auto first_offset =
                 ranges.front().first.distance_from(min_first);
             std::size_t low = 0;
@@ -423,6 +465,9 @@ void ReceiveLossList::erase(std::size_t index) noexcept
     }
     --size_;
     entries_[size_] = {};
+    if (size_ <= 1U) {
+        single_epoch_ = true;
+    }
 }
 
 ReceiveLossRemoval ReceiveLossList::remove(
@@ -509,6 +554,9 @@ void ReceiveLossList::remove_through(
     for (std::size_t index = size_; index < previous_size; ++index) {
         entries_[index] = {};
     }
+    if (size_ <= 1U) {
+        single_epoch_ = true;
+    }
 }
 
 bool ReceiveLossList::remove_range(SequenceRange range) noexcept
@@ -580,6 +628,9 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
         }
         for (std::size_t i = size_; i < previous_size; ++i) {
             entries_[i] = {};
+        }
+        if (size_ <= 1U) {
+            single_epoch_ = true;
         }
     }
     return true;
