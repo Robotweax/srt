@@ -553,6 +553,63 @@ TEST(listener_connection_setup_actor_connects_hsv5_on_its_affinity_shard)
     scheduler->stop();
 }
 
+TEST(
+    listener_connection_setup_actor_publishes_admitted_authenticated_parameters)
+{
+    auto scheduler = std::make_shared<RuntimeScheduler>(
+        RuntimeScheduler::Configuration {.shard_count = 1,
+            .queue_capacity_per_shard = 8,
+            .timer_capacity_per_shard = 4});
+    REQUIRE(scheduler->start());
+    auto inbox = std::make_shared<DatagramInbox>(2);
+    auto admission = setup_admission(ListenerHandshakeProtocol::hsv5);
+    auto config = setup_configuration();
+    SessionAuthenticationParameters offer;
+    offer.caller_nonce[0] = std::byte {1};
+    auto challenge = offer;
+    challenge.listener_nonce[0] = std::byte {2};
+    challenge.proof[0] = std::byte {3};
+    auto finish = challenge;
+    finish.proof[0] = std::byte {4};
+    admission.conclusion.message.has_session_authentication = true;
+    admission.conclusion.message.session_authentication = offer;
+    config.hsv5.require_session_authentication = true;
+    config.hsv5.session_authentication = challenge;
+    config.hsv5.session_authentication_confirmation = finish;
+    auto actor = std::make_shared<ListenerConnectionSetupActor>(
+        scheduler, 0U, inbox, admission, config, 1U);
+    REQUIRE_EQ(actor->start(
+                   std::chrono::steady_clock::now() + std::chrono::seconds {2}),
+        ListenerConnectionSetupDispatchStatus::completed);
+    const auto response = actor->wait();
+    REQUIRE_EQ(
+        response.setup.hsv5_actions.values[0].kind, HandshakeActionKind::send);
+
+    HandshakeAction confirmation;
+    confirmation.kind = HandshakeActionKind::send;
+    confirmation.packet = admission.conclusion.message.packet;
+    confirmation.packet.request = HandshakeRequest::agreement;
+    confirmation.packet.extension_field = handshake_extension_flag_config;
+    confirmation.packet.maximum_transmission_unit = 1000;
+    confirmation.has_session_authentication = true;
+    confirmation.session_authentication = finish;
+    std::array<std::byte, 1500> bytes {};
+    const auto encoded = encode_handshake_datagram(
+        confirmation, PacketTimestamp {9100}, setup_listener_socket_id, bytes);
+    REQUIRE(encoded);
+    REQUIRE(inbox->push(std::span {bytes}.first(encoded.bytes_written),
+        admission.conclusion.peer));
+    REQUIRE(actor->complete_result());
+    const auto result = actor->wait();
+    REQUIRE_EQ(result.setup.outcome, ListenerConnectionSetupOutcome::connected);
+    REQUIRE_EQ(result.peer_handshake.packet.maximum_transmission_unit,
+        admission.conclusion.message.packet.maximum_transmission_unit);
+    REQUIRE_EQ(
+        result.peer_control.timestamp, admission.conclusion.control.timestamp);
+    actor->stop();
+    scheduler->stop();
+}
+
 TEST(listener_connection_setup_actor_notifies_a_nonblocking_result_consumer)
 {
     auto scheduler =

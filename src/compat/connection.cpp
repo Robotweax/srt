@@ -3988,10 +3988,14 @@ public:
                 return std::nullopt;
             }
         }
-        peer_maximum_segment_size_ =
-            decoded.message.packet.maximum_transmission_unit;
-        peer_handshake_timestamp_ = decoded.control.timestamp;
-        peer_socket_id_ = decoded.message.packet.socket_id;
+        if (!setup_.options.experimental_acp1()
+            || decoded.message.packet.request != HandshakeRequest::agreement) {
+            peer_maximum_segment_size_ =
+                decoded.message.packet.maximum_transmission_unit;
+            peer_handshake_timestamp_ = decoded.control.timestamp;
+            peer_handshake_arrival_ = microseconds_since(origin_);
+            peer_socket_id_ = decoded.message.packet.socket_id;
+        }
         if (event_role == RendezvousRole::responder && handshake_request) {
             const bool valid_key_material_request =
                 decoded.message.has_key_material_extension
@@ -4584,9 +4588,11 @@ private:
             replay_response_.kind == HandshakeActionKind::send
             ? &replay_response_
             : nullptr;
-        if (attach_runtime(*socket_, setup_.channel, origin_,
-                microseconds_since(origin_), handshake_timestamp, replay,
-                machine_.peer_cookie(), inbox_, {},
+        const auto now = microseconds_since(origin_);
+        handshake_timestamp = PacketTimestamp {handshake_timestamp.value()
+            + static_cast<std::uint32_t>(now - peer_handshake_arrival_)};
+        if (attach_runtime(*socket_, setup_.channel, origin_, now,
+                handshake_timestamp, replay, machine_.peer_cookie(), inbox_, {},
                 machine_.standby_rtt_identity(),
                 machine_.role() == RendezvousRole::initiator,
                 setup_.options.experimental_acp1()
@@ -4639,6 +4645,7 @@ private:
     Acp1Transcript authentication_transcript_ {};
     HandshakeAction replay_response_;
     PacketTimestamp peer_handshake_timestamp_ {};
+    std::uint64_t peer_handshake_arrival_ = 0;
 };
 
 [[nodiscard]] int run_rendezvous_handshake(
@@ -7635,9 +7642,14 @@ bool ListenerRuntime::process_setup_result(
                 replay_response = &result.setup.hsv5_actions.values[index];
             }
         }
+        const auto now = microseconds_since(context->origin);
+        // The admission origin and the saved CONCLUSION are the same clock sample.
+        const auto timestamp = result.used_admitted_conclusion
+            ? PacketTimestamp {result.peer_control.timestamp.value()
+                  + static_cast<std::uint32_t>(now)}
+            : result.peer_control.timestamp;
         if (attach_runtime(*context->accepted, context->channel,
-                context->origin, microseconds_since(context->origin),
-                result.peer_control.timestamp, replay_response, 0U,
+                context->origin, now, timestamp, replay_response, 0U,
                 context->setup_inbox, admitted_group,
                 result.runtime.standby_rtt_identity, false)
             == SRT_ERROR) {

@@ -136,6 +136,7 @@ struct ListenerConnectionSetupActorResult {
     ListenerConnectionSetupDispatchStatus failure =
         ListenerConnectionSetupDispatchStatus::invalid;
     bool has_peer_handshake = false;
+    bool used_admitted_conclusion = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     PeerSetupObservation peer_observation {};
     std::array<PeerAuthenticationHandshake::Datagram, 2> peer_datagrams {};
