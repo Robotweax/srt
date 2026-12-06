@@ -8835,6 +8835,69 @@ TEST(compat_runtime_peer_error_wakes_a_blocked_sender_once)
         MessageIoStatus::would_block);
 }
 
+TEST(compat_runtime_zero_peer_idle_timeout_uses_response_expiration)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const auto peer = IpEndpoint::loopback(9000);
+    std::uint64_t now = 0;
+    ConnectionRuntime runtime {{.channel = channel,
+        .peer = peer,
+        .initial_sequence = SequenceNumber {100},
+        .peer_idle_timeout_milliseconds = 0,
+        .now_function = injected_now,
+        .now_context = &now}};
+
+    // Keep an application-idle connection alive past the expiration floor.
+    const std::array<std::byte, 4> padding {};
+    for (unsigned tick = 0; tick < 6; ++tick) {
+        now += 1'000'000;
+        (void)runtime.poll();
+        REQUIRE(!runtime.broken());
+        runtime.process_packet({.kind = PacketKind::control,
+                                   .control = {.type = ControlType::keepalive},
+                                   .payload = padding},
+            peer);
+    }
+
+    // A small ACK supplies the peer RTT sample and refreshes the deadline.
+    std::array<std::byte, 64> storage {};
+    const auto ack = [&](std::uint32_t rtt) {
+        const auto encoded = encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::small,
+                .next_sequence = SequenceNumber {100},
+                .round_trip_time_microseconds = rtt,
+                .round_trip_time_variance_microseconds = 10'000,
+                .available_receive_buffer_packets = 32},
+            storage);
+        REQUIRE(encoded);
+        runtime.process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload = std::span {storage}.first(encoded.bytes_written)},
+            peer);
+    };
+    ack(1'000);
+    REQUIRE_EQ(
+        runtime.response_health().peer_idle_timeout_microseconds, 5'100'000U);
+    now += 5'100'000;
+    (void)runtime.poll();
+    REQUIRE(!runtime.broken());
+
+    ack(400'000);
+    constexpr std::uint64_t high_rtt_expiry =
+        17U * (400'000U + 4U * 10'000U) + 10'000U;
+    REQUIRE_EQ(runtime.response_health().peer_idle_timeout_microseconds,
+        high_rtt_expiry);
+    now += high_rtt_expiry;
+    (void)runtime.poll();
+    REQUIRE(!runtime.broken());
+    ++now;
+    (void)runtime.poll();
+    REQUIRE(runtime.broken());
+}
+
 TEST(compat_runtime_peer_idle_timeout_uses_last_valid_packet)
 {
     const auto channel = std::make_shared<DatagramChannel>();

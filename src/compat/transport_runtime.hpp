@@ -1226,7 +1226,8 @@ private:
     RuntimeStatisticsState statistics_;
     Clock::time_point origin_{};
     std::int64_t origin_epoch_microseconds_ = 0;
-    std::uint64_t peer_idle_timeout_microseconds_ = 5'000'000;
+    [[nodiscard]] std::uint64_t peer_idle_timeout_microseconds() const noexcept;
+    std::uint64_t configured_peer_idle_timeout_microseconds_ = 5'000'000;
     std::uint64_t last_peer_activity_microseconds_ = 0;
     HandshakeAction handshake_replay_response_{};
     std::uint32_t handshake_replay_peer_cookie_ = 0;
