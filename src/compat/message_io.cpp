@@ -1470,8 +1470,10 @@ int send_group_message_implementation(
             // A member admission was busy: the coordinator refuses sends
             // until its retry gate opens. Sleep out the gate instead of
             // spinning through refused calls.
-            const auto retry_wait = coordinator->snapshot().retry_wait;
-            if (result == Status::busy && retry_wait > Clock::duration::zero()) {
+            const auto retry_wait = result == Status::busy
+                ? coordinator->snapshot().retry_wait
+                : Clock::duration::zero();
+            if (retry_wait > Clock::duration::zero()) {
                 std::this_thread::sleep_until(
                     std::min(deadline, now + retry_wait));
             } else if (!observer.has_value()) {

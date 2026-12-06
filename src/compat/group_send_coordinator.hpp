@@ -295,7 +295,7 @@ private:
     void detach(std::uint64_t, Detachment) noexcept;
     // Settles the pending loss, if any, for a send that ends the sequence.
     [[nodiscard]] bool take_lost_connected_member() noexcept;
-    void update_readiness() noexcept;
+    void update_readiness(bool force_notify = true) noexcept;
     [[nodiscard]] bool crypto_writable() const noexcept;
     [[nodiscard]] Status advance_empty(Clock::time_point) noexcept;
     [[nodiscard]] Clock::time_point admission_now() const noexcept;

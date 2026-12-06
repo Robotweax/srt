@@ -624,11 +624,22 @@ GroupSendCoordinator::Status GroupSendCoordinator::send(
     std::lock_guard lock(publication_);
     struct Refresh {
         GroupSendCoordinator& owner;
+        bool was_closed;
+        bool was_failed;
+        std::size_t was_active;
+        std::size_t was_detached;
+        Emitter::Failure was_source_failure;
         ~Refresh()
         {
-            owner.update_readiness();
+            const bool changed = owner.state_.closed != was_closed
+                || owner.state_.failed != was_failed
+                || owner.state_.active_members != was_active
+                || owner.state_.detached_members != was_detached
+                || owner.state_.source_failure != was_source_failure;
+            owner.update_readiness(changed);
         }
-    } refresh {*this};
+    } refresh {*this, state_.closed, state_.failed, state_.active_members,
+        state_.detached_members, state_.source_failure};
     if (state_.closed)
         return Status::closed;
     if (state_.failed)
@@ -879,16 +890,18 @@ bool GroupSendCoordinator::crypto_writable() const noexcept
     return true;
 }
 
-void GroupSendCoordinator::update_readiness() noexcept
+void GroupSendCoordinator::update_readiness(bool force_notify) noexcept
 {
+    const bool was_writable = state_.writable;
     state_.writable = !state_.closed && !state_.failed
         && (!retry_at_ || admission_now() >= *retry_at_)
         && (state_.active_members == 0
-            || (crypto_writable() && source_writable()
-                && state_.inflight_frames < frames_.size()));
+            || (state_.inflight_frames < frames_.size() && crypto_writable()
+                && source_writable()));
     if (!state_.writable)
         readiness_->note_not_ready(SRT_EPOLL_OUT);
-    ReadinessSignal::notify(*readiness_);
+    if (force_notify || (state_.writable && !was_writable))
+        ReadinessSignal::notify(*readiness_);
 }
 GroupSendCoordinator::Snapshot GroupSendCoordinator::snapshot() const noexcept
 {
@@ -904,8 +917,8 @@ GroupSendCoordinator::Snapshot GroupSendCoordinator::snapshot() const noexcept
     state.writable = !state.closed && !state.failed
         && (!retry_at_ || admission_now() >= *retry_at_)
         && (state.active_members == 0
-            || (crypto_writable() && source_writable()
-                && state.inflight_frames < frames_.size()));
+            || (state.inflight_frames < frames_.size() && crypto_writable()
+                && source_writable()));
     return state;
 }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
@@ -1015,6 +1028,14 @@ void GroupSendCoordinator::drive() noexcept
     std::lock_guard lock(publication_);
     if (state_.closed)
         return;
+    const bool was_closed = state_.closed;
+    const bool was_failed = state_.failed;
+    const std::size_t was_inflight = state_.inflight_frames;
+    const std::size_t was_active = state_.active_members;
+    const std::size_t was_detached = state_.detached_members;
+    const std::size_t was_unicast_reservations = state_.unicast_reservations;
+    const auto was_source_failure = state_.source_failure;
+    const bool had_retry = retry_at_.has_value();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     expire_overlaps_locked();
 #endif
@@ -1162,7 +1183,15 @@ void GroupSendCoordinator::drive() noexcept
                service_, after(Clock::now(), configuration_.poll_interval))
             != RuntimeScheduler::SubmitStatus::accepted)
         fail();
-    update_readiness();
+    const bool changed = state_.closed != was_closed
+        || state_.failed != was_failed
+        || state_.inflight_frames != was_inflight
+        || state_.active_members != was_active
+        || state_.detached_members != was_detached
+        || state_.unicast_reservations != was_unicast_reservations
+        || state_.source_failure != was_source_failure
+        || (had_retry && !retry_at_);
+    update_readiness(changed);
 }
 void GroupSendCoordinator::pump_for_testing() noexcept
 {

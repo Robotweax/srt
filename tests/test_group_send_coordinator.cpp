@@ -1520,6 +1520,45 @@ TEST(
     pool->stop();
     REQUIRE_EQ(pool->snapshot().services_reserved, 0U);
 }
+TEST(compat_group_coordinator_full_send_does_not_self_wake_readiness_observer)
+{
+    Fixture f;
+    f.actor->close();
+    f.config.source.capacity = 2;
+    f.actor = Actor::create_for_testing(f.config);
+    REQUIRE(f.actor);
+    Receiver a(f);
+    ReadinessObserver observer;
+    ReadinessWatch watch(observer, 1, false);
+    REQUIRE(watch.bind(f.actor->readiness_source()));
+
+    REQUIRE_EQ(f.send(), Status::accepted);
+    REQUIRE_EQ(f.send(), Status::accepted);
+    REQUIRE(!f.actor->snapshot().writable);
+    const auto low_before = f.actor->readiness_source()->low_epochs().out;
+    REQUIRE(low_before >= 1U);
+
+    // Repeated full sends must record low-out without notifying observers.
+    const auto armed_full = observer.arm_wait();
+    REQUIRE_EQ(f.send(), Status::full);
+    REQUIRE_EQ(f.send(), Status::full);
+    REQUIRE_EQ(observer.generation(), armed_full);
+    REQUIRE(f.actor->readiness_source()->low_epochs().out > low_before);
+
+    // A no-progress drive while still full must not wake observers either.
+    f.output.error = Error::would_block;
+    f.pump();
+    REQUIRE(!f.actor->snapshot().writable);
+    REQUIRE_EQ(observer.generation(), armed_full);
+
+    // Completing a frame frees capacity and must wake the waiting observer.
+    f.output.error = Error::none;
+    f.now += 10ms;
+    a.now += 10'000;
+    f.pump();
+    REQUIRE(f.actor->snapshot().writable);
+    REQUIRE(observer.generation() != armed_full);
+}
 TEST(compat_group_coordinator_factory_rolls_back_partial_service_reservation)
 {
     Fixture f;
