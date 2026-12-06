@@ -1477,7 +1477,12 @@ int send_group_message_implementation(
         auto members = group_members(group);
         if (members.empty()) {
             if (!dispatch_sender) {
-                return fail(SRT_ENOCONN);
+                // srt_close() on the group wakes a blocked sender: report
+                // the close, as the receive path does, not a missing peer.
+                std::lock_guard lock(group->mutex);
+                return fail(group->closed || group->generation != generation
+                        ? SRT_ESCLOSED
+                        : SRT_ENOCONN);
             }
             // Nobody has joined (yet). The stream still advances so a later
             // receiver joins at a live position, but no datagram is worth
