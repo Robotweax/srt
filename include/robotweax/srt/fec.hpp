@@ -114,6 +114,7 @@ private:
     std::uint32_t collected_ = 0;
     std::uint8_t flags_recovery_ = 0;
     std::uint16_t length_recovery_ = 0;
+    std::uint16_t accumulated_size_ = 0;
     std::uint32_t timestamp_recovery_ = 0;
     std::size_t maximum_payload_size_ = 0;
     DataHeader control_header_{};
@@ -187,10 +188,11 @@ private:
         std::uint32_t missing_position_xor = 0;
         SequenceNumber message_anchor_sequence {};
         std::uint32_t message_anchor_number = 0;
-        std::uint8_t flags_recovery = 0;
-        std::uint16_t length_recovery = 0;
         std::uint32_t timestamp_recovery = 0;
         std::uint32_t destination_socket_id = 0;
+        std::uint16_t length_recovery = 0;
+        std::uint16_t accumulated_size = 0;
+        std::uint8_t flags_recovery = 0;
         bool active = false;
         bool has_control = false;
         bool has_message_anchor = false;
@@ -295,9 +297,10 @@ private:
     struct Group {
         std::uint64_t series = 0;
         std::uint32_t collected = 0;
-        std::uint8_t flags_recovery = 0;
-        std::uint16_t length_recovery = 0;
         std::uint32_t timestamp_recovery = 0;
+        std::uint16_t length_recovery = 0;
+        std::uint16_t accumulated_size = 0;
+        std::uint8_t flags_recovery = 0;
         bool active = false;
         // A source sequence dropped before transmission leaves a gap in the
         // column. The series can no longer form valid parity, so it is
@@ -383,16 +386,16 @@ private:
         std::uint32_t missing_position_xor = 0;
         SequenceNumber message_anchor_sequence {};
         std::uint32_t message_anchor_number = 0;
-        std::uint8_t flags_recovery = 0;
-        std::uint16_t length_recovery = 0;
         std::uint32_t timestamp_recovery = 0;
         std::uint32_t destination_socket_id = 0;
+        std::uint16_t length_recovery = 0;
+        std::uint16_t accumulated_size = 0;
+        std::uint8_t flags_recovery = 0;
         bool active = false;
         bool has_control = false;
         bool has_message_anchor = false;
         bool reconstructed = false;
         bool recovery_rejected = false;
-        bool dismissed = false;
         bool in_order = false;
     };
 
@@ -435,6 +438,15 @@ private:
     [[nodiscard]] ColumnFecReceiveResult try_reconstruct(
         Group& group,
         const Location& location) noexcept;
+    void reset_expiry_cursor(std::uint64_t series) noexcept;
+    void update_next_expiry_index() noexcept;
+    [[nodiscard]] bool is_expired(
+        std::uint64_t series, std::uint32_t column) const noexcept
+    {
+        return series < expire_series_
+            || (series == expire_series_
+                && expiry_rank_[column] < expire_order_pos_);
+    }
     void advance_expiry(
         std::uint64_t current_series,
         std::uint64_t current_index) noexcept;
@@ -453,9 +465,14 @@ private:
     std::uint64_t latest_index_ = 0;
     std::uint64_t matrix_size_ = 0;
     std::uint64_t minimum_retained_series_ = 0;
+    std::uint64_t expire_series_ = 0;
+    std::uint64_t next_expiry_index_ = 0;
     std::uint64_t minimum_recoverable_index_ = 0;
+    std::uint32_t expire_order_pos_ = 0;
     std::uint32_t columns_ = 0;
     std::uint32_t rows_ = 0;
+    std::array<std::uint8_t, 128> expiry_order_ {};
+    std::array<std::uint8_t, 128> expiry_rank_ {};
     std::size_t receive_capacity_packets_ = 0;
     std::size_t maximum_payload_size_ = 0;
     std::size_t received_words_per_group_ = 0;
