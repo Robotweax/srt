@@ -48,6 +48,9 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--allocation-hooks',action='store_true')
     args = parser.parse_args()
+    if not hasattr(tarfile, "data_filter"):
+        parser.error("safe archive extraction requires tarfile.data_filter "
+                     "(Python 3.10.12+, 3.11.4+, or a vendor backport)")
     root = args.output.resolve()
     root.mkdir(parents=True,exist_ok=True)
     archive = root / f'mbedtls-{VERSION}.tar.bz2'

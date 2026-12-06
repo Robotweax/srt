@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 import urllib.error
 from unittest.mock import patch
 
@@ -21,6 +22,18 @@ class Response(io.BytesIO):
 
 
 class MbedTlsDownloadRetryTests(unittest.TestCase):
+    def test_requires_extraction_filter_before_download(self):
+        with tempfile.TemporaryDirectory() as output, \
+                patch.object(dependency, "tarfile", object()), \
+                patch.object(sys, "argv", ["builder", "--output", output]), \
+                patch.object(dependency, "download") as download, \
+                redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as stopped:
+                dependency.main()
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("tarfile.data_filter", stderr.getvalue())
+            download.assert_not_called()
+
     def download(self, outcomes, content=b'pinned archive bytes'):
         calls = []
         sleeps = []

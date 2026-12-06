@@ -206,6 +206,9 @@ def main() -> int:
         print(f"PROVERIF={installed} (cached)")
         return 0
 
+    if not hasattr(tarfile, "data_filter"):
+        parser.error("safe archive extraction requires tarfile.data_filter "
+                     "(Python 3.10.12+, 3.11.4+, or a vendor backport)")
     archive = args.archive.resolve() if args.archive else root / f"proverif{VERSION}.tar.gz"
     if archive.exists() and sha256_file(archive) != SHA256:
         if args.archive:
