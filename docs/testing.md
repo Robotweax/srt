@@ -261,7 +261,7 @@ workflows, and two manual release/diagnostic workflows):
    with PeerAuth on and off on Linux), GCC 15 `-Werror` epoll checks, unified `sanitizers` (ASan + fatal
    UBSan with AEAD, Controllers, Filters, ACP1, Hybrid Control, PeerAuth, AG1
    P1, and AG1 live with its fixtures enabled), concurrency-scoped
-   `thread_sanitizer`, and unified `fuzz_smoke` building and exercising all 11
+   `thread_sanitizer`, and unified `fuzz_smoke` building and exercising all 12
    libFuzzer targets (10,000 runs each; 50,000 seeded runs for peer
    authentication).
 2. **Tier 2 (subsystem path-scoped gates)**: `formal_verification` (both ACP1

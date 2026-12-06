@@ -69,7 +69,7 @@ class CiBuildScopeTests(unittest.TestCase):
     def test_fuzz_smoke_builds_every_fuzzer(self) -> None:
         cmake = (ROOT / "CMakeLists.txt").read_text()
         fuzz_targets = set(re.findall(r"add_executable\((fuzz_\w+)\b", cmake))
-        self.assertEqual(len(fuzz_targets), 11)
+        self.assertEqual(len(fuzz_targets), 12)
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         body = workflow.split("  fuzz_smoke:\n", 1)[1]
         body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]

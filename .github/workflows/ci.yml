@@ -1506,6 +1506,7 @@ jobs:
           fuzz_aead_packet_open
           fuzz_extension_filter
           fuzz_null_packet_deletion
+          fuzz_hybrid_control_decode
           fuzz_acp1_control_open
           fuzz_peer_authentication
           robotweax_srt_c_api_test
@@ -1532,6 +1533,8 @@ jobs:
         run: ./build/fuzz_extension_filter -runs=10000
       - name: Exercise null packet deletion codec path
         run: ./build/fuzz_null_packet_deletion -runs=10000
+      - name: Exercise hybrid control and exchange codecs
+        run: ./build/fuzz_hybrid_control_decode -runs=10000
       - name: Exercise ACP1 authenticated control open path
         run: |
           mkdir -p "$RUNNER_TEMP/acp1-corpus"
