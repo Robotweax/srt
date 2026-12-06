@@ -77,6 +77,7 @@ LiveRateController::LiveRateController(Configuration configuration) noexcept
     , average_payload_size_(std::max<std::size_t>(
           configuration.maximum_payload_size, 1U))
 {
+    refresh_pacing_rate();
 }
 
 void LiveRateController::observe_input(std::size_t payload_bytes,
@@ -111,6 +112,7 @@ void LiveRateController::observe_input(std::size_t payload_bytes,
             + measured / 8U;
     input_window_start_microseconds_ = enqueue_microseconds;
     input_window_bytes_ = 0U;
+    refresh_pacing_rate();
 }
 
 void LiveRateController::observe_payload(std::size_t payload_bytes) noexcept
@@ -123,6 +125,7 @@ void LiveRateController::observe_payload(std::size_t payload_bytes) noexcept
 void LiveRateController::set_input_bandwidth(std::uint64_t bytes_per_second) noexcept
 {
     configuration_.input_bandwidth_bytes_per_second = bytes_per_second;
+    refresh_pacing_rate();
 }
 
 void LiveRateController::set_minimum_input_bandwidth(
@@ -130,29 +133,34 @@ void LiveRateController::set_minimum_input_bandwidth(
 {
     configuration_.minimum_input_bandwidth_bytes_per_second =
         bytes_per_second;
+    refresh_pacing_rate();
 }
 
 void LiveRateController::set_maximum_bandwidth(std::int64_t bytes_per_second) noexcept
 {
     configuration_.maximum_bandwidth_bytes_per_second = bytes_per_second;
+    refresh_pacing_rate();
 }
 
 void LiveRateController::set_overhead_percent(std::uint32_t percent) noexcept
 {
     configuration_.overhead_percent = std::min(percent, 100U);
+    refresh_pacing_rate();
 }
 
-std::uint64_t LiveRateController::pacing_rate_bytes_per_second() const noexcept
+void LiveRateController::refresh_pacing_rate() noexcept
 {
     constexpr std::uint64_t default_unlimited_rate = 125'000'000;
     if (configuration_.maximum_bandwidth_bytes_per_second < 0) {
-        return default_unlimited_rate;
+        cached_pacing_rate_bytes_per_second_ = default_unlimited_rate;
+        return;
     }
     // Positive MAXBW selects an absolute rate. Input estimation and overhead
     // apply only to the zero/relative mode, including retransmission pacing.
     if (configuration_.maximum_bandwidth_bytes_per_second > 0) {
-        return static_cast<std::uint64_t>(
+        cached_pacing_rate_bytes_per_second_ = static_cast<std::uint64_t>(
             configuration_.maximum_bandwidth_bytes_per_second);
+        return;
     }
     std::uint64_t rate = configuration_.input_bandwidth_bytes_per_second;
     if (rate == 0U) {
@@ -167,7 +175,8 @@ std::uint64_t LiveRateController::pacing_rate_bytes_per_second() const noexcept
             rate = rate * multiplier / 100U;
         }
     }
-    return rate == 0U ? default_unlimited_rate : rate;
+    cached_pacing_rate_bytes_per_second_ =
+        rate == 0U ? default_unlimited_rate : rate;
 }
 
 std::uint64_t LiveRateController::packet_interval_microseconds() const noexcept

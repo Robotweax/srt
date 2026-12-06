@@ -64,7 +64,18 @@ private:
         bool active = false;
     };
 
+    [[nodiscard]] std::size_t slot_index(
+        std::uint32_t acknowledgement_number) const noexcept
+    {
+        return power_of_two_
+            ? (static_cast<std::size_t>(acknowledgement_number) & mask_)
+            : (static_cast<std::size_t>(acknowledgement_number)
+                  % entries_.size());
+    }
+
     std::vector<Entry> entries_;
+    std::size_t mask_ = 0;
+    bool power_of_two_ = false;
 };
 
 class RttEstimator {

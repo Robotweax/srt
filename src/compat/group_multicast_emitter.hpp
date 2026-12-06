@@ -278,6 +278,8 @@ private:
     TimePoint rate_ready_ = TimePoint::min();
     TimePoint retry_ready_ = TimePoint::min();
     const std::size_t network_header_bytes_;
+    std::size_t cached_delay_size_ = 0;
+    Clock::duration cached_delay_ {};
     std::shared_ptr<ReadinessSource> readiness_;
     std::shared_ptr<ReadinessSource> outcome_readiness_;
     std::shared_ptr<WorkContext> work_;

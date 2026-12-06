@@ -3,6 +3,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/params.h>
 #include <openssl/rand.h>
 
 #include <array>
@@ -130,15 +131,8 @@ public:
             || written != static_cast<int>(input.size())) {
             return Error::cryptographic_failure;
         }
-        int final_written = 0;
-        if (EVP_EncryptFinal_ex(context_.get(),
-                reinterpret_cast<unsigned char*>(output.data())
-                    + written,
-                &final_written)
-                != 1
-            || final_written != 0) {
-            return Error::cryptographic_failure;
-        }
+        // AES-CTR with padding disabled is a stream cipher that emits all
+        // bytes inside EVP_EncryptUpdate(); EVP_EncryptFinal_ex() is a no-op.
         return Error::none;
     }
 
@@ -227,7 +221,7 @@ public:
                 || written != static_cast<int>(plaintext.size()))) {
             return fail();
         }
-        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output {};
+        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output;
         int final_written = 0;
         if (EVP_EncryptFinal_ex(
                 encryption_context_.get(), final_output.data(), &final_written)
@@ -295,7 +289,7 @@ public:
             != 1) {
             return reject(Error::cryptographic_failure);
         }
-        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output {};
+        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output;
         int final_written = 0;
         if (EVP_DecryptFinal_ex(
                 decryption_context_.get(), final_output.data(), &final_written)
@@ -343,6 +337,75 @@ private:
 
     EvpCipherContext encryption_context_;
     EvpCipherContext decryption_context_;
+    bool valid_ = false;
+};
+
+class OpenSslHmacSha256 final : public MessageAuthenticator {
+public:
+    explicit OpenSslHmacSha256(std::span<const std::byte> key) noexcept
+        : mac_(EVP_MAC_fetch(nullptr, "HMAC", nullptr))
+        , context_(mac_ != nullptr ? EVP_MAC_CTX_new(mac_) : nullptr)
+    {
+        if (context_ == nullptr) {
+            return;
+        }
+        char digest[] = "SHA256";
+        OSSL_PARAM params[] = {
+            OSSL_PARAM_construct_utf8_string("digest", digest, 0U),
+            OSSL_PARAM_construct_end(),
+        };
+        valid_ = EVP_MAC_init(context_,
+                     reinterpret_cast<const unsigned char*>(key.data()),
+                     key.size(), params)
+            == 1;
+    }
+
+    ~OpenSslHmacSha256() override
+    {
+        EVP_MAC_CTX_free(context_);
+        EVP_MAC_free(mac_);
+    }
+
+    OpenSslHmacSha256(const OpenSslHmacSha256&) = delete;
+    OpenSslHmacSha256& operator=(const OpenSslHmacSha256&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return valid_;
+    }
+
+    Error compute(std::span<const std::span<const std::byte>> chunks,
+        std::span<std::byte, 32> output) noexcept override
+    {
+        if (!valid_ || EVP_MAC_init(context_, nullptr, 0U, nullptr) != 1) {
+            OPENSSL_cleanse(output.data(), output.size());
+            return Error::cryptographic_failure;
+        }
+        for (const auto chunk : chunks) {
+            if (!chunk.empty()
+                && EVP_MAC_update(context_,
+                       reinterpret_cast<const unsigned char*>(chunk.data()),
+                       chunk.size())
+                    != 1) {
+                OPENSSL_cleanse(output.data(), output.size());
+                return Error::cryptographic_failure;
+            }
+        }
+        std::size_t written = 0;
+        if (EVP_MAC_final(context_,
+                reinterpret_cast<unsigned char*>(output.data()), &written,
+                output.size())
+                != 1
+            || written != output.size()) {
+            OPENSSL_cleanse(output.data(), output.size());
+            return Error::cryptographic_failure;
+        }
+        return Error::none;
+    }
+
+private:
+    EVP_MAC* mac_ = nullptr;
+    EVP_MAC_CTX* context_ = nullptr;
     bool valid_ = false;
 };
 
@@ -414,6 +477,19 @@ public:
             return Error::none;
         secure_erase(output);
         return Error::cryptographic_failure;
+    }
+
+    Error make_hmac_sha256(std::span<const std::byte> key,
+        std::unique_ptr<MessageAuthenticator>& authenticator) noexcept override
+    {
+        authenticator.reset();
+        auto prepared = std::unique_ptr<OpenSslHmacSha256> {
+            new (std::nothrow) OpenSslHmacSha256 {key}};
+        if (prepared == nullptr || !prepared->valid()) {
+            return Error::cryptographic_failure;
+        }
+        authenticator = std::move(prepared);
+        return Error::none;
     }
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH

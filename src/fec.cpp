@@ -1,8 +1,18 @@
 #include "robotweax/srt/fec.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+
+#if defined(__clang__) || defined(__GNUC__)
+#define ROBOTWEAX_SRT_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define ROBOTWEAX_SRT_RESTRICT __restrict
+#else
+#define ROBOTWEAX_SRT_RESTRICT
+#endif
 
 namespace robotweax::srt {
 namespace {
@@ -161,14 +171,49 @@ namespace {
     return latest_index - backwards;
 }
 
-void xor_payload(
-    std::span<std::byte> recovery,
+void xor_bytes(std::byte* ROBOTWEAX_SRT_RESTRICT destination,
+    const std::byte* ROBOTWEAX_SRT_RESTRICT source, std::size_t count) noexcept
+{
+    std::size_t index = 0;
+    for (; index + sizeof(std::uint64_t) <= count;
+        index += sizeof(std::uint64_t)) {
+        std::uint64_t a = 0;
+        std::uint64_t b = 0;
+        std::memcpy(&a, destination + index, sizeof(a));
+        std::memcpy(&b, source + index, sizeof(b));
+        a ^= b;
+        std::memcpy(destination + index, &a, sizeof(a));
+    }
+    for (; index < count; ++index) {
+        destination[index] ^= source[index];
+    }
+}
+
+// Tracks the high-water mark of written bytes in a group's recovery buffer so
+// reset_group() avoids zeroing the full payload slot. Callers must zero any
+// unwritten tail [accumulated_size, output_size) when emitting parity or
+// reconstructing a packet longer than accumulated_size.
+void accumulate_payload(std::span<std::byte> recovery,
+    std::uint16_t& accumulated_size,
     std::span<const std::byte> payload) noexcept
 {
-    for (std::size_t index = 0; index < payload.size();
-         ++index) {
-        recovery[index] ^= payload[index];
+    const std::size_t size = payload.size();
+    const std::size_t previous = accumulated_size;
+    if (previous == 0U) {
+        if (size != 0U) {
+            std::memcpy(recovery.data(), payload.data(), size);
+            accumulated_size = static_cast<std::uint16_t>(size);
+        }
+        return;
     }
+    if (size <= previous) {
+        xor_bytes(recovery.data(), payload.data(), size);
+        return;
+    }
+    xor_bytes(recovery.data(), payload.data(), previous);
+    std::memcpy(
+        recovery.data() + previous, payload.data() + previous, size - previous);
+    accumulated_size = static_cast<std::uint16_t>(size);
 }
 
 // A peer's SRTO_PAYLOADSIZE is not negotiated, so its source and control
@@ -262,10 +307,8 @@ void RowFecEncoder::reset_group(
     collected_ = 0;
     flags_recovery_ = 0;
     length_recovery_ = 0;
+    accumulated_size_ = 0;
     timestamp_recovery_ = 0;
-    std::fill_n(
-        control_payload_.begin() + fec_filter_header_size,
-        maximum_payload_size_, std::byte{0});
     has_group_ = true;
     group_complete_ = false;
 }
@@ -282,6 +325,11 @@ void RowFecEncoder::finish_group(
         recovery_header, control_payload_);
     if (encoded != Error::none) {
         return;
+    }
+    if (accumulated_size_ < maximum_payload_size_) {
+        std::memset(control_payload_.data() + fec_filter_header_size
+                + accumulated_size_,
+            0, maximum_payload_size_ - accumulated_size_);
     }
     control_header_ = {
         .sequence = last_header.sequence,
@@ -338,11 +386,9 @@ Error RowFecEncoder::feed_source(
             wire_packet.payload.size());
     timestamp_recovery_ ^=
         wire_packet.data.timestamp.value();
-    xor_payload(
-        std::span{control_payload_}.subspan(
-            fec_filter_header_size,
-            maximum_payload_size_),
-        wire_packet.payload);
+    accumulate_payload(std::span {control_payload_}.subspan(
+                           fec_filter_header_size, maximum_payload_size_),
+        accumulated_size_, wire_packet.payload);
     ++collected_;
 
     if (position == columns_ - 1U) {
@@ -396,8 +442,9 @@ RowFecDecoder::RowFecDecoder(
     }
     const std::size_t group_count = resources.usage.group_slots;
     groups_.resize(group_count);
-    recovery_payloads_.resize(
-        group_count * maximum_payload_size_);
+    recovery_payload_bytes_ = group_count * maximum_payload_size_;
+    recovery_payloads_ =
+        detail::allocate_payload_storage(recovery_payload_bytes_);
     received_words_per_group_ =
         (columns_ + 63U) / 64U;
     received_source_words_.resize(
@@ -453,8 +500,7 @@ FecResourceEstimate RowFecDecoder::estimate_resources(
 FecResourceUsage RowFecDecoder::resource_usage() const noexcept
 {
     return measured_usage(groups_.capacity(),
-        groups_.capacity() * sizeof(Group),
-        recovery_payloads_.capacity() * sizeof(std::byte),
+        groups_.capacity() * sizeof(Group), recovery_payload_bytes_,
         received_source_words_.capacity() * sizeof(std::uint64_t),
         irrecoverable_losses_.capacity() * sizeof(SequenceRange), 0U);
 }
@@ -572,10 +618,6 @@ void RowFecDecoder::reset_group(
         .active = true,
     };
     std::fill(
-        recovery_payload(group).begin(),
-        recovery_payload(group).end(),
-        std::byte{0});
-    std::fill(
         received_words(group).begin(),
         received_words(group).end(), 0U);
 }
@@ -585,9 +627,8 @@ std::span<std::byte> RowFecDecoder::recovery_payload(
 {
     const std::size_t group_index =
         static_cast<std::size_t>(&group - groups_.data());
-    return std::span{recovery_payloads_}.subspan(
-        group_index * maximum_payload_size_,
-        maximum_payload_size_);
+    return {recovery_payloads_.get() + group_index * maximum_payload_size_,
+        maximum_payload_size_};
 }
 
 std::span<std::uint64_t>
@@ -643,7 +684,7 @@ void RowFecDecoder::clip_source(
         group.has_message_anchor = true;
     }
     group.in_order = packet.data.in_order;
-    xor_payload(recovery_payload(group),
+    accumulate_payload(recovery_payload(group), group.accumulated_size,
         clip_to_recovery(packet.payload, maximum_payload_size_));
     ++group.collected;
 }
@@ -666,7 +707,7 @@ Error RowFecDecoder::clip_control(
         packet.data.timestamp.value();
     group.destination_socket_id =
         packet.data.destination_socket_id;
-    xor_payload(recovery_payload(group),
+    accumulate_payload(recovery_payload(group), group.accumulated_size,
         clip_to_recovery(control.payload_recovery, maximum_payload_size_));
     group.has_control = true;
     return Error::none;
@@ -706,9 +747,15 @@ RowFecReceiveResult RowFecDecoder::try_reconstruct(
         return {.error = Error::invalid_control_payload};
     }
     const auto payload = recovery_payload(group);
-    std::copy_n(
-        payload.begin(), group.length_recovery,
-        reconstructed_payload_.begin());
+    const std::size_t copied =
+        std::min<std::size_t>(group.length_recovery, group.accumulated_size);
+    if (copied != 0U) {
+        std::memcpy(reconstructed_payload_.data(), payload.data(), copied);
+    }
+    if (copied < group.length_recovery) {
+        std::memset(reconstructed_payload_.data() + copied, 0,
+            group.length_recovery - copied);
+    }
 
     const SequenceNumber sequence =
         initial_sequence_.advanced(
@@ -800,26 +847,41 @@ void RowFecDecoder::expire_row(
         if (group == nullptr) {
             append_irrecoverable_range(
                 row, 0U, columns_ - 1U);
-        } else {
+        } else if (group->collected < columns_) {
+            const auto words = received_words(*group);
             std::uint32_t position = 0;
             while (position < columns_) {
-                while (position < columns_
-                    && source_was_seen(
-                        *group, position)) {
-                    ++position;
+                const std::size_t word_index = position / 64U;
+                const std::uint32_t bit = position % 64U;
+                const std::uint64_t missing = (~words[word_index]) >> bit;
+                if (missing == 0U) {
+                    position =
+                        static_cast<std::uint32_t>((word_index + 1U) * 64U);
+                    continue;
                 }
-                if (position == columns_) {
+                const std::uint32_t first = position
+                    + static_cast<std::uint32_t>(std::countr_zero(missing));
+                if (first >= columns_) {
                     break;
                 }
-                const std::uint32_t first = position;
-                while (position + 1U < columns_
-                    && !source_was_seen(
-                        *group, position + 1U)) {
-                    ++position;
+                std::uint32_t end = first + 1U;
+                while (end < columns_) {
+                    const std::size_t end_word = end / 64U;
+                    const std::uint32_t end_bit = end % 64U;
+                    const std::uint64_t seen = words[end_word] >> end_bit;
+                    if (seen == 0U) {
+                        end = std::min<std::uint32_t>(columns_,
+                            static_cast<std::uint32_t>((end_word + 1U) * 64U));
+                        continue;
+                    }
+                    end = std::min<std::uint32_t>(columns_,
+                        end
+                            + static_cast<std::uint32_t>(
+                                std::countr_zero(seen)));
+                    break;
                 }
-                append_irrecoverable_range(
-                    row, first, position);
-                ++position;
+                append_irrecoverable_range(row, first, end - 1U);
+                position = end;
             }
         }
     }
@@ -976,9 +1038,10 @@ ColumnFecEncoder::ColumnFecEncoder(
     matrix_size_ =
         static_cast<std::uint64_t>(columns_) * rows_;
     groups_.resize(columns_);
-    recovery_payloads_.resize(
-        static_cast<std::size_t>(columns_)
-        * maximum_payload_size_);
+    recovery_payload_bytes_ =
+        static_cast<std::size_t>(columns_) * maximum_payload_size_;
+    recovery_payloads_ =
+        detail::allocate_payload_storage(recovery_payload_bytes_);
 }
 
 std::optional<std::uint64_t>
@@ -1044,9 +1107,8 @@ ColumnFecEncoder::recovery_payload(
     const std::size_t index =
         static_cast<std::size_t>(
             &group - groups_.data());
-    return std::span{recovery_payloads_}.subspan(
-        index * maximum_payload_size_,
-        maximum_payload_size_);
+    return {recovery_payloads_.get() + index * maximum_payload_size_,
+        maximum_payload_size_};
 }
 
 void ColumnFecEncoder::reset_group(
@@ -1057,9 +1119,6 @@ void ColumnFecEncoder::reset_group(
         .series = series,
         .active = true,
     };
-    auto payload = recovery_payload(group);
-    std::fill(
-        payload.begin(), payload.end(), std::byte{0});
 }
 
 void ColumnFecEncoder::finish_group(
@@ -1080,10 +1139,15 @@ void ColumnFecEncoder::finish_group(
         return;
     }
     const auto source = recovery_payload(group);
-    std::copy(
-        source.begin(), source.end(),
-        control_payload_.begin()
-            + fec_filter_header_size);
+    const std::size_t copied = group.accumulated_size;
+    std::byte* const payload_out =
+        control_payload_.data() + fec_filter_header_size;
+    if (copied != 0U) {
+        std::memcpy(payload_out, source.data(), copied);
+    }
+    if (copied < maximum_payload_size_) {
+        std::memset(payload_out + copied, 0, maximum_payload_size_ - copied);
+    }
     control_header_ = {
         .sequence = last_header.sequence,
         .message_number = 0,
@@ -1152,9 +1216,8 @@ Error ColumnFecEncoder::feed_source(
             wire_packet.payload.size());
     group.timestamp_recovery ^=
         wire_packet.data.timestamp.value();
-    xor_payload(
-        recovery_payload(group),
-        wire_packet.payload);
+    accumulate_payload(
+        recovery_payload(group), group.accumulated_size, wire_packet.payload);
     ++group.collected;
     if (group.collected == rows_) {
         finish_group(
@@ -1205,8 +1268,9 @@ ColumnFecDecoder::ColumnFecDecoder(
         static_cast<std::uint64_t>(columns_) * rows_;
     const std::size_t group_count = resources.usage.group_slots;
     groups_.resize(group_count);
-    recovery_payloads_.resize(
-        group_count * maximum_payload_size_);
+    recovery_payload_bytes_ = group_count * maximum_payload_size_;
+    recovery_payloads_ =
+        detail::allocate_payload_storage(recovery_payload_bytes_);
     received_words_per_group_ =
         (rows_ + 63U) / 64U;
     received_source_words_.resize(
@@ -1215,6 +1279,20 @@ ColumnFecDecoder::ColumnFecDecoder(
         receive_capacity_packets_ * 2U);
     irrecoverable_losses_.resize(
         receive_capacity_packets_ * 2U);
+    for (std::uint32_t col = 0; col < columns_; ++col) {
+        expiry_order_[col] = static_cast<std::uint8_t>(col);
+    }
+    if (layout_ != PacketFilterLayout::even) {
+        std::sort(expiry_order_.begin(),
+            expiry_order_.begin() + static_cast<std::ptrdiff_t>(columns_),
+            [this](std::uint8_t left, std::uint8_t right) noexcept {
+                return first_base(left) < first_base(right);
+            });
+    }
+    for (std::uint32_t pos = 0; pos < columns_; ++pos) {
+        expiry_rank_[expiry_order_[pos]] = static_cast<std::uint8_t>(pos);
+    }
+    reset_expiry_cursor(0U);
 }
 
 FecResourceEstimate ColumnFecDecoder::estimate_resources(
@@ -1280,8 +1358,7 @@ FecResourceEstimate ColumnFecDecoder::estimate_resources(
 FecResourceUsage ColumnFecDecoder::resource_usage() const noexcept
 {
     return measured_usage(groups_.capacity(),
-        groups_.capacity() * sizeof(Group),
-        recovery_payloads_.capacity() * sizeof(std::byte),
+        groups_.capacity() * sizeof(Group), recovery_payload_bytes_,
         received_source_words_.capacity() * sizeof(std::uint64_t),
         loss_indices_.capacity() * sizeof(std::uint64_t)
             + irrecoverable_losses_.capacity() * sizeof(SequenceRange),
@@ -1358,6 +1435,7 @@ std::optional<std::uint64_t> ColumnFecDecoder::unwrap(SequenceNumber sequence,
             minimum_retained_series_ =
                 location.has_value() ? location->series : *index / matrix_size_;
         }
+        reset_expiry_cursor(minimum_retained_series_);
     }
     return index;
 }
@@ -1467,15 +1545,13 @@ ColumnFecDecoder::Group* ColumnFecDecoder::group_for(
     }
     // As in the row decoder: an expired group gives up its slot, also to
     // parity that arrives before the first source of a later group.
-    if (group.active && group.series < minimum_retained_series_)
+    if (group.active && is_expired(group.series, group.column))
         group.active = false;
     if (validator_.function != nullptr && group.active && !source)
         return nullptr;
     if (validator_.function != nullptr && source && group.collected == 0)
         group.active = false;
-    if (group.active
-        && group.series
-            >= minimum_retained_series_) {
+    if (group.active) {
         loss_overflow_ = true;
         return nullptr;
     }
@@ -1497,9 +1573,6 @@ void ColumnFecDecoder::reset_group(
             xor_through(rows_ - 1U),
         .active = true,
     };
-    auto payload = recovery_payload(group);
-    std::fill(
-        payload.begin(), payload.end(), std::byte{0});
     auto words = received_words(group);
     std::fill(words.begin(), words.end(), 0U);
 }
@@ -1511,9 +1584,8 @@ ColumnFecDecoder::recovery_payload(
     const std::size_t index =
         static_cast<std::size_t>(
             &group - groups_.data());
-    return std::span{recovery_payloads_}.subspan(
-        index * maximum_payload_size_,
-        maximum_payload_size_);
+    return {recovery_payloads_.get() + index * maximum_payload_size_,
+        maximum_payload_size_};
 }
 
 std::span<std::uint64_t>
@@ -1572,7 +1644,7 @@ void ColumnFecDecoder::clip_source(
         group.has_message_anchor = true;
     }
     group.in_order = packet.data.in_order;
-    xor_payload(recovery_payload(group),
+    accumulate_payload(recovery_payload(group), group.accumulated_size,
         clip_to_recovery(packet.payload, maximum_payload_size_));
     ++group.collected;
 }
@@ -1598,7 +1670,7 @@ Error ColumnFecDecoder::clip_control(
         packet.data.timestamp.value();
     group.destination_socket_id =
         packet.data.destination_socket_id;
-    xor_payload(recovery_payload(group),
+    accumulate_payload(recovery_payload(group), group.accumulated_size,
         clip_to_recovery(control.payload_recovery, maximum_payload_size_));
     group.has_control = true;
     return Error::none;
@@ -1610,7 +1682,7 @@ ColumnFecDecoder::try_reconstruct(
     const Location& location) noexcept
 {
     if (!group.has_control || group.reconstructed || group.recovery_rejected
-        || group.dismissed || group.collected != rows_ - 1U) {
+        || group.collected != rows_ - 1U) {
         return {};
     }
     if (group.missing_position_xor >= rows_ || group.flags_recovery > 3U
@@ -1632,9 +1704,15 @@ ColumnFecDecoder::try_reconstruct(
               group.missing_position_xor)
             * columns_;
     const auto payload = recovery_payload(group);
-    std::copy_n(
-        payload.begin(), group.length_recovery,
-        reconstructed_payload_.begin());
+    const std::size_t copied =
+        std::min<std::size_t>(group.length_recovery, group.accumulated_size);
+    if (copied != 0U) {
+        std::memcpy(reconstructed_payload_.data(), payload.data(), copied);
+    }
+    if (copied < group.length_recovery) {
+        std::memset(reconstructed_payload_.data() + copied, 0,
+            group.length_recovery - copied);
+    }
     const SequenceNumber sequence = initial_sequence_.advanced(
         static_cast<std::uint32_t>(missing_index & SequenceNumber::mask));
     const std::uint32_t message_number =
@@ -1688,76 +1766,82 @@ void ColumnFecDecoder::append_loss_index(
     loss_indices_[loss_index_count_++] = index;
 }
 
+void ColumnFecDecoder::reset_expiry_cursor(std::uint64_t series) noexcept
+{
+    expire_series_ = series;
+    expire_order_pos_ = 0U;
+    update_next_expiry_index();
+}
+
+void ColumnFecDecoder::update_next_expiry_index() noexcept
+{
+    const std::uint32_t column = expiry_order_[expire_order_pos_];
+    const std::uint64_t offset =
+        first_base(column) + static_cast<std::uint64_t>(rows_ - 1U) * columns_;
+    const std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
+    if (expire_series_ > (maximum - offset) / matrix_size_) {
+        next_expiry_index_ = maximum;
+    } else {
+        next_expiry_index_ = expire_series_ * matrix_size_ + offset;
+    }
+}
+
 void ColumnFecDecoder::expire_group(
     std::uint64_t series,
     std::uint32_t column) noexcept
 {
-    const Location location{
-        .series = series,
-        .column = column,
-        .base_index =
-            first_base(column)
-            + series * matrix_size_,
-    };
-    Group* group = group_for(location);
-    if (group == nullptr || group->dismissed) {
-        return;
-    }
+    Group* group = find_group(series, column);
     if (arq_ == PacketFilterArqLevel::on_request) {
-        for (std::uint32_t position = 0;
-             position < rows_; ++position) {
-            if (!source_was_seen(
-                    *group, position)) {
-                append_loss_index(
-                    location.base_index
-                    + static_cast<std::uint64_t>(
-                          position)
-                        * columns_);
+        const std::uint64_t base_index =
+            first_base(column) + series * matrix_size_;
+        if (group == nullptr) {
+            for (std::uint32_t position = 0; position < rows_; ++position) {
+                append_loss_index(base_index
+                    + static_cast<std::uint64_t>(position) * columns_);
+            }
+        } else if (group->collected < rows_) {
+            const auto words = received_words(*group);
+            for (std::size_t word_index = 0; word_index < words.size();
+                ++word_index) {
+                const std::uint32_t word_base =
+                    static_cast<std::uint32_t>(word_index * 64U);
+                const std::uint32_t remaining = rows_ - word_base;
+                const std::uint64_t valid_mask = remaining >= 64U
+                    ? ~std::uint64_t {0}
+                    : ((std::uint64_t {1} << remaining) - 1U);
+                std::uint64_t missing = (~words[word_index]) & valid_mask;
+                while (missing != 0U) {
+                    const auto bit =
+                        static_cast<std::uint32_t>(std::countr_zero(missing));
+                    const std::uint32_t position = word_base + bit;
+                    append_loss_index(base_index
+                        + static_cast<std::uint64_t>(position) * columns_);
+                    missing &= missing - 1U;
+                }
             }
         }
     }
-    group->dismissed = true;
+    if (group != nullptr) {
+        group->active = false;
+    }
 }
 
 void ColumnFecDecoder::advance_expiry(
     std::uint64_t current_series,
     std::uint64_t current_index) noexcept
 {
-    for (std::uint64_t series =
-             minimum_retained_series_;
-         series < current_series; ++series) {
-        for (std::uint32_t column = 0;
-             column < columns_; ++column) {
-            const std::uint64_t last =
-                first_base(column)
-                + series * matrix_size_
-                + static_cast<std::uint64_t>(
-                      rows_ - 1U)
-                    * columns_;
-            if (last <= current_index) {
-                expire_group(series, column);
-            }
+    // Because 0 <= first_base(column) < matrix_size_ for every layout,
+    // (series, expiry_order_pos) visits every column group in strictly
+    // increasing order of its final source index in O(1) amortized time.
+    while (expire_series_ < current_series
+        && next_expiry_index_ <= current_index) {
+        expire_group(expire_series_, expiry_order_[expire_order_pos_]);
+        if (++expire_order_pos_ == columns_) {
+            expire_order_pos_ = 0U;
+            ++expire_series_;
+            minimum_retained_series_ = expire_series_;
         }
-    }
-
-    while (minimum_retained_series_
-        < current_series) {
-        bool all_dismissed = true;
-        for (std::uint32_t column = 0;
-             column < columns_; ++column) {
-            const Group* group = find_group(
-                minimum_retained_series_,
-                column);
-            if (group == nullptr
-                || !group->dismissed) {
-                all_dismissed = false;
-                break;
-            }
-        }
-        if (!all_dismissed) {
-            break;
-        }
-        ++minimum_retained_series_;
+        update_next_expiry_index();
     }
 }
 
@@ -1852,7 +1936,7 @@ ColumnFecReceiveResult
 ColumnFecDecoder::finish_result(
     ColumnFecReceiveResult result) noexcept
 {
-    if (!loss_overflow_) {
+    if (!loss_overflow_ && loss_index_count_ != 0U) {
         build_loss_ranges();
     }
     if (loss_overflow_) {
@@ -1913,8 +1997,7 @@ ColumnFecReceiveResult ColumnFecDecoder::receive(const PacketView& wire_packet,
                 .consume_control_packet = true,
             };
         }
-        if (location->series
-            < minimum_retained_series_) {
+        if (is_expired(location->series, location->column)) {
             return finish_result({
                 .consume_control_packet = true});
         }
@@ -1923,15 +2006,12 @@ ColumnFecReceiveResult ColumnFecDecoder::receive(const PacketView& wire_packet,
             return finish_result({
                 .consume_control_packet = true});
         }
-        if (!group->dismissed) {
-            const Error error = clip_control(
-                *group, wire_packet, control);
-            if (error != Error::none) {
-                return {
-                    .error = error,
-                    .consume_control_packet = true,
-                };
-            }
+        const Error error = clip_control(*group, wire_packet, control);
+        if (error != Error::none) {
+            return {
+                .error = error,
+                .consume_control_packet = true,
+            };
         }
         auto result =
             try_reconstruct(*group, *location);
@@ -1958,17 +2038,14 @@ ColumnFecReceiveResult ColumnFecDecoder::receive(const PacketView& wire_packet,
     const auto location =
         locate_source(*index);
     if (!location.has_value()
-        || location->series
-            < minimum_retained_series_) {
+        || is_expired(location->series, location->column)) {
         return finish_result();
     }
     Group* group = group_for(*location);
     if (group == nullptr) {
         return finish_result();
     }
-    if (group->dismissed
-        || source_was_seen(
-            *group, location->position)) {
+    if (source_was_seen(*group, location->position)) {
         return finish_result();
     }
     mark_source_seen(
@@ -2057,9 +2134,10 @@ MatrixFecDecoder::MatrixFecDecoder(ValidatedResources,
 {
     reconstructed_packets_.resize(
         receive_capacity_packets);
-    reconstructed_payloads_.resize(
-        receive_capacity_packets
-        * maximum_payload_size_);
+    reconstructed_payload_bytes_ =
+        receive_capacity_packets * maximum_payload_size_;
+    reconstructed_payloads_ =
+        detail::allocate_payload_storage(reconstructed_payload_bytes_);
     irrecoverable_losses_.resize(
         receive_capacity_packets * 2U);
 }
@@ -2159,7 +2237,7 @@ FecResourceUsage MatrixFecDecoder::resource_usage() const noexcept
     const auto own = measured_usage(0U, 0U, 0U, 0U,
         irrecoverable_losses_.capacity() * sizeof(SequenceRange),
         reconstructed_packets_.capacity() * sizeof(PacketView)
-            + reconstructed_payloads_.capacity() * sizeof(std::byte));
+            + reconstructed_payload_bytes_);
     if (!append_resource_usage(usage, own)) {
         usage.dynamic_bytes = std::numeric_limits<std::size_t>::max();
     }
@@ -2202,10 +2280,9 @@ Error MatrixFecDecoder::append_reconstructed(
     }
     const std::size_t index =
         reconstructed_packet_count_++;
-    auto payload =
-        std::span{reconstructed_payloads_}.subspan(
-            index * maximum_payload_size_,
-            maximum_payload_size_);
+    auto payload = std::span<std::byte> {
+        reconstructed_payloads_.get() + index * maximum_payload_size_,
+        maximum_payload_size_};
     std::copy(
         packet.payload.begin(), packet.payload.end(),
         payload.begin());

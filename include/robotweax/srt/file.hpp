@@ -49,11 +49,18 @@ public:
     {
         return slow_start_;
     }
-    [[nodiscard]] std::size_t congestion_window_packets() const noexcept;
+    [[nodiscard]] std::size_t congestion_window_packets() const noexcept
+    {
+        return cached_congestion_window_packets_;
+    }
     [[nodiscard]] double packet_sending_period_microseconds() const noexcept;
-    [[nodiscard]] std::uint64_t pacing_rate_bytes_per_second() const noexcept;
+    [[nodiscard]] std::uint64_t pacing_rate_bytes_per_second() const noexcept
+    {
+        return cached_pacing_rate_bytes_per_second_;
+    }
 
 private:
+    void refresh_cached_outputs() noexcept;
     void observe_acknowledgement_rate(
         SequenceNumber next_sequence,
         std::uint64_t now_microseconds) noexcept;
@@ -69,6 +76,8 @@ private:
     Configuration configuration_{};
     double congestion_window_packets_ = 16.0;
     double packet_sending_period_microseconds_ = 1.0;
+    std::size_t cached_congestion_window_packets_ = 16;
+    std::uint64_t cached_pacing_rate_bytes_per_second_ = 1;
     double last_decrease_period_microseconds_ = 1.0;
     double receive_rate_packets_per_second_ = 0.0;
     double estimated_link_capacity_packets_per_second_ = 0.0;

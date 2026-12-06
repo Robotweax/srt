@@ -24,7 +24,9 @@ ReceiveDecision ReceiveWindow::observe(SequenceNumber sequence) noexcept
         return {.status = ReceiveStatus::beyond_window};
     }
 
-    const std::size_t slot = (head_ + offset) % slots_.size();
+    const std::size_t capacity = slots_.size();
+    const std::size_t sum = head_ + offset;
+    const std::size_t slot = sum >= capacity ? sum - capacity : sum;
     if (slots_[slot] != 0U) {
         return {.status = ReceiveStatus::duplicate};
     }
@@ -44,7 +46,10 @@ ReceiveDecision ReceiveWindow::observe(SequenceNumber sequence) noexcept
 
     while (slots_[head_] != 0U) {
         slots_[head_] = 0U;
-        head_ = (head_ + 1U) % slots_.size();
+        ++head_;
+        if (head_ == capacity) {
+            head_ = 0U;
+        }
         first_expected_ = first_expected_.next();
         ++decision.contiguous_advance;
     }
@@ -103,6 +108,73 @@ std::size_t ReceiveLossList::lower_bound(SequenceNumber sequence) const noexcept
     return low;
 }
 
+namespace {
+
+[[nodiscard]] bool range_contains(
+    SequenceRange range, SequenceNumber value) noexcept
+{
+    const auto offset = value.distance_from(range.first);
+    return offset >= 0 && offset <= range.last.distance_from(range.first);
+}
+
+[[nodiscard]] bool ranges_overlap(
+    SequenceRange left, SequenceRange right) noexcept
+{
+    return range_contains(left, right.first)
+        || range_contains(right, left.first);
+}
+
+[[nodiscard]] bool is_strictly_sorted_disjoint(
+    std::span<const SequenceRange> ranges, bool& has_invalid_range) noexcept
+{
+    has_invalid_range = false;
+    if (ranges.empty()) {
+        return true;
+    }
+    const SequenceNumber origin = ranges.front().first;
+    std::int32_t previous_last = 0;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        if (ranges[index].last.distance_from(ranges[index].first) < 0) {
+            has_invalid_range = true;
+            return false;
+        }
+        const std::int32_t first_offset =
+            ranges[index].first.distance_from(origin);
+        const std::int32_t last_offset =
+            ranges[index].last.distance_from(origin);
+        if (first_offset < 0 || last_offset < first_offset) {
+            return false;
+        }
+        if (index != 0U && first_offset <= previous_last) {
+            return false;
+        }
+        previous_last = last_offset;
+    }
+    return true;
+}
+
+// Given two valid sequences that are each monotonic within one half-range from
+// their own first endpoint, verify whether both fit monotonically within one
+// half-range from their shared earliest endpoint `origin`.
+[[nodiscard]] bool shares_single_sequence_origin(SequenceRange left_first_range,
+    SequenceRange left_last_range, SequenceRange right_first_range,
+    SequenceRange right_last_range, SequenceNumber& origin) noexcept
+{
+    origin = left_first_range.first.distance_from(right_first_range.first) <= 0
+        ? left_first_range.first
+        : right_first_range.first;
+    const std::int32_t left_first =
+        left_first_range.first.distance_from(origin);
+    const std::int32_t left_last = left_last_range.last.distance_from(origin);
+    const std::int32_t right_first =
+        right_first_range.first.distance_from(origin);
+    const std::int32_t right_last = right_last_range.last.distance_from(origin);
+    return left_first >= 0 && left_last >= left_first && right_first >= 0
+        && right_last >= right_first;
+}
+
+} // namespace
+
 bool ReceiveLossList::add(
     SequenceRange range, std::uint32_t initial_ttl) noexcept
 {
@@ -117,6 +189,11 @@ bool ReceiveLossList::add_all(
     }
 
     for (const auto& range : ranges) {
+        if (size_ != 0U && single_epoch_) {
+            SequenceNumber origin {};
+            single_epoch_ = shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, range, range, origin);
+        }
         entries_[size_] = {
             .range = range,
             .ttl = initial_ttl,
@@ -135,31 +212,49 @@ bool ReceiveLossList::insert_sorted(
     if (range.last.distance_from(range.first) < 0) {
         return false;
     }
-    std::size_t position = 0;
-    while (position < size_) {
-        const SequenceRange& entry = entries_[position].range;
-        if (entry.first.distance_from(range.first) >= 0) {
-            break;
+    if (!can_insert_all_sorted(std::span<const SequenceRange> {&range, 1U})) {
+        // A fully covered range succeeds even when the list is at capacity.
+        for (std::size_t i = 0; i < size_; ++i) {
+            if (range_contains(entries_[i].range, range.first)
+                && range_contains(entries_[i].range, range.last)) {
+                return true;
+            }
         }
-        ++position;
-    }
-    // Skip fully covered ranges, but reject partial overlaps without mutation.
-    if (position > 0U) {
-        const SequenceRange& previous = entries_[position - 1U].range;
-        if (range.first.distance_from(previous.last) <= 0) {
-            return range.last.distance_from(previous.last) <= 0;
-        }
-    }
-    if (position < size_) {
-        const SequenceRange& following = entries_[position].range;
-        if (following.first.distance_from(range.last) <= 0) {
-            return range.first == following.first
-                && range.last.distance_from(following.last) <= 0;
-        }
-    }
-    if (size_ >= admission_capacity_) {
         return false;
     }
+    insert_disjoint(range, initial_ttl);
+    return true;
+}
+
+void ReceiveLossList::insert_disjoint(
+    SequenceRange range, std::uint32_t initial_ttl) noexcept
+{
+    std::size_t position = 0;
+    SequenceNumber origin {};
+    const bool keep_single_epoch = size_ == 0U
+        || (single_epoch_
+            && shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, range, range, origin));
+    if (size_ != 0U && keep_single_epoch) {
+        const std::int32_t target = range.first.distance_from(origin);
+        std::size_t low = 0;
+        std::size_t high = size_;
+        while (low < high) {
+            const std::size_t middle = low + (high - low) / 2U;
+            if (entries_[middle].range.first.distance_from(origin) < target) {
+                low = middle + 1U;
+            } else {
+                high = middle;
+            }
+        }
+        position = low;
+    } else {
+        while (position < size_
+            && entries_[position].range.first.distance_from(range.first) < 0) {
+            ++position;
+        }
+    }
+    single_epoch_ = keep_single_epoch;
     for (std::size_t source = size_; source > position; --source) {
         entries_[source] = entries_[source - 1U];
     }
@@ -171,22 +266,7 @@ bool ReceiveLossList::insert_sorted(
     };
     note_added(entries_[position]);
     ++size_;
-    return true;
 }
-
-namespace {
-
-[[nodiscard]] bool ranges_overlap(
-    const SequenceRange& left, const SequenceRange& right) noexcept
-{
-    const bool left_starts_by_right_end =
-        left.first.distance_from(right.last) <= 0;
-    const bool right_starts_by_left_end =
-        right.first.distance_from(left.last) <= 0;
-    return left_starts_by_right_end && right_starts_by_left_end;
-}
-
-} // namespace
 
 bool ReceiveLossList::can_insert_all_sorted(
     std::span<const SequenceRange> ranges) const noexcept
@@ -196,6 +276,49 @@ bool ReceiveLossList::can_insert_all_sorted(
     }
     if (size_ > admission_capacity_
         || ranges.size() > admission_capacity_ - size_) {
+        return false;
+    }
+    bool has_invalid = false;
+    if (is_strictly_sorted_disjoint(ranges, has_invalid)) {
+        if (size_ == 0U) {
+            return true;
+        }
+        SequenceNumber min_first {};
+        if (single_epoch_
+            && shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, ranges.front(), ranges.back(),
+                min_first)) {
+            const auto first_offset =
+                ranges.front().first.distance_from(min_first);
+            std::size_t low = 0;
+            std::size_t high = size_;
+            while (low < high) {
+                const std::size_t mid = low + (high - low) / 2U;
+                if (entries_[mid].range.last.distance_from(min_first)
+                    < first_offset) {
+                    low = mid + 1U;
+                } else {
+                    high = mid;
+                }
+            }
+            std::size_t entry = low;
+            for (const SequenceRange& range : ranges) {
+                const auto range_first = range.first.distance_from(min_first);
+                const auto range_last = range.last.distance_from(min_first);
+                while (entry < size_
+                    && entries_[entry].range.last.distance_from(min_first)
+                        < range_first) {
+                    ++entry;
+                }
+                if (entry < size_
+                    && entries_[entry].range.first.distance_from(min_first)
+                        <= range_last) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } else if (has_invalid) {
         return false;
     }
     for (std::size_t index = 0; index < ranges.size(); ++index) {
@@ -213,6 +336,100 @@ bool ReceiveLossList::can_insert_all_sorted(
                 return false;
             }
         }
+    }
+    return true;
+}
+
+bool ReceiveLossList::insert_sorted_batch(
+    std::span<const SequenceRange> ranges, std::uint32_t initial_ttl) noexcept
+{
+    if (ranges.empty()) {
+        return true;
+    }
+    if (size_ > admission_capacity_
+        || ranges.size() > admission_capacity_ - size_) {
+        return false;
+    }
+    bool has_invalid = false;
+    if (is_strictly_sorted_disjoint(ranges, has_invalid)) {
+        if (size_ == 0U) {
+            for (std::size_t i = 0; i < ranges.size(); ++i) {
+                entries_[i] = {
+                    .range = ranges[i],
+                    .ttl = initial_ttl,
+                    .fresh = initial_ttl != 0U,
+                    .initial_report_pending = initial_ttl == 0U,
+                };
+                note_added(entries_[i]);
+            }
+            size_ = ranges.size();
+            single_epoch_ = true;
+            return true;
+        }
+        SequenceNumber min_first {};
+        if (single_epoch_
+            && shares_single_sequence_origin(entries_[0].range,
+                entries_[size_ - 1U].range, ranges.front(), ranges.back(),
+                min_first)) {
+            const auto first_offset =
+                ranges.front().first.distance_from(min_first);
+            std::size_t low = 0;
+            std::size_t high = size_;
+            while (low < high) {
+                const std::size_t mid = low + (high - low) / 2U;
+                if (entries_[mid].range.last.distance_from(min_first)
+                    < first_offset) {
+                    low = mid + 1U;
+                } else {
+                    high = mid;
+                }
+            }
+            std::size_t entry = low;
+            for (const SequenceRange& range : ranges) {
+                const auto range_first = range.first.distance_from(min_first);
+                const auto range_last = range.last.distance_from(min_first);
+                while (entry < size_
+                    && entries_[entry].range.last.distance_from(min_first)
+                        < range_first) {
+                    ++entry;
+                }
+                if (entry < size_
+                    && entries_[entry].range.first.distance_from(min_first)
+                        <= range_last) {
+                    return false;
+                }
+            }
+            std::size_t read_e = size_;
+            std::size_t read_r = ranges.size();
+            std::size_t write = size_ + ranges.size();
+            while (read_r > 0U) {
+                if (read_e > 0U
+                    && entries_[read_e - 1U].range.first.distance_from(
+                           min_first)
+                        > ranges[read_r - 1U].first.distance_from(min_first)) {
+                    entries_[--write] = entries_[--read_e];
+                } else {
+                    Entry created {
+                        .range = ranges[--read_r],
+                        .ttl = initial_ttl,
+                        .fresh = initial_ttl != 0U,
+                        .initial_report_pending = initial_ttl == 0U,
+                    };
+                    note_added(created);
+                    entries_[--write] = created;
+                }
+            }
+            size_ += ranges.size();
+            return true;
+        }
+    } else if (has_invalid) {
+        return false;
+    }
+    if (!can_insert_all_sorted(ranges)) {
+        return false;
+    }
+    for (const SequenceRange& range : ranges) {
+        insert_disjoint(range, initial_ttl);
     }
     return true;
 }
@@ -251,6 +468,9 @@ void ReceiveLossList::erase(std::size_t index) noexcept
     }
     --size_;
     entries_[size_] = {};
+    if (size_ <= 1U) {
+        single_epoch_ = true;
+    }
 }
 
 ReceiveLossRemoval ReceiveLossList::remove(
@@ -337,6 +557,9 @@ void ReceiveLossList::remove_through(
     for (std::size_t index = size_; index < previous_size; ++index) {
         entries_[index] = {};
     }
+    if (size_ <= 1U) {
+        single_epoch_ = true;
+    }
 }
 
 bool ReceiveLossList::remove_range(SequenceRange range) noexcept
@@ -344,49 +567,65 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
     if (range.last.distance_from(range.first) < 0) {
         return false;
     }
-    std::size_t index = 0;
-    while (index < size_) {
-        auto& entry = entries_[index];
-        if (range.last.distance_from(entry.range.first) < 0) {
-            // Entries are sorted; nothing later can overlap.
-            return true;
-        }
-        if (range.first.distance_from(entry.range.last) > 0) {
-            ++index;
-            continue;
-        }
-        const bool covers_head =
-            range.first.distance_from(entry.range.first) <= 0;
-        const bool covers_tail =
-            range.last.distance_from(entry.range.last) >= 0;
-        if (covers_head && covers_tail) {
-            erase(index);
-            continue;
-        }
-        if (covers_head) {
-            entry.range.first = range.last.next();
-            ++index;
-            continue;
-        }
-        if (covers_tail) {
-            entry.range.last = range.first.advanced(SequenceNumber::mask);
-            ++index;
-            continue;
-        }
-        // The range lies strictly inside this entry: split it.
-        if (size_ == entries_.size()) {
-            return false;
-        }
-        const Entry upper = entry;
-        for (std::size_t source = size_; source > index + 1U; --source) {
-            entries_[source] = entries_[source - 1U];
-        }
-        entry.range.last = range.first.advanced(SequenceNumber::mask);
-        entries_[index + 1U] = upper;
-        entries_[index + 1U].range.first = range.last.next();
-        note_added(entries_[index + 1U]);
-        ++size_;
+    if (size_ == 0U) {
         return true;
+    }
+    SequenceNumber origin {};
+    const bool ordered = single_epoch_
+        && shares_single_sequence_origin(entries_[0].range,
+            entries_[size_ - 1U].range, range, range, origin);
+    // Across epochs the matching entries may be anywhere in the list.
+    std::size_t read = ordered ? lower_bound(range.first) : 0U;
+    std::size_t write = read;
+    for (; read < size_; ++read) {
+        auto& entry = entries_[read];
+        if (ordered && range.last.distance_from(entry.range.first) < 0) {
+            break;
+        }
+        if (ranges_overlap(range, entry.range)) {
+            const bool covers_head = range_contains(range, entry.range.first);
+            const bool covers_tail = range_contains(range, entry.range.last);
+            if (covers_head && covers_tail) {
+                note_removed(entry);
+                continue;
+            }
+            if (covers_head) {
+                entry.range.first = range.last.next();
+            } else if (covers_tail) {
+                entry.range.last = range.first.advanced(SequenceNumber::mask);
+            } else {
+                // A cut strictly inside one disjoint entry affects only it.
+                if (size_ == entries_.size()) {
+                    return false;
+                }
+                for (std::size_t i = size_; i > read + 1U; --i) {
+                    entries_[i] = entries_[i - 1U];
+                }
+                entries_[read + 1U] = entry;
+                entries_[read + 1U].range.first = range.last.next();
+                entry.range.last = range.first.advanced(SequenceNumber::mask);
+                note_added(entries_[read + 1U]);
+                ++size_;
+                return true;
+            }
+        }
+        if (write != read) {
+            entries_[write] = entry;
+        }
+        ++write;
+    }
+    if (write != read) {
+        const auto new_size = size_ - (read - write);
+        for (; read < size_; ++read) {
+            entries_[write++] = entries_[read];
+        }
+        for (std::size_t i = new_size; i < size_; ++i) {
+            entries_[i] = {};
+        }
+        size_ = new_size;
+        if (size_ <= 1U) {
+            single_epoch_ = true;
+        }
     }
     return true;
 }
@@ -484,11 +723,6 @@ std::size_t ReceiveLossList::take_pending_reports(
         --pending_count_;
     }
     return written;
-}
-
-bool ReceiveLossList::has_pending_report() const noexcept
-{
-    return pending_count_ != 0U;
 }
 
 } // namespace robotweax::srt

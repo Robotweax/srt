@@ -516,9 +516,11 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
     const auto deadline = ReadinessSignal::Clock::now()
         + std::chrono::milliseconds{
             std::max(maximum_timeout_milliseconds, 1)};
+    std::optional<ReadinessObserver> observer;
+    std::optional<ReadinessWatch> group_watch;
     for (;;) {
         const std::uint64_t observed =
-            ReadinessSignal::generation();
+            observer.has_value() ? observer->arm_wait() : 0U;
         bool pending = false;
         if (GroupRegistry::instance().state(group)
             == SRTS_CLOSED) {
@@ -542,7 +544,16 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
             set_last_error(SRT_ENOSERVER);
             return SRT_ERROR;
         }
-        ReadinessSignal::wait_until(observed, deadline);
+        if (!observer.has_value()) {
+            observer.emplace();
+            if (auto record = GroupRegistry::instance().find(group);
+                record != nullptr && record->readiness_source != nullptr) {
+                group_watch.emplace(*observer, group, false);
+                (void)group_watch->bind(record->readiness_source);
+            }
+            continue;
+        }
+        observer->wait_until(observed, deadline);
     }
 }
 

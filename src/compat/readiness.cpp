@@ -106,6 +106,15 @@ std::uint64_t ReadinessObserver::generation() noexcept
     std::lock_guard lock(mutex_);
     return generation_;
 }
+std::uint64_t ReadinessObserver::arm_wait() noexcept
+{
+    std::lock_guard lock(mutex_);
+    all_dirty_ = false;
+    while (dirty_ != nullptr) {
+        remove_dirty(*dirty_);
+    }
+    return generation_;
+}
 void ReadinessObserver::wake() noexcept
 {
     std::lock_guard lock(mutex_);
@@ -219,13 +228,22 @@ bool ReadinessWatch::bind(std::shared_ptr<ReadinessSource> source) noexcept
 
 namespace {
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct SignalState {
     ::robotweax::srt::compat::lks::Mutex<> mutex;
     ::robotweax::srt::compat::lks::ConditionVariable changed;
-    std::atomic<std::uint64_t> generation {1};
-    std::atomic<std::size_t> waiters {0};
+    // Starts odd and advances by 2 modulo 2^64 so generation never reaches 0
+    // without a compare_exchange retry loop.
+    alignas(64) std::atomic<std::uint64_t> generation {1};
+    alignas(64) std::atomic<std::size_t> waiters {0};
     void retire_at_exit() noexcept { }
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 [[nodiscard]] SignalState& signal_state()
 {
@@ -248,7 +266,7 @@ SocketReadinessSnapshot socket_readiness(SRTSOCKET handle) noexcept
     }
     // Synchronize runtime terminal state into the socket and group snapshots.
     // Readiness queries must not depend on a prior srt_getsockstate call.
-    (void)SocketRegistry::instance().state(handle);
+    (void)SocketRegistry::instance().refresh_state(socket);
 
     SocketReadinessSnapshot readiness{};
     readiness.exists = true;
@@ -308,20 +326,13 @@ namespace {
 void notify_legacy_waiters() noexcept
 {
     auto& state = signal_state();
-    std::uint64_t generation = state.generation.load();
-    for (;;) {
-        const std::uint64_t next =
-            generation == std::numeric_limits<std::uint64_t>::max()
-            ? 1U
-            : generation + 1U;
-        if (state.generation.compare_exchange_weak(generation, next)) {
-            break;
-        }
-    }
+    // Advancing an odd generation by 2 wraps UINT64_MAX -> 1, avoiding 0 with
+    // a single atomic RMW instead of a CAS loop.
+    (void)state.generation.fetch_add(2U, std::memory_order_seq_cst);
     // Sequential consistency across generation and waiters ensures that a
     // notifier either observes a previously registered waiter or that a
     // subsequently registered waiter observes the published generation.
-    if (state.waiters.load() == 0U) {
+    if (state.waiters.load(std::memory_order_seq_cst) == 0U) {
         return;
     }
     // A registered waiter holds this mutex until it either observes the new

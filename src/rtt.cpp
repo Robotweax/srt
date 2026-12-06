@@ -1,6 +1,7 @@
 #include "robotweax/srt/rtt.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <stdexcept>
 
@@ -8,6 +9,8 @@ namespace robotweax::srt {
 
 AcknowledgementTracker::AcknowledgementTracker(std::size_t capacity)
     : entries_(capacity)
+    , mask_(capacity == 0U ? 0U : capacity - 1U)
+    , power_of_two_(std::has_single_bit(capacity))
 {
     if (capacity == 0U) {
         throw std::invalid_argument("ACK tracker capacity must be non-zero");
@@ -23,7 +26,7 @@ void AcknowledgementTracker::record(std::uint32_t acknowledgement_number,
     if (acknowledgement_number == 0U) {
         return;
     }
-    auto& entry = entries_[acknowledgement_number % entries_.size()];
+    auto& entry = entries_[slot_index(acknowledgement_number)];
     entry = {
         .acknowledgement_number = acknowledgement_number,
         .sent_at_microseconds = sent_at_microseconds,
@@ -41,7 +44,7 @@ AcknowledgementTracker::peek_confirmed(std::uint32_t acknowledgement_number,
     if (acknowledgement_number == 0U) {
         return std::nullopt;
     }
-    const auto& entry = entries_[acknowledgement_number % entries_.size()];
+    const auto& entry = entries_[slot_index(acknowledgement_number)];
     if (!entry.active || entry.acknowledgement_number != acknowledgement_number
         || received_at_microseconds < entry.sent_at_microseconds) {
         return std::nullopt;
@@ -61,7 +64,7 @@ std::optional<std::uint32_t> AcknowledgementTracker::acknowledge(
     if (acknowledgement_number == 0U) {
         return std::nullopt;
     }
-    auto& entry = entries_[acknowledgement_number % entries_.size()];
+    auto& entry = entries_[slot_index(acknowledgement_number)];
     if (!entry.active || entry.acknowledgement_number != acknowledgement_number
         || received_at_microseconds <= entry.sent_at_microseconds) {
         return std::nullopt;

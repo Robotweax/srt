@@ -71,7 +71,10 @@ public:
     SendBuffer& operator=(SendBuffer&&) noexcept = default;
     SendBuffer& operator=(const SendBuffer& other);
 
-    [[nodiscard]] std::size_t capacity() const noexcept { return slots_.size(); }
+    [[nodiscard]] std::size_t capacity() const noexcept
+    {
+        return capacity_;
+    }
     [[nodiscard]] std::size_t maximum_payload_size() const noexcept
     {
         return maximum_payload_size_;
@@ -113,6 +116,10 @@ public:
         return next_sequence_position_;
     }
     [[nodiscard]] std::size_t new_packet_flow_count() const noexcept;
+    [[nodiscard]] bool has_ordinary_unsent() const noexcept
+    {
+        return ordinary_unsent_count_ != 0U;
+    }
     [[nodiscard]] std::size_t pending_group_unicast() const noexcept
     {
         return pending_group_unicast_count_;
@@ -193,6 +200,10 @@ public:
     peek_new_packet() const noexcept;
     // A prepared UDP retry must not revive an ACKed or expired packet.
     [[nodiscard]] bool retains_packet(SequenceNumber sequence) const noexcept;
+    // Returns [16 B header headroom | maximum_data_payload_size] backing a live
+    // non-dropped slot for in-place framing and encryption. Empty if absent.
+    [[nodiscard]] std::span<std::byte> mutable_datagram_storage(
+        SequenceNumber sequence) noexcept;
     // Converts a sent slot into its immutable encrypted wire form in place.
     // Repeating the call is valid only for the same selector and ciphertext.
     [[nodiscard]] Error preserve_encrypted_payload(
@@ -323,29 +334,50 @@ private:
     struct Slot {
         DataHeader header{};
         std::uint32_t payload_index = 0;
-        std::uint64_t sequence_position = 0;
         std::uint64_t enqueue_microseconds = 0;
         std::uint64_t first_send_microseconds = 0;
         SlotMetadata metadata;
         std::uint16_t payload_size = 0;
         std::uint16_t plaintext_size = 0;
         CryptoMode protection_mode = CryptoMode::automatic;
-        bool occupied = false;
+        bool occupied : 1 = false;
         // Expired messages remain as lightweight sequence tombstones until
         // cumulative ACK. A repeated NAK can therefore trigger DROPREQ again.
-        bool dropped = false;
-        bool drop_request_queued = false;
-        bool sent = false;
-        bool submitted = false;
-        bool external_original = false;
-        bool unicast_pending = false;
-        bool unicast_selected = false;
-        bool multicast_pending = false; // Multicast report still expected.
-        bool retransmission_queued = false;
-        bool has_retransmission_send_time = false;
+        bool dropped : 1 = false;
+        bool drop_request_queued : 1 = false;
+        bool sent : 1 = false;
+        bool submitted : 1 = false;
+        bool external_original : 1 = false;
+        bool unicast_pending : 1 = false;
+        bool unicast_selected : 1 = false;
+        bool multicast_pending : 1 = false; // Multicast report still expected.
+        bool retransmission_queued : 1 = false;
+        bool has_retransmission_send_time : 1 = false;
     };
     static_assert(std::is_trivially_copyable_v<Slot>);
-    static_assert(sizeof(Slot) <= 80U, "sender slot metadata budget exceeded");
+    static_assert(sizeof(Slot) == 64U, "sender slot must fit one cache line");
+
+    [[nodiscard]] std::uint64_t sequence_position_at(
+        std::size_t offset) const noexcept
+    {
+        return (next_sequence_position_ - sequence_span_) + offset;
+    }
+    [[nodiscard]] std::uint64_t sequence_position_of(
+        const Slot& slot) const noexcept
+    {
+        const auto physical = static_cast<std::size_t>(&slot - slots_.data());
+        const auto offset =
+            physical >= head_ ? physical - head_ : physical + capacity_ - head_;
+        return sequence_position_at(offset);
+    }
+
+    // Precondition: base < capacity_ and offset <= capacity_.
+    [[nodiscard]] std::size_t wrap(
+        std::size_t base, std::size_t offset) const noexcept
+    {
+        const std::size_t index = base + offset;
+        return index >= capacity_ ? index - capacity_ : index;
+    }
 
     [[nodiscard]] Slot* find(SequenceNumber sequence) noexcept;
     void record_submission(Slot& slot) noexcept;
@@ -371,6 +403,7 @@ private:
     SequenceNumber first_sequence_;
     std::uint64_t next_sequence_position_ = 0;
     std::optional<GroupOriginalSubmission> highest_submitted_;
+    std::size_t capacity_ = 0;
     std::size_t maximum_payload_size_ = maximum_data_payload_size;
     std::size_t head_ = 0;
     // The wire-sequence span includes retained drop tombstones, whereas
@@ -396,6 +429,7 @@ private:
     std::size_t drop_request_size_ = 0;
     std::size_t packets_in_flight_ = 0;
     std::size_t external_unsubmitted_count_ = 0;
+    std::size_t ordinary_unsubmitted_sent_count_ = 0;
     std::size_t ordinary_unsent_count_ = 0;
     std::size_t pending_group_unicast_count_ = 0;
 };

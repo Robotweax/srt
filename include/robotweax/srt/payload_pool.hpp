@@ -30,6 +30,15 @@ using PayloadStorage = std::unique_ptr<std::byte[], PayloadStorageDeleter>;
 // of the sequence ring so low occupancy does not touch the entire arena over time.
 class PayloadPool {
 public:
+    // Reserve 16-byte SRT data-header headroom immediately before each payload
+    // slot so callers can encode headers and encrypt/seal in place without an
+    // intermediate datagram copy. 16 + 1456 = 1472 B aligns every slot stride
+    // to a 64-byte cache line (23 x 64 B).
+    static constexpr std::size_t slot_headroom = packet_header_size;
+    static constexpr std::size_t slot_stride =
+        slot_headroom + maximum_data_payload_size;
+    static_assert(slot_stride % 64U == 0U);
+
     explicit PayloadPool(std::size_t capacity)
         : payload_(allocate_payload_storage(checked_bytes(capacity)))
         , sizes_(capacity)
@@ -81,7 +90,10 @@ public:
     {
         assert(
             index < next_unused_ && bytes.size() <= maximum_data_payload_size);
-        std::copy(bytes.begin(), bytes.end(), data(index));
+        std::byte* const destination = data(index);
+        if (bytes.data() != destination) {
+            std::copy(bytes.begin(), bytes.end(), destination);
+        }
         sizes_[index] = static_cast<std::uint16_t>(bytes.size());
     }
 
@@ -92,23 +104,34 @@ public:
         return {data(index), sizes_[index]};
     }
 
+    // Returns [header_headroom (slot_headroom) | payload_capacity] for in-place
+    // framing and encryption. The first sizes_[index] payload bytes start at
+    // offset slot_headroom.
+    [[nodiscard]] std::span<std::byte> frame_capacity(
+        std::uint32_t index) noexcept
+    {
+        assert(index < next_unused_);
+        return {payload_.get() + static_cast<std::size_t>(index) * slot_stride,
+            slot_stride};
+    }
+
 private:
     static std::size_t checked_bytes(std::size_t capacity)
     {
         if (capacity == 0U || capacity >= SequenceNumber::half_range
-            || capacity > std::numeric_limits<std::size_t>::max()
-                    / maximum_data_payload_size) {
+            || capacity
+                > std::numeric_limits<std::size_t>::max() / slot_stride) {
             throw std::invalid_argument("invalid payload-pool capacity");
         }
-        return capacity * maximum_data_payload_size;
+        return capacity * slot_stride;
     }
     std::byte* data(std::size_t index) noexcept
     {
-        return payload_.get() + index * maximum_data_payload_size;
+        return payload_.get() + index * slot_stride + slot_headroom;
     }
     const std::byte* data(std::size_t index) const noexcept
     {
-        return payload_.get() + index * maximum_data_payload_size;
+        return payload_.get() + index * slot_stride + slot_headroom;
     }
 
     PayloadStorage payload_;

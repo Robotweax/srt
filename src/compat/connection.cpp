@@ -6698,16 +6698,20 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     // One bounded scratch batch avoids repeated full-inbox compaction. The
     // route is already installed, so excess or unencodable queued duplicates
     // can be dropped; a valid retry arrives directly in the setup inbox.
-    const auto queued_handshakes = std::unique_ptr<HandshakeEnvelope[]>(
-        new (std::nothrow) HandshakeEnvelope[setup_inbox_capacity]);
-    if (queued_handshakes == nullptr) {
-        return close_with_error(SRT_ENOBUF);
-    }
-    const auto extracted = listener_inbox->extract_matching(
-        {queued_handshakes.get(), setup_inbox_capacity}, initial.peer,
-        caller_socket_id);
-    for (std::size_t index = 0; index < extracted.copied; ++index) {
-        (void)enqueue_setup_handshake(*setup_inbox, queued_handshakes[index]);
+    // Skip allocating the scratch batch when the listener inbox is already empty.
+    if (!listener_inbox->empty()) {
+        const auto queued_handshakes = std::unique_ptr<HandshakeEnvelope[]>(
+            new (std::nothrow) HandshakeEnvelope[setup_inbox_capacity]);
+        if (queued_handshakes == nullptr) {
+            return close_with_error(SRT_ENOBUF);
+        }
+        const auto extracted = listener_inbox->extract_matching(
+            {queued_handshakes.get(), setup_inbox_capacity}, initial.peer,
+            caller_socket_id);
+        for (std::size_t index = 0; index < extracted.copied; ++index) {
+            (void)enqueue_setup_handshake(
+                *setup_inbox, queued_handshakes[index]);
+        }
     }
 
     const std::shared_ptr<RuntimeScheduler> scheduler =
@@ -8239,9 +8243,13 @@ SRTSOCKET accept_bond_sockets(
                 std::min<std::int64_t>(timeout_milliseconds, maximum)};
     }();
 
+    std::optional<ReadinessObserver> observer;
+    std::vector<std::unique_ptr<ReadinessWatch>> watches;
+    bool use_legacy_signal = false;
     for (;;) {
-        const std::uint64_t generation =
-            ReadinessSignal::generation();
+        const std::uint64_t generation = use_legacy_signal
+            ? ReadinessSignal::generation()
+            : (observer.has_value() ? observer->arm_wait() : 0U);
         for (const auto& listener : bonded) {
             {
                 std::lock_guard lock(listener.socket->mutex);
@@ -8267,7 +8275,26 @@ SRTSOCKET accept_bond_sockets(
             && Clock::now() >= deadline) {
             return fail_accept(SRT_ETIMEOUT);
         }
-        ReadinessSignal::wait_until(generation, deadline);
+        if (use_legacy_signal) {
+            ReadinessSignal::wait_until(generation, deadline);
+        } else if (!observer.has_value()) {
+            try {
+                observer.emplace();
+                watches.reserve(bonded.size());
+                for (const auto& listener : bonded) {
+                    auto watch = std::make_unique<ReadinessWatch>(
+                        *observer, listener.handle, false);
+                    (void)watch->bind(listener.socket->readiness_source);
+                    watches.push_back(std::move(watch));
+                }
+            } catch (...) {
+                watches.clear();
+                observer.reset();
+                use_legacy_signal = true;
+            }
+        } else {
+            observer->wait_until(generation, deadline);
+        }
     }
 }
 

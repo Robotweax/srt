@@ -122,7 +122,9 @@ struct SocketReadiness::State {
 #endif
     {
         free_slots.reserve(capacity);
+#if defined(ROBOTWEAX_READINESS_POLL)
         tokens.reserve(capacity);
+#endif
         callbacks.reserve(capacity);
 #if defined(ROBOTWEAX_READINESS_POLL)
         descriptors.reserve(capacity + 1U);
@@ -308,7 +310,9 @@ struct SocketReadiness::State {
 #else
     std::vector<std::uint64_t> ready;
 #endif
+#if defined(ROBOTWEAX_READINESS_POLL)
     std::vector<Token> tokens;
+#endif
     std::vector<Callback> callbacks;
     Snapshot counters;
     bool started = false;

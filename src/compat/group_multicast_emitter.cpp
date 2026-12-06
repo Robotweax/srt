@@ -361,14 +361,17 @@ void GroupMulticastEmitter::drive() noexcept
                 configuration_.transmit_statistics->note_multicast_sent(
                     entry.size, false);
             state_.last_submitted_sequence = entry.sequence;
-            const std::uint64_t numerator =
-                (entry.size + network_header_bytes_) * 1'000'000'000ULL;
-            const auto rate = configuration_.wire_bytes_per_second;
-            const auto ns = numerator / rate
-                + static_cast<std::uint64_t>(numerator % rate != 0U);
-            const auto delay = std::chrono::ceil<Clock::duration>(
-                std::chrono::nanoseconds {static_cast<std::int64_t>(ns)});
-            rate_ready_ = add_saturated(now, delay);
+            if (entry.size != cached_delay_size_) {
+                const std::uint64_t numerator =
+                    (entry.size + network_header_bytes_) * 1'000'000'000ULL;
+                const auto rate = configuration_.wire_bytes_per_second;
+                const auto ns = numerator / rate
+                    + static_cast<std::uint64_t>(numerator % rate != 0U);
+                cached_delay_ = std::chrono::ceil<Clock::duration>(
+                    std::chrono::nanoseconds {static_cast<std::int64_t>(ns)});
+                cached_delay_size_ = entry.size;
+            }
+            rate_ready_ = add_saturated(now, cached_delay_);
             pop_locked(
                 retired, retired_count, Disposition::submitted, now_locked());
             continue;

@@ -47,6 +47,13 @@ public:
         {
             return std::span {bytes_}.first(size_);
         }
+        [[nodiscard]] std::span<const std::byte> wire_payload() const noexcept
+        {
+            return size_ >= packet_header_size
+                ? std::span {bytes_}.subspan(
+                      packet_header_size, size_ - packet_header_size)
+                : std::span<const std::byte> {};
+        }
         [[nodiscard]] const DataHeader& header() const noexcept
         {
             return header_;
@@ -65,8 +72,9 @@ public:
 
     private:
         friend class GroupPacketEncoder;
-        Packet() = default;
-        std::array<std::byte, maximum_datagram_size> bytes_ {};
+        // Leave bytes_ uninitialized; prepare() writes exact [0, size_).
+        Packet() noexcept { }
+        std::array<std::byte, maximum_datagram_size> bytes_;
         std::size_t size_ = 0;
         DataHeader header_ {};
         std::uint64_t stream_generation_ = 0;
@@ -133,16 +141,21 @@ private:
     [[nodiscard]] std::shared_ptr<Generation> generation_locked(
         std::uint64_t, Error&);
 
+    void release_idle_packet_generations_locked() noexcept;
+
     mutable std::mutex mutex_;
     Configuration configuration_;
     CryptoProvider& provider_;
     CryptoPayloadBudget budget_;
     Snapshot state_;
     std::uint64_t next_position_ = 0;
-    std::array<std::weak_ptr<const Packet>, maximum_packets> packets_;
+    std::size_t next_packet_slot_ = 0;
+    // Cached reusable packet buffers; a slot with use_count() == 1 is idle and
+    // can be recycled without reallocating the Packet or shared_ptr control block.
+    std::array<std::shared_ptr<Packet>, maximum_packets> packets_;
     std::array<std::shared_ptr<Generation>, maximum_generations> generations_;
     std::shared_ptr<const Packet> pending_;
-    std::array<std::byte, maximum_data_payload_size> pending_plaintext_ {};
+    std::array<std::byte, maximum_data_payload_size> pending_plaintext_;
     std::size_t pending_plaintext_size_ = 0;
 };
 

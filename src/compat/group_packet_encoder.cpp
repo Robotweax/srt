@@ -4,6 +4,7 @@
 #include "robotweax/srt/connection_group.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <utility>
 
@@ -97,13 +98,27 @@ GroupPacketEncoder::~GroupPacketEncoder()
     close();
 }
 
+void GroupPacketEncoder::release_idle_packet_generations_locked() noexcept
+{
+    for (std::size_t i = 0; i < configuration_.packet_capacity; ++i) {
+        auto& slot = packets_[i];
+        if (slot && slot.use_count() == 1 && slot->generation_) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            slot->generation_.reset();
+        }
+    }
+}
+
 std::shared_ptr<GroupPacketEncoder::Generation>
 GroupPacketEncoder::generation_locked(std::uint64_t index, Error& error)
 {
-    std::size_t available = configuration_.generation_capacity;
     for (std::size_t i = 0; i < configuration_.generation_capacity; ++i) {
         if (generations_[i] && generations_[i]->index == index)
             return generations_[i];
+    }
+    release_idle_packet_generations_locked();
+    std::size_t available = configuration_.generation_capacity;
+    for (std::size_t i = 0; i < configuration_.generation_capacity; ++i) {
         if (!generations_[i] || generations_[i].use_count() == 1) {
             if (available == configuration_.generation_capacity
                 || !generations_[i]
@@ -176,14 +191,32 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
             return {.status = Status::conflicting_packet};
         return {.status = Status::prepared, .packet = pending_};
     }
-    std::size_t slot = 0;
-    for (; slot < configuration_.packet_capacity; ++slot)
-        if (packets_[slot].expired())
+    const std::size_t capacity = configuration_.packet_capacity;
+    std::size_t slot = capacity;
+    for (std::size_t probe = 0; probe < capacity; ++probe) {
+        const std::size_t candidate = next_packet_slot_ + probe >= capacity
+            ? next_packet_slot_ + probe - capacity
+            : next_packet_slot_ + probe;
+        if (!packets_[candidate] || packets_[candidate].use_count() == 1) {
+            slot = candidate;
+            next_packet_slot_ =
+                candidate + 1U == capacity ? 0U : candidate + 1U;
             break;
-    if (slot == configuration_.packet_capacity)
+        }
+    }
+    if (slot == capacity)
         return {.status = Status::full};
     try {
-        auto packet = std::shared_ptr<Packet>(new Packet);
+        std::shared_ptr<Packet> packet;
+        if (packets_[slot]) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            packet = packets_[slot];
+            packet->generation_.reset();
+            packet->size_ = 0;
+        } else {
+            packet = std::shared_ptr<Packet>(new Packet);
+            packets_[slot] = packet;
+        }
         packet->header_ = header;
         packet->stream_generation_ = configuration_.stream_generation;
         Error error = Error::none;
@@ -201,6 +234,7 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
             // schedule frontier incompatible with this stream incarnation.
             if (configuration_.key_schedule->position_of(header.sequence)
                 != next_position_) {
+                packet->generation_.reset();
                 state_.failure = Error::invalid_state;
                 return {.status = Status::failed, .error = state_.failure};
             }
@@ -210,8 +244,9 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
         }
         const auto encoded =
             encode_packet({.kind = PacketKind::data, .data = packet->header_},
-                packet->bytes_);
+                std::span {packet->bytes_}.first(packet_header_size));
         if (!encoded) {
+            packet->generation_.reset();
             state_.failure = encoded.error;
             return {.status = Status::failed, .error = state_.failure};
         }
@@ -238,6 +273,7 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
             // A failing provider may have written a prefix. Never publish it
             // or permit a replacement plaintext under a possibly used nonce.
             provider_.secure_erase(packet->bytes_);
+            packet->generation_.reset();
             state_.failure = error;
             return {.status = Status::failed, .error = error};
         }
@@ -246,7 +282,6 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
         std::copy(
             plaintext.begin(), plaintext.end(), pending_plaintext_.begin());
         pending_plaintext_size_ = plaintext.size();
-        packets_[slot] = packet;
         pending_ = std::move(packet);
         return {.status = Status::prepared, .packet = pending_};
     } catch (...) {
@@ -265,7 +300,10 @@ bool GroupPacketEncoder::commit(
             || next_position_ == std::numeric_limits<std::uint64_t>::max())
             return false;
         retired = std::move(pending_);
-        provider_.secure_erase(pending_plaintext_);
+        if (configuration_.key_schedule && pending_plaintext_size_ != 0U) {
+            provider_.secure_erase(
+                std::span {pending_plaintext_}.first(pending_plaintext_size_));
+        }
         pending_plaintext_size_ = 0;
         state_.next_sequence = state_.next_sequence.next();
         ++next_position_;
@@ -280,7 +318,8 @@ GroupPacketEncoder::Snapshot GroupPacketEncoder::snapshot() const noexcept
     auto result = state_;
     result.prepared = pending_ != nullptr;
     for (std::size_t i = 0; i < configuration_.packet_capacity; ++i)
-        result.live_packets += !packets_[i].expired();
+        result.live_packets += static_cast<std::size_t>(
+            packets_[i] && packets_[i].use_count() > 1);
     for (const auto& generation : generations_)
         result.cached_generations += generation != nullptr;
     return result;
@@ -305,6 +344,7 @@ bool GroupPacketEncoder::advance_unused() noexcept
 void GroupPacketEncoder::close() noexcept
 {
     std::shared_ptr<const Packet> retired;
+    std::array<std::shared_ptr<Packet>, maximum_packets> retired_packets;
     std::array<std::shared_ptr<Generation>, maximum_generations> generations;
     std::shared_ptr<SharedTransmitKeySchedule> schedule;
     {
@@ -313,9 +353,13 @@ void GroupPacketEncoder::close() noexcept
             return;
         state_.closed = true;
         retired = std::move(pending_);
+        retired_packets.swap(packets_);
         generations.swap(generations_);
         schedule.swap(configuration_.key_schedule);
-        provider_.secure_erase(pending_plaintext_);
+        if (pending_plaintext_size_ != 0U) {
+            provider_.secure_erase(
+                std::span {pending_plaintext_}.first(pending_plaintext_size_));
+        }
         pending_plaintext_size_ = 0;
     }
 }

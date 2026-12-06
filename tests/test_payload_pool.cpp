@@ -79,6 +79,37 @@ TEST(payload_pool_rejects_invalid_reservations_before_allocation)
     }
 }
 
+TEST(payload_pool_frame_headroom_is_isolated_and_supports_in_place_store)
+{
+    static_assert(detail::PayloadPool::slot_headroom == packet_header_size);
+    static_assert(detail::PayloadPool::slot_stride % 64U == 0U);
+    detail::PayloadPool pool {4U};
+    std::array<std::byte, 64> payload;
+    payload.fill(std::byte {0x33});
+    const auto first = pool.acquire(payload);
+    payload.fill(std::byte {0x44});
+    const auto second = pool.acquire(payload);
+
+    auto first_frame = pool.frame_capacity(first);
+    REQUIRE_EQ(first_frame.size(), detail::PayloadPool::slot_stride);
+    REQUIRE_EQ(first_frame.data() + detail::PayloadPool::slot_headroom,
+        pool.get(first).data());
+    std::fill_n(first_frame.begin(), detail::PayloadPool::slot_headroom,
+        std::byte {0xaa});
+    // Extend in place (e.g., appending a 16-byte GCM authentication tag).
+    std::fill_n(first_frame.begin() + detail::PayloadPool::slot_headroom + 64,
+        16, std::byte {0x55});
+    pool.store(first,
+        first_frame.subspan(detail::PayloadPool::slot_headroom, 64U + 16U));
+    const auto updated = pool.get(first);
+    REQUIRE_EQ(updated.size(), 80U);
+    REQUIRE_EQ(updated[0], std::byte {0x33});
+    REQUIRE_EQ(updated[63], std::byte {0x33});
+    REQUIRE_EQ(updated[64], std::byte {0x55});
+    REQUIRE_EQ(updated[79], std::byte {0x55});
+    REQUIRE_EQ(pool.get(second)[0], std::byte {0x44});
+}
+
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE)
 TEST(payload_pool_linux_mapping_policy_is_scoped_and_released)
 {

@@ -45,6 +45,18 @@ public:
         std::span<std::byte> plaintext) noexcept = 0;
 };
 
+// A prepared keyed authenticator owns the provider-specific HMAC state (for
+// example, precomputed ipad/opad). compute() accepts multi-chunk inputs to
+// avoid contiguous staging copies and is allocation-free.
+class MessageAuthenticator {
+public:
+    virtual ~MessageAuthenticator() = default;
+
+    [[nodiscard]] virtual Error compute(
+        std::span<const std::span<const std::byte>> chunks,
+        std::span<std::byte, 32> output) noexcept = 0;
+};
+
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 // Owns a provider-native P-256 private key; destruction releases/erases it.
 // No raw private-key export. A handle is session-owned, not used concurrently.
@@ -85,6 +97,15 @@ public:
         std::span<const std::byte>, std::span<std::byte, 32> output) noexcept
     {
         secure_erase(output);
+        return Error::unsupported;
+    }
+
+    // Optional reusable HMAC-SHA256 authenticator. Callers fall back to
+    // hmac_sha256() when this returns Error::unsupported.
+    [[nodiscard]] virtual Error make_hmac_sha256(std::span<const std::byte>,
+        std::unique_ptr<MessageAuthenticator>& authenticator) noexcept
+    {
+        authenticator.reset();
         return Error::unsupported;
     }
 
