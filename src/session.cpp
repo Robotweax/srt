@@ -823,7 +823,7 @@ void ReliabilitySession::compact_file_retired_prefix() noexcept
         file_retired_prefix_ = DropRequest {message_number, *prefix};
     }
     send_buffer_.release_retired_prefix();
-    prune_peer_window_sequence();
+    // Keep the last actual peer window and its ACK number for ordered updates.
 }
 
 void ReliabilitySession::compact_sensor_retired_prefix() noexcept
@@ -1641,6 +1641,11 @@ ReliabilityProcessResult ReliabilitySession::receive(
         const auto acknowledgement_progress =
             acknowledged.distance_from(first_before);
         const bool acknowledgement_is_current = acknowledgement_progress >= 0;
+        // A Full ACK can reopen a zero receive window while the peer is still
+        // inside a locally retired File prefix. Order those updates by the
+        // real cumulative peer ACK, independently of local ring reclamation.
+        const bool current_file_window = file_retired_prefix_
+            && acknowledged.distance_from(peer_acknowledged_sequence_) >= 0;
         if (acknowledged.distance_from(peer_acknowledged_sequence_) > 0) {
             peer_acknowledged_sequence_ = acknowledged;
         }
@@ -1690,7 +1695,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             if (has_ack_number && ack_number >= 0x8000'0000U) {
                 peer_uses_32bit_ack_numbers_ = true;
             }
-            if (acknowledgement_is_current) {
+            if (acknowledgement_is_current || current_file_window) {
                 const bool newer_sequence =
                     !last_peer_window_sequence_.has_value()
                     || acknowledged.distance_from(*last_peer_window_sequence_)
@@ -1751,8 +1756,6 @@ ReliabilityProcessResult ReliabilitySession::receive(
             return result;
         }
 #endif
-        if (acknowledgement_progress > 0)
-            compact_file_retired_prefix();
         return result;
     }
     case ControlType::negative_acknowledgement: {
@@ -2045,8 +2048,7 @@ ReliabilityActions ReliabilitySession::drop_expired_sender_message(
                 + sensor_retirement_repeat_interval_microseconds;
         }
     }
-    if (dropped)
-        compact_file_retired_prefix();
+    compact_file_retired_prefix();
     compact_sensor_retired_prefix();
     if (send_buffer_.packets_in_flight() == 0U) {
         sender_retransmission_timer_.on_no_packets_in_flight();

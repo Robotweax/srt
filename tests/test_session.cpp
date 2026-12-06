@@ -8323,6 +8323,17 @@ TEST(session_file_expired_tail_allows_next_data_and_recovers_lost_drop)
     REQUIRE_EQ(sender.send_buffer().available(), 0U);
     REQUIRE_EQ(sender.drop_expired_sender_message(13'000).size, 1U);
     REQUIRE_EQ(sender.drop_expired_sender_message(13'000).size, 1U);
+    const auto window = sender.receive(
+        encode_and_decode(
+            {.kind = ReliabilityActionKind::acknowledgement,
+                .acknowledgement = {.kind = AcknowledgementKind::full,
+                    .acknowledgement_number = 2,
+                    .next_sequence = first.advanced(2),
+                    .available_receive_buffer_packets = 6}},
+            wire),
+        13'000);
+    REQUIRE(window);
+    REQUIRE_EQ(window.peer_available_receive_buffer_packets, 6U);
     // Both initial DROPREQs are lost. New DATA proves the abandoned horizon.
     REQUIRE_EQ(
         sender.queue_message(std::span {message}.first(1), {}, true, 13'001),
