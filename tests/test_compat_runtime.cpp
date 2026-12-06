@@ -9758,11 +9758,15 @@ constexpr int temporary_buffer_error = WSAENOBUFS;
 constexpr int interrupted_send_error = WSAEINTR;
 constexpr int temporary_route_error = WSAEHOSTUNREACH;
 constexpr int permanent_send_error = WSAENOTSOCK;
+constexpr int oversize_send_error = WSAEMSGSIZE;
+constexpr int missing_source_address_error = WSAEADDRNOTAVAIL;
 #else
 constexpr int temporary_buffer_error = ENOBUFS;
 constexpr int interrupted_send_error = EINTR;
 constexpr int temporary_route_error = EHOSTUNREACH;
 constexpr int permanent_send_error = EBADF;
+constexpr int oversize_send_error = EMSGSIZE;
+constexpr int missing_source_address_error = EADDRNOTAVAIL;
 #endif
 
 } // namespace
@@ -9917,8 +9921,35 @@ TEST(compat_runtime_send_error_classifier_matches_native_platform_codes)
 #endif
         REQUIRE(UdpSocket::is_transient_send_error(error));
     }
+    REQUIRE(UdpSocket::is_transient_send_error(missing_source_address_error));
+    // A datagram refused for its size is lost, not retried.
+    REQUIRE(!UdpSocket::is_transient_send_error(oversize_send_error));
     REQUIRE(!UdpSocket::is_transient_send_error(permanent_send_error));
     REQUIRE(!UdpSocket::is_transient_send_error(0));
+}
+
+TEST(compat_runtime_datagram_refused_for_its_size_is_lost_not_fatal)
+{
+    BackpressureFixture fixture;
+    fixture.output.failure = Error::io_error;
+    fixture.output.system_error = oversize_send_error;
+    for (int message = 0; message < 3; ++message) {
+        fixture.enqueue();
+    }
+    for (int polls = 0; polls < 100 && fixture.output.attempts.size() < 3U;
+        ++polls) {
+        (void)fixture.runtime->poll();
+        fixture.now += 1'000;
+    }
+    REQUIRE(!fixture.runtime->broken());
+    // libsrt 1.5.7 counts each datagram as sent and does not retry it.
+    REQUIRE_EQ(fixture.output.attempts.size(), 3U);
+    REQUIRE(take_datagrams(fixture.output.accepted).empty());
+    REQUIRE_EQ(
+        fixture.runtime->statistics(false, true).total.sent_unique.packets, 3U);
+    (void)fixture.runtime->poll();
+    REQUIRE(!fixture.runtime->broken());
+    REQUIRE_EQ(fixture.output.attempts.size(), 3U);
 }
 
 TEST(compat_runtime_transient_send_errors_retry_original_data_once)
@@ -16470,6 +16501,13 @@ TEST(
     now += 1'000;
     send_drop_request({SequenceNumber {301}, SequenceNumber {301}});
     REQUIRE(receiver.broken());
+    // The peer learns of the break from one SHUTDOWN.
+    const auto notices = take_datagrams(output);
+    REQUIRE(!notices.empty());
+    const auto notice = decode_packet(notices.back());
+    REQUIRE(notice);
+    REQUIRE_EQ(notice.packet.kind, PacketKind::control);
+    REQUIRE_EQ(notice.packet.control.type, ControlType::shutdown);
     REQUIRE_EQ(receiver.receive_stream(read_out, false, -1).status,
         MessageIoStatus::broken);
     now += 50'000;

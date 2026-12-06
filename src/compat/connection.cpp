@@ -6738,6 +6738,16 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     bool listener_closed = false;
     bool setup_refused = false;
     std::shared_ptr<ResultContext> result_context;
+    // This function is noexcept; a failed allocation refuses the setup.
+    const auto admit_setup = [&]() noexcept {
+        try {
+            active_setups_.push_back(
+                {.context = setup_context, .actor = setup_actor});
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     std::shared_ptr<SetupContext> evicted_setup;
 #endif
@@ -6818,9 +6828,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                         >= maximum_concurrent_peer_auth_setups
                     || source_count >= per_source_limit) {
                     setup_refused = true;
+                } else if (!admit_setup()) {
+                    setup_refused = true;
                 } else {
-                    active_setups_.push_back(
-                        {.context = setup_context, .actor = setup_actor});
                     admission_paused_ = active_setups_.size()
                         >= maximum_concurrent_peer_auth_setups;
                     result_context = result_context_;
@@ -6848,9 +6858,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                     || active_setups_.size()
                         >= maximum_concurrent_peer_auth_setups) {
                     setup_refused = true;
+                } else if (!admit_setup()) {
+                    setup_refused = true;
                 } else {
-                    active_setups_.push_back(
-                        {.context = setup_context, .actor = setup_actor});
                     admission_paused_ = true;
                     result_context = result_context_;
                 }
@@ -6859,9 +6869,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             {
                 if (!active_setups_.empty()) {
                     listener_closed = true;
+                } else if (!admit_setup()) {
+                    setup_refused = true;
                 } else {
-                    active_setups_.push_back(
-                        {.context = setup_context, .actor = setup_actor});
                     admission_paused_ = true;
                     result_context = result_context_;
                 }
