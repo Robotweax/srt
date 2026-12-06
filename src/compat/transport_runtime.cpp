@@ -5021,7 +5021,8 @@ bool ConnectionRuntime::service_key_rotation(
                     + 2U * cached_key_retry_interval_ + 4ULL * rtt_variation
                     + 10'000U);
         const auto maximum = std::numeric_limits<std::uint64_t>::max();
-        const auto scaled = key_peak_sequence_rate_ > maximum / horizon
+        const auto scaled =
+            horizon != 0U && key_peak_sequence_rate_ > maximum / horizon
             ? maximum
             : key_peak_sequence_rate_ * horizon;
         crypto_->set_preannouncement_floor(
