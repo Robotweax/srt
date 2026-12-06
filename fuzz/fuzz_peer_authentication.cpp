@@ -156,6 +156,7 @@ enum class Profile : std::uint8_t { ordinary, ag1, create };
 }
 
 struct ExchangeKeys {
+    bool available = false;
     std::array<std::byte, 32> caller_scalar {};
     std::array<std::byte, 32> listener_scalar {};
     std::array<std::byte, 64> caller_public {};
@@ -166,13 +167,17 @@ struct ExchangeKeys {
         caller_scalar[31] = std::byte {2};
         listener_scalar[31] = std::byte {1};
         std::unique_ptr<xsrt::P256Key> key;
-        if (provider.import_p256_key(caller_scalar, key) != xsrt::Error::none
-            || !key || key->public_key(caller_public) != xsrt::Error::none)
+        const auto imported = provider.import_p256_key(caller_scalar, key);
+        if (imported == xsrt::Error::unsupported)
+            return;
+        if (imported != xsrt::Error::none || !key
+            || key->public_key(caller_public) != xsrt::Error::none)
             broken("caller key");
         key.reset();
         if (provider.import_p256_key(listener_scalar, key) != xsrt::Error::none
             || !key || key->public_key(listener_public) != xsrt::Error::none)
             broken("listener key");
+        available = true;
     }
 };
 
@@ -393,7 +398,7 @@ void fuzz_exchange(
     xsrt::CryptoProvider& provider, std::span<const std::byte> input) noexcept
 {
     static const ExchangeKeys keys(provider);
-    if (input.empty())
+    if (!keys.available || input.empty())
         return;
     const auto selector = std::to_integer<std::uint8_t>(input[0]);
     const auto body = input.subspan(1);
