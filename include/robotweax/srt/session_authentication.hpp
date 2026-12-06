@@ -166,6 +166,8 @@ private:
     bool peer_authentication_ = false;
     bool peer_authentication_ag1_ = false;
 #endif
+    void prepare_mac_contexts() noexcept;
+    void clear_mac_contexts() noexcept;
     [[nodiscard]] Error fec_mac(bool caller, std::uint64_t counter,
         const DataHeader& header, std::span<const std::byte> parity,
         std::span<std::byte, 32> output) noexcept;
@@ -185,12 +187,15 @@ private:
     [[nodiscard]] Error control_mac(bool caller,
         std::span<const std::byte> wire, std::span<std::byte, 32> tag) noexcept;
     std::array<std::byte, 32> caller_control_key_ {}, listener_control_key_ {};
+    std::unique_ptr<MessageAuthenticator> caller_control_mac_context_;
+    std::unique_ptr<MessageAuthenticator> listener_control_mac_context_;
     std::uint64_t control_sent_counter_ = 0, control_received_counter_ = 0,
                   control_received_bitmap_ = 0;
 #endif
     CryptoProvider& provider_;
     SessionAuthenticationParameters parameters_ {};
     std::array<std::byte, 32> key_ {};
+    std::unique_ptr<MessageAuthenticator> mac_context_;
     // KM's maximum wire size is below 128 bytes. Keep this independent of
     // CryptoSession's header to avoid a cyclic public include dependency.
     std::array<std::byte, 128> last_sent_ {}, last_received_ {};
