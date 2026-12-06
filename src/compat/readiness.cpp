@@ -243,6 +243,7 @@ SocketReadinessSnapshot socket_readiness(SRTSOCKET handle) noexcept
         SocketReadinessSnapshot readiness {};
         readiness.events = closed ? SRT_EPOLL_ERR : 0;
         readiness.exists = closed;
+        readiness.released = true;
         return readiness;
     }
     // Synchronize runtime terminal state into the socket and group snapshots.
