@@ -13,6 +13,27 @@ import time
 RESULT_PATTERN = re.compile(r"^RESULT\s+(.+?)\s+is\s+(true|false|cannot be proved)\.$")
 
 
+def rendezvous_mutant_passed(results: list[dict[str, str]]) -> bool:
+    expected = {
+        ("InitiatorConfirmed", "ResponderChallenged"),
+        ("ResponderConfirmed", "InitiatorConfirmed"),
+    }
+    # ProVerif renames bound variables. Match the event names and require
+    # both sides to use the same arguments, irrespective of those names.
+    agreement = re.compile(
+        r"inj-event\((\w+)\(([^()]*)\)\)\s*==>\s*inj-event\((\w+)\(\2\)\)"
+    )
+    for entry in results:
+        match = agreement.fullmatch(entry["query"])
+        if match and (match[1], match[3]) in expected:
+            if entry["verdict"] != "false":
+                return False
+            expected.remove((match[1], match[3]))
+        elif entry["verdict"] != "true":
+            return False
+    return not expected
+
+
 def evaluate_file(proverif: Path, model: Path, expect_failure: bool, timeout_seconds: int) -> dict:
     started = time.monotonic()
     completed = subprocess.run(
@@ -35,6 +56,8 @@ def evaluate_file(proverif: Path, model: Path, expect_failure: bool, timeout_sec
         verdicts = [entry["verdict"] for entry in results]
         if "cannot be proved" in verdicts:
             passed = False
+        elif expect_failure and model.name == "acp1_rendezvous_unauthenticated_transcript_mutant.pv":
+            passed = rendezvous_mutant_passed(results)
         elif expect_failure:
             passed = "false" in verdicts
         else:

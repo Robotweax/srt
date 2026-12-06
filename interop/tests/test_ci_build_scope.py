@@ -69,14 +69,24 @@ class CiBuildScopeTests(unittest.TestCase):
     def test_fuzz_smoke_builds_every_fuzzer(self) -> None:
         cmake = (ROOT / "CMakeLists.txt").read_text()
         fuzz_targets = set(re.findall(r"add_executable\((fuzz_\w+)\b", cmake))
-        self.assertEqual(len(fuzz_targets), 11)
+        self.assertEqual(len(fuzz_targets), 12)
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         body = workflow.split("  fuzz_smoke:\n", 1)[1]
         body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
         for target in sorted(fuzz_targets):
             with self.subTest(target=target):
                 self.assertIn(target, body)
-                self.assertRegex(body, rf"\./build/{target}\b[^\n]*-runs=10000")
+                runs = re.search(
+                    rf"\./build/{target}\b[^\n]*-runs=(\d+)", body
+                )
+                self.assertIsNotNone(runs)
+                self.assertGreaterEqual(int(runs.group(1)), 10000)
+        # The peer-authentication fuzzer keeps the depth and the fixed seed
+        # of its former qualification job.
+        self.assertRegex(
+            body,
+            r"\./build/fuzz_peer_authentication\b[^\n]*-runs=50000 -seed=385\b",
+        )
 
     def test_sanitizers_job_enables_all_experimental_subsystems(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -87,8 +97,43 @@ class CiBuildScopeTests(unittest.TestCase):
             "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_HYBRID_CONTROL=ON",
             "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON",
             "-DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON",
+            "-DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE=ON",
+            "-DROBOTWEAX_SRT_ENABLE_AG1_R6_FIXTURES=ON",
         ):
             self.assertIn(flag, body)
+        # The one partition excluded from CTest still runs, from the binary.
+        self.assertIn('-E "^robotweax_srt_ag1_key_lifetime_tests$"', body)
+        self.assertIn(
+            "./build/robotweax_srt_tests --include ag1_key_lifetime_\n", body
+        )
+
+    def test_experimental_job_runs_acp1_on_mbedtls_and_group_rendezvous(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  experimental_qualification:\n", 1)[1]
+        body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
+        mbedtls = body.split("cmake -S . -B build-acp1-mbedtls", 1)[1]
+        configure = mbedtls.split("cmake --build", 1)[0]
+        self.assertIn("-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON", configure)
+        self.assertIn("-DROBOTWEAX_SRT_BUILD_TESTS=ON", configure)
+        self.assertRegex(
+            mbedtls,
+            r"ctest --test-dir build-acp1-mbedtls[^\n]*\\\n[^\n]*-R acp1\n",
+        )
+        self.assertIn('--acp1 --rendezvous --group "$group"', body)
+
+    def test_shared_library_is_checked_by_default_and_with_peer_authentication(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  aead_platform:\n", 1)[1]
+        body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
+        default = body.split("cmake -S . -B build-default-shared", 1)[1]
+        default = default.split("cmake --build", 1)[0]
+        self.assertIn("-DBUILD_SHARED_LIBS=ON", default)
+        self.assertNotIn("ENABLE_AEAD_API_PREVIEW", default)
+        self.assertNotIn("EXPERIMENTAL", default)
+        self.assertIn("for mode in ON OFF; do", body)
+        self.assertIn('"-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=$mode"', body)
+        self.assertIn("tests/verify_shared_library_exports.py", body)
+        self.assertIn("caller 0 unavailable", body)
 
     def test_default_off_extensions_are_exercised_by_required_ci_jobs(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
