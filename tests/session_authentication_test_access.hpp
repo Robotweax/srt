@@ -18,5 +18,17 @@ struct SessionAuthenticationTestAccess {
         session.control_received_bitmap_ = 0;
     }
 #endif
+    // Returns the authenticated key-material and FEC counters and the FEC
+    // replay window to their state right after establishment.
+    static void reset_material_replay(SessionAuthentication& session) noexcept
+    {
+        session.sent_counter_ = 0;
+        session.received_counter_ = 0;
+        session.last_sent_size_ = 0;
+        session.last_received_size_ = 0;
+        session.fec_sent_counter_ = 0;
+        session.fec_received_counter_ = 0;
+        session.fec_received_bitmap_ = 0;
+    }
 };
 } // namespace robotweax::srt

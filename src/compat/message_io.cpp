@@ -914,12 +914,13 @@ void fill_group_data(
 }
 
 [[nodiscard]] ReadinessSignal::Clock::time_point io_deadline(
-    std::int32_t timeout_milliseconds) noexcept
+    std::int32_t timeout_milliseconds,
+    ReadinessSignal::Clock::time_point from =
+        ReadinessSignal::Clock::now()) noexcept
 {
     return timeout_milliseconds < 0
         ? ReadinessSignal::Clock::time_point::max()
-        : ReadinessSignal::Clock::now()
-            + std::chrono::milliseconds{timeout_milliseconds};
+        : from + std::chrono::milliseconds {timeout_milliseconds};
 }
 
 [[nodiscard]] GroupReceiveReadiness inspect_group_readiness(
@@ -1325,6 +1326,9 @@ int send_group_message_implementation(
     const std::size_t requested_capacity =
         local_control.grpdata_size;
 
+    // The timeout runs from the call, not from this caller's turn: another
+    // caller may hold the lock through its own blocking wait.
+    const auto entered = ReadinessSignal::Clock::now();
     std::unique_lock io_lock(group->send_mutex);
     bool blocking = true;
     std::int32_t timeout = -1;
@@ -1367,7 +1371,7 @@ int send_group_message_implementation(
             coordinated_opened = group->opened;
         }
     }
-    const auto deadline = io_deadline(timeout);
+    const auto deadline = io_deadline(timeout, entered);
     const auto bytes = std::as_bytes(std::span{
         buffer, static_cast<std::size_t>(length)});
 
@@ -1477,7 +1481,12 @@ int send_group_message_implementation(
         auto members = group_members(group);
         if (members.empty()) {
             if (!dispatch_sender) {
-                return fail(SRT_ENOCONN);
+                // srt_close() on the group wakes a blocked sender: report
+                // the close, as the receive path does, not a missing peer.
+                std::lock_guard lock(group->mutex);
+                return fail(group->closed || group->generation != generation
+                        ? SRT_ESCLOSED
+                        : SRT_ENOCONN);
             }
             // Nobody has joined (yet). The stream still advances so a later
             // receiver joins at a live position, but no datagram is worth
@@ -1905,6 +1914,9 @@ int receive_group_message_implementation(
     const std::size_t requested_capacity =
         control == nullptr ? 0U : control->grpdata_size;
 
+    // The timeout runs from the call, not from this caller's turn: another
+    // caller may hold the lock through its own blocking wait.
+    const auto entered = ReadinessSignal::Clock::now();
     std::unique_lock io_lock(group->receive_mutex);
     bool blocking = true;
     std::int32_t timeout = -1;
@@ -1929,7 +1941,7 @@ int receive_group_message_implementation(
         timeout = group->receive_timeout_milliseconds;
         generation = group->generation;
     }
-    const auto deadline = io_deadline(timeout);
+    const auto deadline = io_deadline(timeout, entered);
     auto bytes = std::as_writable_bytes(std::span{
         buffer, static_cast<std::size_t>(length)});
 
