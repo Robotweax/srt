@@ -1024,6 +1024,12 @@ TEST(compat_epoll_wait_integrates_system_socket_readiness)
 
     const char byte = 'x';
     REQUIRE_EQ(write(pipe_fds[1], &byte, 1), 1);
+    readable[0] = -1;
+    REQUIRE_EQ(srt_epoll_wait(eid, nullptr, nullptr, nullptr, nullptr, 100,
+                   readable.data(), &readable_count, nullptr, nullptr),
+        1);
+    REQUIRE_EQ(readable_count, 0);
+    REQUIRE_EQ(readable[0], -1);
     readable_count = static_cast<int>(readable.size());
     REQUIRE_EQ(srt_epoll_wait(eid,
                    nullptr, nullptr, nullptr, nullptr, 100,
@@ -1398,6 +1404,44 @@ TEST(compat_epoll_consumed_peer_error_clears_cached_write_readiness)
     REQUIRE_EQ(runtime->queue_message(payload, 0, true, false, -1).status,
         MessageIoStatus::peer_error);
     REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
+}
+
+TEST(compat_epoll_wait_counts_readiness_with_zero_capacity_outputs)
+{
+    SparseEpollFixture fixture;
+    const int poll = fixture.poll();
+    const auto socket = fixture.socket();
+    const auto peer = Ipv4Endpoint::loopback(9'040);
+    const auto runtime =
+        attach_test_runtime(socket, peer, SequenceNumber {100});
+    const std::array<std::byte, 1> payload {std::byte {1}};
+    runtime->process_packet(
+        single_packet(SequenceNumber {100}, 1, payload), peer);
+    const int mask = SRT_EPOLL_IN | SRT_EPOLL_OUT | SRT_EPOLL_ET;
+    REQUIRE_EQ(srt_epoll_add_usock(poll, socket, &mask), 0);
+    REQUIRE_EQ(srt_epoll_set(poll, SRT_EPOLL_ENABLE_OUTPUTCHECK), 0);
+
+    SRTSOCKET read_fd = SRT_INVALID_SOCK;
+    SRTSOCKET write_fd = SRT_INVALID_SOCK;
+    int reads = 0;
+    int writes = 0;
+    // A pending wake bounds the unlimited wait if readiness is missed.
+    REQUIRE_EQ(robotweax_srt_epoll_wake(poll), 0);
+    REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &reads, &write_fd, &writes, -1,
+                   nullptr, nullptr, nullptr, nullptr),
+        2);
+    REQUIRE_EQ(reads, 0);
+    REQUIRE_EQ(writes, 0);
+    REQUIRE_EQ(read_fd, SRT_INVALID_SOCK);
+    REQUIRE_EQ(write_fd, SRT_INVALID_SOCK);
+
+    reads = 1;
+    writes = 1;
+    REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &reads, &write_fd, &writes, 0,
+                   nullptr, nullptr, nullptr, nullptr),
+        2);
+    REQUIRE_EQ(read_fd, socket);
+    REQUIRE_EQ(write_fd, socket);
 }
 
 TEST(compat_epoll_wait_arguments_follow_the_reference)
