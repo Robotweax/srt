@@ -72,9 +72,9 @@ version returned by `srt_getversion()`.
   period at the last packet sent, not at the last packet queued. With a deep
   send queue, later losses had stopped reducing the rate
   ([#503](https://github.com/Robotweax/srt/pull/503)).
-- A NAK is split to fit the negotiated segment size and the peer's address
-  family, so even a long loss list fits within the negotiated MSS once
-  the packet headers are included ([#504](https://github.com/Robotweax/srt/pull/504)).
+- Long loss lists are split across NAK packets so that each packet, including
+  the headers for the peer's address family, fits within the negotiated MSS
+  ([#504](https://github.com/Robotweax/srt/pull/504)).
 - Timestamp-based delivery: a DATA packet the receiver rejects as belated no
   longer moves the timestamp base, and keepalives keep the idle reference
   current when the drift tracer is off ([#505](https://github.com/Robotweax/srt/pull/505)).
