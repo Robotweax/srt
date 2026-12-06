@@ -256,15 +256,19 @@ workflows, and two manual release/diagnostic workflows):
 1. **Tier 1 (every C++ PR and `main` push)**: fast hygiene (`changes`, `dco`,
    `documentation`, `format_check`, `python_tests`), default Release builds and
    full `ctest` on Linux/macOS/Windows, consolidated shared-ABI + AEAD preview
-   gate (`aead_platform`, running `ENABLE_MAXREXMITBW` static unit partitions on
-   Linux), GCC 15 `-Werror` epoll checks, unified `sanitizers` (ASan + fatal
-   UBSan with AEAD, Controllers, Filters, ACP1, Hybrid Control, PeerAuth, and
-   AG1 P1 enabled), concurrency-scoped `thread_sanitizer`, and unified
-   `fuzz_smoke` building and exercising all 12 libFuzzer targets.
+   gate (`aead_platform`, running `ENABLE_MAXREXMITBW` static unit partitions,
+   the default-configuration shared library, and the shared export manifest
+   with PeerAuth on and off on Linux), GCC 15 `-Werror` epoll checks, unified `sanitizers` (ASan + fatal
+   UBSan with AEAD, Controllers, Filters, ACP1, Hybrid Control, PeerAuth, AG1
+   P1, and AG1 live with its fixtures enabled), concurrency-scoped
+   `thread_sanitizer`, and unified `fuzz_smoke` building and exercising all 12
+   libFuzzer targets (10,000 runs each; 50,000 seeded runs for peer
+   authentication).
 2. **Tier 2 (subsystem path-scoped gates)**: `formal_verification` (both ACP1
    and PeerAuth/AG1 ProVerif models when `formal/**` or `tools/*proverif*.py`
    changes), `experimental_qualification` (targeted ACP1, `-L hybrid` + soak,
-   PeerAuth/AG1, legacy wire SHA-256, and cross-provider/legacy peer harnesses
+   PeerAuth/AG1, legacy wire SHA-256, the ACP1 unit tests on Mbed TLS, and
+   cross-provider (including Group Rendezvous) and legacy peer harnesses
    when experimental subsystems change, adding Windows timer-off + hybrid checks
    when timer/scheduler files change), `udp_batching` (targeted UDP, multicast,
    and transport partitions on socket/UDP/multicast/epoll changes),
@@ -279,8 +283,9 @@ workflows, and two manual release/diagnostic workflows):
 3. **Tier 3 (`v*` release tags, weekly Monday `schedule`, and `workflow_dispatch`)**:
    3-OS `debug_matrix`, macOS Mbed TLS 3.6, Windows BCrypt Shared Debug plus
    experimental `Win32`/`ARM64` cross-builds, cross-OS `experimental_qualification`,
-   3-OS `live_transmit_integration`, and full ecosystem builds (`FFmpeg`,
-   `GStreamer`, `VLC`, and Linux/Windows/macOS `OBS`).
+   and 3-OS `live_transmit_integration`. Release tags and manual runs add the
+   full ecosystem builds (`FFmpeg`, `GStreamer`, `VLC`, and Linux/Windows/macOS
+   `OBS`); the weekly run does not.
 
 Reference preparation builds only the peers required by the selected profiles,
 with `ROBOTWEAX_SRT_BUILD_TESTS=ON` (for rollover fixtures) and development tools
@@ -319,14 +324,16 @@ always retain the complete validation matrix.
 OBS Windows integration, OBS macOS integration, OBS Windows desktop and OBS
 macOS desktop use the separate `obs_platforms` selection. Ordinary PR and main
 pushes never select these four jobs, including broad build-system fallbacks.
-Linux OBS remains selected by relevant changes. To qualify platform integration
+They do not select Linux OBS either. To qualify platform integration
 changes before merging, dispatch the `CI` workflow manually on that branch.
-Manual runs, `v*` release-tag pushes and the weekly full run select all four jobs.
+Manual runs and `v*` release-tag pushes select all four jobs; the weekly run
+does not.
 Release tags now trigger the core CI matrix as well as the separate SDK workflow.
 
 ### Separate pre-release integration suite
 
-A full `CI` run already includes FFmpeg, GStreamer, VLC and all OBS profiles.
+A manually requested full `CI` run and a release-tag run already include
+FFmpeg, GStreamer, VLC and all OBS profiles.
 Do not also dispatch **Release integrations** for the same release merely to
 repeat that coverage. Use `release-integrations.yml` when only the complete
 ecosystem suite is needed, selecting the exact source ref:
