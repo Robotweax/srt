@@ -2455,7 +2455,9 @@ jobs:
           python3 tools/run_proverif.py \
             --proverif proverif-tool/bin/proverif \
             --model formal/acp1_session_auth.pv \
+            --model formal/acp1_rendezvous.pv \
             --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
+            --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/acp1-proverif.json"
       - name: Verify PEERAUTH and AG1 models and CRYPTO-03 non-vacuity mutant
         run: |
