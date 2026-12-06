@@ -268,8 +268,10 @@ private:
     struct Frame {
         std::vector<Recipient> recipients;
         GroupMulticastEmitter::Outcome outcome;
+        std::size_t frame_index = 0;
         std::size_t count = 0;
         std::size_t remaining = 0;
+        std::size_t next_recipient = 0;
         bool occupied = false;
         bool completed = false;
         std::optional<std::uint64_t> crypto_generation;
@@ -302,12 +304,17 @@ private:
     void fail() noexcept;
     void observe_source_failure() noexcept;
 
+    void push_completed_frame(std::size_t frame_index) noexcept;
+
     mutable std::mutex publication_;
     Configuration configuration_;
     Snapshot state_;
     std::vector<Membership> members_;
     std::vector<std::shared_ptr<Frame>> frames_;
-    std::size_t fanout_cursor_ = 0;
+    std::vector<std::size_t> free_frames_;
+    std::vector<std::size_t> completed_frames_;
+    std::size_t completed_head_ = 0;
+    std::size_t completed_count_ = 0;
     std::uint64_t next_member_ = 1;
     std::uint64_t next_position_ = 0;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL

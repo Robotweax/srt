@@ -138,7 +138,7 @@ GroupRuntimeAdmission::Guard::Guard(std::shared_ptr<ConnectionRuntime> runtime,
     Binding binding, RuntimeLock lock, DataHeader header, std::size_t size,
     std::uint64_t now, std::uint64_t expiration,
     std::optional<std::uint64_t> crypto_generation,
-    GroupOriginalDelivery delivery) noexcept
+    GroupOriginalDelivery delivery, bool needs_channel_wake) noexcept
     : runtime_(std::move(runtime))
     , binding_(std::move(binding))
     , lock_(std::move(lock))
@@ -148,6 +148,7 @@ GroupRuntimeAdmission::Guard::Guard(std::shared_ptr<ConnectionRuntime> runtime,
     , expiration_(expiration)
     , crypto_generation_(crypto_generation)
     , status_(Status::ready)
+    , needs_channel_wake_(needs_channel_wake)
     , delivery_(delivery)
 {
 }
@@ -172,7 +173,8 @@ void GroupRuntimeAdmission::Guard::release() noexcept
 
 GroupRuntimeAdmission::Guard GroupRuntimeAdmission::try_reserve(
     const Binding& binding, DataHeader original, std::size_t size,
-    Clock::time_point expiration, GroupOriginalDelivery delivery) noexcept
+    Clock::time_point expiration, GroupOriginalDelivery delivery,
+    std::optional<std::uint64_t>* cached_schedule_position) noexcept
 {
     if (!binding)
         return Guard {Status::stale};
@@ -220,7 +222,27 @@ GroupRuntimeAdmission::Guard GroupRuntimeAdmission::try_reserve(
         expires = *relative;
     }
     std::optional<std::uint64_t> crypto_generation;
+    bool needs_channel_wake = delivery != GroupOriginalDelivery::multicast;
     if (binding->schedule_) {
+        // Resolve lazily so failed preflight/busy admissions never advance the
+        // schedule frontier, while sharing the first resolution across members.
+        std::optional<std::uint64_t> local_position;
+        auto& cached_position = cached_schedule_position != nullptr
+            ? *cached_schedule_position
+            : local_position;
+        const auto resolve_position = [&]() noexcept -> std::uint64_t {
+            if (!cached_position.has_value()) {
+                cached_position =
+                    binding->schedule_->position_of(original.sequence);
+            }
+            return *cached_position;
+        };
+        const auto announced_generation =
+            [&](std::uint64_t position) noexcept -> std::uint64_t {
+            return binding->schedule_->generation_at(position)
+                + static_cast<std::uint64_t>(
+                    binding->schedule_->announcement_due(position));
+        };
         auto& recovery = runtime->group_send_state_->recovery_key_lease;
         const auto& history = runtime->session_.send_buffer();
         if (recovery
@@ -228,11 +250,7 @@ GroupRuntimeAdmission::Guard GroupRuntimeAdmission::try_reserve(
                 >= recovery->end_position)
             recovery.reset();
         if (recovery) {
-            const auto position =
-                binding->schedule_->position_of(original.sequence);
-            const auto announced = binding->schedule_->generation_at(position)
-                + static_cast<std::uint64_t>(
-                    binding->schedule_->announcement_due(position));
+            const auto announced = announced_generation(resolve_position());
             if (announced >= recovery->generation
                 && announced - recovery->generation >= 2U)
                 return Guard {Status::full};
@@ -248,11 +266,7 @@ GroupRuntimeAdmission::Guard GroupRuntimeAdmission::try_reserve(
                 return Guard {Status::invalid};
             const auto old_generation = binding->schedule_->generation_at(
                 binding->source_position_origin_ + delta);
-            const auto position =
-                binding->schedule_->position_of(original.sequence);
-            const auto announced = binding->schedule_->generation_at(position)
-                + static_cast<std::uint64_t>(
-                    binding->schedule_->announcement_due(position));
+            const auto announced = announced_generation(resolve_position());
             if (announced >= old_generation && announced - old_generation >= 2U)
                 return Guard {Status::full};
         }
@@ -266,26 +280,28 @@ GroupRuntimeAdmission::Guard GroupRuntimeAdmission::try_reserve(
             && runtime->crypto_->key_material_revision()
                 != runtime->last_key_material_revision_sent_)
             return Guard {Status::busy};
-        const auto key_position =
-            binding->schedule_->position_of(original.sequence);
-        runtime->group_send_state_->prepared_key_generation =
-            std::max(runtime->group_send_state_->prepared_key_generation,
-                binding->schedule_->generation_at(key_position)
-                    + static_cast<std::uint64_t>(
-                        binding->schedule_->announcement_due(key_position)));
-        if (runtime->crypto_->prepare_data_sequence(original.sequence)
-            != Error::none)
+        const std::uint64_t position = resolve_position();
+        const std::uint64_t generation =
+            binding->schedule_->generation_at(position);
+        const std::uint64_t announced = generation
+            + static_cast<std::uint64_t>(
+                binding->schedule_->announcement_due(position));
+        runtime->group_send_state_->prepared_key_generation = std::max(
+            runtime->group_send_state_->prepared_key_generation, announced);
+        if (runtime->crypto_->prepare_data_position(position) != Error::none)
             return Guard {Status::crypto_error};
+        if (!needs_channel_wake
+            && !runtime->crypto_->pending_key_material().empty()
+            && runtime->crypto_->key_material_revision()
+                != runtime->last_key_material_revision_sent_) {
+            needs_channel_wake = true;
+        }
         canonical.encryption_key =
-            runtime->crypto_->sender_key_for(original.sequence);
-        if (canonical.encryption_key != EncryptionKey::even
-            && canonical.encryption_key != EncryptionKey::odd)
-            return Guard {Status::crypto_error};
-        crypto_generation = binding->schedule_->generation_at(
-            binding->schedule_->position_of(original.sequence));
+            SharedTransmitKeySchedule::selector_of(generation);
+        crypto_generation = generation;
     }
     return Guard {std::move(runtime), binding, std::move(lock), canonical, size,
-        now, expires, crypto_generation, delivery};
+        now, expires, crypto_generation, delivery, needs_channel_wake};
 }
 
 bool GroupRuntimeAdmission::Guard::stage(
@@ -297,18 +313,19 @@ bool GroupRuntimeAdmission::Guard::stage(
         || packet->crypto_generation() != crypto_generation_
         || !packet->uses_key_schedule(binding_->schedule_))
         return false;
-    const auto decoded = decode_packet(packet->bytes());
-    if (!decoded || decoded.packet.kind != PacketKind::data)
-        return false;
-    std::array<std::byte, packet_header_size> expected {};
-    const auto encoded =
-        encode_packet({.kind = PacketKind::data, .data = header_}, expected);
     const auto tag = binding_->mode_ == CryptoMode::aes_gcm
         ? srt_gcm_authentication_tag_size
         : 0U;
-    if (!encoded || decoded.packet.payload.size() != plaintext_size_ + tag
-        || !std::equal(
-            expected.begin(), expected.end(), packet->bytes().begin()))
+    const DataHeader& actual = packet->header();
+    if (packet->bytes().size() != packet_header_size + plaintext_size_ + tag
+        || actual.sequence != header_.sequence
+        || actual.message_number != header_.message_number
+        || actual.boundary != header_.boundary
+        || actual.in_order != header_.in_order
+        || actual.encryption_key != header_.encryption_key
+        || actual.retransmitted != header_.retransmitted
+        || actual.timestamp != header_.timestamp
+        || actual.destination_socket_id != header_.destination_socket_id)
         return false;
     packet_ = std::move(packet);
     return true;
@@ -319,9 +336,8 @@ GroupRuntimeAdmission::Guard::commit() noexcept
 {
     if (!lock_.owns_lock() || !packet_ || committed_)
         return std::nullopt;
-    const auto decoded = decode_packet(packet_->bytes());
     const auto imported = runtime_->session_.import_group_original(header_,
-        decoded.packet.payload, plaintext_size_, binding_->mode_, now_,
+        packet_->wire_payload(), plaintext_size_, binding_->mode_, now_,
         expiration_, delivery_);
     // Stage plus retained runtime lock makes every import condition invariant.
     assert(imported == Error::none);

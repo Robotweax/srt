@@ -443,9 +443,20 @@ public:
     [[nodiscard]] Error advance_unused(
         SequenceNumber first, std::uint32_t packets) noexcept;
     [[nodiscard]] std::uint64_t generation_at(
-        std::uint64_t position) const noexcept;
+        std::uint64_t position) const noexcept
+    {
+        return refresh_is_power_of_two_
+            ? (position >> refresh_shift_)
+            : (position / configuration_.refresh_rate_packets);
+    }
     /** Whether `position` lies in the pre-announcement window of its successor. */
-    [[nodiscard]] bool announcement_due(std::uint64_t position) const noexcept;
+    [[nodiscard]] bool announcement_due(std::uint64_t position) const noexcept
+    {
+        const std::uint64_t offset = refresh_is_power_of_two_
+            ? (position & refresh_mask_)
+            : (position % configuration_.refresh_rate_packets);
+        return offset >= announcement_threshold_;
+    }
     [[nodiscard]] static constexpr EncryptionKey selector_of(
         std::uint64_t generation) noexcept
     {
@@ -472,6 +483,10 @@ private:
     mutable std::mutex mutex_;
     CryptoProvider& provider_;
     Configuration configuration_;
+    std::uint64_t refresh_mask_ = 0;
+    std::uint64_t announcement_threshold_ = 0;
+    unsigned refresh_shift_ = 0;
+    bool refresh_is_power_of_two_ = false;
     std::array<std::byte, srt_salt_size> salt_ {};
     std::array<Generation, retained_generations> generations_ {};
     std::uint64_t newest_generation_ = 0;
@@ -609,6 +624,9 @@ public:
         return schedule && shared_schedule_ == schedule;
     }
     [[nodiscard]] Error prepare_data_sequence(SequenceNumber sequence) noexcept;
+    // Same as prepare_data_sequence() when the caller has already resolved the
+    // shared schedule's monotonic position once for a multi-member batch.
+    [[nodiscard]] Error prepare_data_position(std::uint64_t position) noexcept;
     // Key selector a DATA packet with `sequence` carries: the schedule's
     // generation parity when a schedule is attached, else the active key.
     [[nodiscard]] EncryptionKey sender_key_for(

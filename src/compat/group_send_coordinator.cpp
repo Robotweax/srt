@@ -48,11 +48,26 @@ GroupSendCoordinator::GroupSendCoordinator(Configuration c)
         packet_header_size + (source.destination.is_ipv4() ? 28U : 48U))
                            .maximum_plaintext_payload_size;
     frames_.reserve(source.capacity);
+    free_frames_.reserve(source.capacity);
+    completed_frames_.resize(source.capacity);
     for (std::size_t i = 0; i < source.capacity; ++i) {
         auto frame = std::make_shared<Frame>();
+        frame->frame_index = i;
         frame->recipients.resize(configuration_.member_capacity);
         frames_.push_back(std::move(frame));
+        free_frames_.push_back(source.capacity - 1U - i);
     }
+}
+
+void GroupSendCoordinator::push_completed_frame(
+    std::size_t frame_index) noexcept
+{
+    const std::size_t capacity = completed_frames_.size();
+    const std::size_t tail = completed_head_ + completed_count_ >= capacity
+        ? completed_head_ + completed_count_ - capacity
+        : completed_head_ + completed_count_;
+    completed_frames_[tail] = frame_index;
+    ++completed_count_;
 }
 
 std::shared_ptr<GroupSendCoordinator> GroupSendCoordinator::make(
@@ -569,12 +584,17 @@ bool GroupSendCoordinator::publish(void* p) noexcept
         tx.frame.recipients[i].ticket = std::move(ticket);
     }
     tx.frame.occupied = true;
+    tx.frame.next_recipient = 0;
+    assert(!tx.owner.free_frames_.empty()
+        && tx.owner.free_frames_.back() == tx.frame.frame_index);
+    tx.owner.free_frames_.pop_back();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     tx.frame.position = tx.owner.next_position_;
 #endif
     if (tx.owner.state_.source_mode == SourceMode::unicast_only) {
         tx.frame.completed =
             true; // Consumer retires delegated tickets, never submits DATA.
+        tx.owner.push_completed_frame(tx.frame.frame_index);
         ++tx.owner.state_.unicast_only_frames;
     }
     tx.frame.crypto_generation = tx.packet->crypto_generation();
@@ -631,14 +651,11 @@ GroupSendCoordinator::Status GroupSendCoordinator::send(
         ++state_.full_sends;
         return Status::full;
     }
-    auto available =
-        std::find_if(frames_.begin(), frames_.end(), [](const auto& frame) {
-            return !frame->occupied;
-        });
-    if (available == frames_.end()) {
+    if (free_frames_.empty()) {
         ++state_.full_sends;
         return Status::full;
     }
+    const auto& available_frame = frames_[free_frames_.back()];
     const auto admitted = [&]() noexcept -> Status {
         std::optional<Emitter::Reservation> reservation;
         if (state_.source_mode == SourceMode::multicast) {
@@ -663,7 +680,7 @@ GroupSendCoordinator::Status GroupSendCoordinator::send(
             }
         } else if (deadline <= source_now())
             return Status::expired;
-        Frame& frame = **available;
+        Frame& frame = *available_frame;
         Publication tx {*this, frame, {}, {}};
         bool retry = false;
         frame.count = 0;
@@ -673,13 +690,20 @@ GroupSendCoordinator::Status GroupSendCoordinator::send(
             .in_order = in_order,
             .timestamp = timestamp,
             .destination_socket_id = configuration_.source.group_id};
+        // Lazily resolve the shared key-schedule position once across members
+        // without advancing the frontier if every member fails preflight/busy.
+        std::optional<std::uint64_t> schedule_position;
         for (auto& member : members_) {
             if (!member.state.id || member.state.detachment != Detachment::none)
                 continue;
-            wake[wake_count++] = member.binding;
             auto guard = RuntimeAdmission::try_reserve(member.binding, header,
-                bytes.size(), deadline, member.state.delivery);
+                bytes.size(), deadline, member.state.delivery,
+                &schedule_position);
             using S = RuntimeAdmission::Status;
+            if (guard.status() == S::busy
+                || (guard.status() == S::ready && guard.needs_channel_wake())) {
+                wake[wake_count++] = member.binding;
+            }
             Detachment reason = Detachment::none;
             switch (guard.status()) {
             case S::ready:
@@ -794,7 +818,7 @@ GroupSendCoordinator::Status GroupSendCoordinator::send(
             }
         const auto result = reservation
             ? reservation->publish(tx.packet->bytes(),
-                  tx.packet->generation_owner(), publish, &tx, *available)
+                  tx.packet->generation_owner(), publish, &tx, available_frame)
             : publish(&tx) ? Emitter::Admission::accepted
                            : Emitter::Admission::failed;
         if (result != Emitter::Admission::accepted) {
@@ -1002,12 +1026,10 @@ void GroupSendCoordinator::drive() noexcept
     for (std::size_t i = 0; i < count; ++i) {
         // Only this actor publishes source contexts; no external emitter access.
         auto frame = std::static_pointer_cast<const Frame>(outcomes[i].context);
-        auto found = std::find_if(
-            frames_.begin(), frames_.end(), [&](const auto& candidate) {
-                return candidate.get() == frame.get();
-            });
-        assert(found != frames_.end() && frame->occupied && !frame->completed);
-        auto& mutable_frame = **found;
+        assert(frame->frame_index < frames_.size()
+            && frames_[frame->frame_index].get() == frame.get()
+            && frame->occupied && !frame->completed);
+        auto& mutable_frame = *frames_[frame->frame_index];
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         if (outcomes[i].disposition == Emitter::Disposition::submitted) {
             const auto when =
@@ -1022,69 +1044,89 @@ void GroupSendCoordinator::drive() noexcept
         outcomes[i].context.reset(); // Avoid Frame -> Outcome -> Frame cycle.
         mutable_frame.outcome = std::move(outcomes[i]);
         mutable_frame.completed = true;
+        push_completed_frame(mutable_frame.frame_index);
     }
-    const auto cells = frames_.size() * members_.size();
     std::size_t attempts = 0;
-    for (std::size_t scanned = 0;
-        scanned < cells && attempts < configuration_.fanout_batch; ++scanned) {
-        const auto index = fanout_cursor_++ % cells;
-        auto& frame = *frames_[index / members_.size()];
-        auto& recipient = frame.recipients[index % members_.size()];
-        if (!frame.occupied || !frame.completed || !recipient.ticket)
-            continue;
-        ++attempts;
-        using A = RuntimeAdmission::Application;
-        const bool delegated =
-            recipient.ticket->delivery == GroupOriginalDelivery::unicast
-            || (recipient.ticket->delivery == GroupOriginalDelivery::overlap
-                && frame.outcome.disposition
-                    != Emitter::Disposition::submitted);
-        const auto result = delegated ? A::duplicate_or_retired
-            // A negative source outcome cannot authorize history. Its captured
-            // member ID is never reused, so retirement needs no runtime lock.
-            : frame.outcome.disposition != Emitter::Disposition::submitted
-            ? A::not_submitted
-            : RuntimeAdmission::try_apply(*recipient.ticket, frame.outcome);
-        if (result == A::busy) {
-            // drive() runs on every accepted send as well as on the poll
-            // timer, so attempts alone count sends, not time: a burst of
-            // sends while the member is inside one poll must not detach it.
-            const auto now = admission_now();
-            if (!recipient.busy_since)
-                recipient.busy_since = now;
-            if (recipient.busy_attempts < configuration_.maximum_busy_attempts)
-                ++recipient.busy_attempts;
-            if (recipient.busy_attempts < configuration_.maximum_busy_attempts
-                || (configuration_.admission_busy_grace
-                        > Clock::duration::zero()
-                    && now < after(*recipient.busy_since,
-                           configuration_.admission_busy_grace)))
+    std::size_t frames_to_visit = completed_count_;
+    while (frames_to_visit-- != 0U && attempts < configuration_.fanout_batch) {
+        const std::size_t frame_index = completed_frames_[completed_head_];
+        completed_head_ = completed_head_ + 1U == completed_frames_.size()
+            ? 0U
+            : completed_head_ + 1U;
+        --completed_count_;
+        auto& frame = *frames_[frame_index];
+        for (std::size_t step = 0;
+             step < frame.count && attempts < configuration_.fanout_batch;
+             ++step) {
+            const std::size_t recipient_index = frame.next_recipient;
+            frame.next_recipient =
+                recipient_index + 1U == frame.count ? 0U : recipient_index + 1U;
+            auto& recipient = frame.recipients[recipient_index];
+            if (!recipient.ticket)
                 continue;
+            ++attempts;
+            using A = RuntimeAdmission::Application;
+            const bool delegated =
+                recipient.ticket->delivery == GroupOriginalDelivery::unicast
+                || (recipient.ticket->delivery == GroupOriginalDelivery::overlap
+                    && frame.outcome.disposition
+                        != Emitter::Disposition::submitted);
+            const auto result = delegated ? A::duplicate_or_retired
+                // A negative source outcome cannot authorize history. Its
+                // captured member ID is never reused, so retirement needs no
+                // runtime lock.
+                : frame.outcome.disposition != Emitter::Disposition::submitted
+                ? A::not_submitted
+                : RuntimeAdmission::try_apply(*recipient.ticket, frame.outcome);
+            if (result == A::busy) {
+                // drive() runs on every accepted send as well as on the poll
+                // timer, so attempts alone count sends, not time: a burst of
+                // sends while the member is inside one poll must not detach it.
+                const auto now = admission_now();
+                if (!recipient.busy_since)
+                    recipient.busy_since = now;
+                if (recipient.busy_attempts
+                    < configuration_.maximum_busy_attempts)
+                    ++recipient.busy_attempts;
+                if (recipient.busy_attempts
+                        < configuration_.maximum_busy_attempts
+                    || (configuration_.admission_busy_grace
+                            > Clock::duration::zero()
+                        && now < after(*recipient.busy_since,
+                               configuration_.admission_busy_grace)))
+                    continue;
+            }
+            if (delegated)
+                ++state_.delegated_completions;
+            else if (result == A::duplicate_or_retired)
+                ++state_.duplicate_completions;
+            else if (result == A::applied)
+                ++state_.applied_completions;
+            else {
+                ++state_.abandoned_completions;
+                if (result == A::busy)
+                    detach(recipient.member, Detachment::completion_busy);
+                else if (result == A::not_submitted)
+                    detach(recipient.member, Detachment::source_not_submitted);
+                else if (result == A::stale)
+                    detach(recipient.member, Detachment::stale);
+                else if (result == A::invalid_time)
+                    detach(recipient.member, Detachment::invalid_completion);
+            }
+            recipient.ticket.reset();
+            if (--frame.remaining == 0) {
+                frame.occupied = false;
+                frame.completed = false;
+                frame.count = 0;
+                frame.next_recipient = 0;
+                frame.outcome = {};
+                --state_.inflight_frames;
+                free_frames_.push_back(frame_index);
+                break;
+            }
         }
-        if (delegated)
-            ++state_.delegated_completions;
-        else if (result == A::duplicate_or_retired)
-            ++state_.duplicate_completions;
-        else if (result == A::applied)
-            ++state_.applied_completions;
-        else {
-            ++state_.abandoned_completions;
-            if (result == A::busy)
-                detach(recipient.member, Detachment::completion_busy);
-            else if (result == A::not_submitted)
-                detach(recipient.member, Detachment::source_not_submitted);
-            else if (result == A::stale)
-                detach(recipient.member, Detachment::stale);
-            else if (result == A::invalid_time)
-                detach(recipient.member, Detachment::invalid_completion);
-        }
-        recipient.ticket.reset();
-        if (--frame.remaining == 0) {
-            frame.occupied = false;
-            frame.completed = false;
-            frame.count = 0;
-            frame.outcome = {};
-            --state_.inflight_frames;
+        if (frame.remaining != 0) {
+            push_completed_frame(frame_index);
         }
     }
     observe_source_failure();
@@ -1155,8 +1197,14 @@ void GroupSendCoordinator::close() noexcept
                 recipient.ticket.reset();
             frame->outcome = {};
             frame->occupied = false;
+            frame->completed = false;
+            frame->count = 0;
+            frame->next_recipient = 0;
             frame->remaining = 0;
         }
+        completed_head_ = 0;
+        completed_count_ = 0;
+        free_frames_.clear();
         state_.active_members = state_.detached_members =
             state_.inflight_frames = 0;
         state_.unicast_members = 0;

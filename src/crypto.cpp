@@ -371,6 +371,22 @@ SharedTransmitKeySchedule::SharedTransmitKeySchedule(
     configuration_.preannouncement_packets =
         std::min<std::uint64_t>(configuration_.preannouncement_packets,
             (configuration_.refresh_rate_packets - 1U) / 2U);
+    announcement_threshold_ = configuration_.refresh_rate_packets
+        - configuration_.preannouncement_packets;
+    refresh_is_power_of_two_ =
+        (configuration_.refresh_rate_packets
+            & (configuration_.refresh_rate_packets - 1U))
+        == 0U;
+    if (refresh_is_power_of_two_) {
+        refresh_mask_ = configuration_.refresh_rate_packets - 1U;
+        std::uint64_t value = configuration_.refresh_rate_packets;
+        unsigned shift = 0;
+        while (value > 1U) {
+            value >>= 1U;
+            ++shift;
+        }
+        refresh_shift_ = shift;
+    }
 }
 
 SharedTransmitKeySchedule::~SharedTransmitKeySchedule()
@@ -488,20 +504,6 @@ Error SharedTransmitKeySchedule::advance_unused(
     frontier_position_ = position;
     frontier_sequence_ = first.advanced(packets);
     return Error::none;
-}
-
-std::uint64_t SharedTransmitKeySchedule::generation_at(
-    std::uint64_t position) const noexcept
-{
-    return position / configuration_.refresh_rate_packets;
-}
-
-bool SharedTransmitKeySchedule::announcement_due(
-    std::uint64_t position) const noexcept
-{
-    return position % configuration_.refresh_rate_packets
-        >= configuration_.refresh_rate_packets
-        - configuration_.preannouncement_packets;
 }
 
 Error SharedTransmitKeySchedule::generate_locked(
@@ -1183,21 +1185,24 @@ Error CryptoSession::ensure_shared_key(
                                             : Error::invalid_state;
 }
 
-Error CryptoSession::prepare_data_sequence(SequenceNumber sequence) noexcept
+Error CryptoSession::prepare_data_position(std::uint64_t position) noexcept
 {
     if (!enabled() || shared_schedule_ == nullptr) {
         return Error::none;
     }
-    KeySlot* slot = nullptr;
-    EncryptionKey selector = EncryptionKey::even;
-    const Error ready = ensure_shared_key(sequence, slot, selector);
-    if (ready != Error::none) {
-        return ready;
+    const std::uint64_t generation = shared_schedule_->generation_at(position);
+    const Error installed = install_shared_generation(generation);
+    if (installed != Error::none) {
+        return installed;
+    }
+    const EncryptionKey selector =
+        SharedTransmitKeySchedule::selector_of(generation);
+    KeySlot* const slot = transmit_slot(selector);
+    if (slot == nullptr || !slot->ready()) {
+        return Error::invalid_state;
     }
     shared_prepared_selector_ = selector;
     active_sender_key_ = selector;
-    const std::uint64_t position = shared_schedule_->position_of(sequence);
-    const std::uint64_t generation = shared_schedule_->generation_at(position);
     if (shared_schedule_->announcement_due(position)
         && (!shared_announced_known_
             || shared_announced_generation_ < generation + 1U)) {
@@ -1218,6 +1223,14 @@ Error CryptoSession::prepare_data_sequence(SequenceNumber sequence) noexcept
         }
     }
     return Error::none;
+}
+
+Error CryptoSession::prepare_data_sequence(SequenceNumber sequence) noexcept
+{
+    if (!enabled() || shared_schedule_ == nullptr) {
+        return Error::none;
+    }
+    return prepare_data_position(shared_schedule_->position_of(sequence));
 }
 
 EncryptionKey CryptoSession::sender_key_for(SequenceNumber sequence) noexcept
