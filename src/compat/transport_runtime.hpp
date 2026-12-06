@@ -1115,6 +1115,8 @@ private:
     void process_experimental_filter_locked(
         const PacketView& packet, std::uint64_t now) noexcept;
 #endif
+    [[nodiscard]] std::size_t
+    maximum_loss_ranges_for_segment_size() const noexcept;
     [[nodiscard]] bool report_filter_losses_locked(
         std::span<const SequenceRange> losses,
         std::uint64_t now_microseconds) noexcept;
