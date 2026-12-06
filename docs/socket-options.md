@@ -915,7 +915,7 @@ endpoints may override it through `srt_config_add` before connection.
 | `SRTO_IPTOS` | `int32_t` | 184 | 0 … 255 | PRE-BIND | R/W | See group derivation above |
 | `SRTO_TLPKTDROP` | `bool` | true | false / true | PRE | R/W | See group derivation above |
 | `SRTO_SNDDROPDELAY` | `int32_t` | 0 | -1 … type maximum | POST | R/W | See group derivation above |
-| `SRTO_NAKREPORT` | `bool` | true | false / true | PRE | R/W | See group derivation above |
+| `SRTO_NAKREPORT` | `bool` | Live: true, File: false | false / true | PRE | R/W | Local receiver repeats reports for outstanding losses. The peer advertises its own receive policy independently. |
 | `SRTO_VERSION` | `int32_t` | Observed / see contract | Observation / see contract | read-only | R | See group derivation above |
 | `SRTO_PEERVERSION` | `int32_t` | 0 | Observation / see contract | read-only | R | See group derivation above |
 | `SRTO_CONNTIMEO` | `int32_t` | 3000 | 0 … type maximum | PRE | R/W | See group derivation above |

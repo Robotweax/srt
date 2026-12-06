@@ -151,8 +151,7 @@ NegotiatedLiveOptions negotiate_live_options(
             && has_flag(
                 peer.flags, HandshakeExtensionFlag::too_late_packet_drop),
         .periodic_nak =
-            has_flag(local.flags, HandshakeExtensionFlag::periodic_nak)
-            && has_flag(peer.flags, HandshakeExtensionFlag::periodic_nak),
+            has_flag(local.flags, HandshakeExtensionFlag::periodic_nak),
         .retransmit_flag =
             has_flag(local.flags, HandshakeExtensionFlag::retransmit_flag)
             && has_flag(peer.flags, HandshakeExtensionFlag::retransmit_flag),

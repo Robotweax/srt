@@ -164,6 +164,7 @@ struct NegotiatedLiveOptions {
     bool too_late_packet_drop = false;
     // Sender dropping is enabled by the peer's TSBPD receiver policy.
     bool sender_too_late_packet_drop = false;
+    // Local receive direction: repeat reports for outstanding losses.
     bool periodic_nak = false;
     bool retransmit_flag = false;
     std::uint16_t receive_delay_milliseconds = 0;

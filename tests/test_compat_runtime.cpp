@@ -3108,6 +3108,75 @@ TEST(compat_runtime_control_applies_lossmaxttl_and_delays_initial_nak)
     exercise_runtime_lossmaxttl(TransmissionType::control);
 }
 
+TEST(compat_runtime_periodic_nak_follows_the_local_receive_direction)
+{
+    for (const auto type : {TransmissionType::live, TransmissionType::file}) {
+        for (const bool local_reports : {false, true}) {
+            SocketOptions local, remote;
+            for (auto* options : {&local, &remote}) {
+                REQUIRE_EQ(options->set(SocketOption::transmission_type,
+                               static_cast<std::int64_t>(type)),
+                    Error::none);
+            }
+            // Keep the gap outstanding across the report interval.
+            REQUIRE_EQ(
+                local.set(SocketOption::too_late_packet_drop, 0), Error::none);
+            REQUIRE_EQ(local.set(SocketOption::periodic_nak, local_reports),
+                Error::none);
+            REQUIRE_EQ(remote.set(SocketOption::periodic_nak, !local_reports),
+                Error::none);
+            const auto channel = std::make_shared<DatagramChannel>();
+            CapturedDatagrams output;
+            channel->set_send_hook_for_testing(capture_datagram, &output);
+            const Ipv4Endpoint peer {{192, 0, 2, 26}, 12'026};
+            std::uint64_t now = 1'000;
+            ConnectionRuntime runtime {{
+                .channel = channel,
+                .peer = peer,
+                .peer_socket_id = 260,
+                .initial_sequence = SequenceNumber {10},
+                .options = local,
+                .negotiated_options =
+                    negotiate_live_options(local.handshake_parameters(),
+                        remote.handshake_parameters()),
+                .origin = ConnectionRuntime::Clock::now(),
+                .now_function = injected_now,
+                .now_context = &now,
+            }};
+            const std::array payload {std::byte {'b'}};
+            const PacketView packet {
+                .kind = PacketKind::data,
+                .data = {.sequence = SequenceNumber {12},
+                    .message_number = 3,
+                    .boundary = MessageBoundary::solo},
+                .payload = payload,
+            };
+            const auto count_gap_reports = [&] {
+                unsigned count = 0;
+                for (const auto& datagram : take_datagrams(output)) {
+                    const auto decoded = decode_packet(datagram);
+                    REQUIRE(decoded);
+                    if (decoded.packet.kind != PacketKind::control
+                        || decoded.packet.control.type
+                            != ControlType::negative_acknowledgement)
+                        continue;
+                    const auto loss = decode_loss_range(decoded.packet.payload);
+                    REQUIRE(loss);
+                    REQUIRE_EQ(loss.range.first, SequenceNumber {10});
+                    REQUIRE_EQ(loss.range.last, SequenceNumber {11});
+                    ++count;
+                }
+                return count;
+            };
+            runtime.process_packet(packet, peer);
+            REQUIRE_EQ(count_gap_reports(), 1U);
+            now += 300'000;
+            (void)runtime.poll();
+            REQUIRE_EQ(count_gap_reports(), local_reports ? 1U : 0U);
+        }
+    }
+}
+
 TEST(compat_runtime_sends_disjoint_losses_in_one_nak_datagram)
 {
     const auto channel = std::make_shared<DatagramChannel>();
@@ -3571,6 +3640,8 @@ TEST(compat_runtime_efficient_retransmission_waits_one_rtt)
     for (const auto mode : std::array {std::array {true, true, true, false},
              std::array {false, true, true, false},
              std::array {true, false, false, false},
+             std::array {true, false, true, false},
+             std::array {true, false, true, true},
              std::array {true, true, false, false},
              std::array {true, true, false, true},
              std::array {false, true, false, true}}) {
@@ -3623,10 +3694,10 @@ TEST(compat_runtime_efficient_retransmission_waits_one_rtt)
             now += 99'999;
             runtime.process_packet(nak.packet, peer);
             (void)runtime.poll();
-            REQUIRE_EQ(
-                take_datagrams(output).size(), mode[0] && mode[1] ? 0U : 1U);
-            // FileCC paces the aggressive third copy after the prior send.
-            now += mode[3] && !mode[0] ? 1'000U : 1U;
+            const bool wait_one_rtt = mode[0] && mode[1];
+            REQUIRE_EQ(take_datagrams(output).size(), wait_one_rtt ? 0U : 1U);
+            // FileCC paces the third copy if the preceding NAK caused a send.
+            now += mode[3] && !wait_one_rtt ? 1'000U : 1U;
             runtime.process_packet(nak.packet, peer);
             (void)runtime.poll();
             const auto repeated = take_datagrams(output);

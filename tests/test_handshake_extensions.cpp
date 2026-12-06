@@ -61,6 +61,9 @@ TEST(peer_periodic_nak_capability_is_independent_of_local_reporting)
     const auto enabled = negotiate_live_options(local, peer);
     REQUIRE(!enabled.periodic_nak);
     REQUIRE(enabled.peer_periodic_nak);
+    const auto reversed = negotiate_live_options(peer, local);
+    REQUIRE(reversed.periodic_nak);
+    REQUIRE(!reversed.peer_periodic_nak);
     peer.flags &=
         ~static_cast<std::uint32_t>(HandshakeExtensionFlag::periodic_nak);
     REQUIRE(!negotiate_live_options(local, peer).peer_periodic_nak);

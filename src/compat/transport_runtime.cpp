@@ -2101,8 +2101,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
         effective_receive_capacity(configuration);
     session_.configure_efficient_retransmission(
         configuration.efficient_retransmission,
-        configuration.negotiated_options.peer_periodic_nak
-            || configuration.negotiated_options.periodic_nak);
+        configuration.negotiated_options.peer_periodic_nak);
     if (uses_file_congestion_control(
             configuration.options.congestion_controller())) {
         const auto maximum_bandwidth = configuration.options.get(
@@ -2121,7 +2120,8 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
                 .start_microseconds =
                     elapsed_microseconds(configuration.origin),
             },
-            configuration.negotiated_options.retransmit_flag);
+            configuration.negotiated_options.retransmit_flag,
+            configuration.negotiated_options.periodic_nak);
     } else {
         auto delivery_clock_arrival =
             configuration.handshake_arrival_microseconds;
