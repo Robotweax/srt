@@ -73,8 +73,8 @@ version returned by `srt_getversion()`.
   send queue, later losses had stopped reducing the rate
   ([#503](https://github.com/Robotweax/srt/pull/503)).
 - A NAK is split to fit the negotiated segment size and the peer's address
-  family, so a long loss list no longer produces a datagram larger than the
-  path allows ([#504](https://github.com/Robotweax/srt/pull/504)).
+  family, so even a long loss list fits within the negotiated MSS once
+  the packet headers are included ([#504](https://github.com/Robotweax/srt/pull/504)).
 - Timestamp-based delivery: a DATA packet the receiver rejects as belated no
   longer moves the timestamp base, and keepalives keep the idle reference
   current when the drift tracer is off ([#505](https://github.com/Robotweax/srt/pull/505)).
@@ -93,8 +93,8 @@ version returned by `srt_getversion()`.
   The multicast egress, monitoring and hybrid send paths are unchanged
   ([#521](https://github.com/Robotweax/srt/pull/521)).
 - File stream mode: when a DROPREQ for missing data breaks the connection,
-  the receiver first sends one SHUTDOWN, so the peer does not wait for its
-  idle timeout ([#523](https://github.com/Robotweax/srt/pull/523)).
+  the receiver makes one best-effort attempt to send SHUTDOWN. A peer that
+  receives it can detect the break before its idle timeout ([#523](https://github.com/Robotweax/srt/pull/523)).
 
 ## 0.3.7 — Supported opt-ins and transport fixes
 
