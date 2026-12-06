@@ -4990,6 +4990,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
 #endif
     if (!processed) {
         if (processed.error == Error::unrecoverable_peer_drop) {
+            // Tell the peer once, so it does not wait for its idle timeout.
+            notify_idle_expiry_locked(now);
             break_locked(0);
         }
         return false;
