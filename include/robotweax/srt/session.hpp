@@ -368,7 +368,8 @@ public:
         LiveRateController::Configuration rate_configuration = {}) noexcept;
     void configure_file(bool message_api,
         FileRateController::Configuration rate_configuration = {},
-        bool negotiated_retransmit_flag = false) noexcept;
+        bool negotiated_retransmit_flag = false,
+        bool periodic_nak = false) noexcept;
     void configure_packet_filter(
         const PacketFilterConfiguration& configuration,
         bool reconstruction_available = false) noexcept

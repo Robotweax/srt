@@ -4001,8 +4001,8 @@ TEST(live_session_periodic_nak_does_not_retry_unreported_flight_tail)
         .receive_capacity_packets = 4,
         .maximum_payload_size = 1,
     }};
-    sender.configure_live(
-        NegotiatedLiveOptions {.periodic_nak = true}, 0, PacketTimestamp {0});
+    sender.configure_live(NegotiatedLiveOptions {.peer_periodic_nak = true}, 0,
+        PacketTimestamp {0});
     const std::array<std::byte, 2> input {std::byte {'x'}, std::byte {'y'}};
     for (const auto byte : input) {
         REQUIRE_EQ(
@@ -4153,7 +4153,7 @@ TEST(filter_and_file_duplicate_ack_preserves_recovery_timer)
                 sender.configure_file(true);
             } else {
                 sender.configure_live(
-                    NegotiatedLiveOptions {.periodic_nak = true}, 0,
+                    NegotiatedLiveOptions {.peer_periodic_nak = true}, 0,
                     PacketTimestamp {0});
                 const auto filter = parse_packet_filter_configuration(mode == 0
                         ? "fec,cols:4,rows:1,arq:onreq"
@@ -4202,8 +4202,8 @@ TEST(live_session_periodic_nak_preserves_selected_loss_at_sender_rto)
         .receive_capacity_packets = 4,
         .maximum_payload_size = 1,
     }};
-    sender.configure_live(
-        NegotiatedLiveOptions {.periodic_nak = true}, 0, PacketTimestamp {0});
+    sender.configure_live(NegotiatedLiveOptions {.peer_periodic_nak = true}, 0,
+        PacketTimestamp {0});
     const std::array<std::byte, 3> input {
         std::byte {'x'}, std::byte {'y'}, std::byte {'z'}};
     for (const auto byte : input) {
@@ -5175,7 +5175,8 @@ TEST(live_session_periodic_nak_late_ack_does_not_duplicate_delivered_data)
                     .receive_capacity_packets = 4,
                     .maximum_payload_size = 1,
                 }};
-                const NegotiatedLiveOptions options {.periodic_nak = true};
+                const NegotiatedLiveOptions options {
+                    .periodic_nak = true, .peer_periodic_nak = true};
                 sender.configure_live(options, 0, PacketTimestamp {0});
                 receiver.configure_live(options, 0, PacketTimestamp {0});
                 const std::array input {std::byte {'x'}, std::byte {'y'}};

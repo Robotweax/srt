@@ -525,7 +525,7 @@ void ReliabilitySession::configure_live(const NegotiatedLiveOptions& options,
 
 void ReliabilitySession::configure_file(bool message_api,
     FileRateController::Configuration rate_configuration,
-    bool negotiated_retransmit_flag) noexcept
+    bool negotiated_retransmit_flag, bool periodic_nak) noexcept
 {
     live_rate_controller_.reset();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
@@ -543,7 +543,7 @@ void ReliabilitySession::configure_file(bool message_api,
     // File receivers also need it to distinguish reordering from recovery.
     live_options_.retransmit_flag = negotiated_retransmit_flag;
     sender_drop_threshold_microseconds_ = 0;
-    periodic_nak_enabled_ = false;
+    periodic_nak_enabled_ = periodic_nak;
     message_api_ = message_api;
 }
 
@@ -2500,8 +2500,7 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
         const auto error = send_buffer_.request_retransmission({begin, end},
             &packets, &bytes, now_microseconds,
             efficient_retransmission_
-                    && (peer_periodic_nak_ || live_options_.peer_periodic_nak
-                        || live_options_.periodic_nak)
+                    && (peer_periodic_nak_ || live_options_.peer_periodic_nak)
                 ? rtt_.smoothed_microseconds()
                 : 0U);
         if (error != Error::none) {
@@ -2676,11 +2675,9 @@ bool ReliabilitySession::poll_sender_retransmission_timeout(
         return false;
     }
     // A Live peer advertising periodic reports owns loss detection. An
-    // absent ACK alone must not select DATA for retransmission. The negotiated
-    // shared flag also covers callers using the bidirectional session API.
+    // absent ACK alone must not select DATA for retransmission.
     if (reliability_mode_ == ReliabilityMode::live
-        && (peer_periodic_nak_ || live_options_.peer_periodic_nak
-            || periodic_nak_enabled_)) {
+        && (peer_periodic_nak_ || live_options_.peer_periodic_nak)) {
         return false;
     }
     if (send_buffer_.packets_in_flight() == 0U) {
