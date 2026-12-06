@@ -30,7 +30,8 @@ std::uint64_t GroupReceiveRetention::delivery(RetainedGroupReceiveBatch& batch,
 void GroupReceiveRetention::drop_batch_locked(std::size_t index) noexcept
 {
     auto& batch = batches_[index];
-    for (const auto& message : batch.copies.messages) {
+    for (std::size_t i = batch.head; i < batch.copies.messages.size(); ++i) {
+        const auto& message = batch.copies.messages[i];
         packets_ -= static_cast<std::size_t>(
             message.next_sequence.distance_from(message.first_sequence));
         bytes_ -= message.payload.size();
@@ -67,8 +68,21 @@ void GroupReceiveRetention::discard_before_locked(
 {
     for (auto& batch : batches_) {
         auto& messages = batch.copies.messages;
+        // Fast O(1)-amortized prefix advance when draining in sequence order.
+        while (batch.head < messages.size()
+            && messages[batch.head].first_sequence.distance_from(consumed)
+                < 0) {
+            auto& message = messages[batch.head];
+            packets_ -= static_cast<std::size_t>(
+                message.next_sequence.distance_from(message.first_sequence));
+            bytes_ -= message.payload.size();
+            message.payload = {};
+            ++batch.head;
+        }
+        auto tail_begin =
+            messages.begin() + static_cast<std::ptrdiff_t>(batch.head);
         messages.erase(
-            std::remove_if(messages.begin(), messages.end(),
+            std::remove_if(tail_begin, messages.end(),
                 [&](const auto& message) {
                     if (message.first_sequence.distance_from(consumed) >= 0) {
                         return false;
@@ -83,7 +97,7 @@ void GroupReceiveRetention::discard_before_locked(
     }
     batches_.erase(std::remove_if(batches_.begin(), batches_.end(),
                        [](const auto& batch) {
-                           return batch.copies.messages.empty();
+                           return batch.head >= batch.copies.messages.size();
                        }),
         batches_.end());
 }
@@ -106,7 +120,9 @@ void GroupReceiveRetention::retain(
     try {
         identities.reserve(packets_);
         for (const auto& existing : batches_) {
-            for (const auto& retained : existing.copies.messages) {
+            for (std::size_t i = existing.head;
+                 i < existing.copies.messages.size(); ++i) {
+                const auto& retained = existing.copies.messages[i];
                 identities.emplace_back(retained.first_sequence.value(),
                     retained.next_sequence.value());
             }
@@ -187,7 +203,9 @@ RuntimeReceiveSnapshot GroupReceiveRetention::snapshot(
     RetainedGroupReceiveBatch* selected_batch = nullptr;
     const BufferedMessageCopy* selected = nullptr;
     for (auto& batch : batches_) {
-        for (const auto& message : batch.copies.messages) {
+        for (std::size_t i = batch.head; i < batch.copies.messages.size();
+             ++i) {
+            const auto& message = batch.copies.messages[i];
             if (message.first_sequence.distance_from(expected) < 0) {
                 continue;
             }
@@ -233,19 +251,20 @@ MessageIoResult GroupReceiveRetention::receive_message(
     discard_before_locked(expected);
     for (auto& batch : batches_) {
         auto& messages = batch.copies.messages;
-        for (auto it = messages.begin(); it != messages.end(); ++it) {
-            if (it->first_sequence != expected) {
+        for (std::size_t i = batch.head; i < messages.size(); ++i) {
+            auto& message = messages[i];
+            if (message.first_sequence != expected) {
                 continue;
             }
-            const auto due = delivery(batch, *it);
+            const auto due = delivery(batch, message);
             if (now(batch) < due) {
                 return {.status = MessageIoStatus::would_block};
             }
-            if (destination.size() < it->payload.size()) {
+            if (destination.size() < message.payload.size()) {
                 return {.status = MessageIoStatus::buffer_too_small};
             }
-            std::copy(
-                it->payload.begin(), it->payload.end(), destination.begin());
+            std::copy(message.payload.begin(), message.payload.end(),
+                destination.begin());
             const auto source_time =
                 due <= static_cast<std::uint64_t>(
                     std::numeric_limits<std::int64_t>::max())
@@ -257,19 +276,26 @@ MessageIoResult GroupReceiveRetention::receive_message(
                 : 0;
             MessageIoResult result {
                 .status = MessageIoStatus::success,
-                .bytes = it->payload.size(),
-                .message_number = it->message_number,
-                .first_sequence = it->first_sequence,
-                .next_sequence = it->next_sequence,
+                .bytes = message.payload.size(),
+                .message_number = message.message_number,
+                .first_sequence = message.first_sequence,
+                .next_sequence = message.next_sequence,
                 .source_time_microseconds = source_time,
             };
             packets_ -= static_cast<std::size_t>(
-                it->next_sequence.distance_from(it->first_sequence));
-            bytes_ -= it->payload.size();
-            messages.erase(it);
+                message.next_sequence.distance_from(message.first_sequence));
+            bytes_ -= message.payload.size();
+            if (i == batch.head) {
+                message.payload = {};
+                ++batch.head;
+            } else {
+                messages.erase(
+                    messages.begin() + static_cast<std::ptrdiff_t>(i));
+            }
             batches_.erase(std::remove_if(batches_.begin(), batches_.end(),
                                [](const auto& item) {
-                                   return item.copies.messages.empty();
+                                   return item.head
+                                       >= item.copies.messages.size();
                                }),
                 batches_.end());
             return result;

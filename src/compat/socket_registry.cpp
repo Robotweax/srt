@@ -699,32 +699,44 @@ void SocketRegistry::retire_at_exit() noexcept
 
 SRTSOCKET SocketRegistry::create() noexcept
 {
+    if (clearing_.load(std::memory_order_acquire)
+        || process_state_retiring()) {
+        return SRT_INVALID_SOCK;
+    }
     try {
         auto record = std::make_shared<SocketRecord>();
-        std::lock_guard lock(mutex_);
-        if (clearing_ || process_state_retiring()) {
-            return SRT_INVALID_SOCK;
-        }
-
         const auto initial_sequence = random_initial_sequence();
         if (!initial_sequence) {
             return SRT_INVALID_SOCK;
         }
-        // The permutation never repeats a handle; the lookup only guards
-        // the registry invariant.
-        SRTSOCKET candidate = SRT_INVALID_SOCK;
-        do {
-            candidate =
-                next_registry_handle(HandleSpace::socket, next_socket_index_);
+        record->connection_initial_sequence = *initial_sequence;
+        record->peer_connection_initial_sequence = *initial_sequence;
+        // The permutation never repeats a handle; the shard lookup only guards
+        // the registry invariant without holding two locks simultaneously.
+        for (;;) {
+            SRTSOCKET candidate = SRT_INVALID_SOCK;
+            {
+                std::lock_guard handle_lock(handle_mutex_);
+                candidate = next_registry_handle(
+                    HandleSpace::socket, next_socket_index_);
+            }
             if (candidate == SRT_INVALID_SOCK) {
                 return SRT_INVALID_SOCK;
             }
-        } while (sockets_.find(candidate) != sockets_.end());
-        record->protocol_socket_id = static_cast<std::uint32_t>(candidate);
-        record->connection_initial_sequence = *initial_sequence;
-        record->peer_connection_initial_sequence = *initial_sequence;
-        sockets_.emplace(candidate, std::move(record));
-        return candidate;
+            Shard& shard = shard_for(candidate);
+            std::lock_guard lock(shard.mutex);
+            if (shard.clearing || clearing_.load(std::memory_order_acquire)
+                || process_state_retiring()) {
+                return SRT_INVALID_SOCK;
+            }
+            if (shard.sockets.find(candidate) != shard.sockets.end()) {
+                continue;
+            }
+            record->protocol_socket_id = static_cast<std::uint32_t>(candidate);
+            shard.sockets.emplace(candidate, std::move(record));
+            active_count_.fetch_add(1U, std::memory_order_release);
+            return candidate;
+        }
     } catch (const std::bad_alloc&) {
         return SRT_INVALID_SOCK;
     } catch (...) {
@@ -734,28 +746,42 @@ SRTSOCKET SocketRegistry::create() noexcept
 
 std::shared_ptr<SocketRecord> SocketRegistry::find(SRTSOCKET socket) noexcept
 {
-    std::lock_guard lock(mutex_);
-    const auto entry = sockets_.find(socket);
-    return entry == sockets_.end() ? nullptr : entry->second;
+    if (socket <= 0) {
+        return nullptr;
+    }
+    Shard& shard = shard_for(socket);
+    std::lock_guard lock(shard.mutex);
+    const auto entry = shard.sockets.find(socket);
+    return entry == shard.sockets.end() ? nullptr : entry->second;
 }
 
 std::size_t SocketRegistry::size() noexcept
 {
-    std::lock_guard lock(mutex_);
-    return sockets_.size();
+    return active_count_.load(std::memory_order_acquire);
 }
 
 SRT_SOCKSTATUS SocketRegistry::state(SRTSOCKET socket) noexcept
 {
+    if (socket <= 0) {
+        return SRTS_NONEXIST;
+    }
     std::shared_ptr<SocketRecord> record;
+    std::uint64_t epoch = 0;
     {
-        std::lock_guard lock(mutex_);
-        const auto entry = sockets_.find(socket);
-        if (entry == sockets_.end()) {
-            return closed_handles_.contains(socket) ? SRTS_CLOSED
-                                                    : SRTS_NONEXIST;
+        Shard& shard = shard_for(socket);
+        std::lock_guard lock(shard.mutex);
+        const auto entry = shard.sockets.find(socket);
+        if (entry != shard.sockets.end()) {
+            record = entry->second;
+        } else {
+            epoch = clear_epoch_.load(std::memory_order_acquire);
         }
-        record = entry->second;
+    }
+    if (record == nullptr) {
+        std::lock_guard lock(closed_mutex_);
+        return closed_epoch_ == epoch && closed_handles_.contains(socket)
+            ? SRTS_CLOSED
+            : SRTS_NONEXIST;
     }
     return refresh_state(record);
 }
@@ -841,22 +867,37 @@ void SocketRegistry::clear() noexcept
 {
     auto& close_manager = deferred_close_manager();
     close_manager.pause();
-    std::unordered_map<SRTSOCKET,
-        std::shared_ptr<SocketRecord>> records;
+    clearing_.store(true, std::memory_order_release);
+    const std::uint64_t next_epoch =
+        clear_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    std::array<std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>>,
+        shard_count>
+        drained;
+    for (std::size_t i = 0; i < shard_count; ++i) {
+        std::lock_guard lock(shards_[i].mutex);
+        shards_[i].clearing = true;
+        const std::size_t removed = shards_[i].sockets.size();
+        drained[i].swap(shards_[i].sockets);
+        if (removed != 0U) {
+            active_count_.fetch_sub(removed, std::memory_order_release);
+        }
+    }
     {
-        std::lock_guard lock(mutex_);
-        clearing_ = true;
-        records.swap(sockets_);
+        std::lock_guard lock(closed_mutex_);
+        closed_epoch_ = next_epoch;
         closed_handles_.clear();
     }
-    for (const auto& entry : records) {
-        shutdown_record(entry.second, false, false);
+    for (const auto& bucket : drained) {
+        for (const auto& entry : bucket) {
+            shutdown_record(entry.second, false, false);
+        }
     }
     close_manager.finish_all();
-    {
-        std::lock_guard lock(mutex_);
-        clearing_ = false;
+    for (std::size_t i = 0; i < shard_count; ++i) {
+        std::lock_guard lock(shards_[i].mutex);
+        shards_[i].clearing = false;
     }
+    clearing_.store(false, std::memory_order_release);
     close_manager.resume();
     epoll_clear_all();
 }
@@ -871,13 +912,35 @@ void SocketRegistry::retire_closed(
         }
     }
     const auto handle = static_cast<SRTSOCKET>(record->protocol_socket_id);
-    std::lock_guard lock(mutex_);
-    const auto entry = sockets_.find(handle);
+    if (handle <= 0) {
+        return;
+    }
+    Shard& shard = shard_for(handle);
+    std::uint64_t epoch = 0;
+    {
+        std::lock_guard lock(shard.mutex);
+        const auto entry = shard.sockets.find(handle);
+        if (entry == shard.sockets.end() || entry->second != record) {
+            return;
+        }
+        epoch = clear_epoch_.load(std::memory_order_acquire);
+    }
+    // Record the closed tombstone before erasing from the shard so concurrent
+    // state() queries never observe a transient SRTS_NONEXIST gap, without
+    // nesting shard and closed-history locks.
+    {
+        std::lock_guard lock(closed_mutex_);
+        if (closed_epoch_ == epoch) {
+            closed_handles_.remember(handle);
+        }
+    }
+    std::lock_guard lock(shard.mutex);
+    const auto entry = shard.sockets.find(handle);
     // Final cleanup may already have removed this generation. A delayed
     // completion must not resurrect its status in the next generation.
-    if (entry != sockets_.end() && entry->second == record) {
-        closed_handles_.remember(handle);
-        sockets_.erase(entry);
+    if (entry != shard.sockets.end() && entry->second == record) {
+        shard.sockets.erase(entry);
+        active_count_.fetch_sub(1U, std::memory_order_release);
     }
 }
 

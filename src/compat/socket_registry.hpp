@@ -210,15 +210,32 @@ private:
     ~SocketRegistry() = default;
     void retire_at_exit() noexcept;
 
-    ::robotweax::srt::compat::lks::Mutex<
-        ::robotweax::srt::compat::lks::Kind::socket_registry>
-        mutex_;
-    std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>> sockets_;
-    ClosedHandleHistory closed_handles_;
+    static constexpr std::size_t shard_count = 32;
+    struct alignas(64) Shard {
+        ::robotweax::srt::compat::lks::Mutex<
+            ::robotweax::srt::compat::lks::Kind::socket_registry>
+            mutex;
+        std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>> sockets;
+        bool clearing = false;
+    };
+    [[nodiscard]] Shard& shard_for(SRTSOCKET socket) noexcept
+    {
+        const auto mixed =
+            static_cast<std::uint32_t>(socket) * 2654435761U;
+        return shards_[mixed >> 27U];
+    }
+
+    std::array<Shard, shard_count> shards_;
+    std::atomic<std::size_t> active_count_ {0};
+    std::atomic_bool clearing_ {false};
+    std::atomic<std::uint64_t> clear_epoch_ {0};
+    ::robotweax::srt::compat::lks::Mutex<> handle_mutex_;
     // Allocation position in the handle permutation; never reset, so no
     // handle is issued twice during the loaded runtime's lifetime.
     std::uint32_t next_socket_index_ = 0;
-    bool clearing_ = false;
+    ::robotweax::srt::compat::lks::Mutex<> closed_mutex_;
+    std::uint64_t closed_epoch_ = 0;
+    ClosedHandleHistory closed_handles_;
 };
 
 // Marks application callbacks that may be awaited by final cleanup. If they

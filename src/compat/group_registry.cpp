@@ -1395,20 +1395,16 @@ bool GroupRegistry::note_receive_activity(SRTSOCKET group,
 }
 
 void GroupRegistry::note_io_result(
-    SRTSOCKET group, std::uint64_t group_generation,
+    GroupRecord& record, std::uint64_t group_generation,
     SRTSOCKET socket, std::uint64_t member_generation,
     SRT_MEMBERSTATUS state, int result) noexcept
 {
-    const auto record = find(group);
-    if (record == nullptr) {
+    std::lock_guard lock(record.mutex);
+    if (record.closed || record.generation != group_generation) {
         return;
     }
-    std::lock_guard lock(record->mutex);
-    if (record->closed || record->generation != group_generation) {
-        return;
-    }
-    const auto member = find_member(*record, socket, member_generation);
-    if (member == record->members.end()) {
+    const auto member = find_member(record, socket, member_generation);
+    if (member == record.members.end()) {
         return;
     }
     if (state == SRT_GST_IDLE && member->received_data
@@ -1419,8 +1415,21 @@ void GroupRegistry::note_io_result(
         || member->public_data.result != result) {
         member->public_data.memberstate = state;
         member->public_data.result = result;
-        advance_version(record->snapshot_version);
+        advance_version(record.snapshot_version);
     }
+}
+
+void GroupRegistry::note_io_result(
+    SRTSOCKET group, std::uint64_t group_generation,
+    SRTSOCKET socket, std::uint64_t member_generation,
+    SRT_MEMBERSTATUS state, int result) noexcept
+{
+    const auto record = find(group);
+    if (record == nullptr) {
+        return;
+    }
+    note_io_result(
+        *record, group_generation, socket, member_generation, state, result);
 }
 
 bool GroupRegistry::has_existing_mirror(

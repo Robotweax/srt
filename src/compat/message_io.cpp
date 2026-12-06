@@ -1663,8 +1663,8 @@ int send_group_message_implementation(
                 }
                 succeeded = true;
                 successful_members.push_back({member.id, member.generation});
-                GroupRegistry::instance().note_io_result(
-                    group->handle, generation, member.id,
+                GroupRegistry::note_io_result(
+                    *group, generation, member.id,
                     member.generation, SRT_GST_RUNNING, length);
                 if (group_type == SRT_GTYPE_BACKUP) {
                     const bool is_probe =
@@ -1748,8 +1748,8 @@ int send_group_message_implementation(
                     && failure.member.generation
                         == backup_plan.probe_generation;
                 if (failure.result.status == MessageIoStatus::would_block) {
-                    GroupRegistry::instance().note_io_result(
-                        group->handle, generation, failure.member.id,
+                    GroupRegistry::note_io_result(
+                        *group, generation, failure.member.id,
                         failure.member.generation, SRT_GST_IDLE,
                         SRT_EASYNCSND);
                     if (failed_probe && succeeded) {
@@ -1766,8 +1766,8 @@ int send_group_message_implementation(
                 if (failed_probe && succeeded
                     && failure.result.status
                         == MessageIoStatus::invalid_state) {
-                    GroupRegistry::instance().note_io_result(
-                        group->handle, generation, failure.member.id,
+                    GroupRegistry::note_io_result(
+                        *group, generation, failure.member.id,
                         failure.member.generation, SRT_GST_IDLE,
                         SRT_EINVOP);
                     std::lock_guard lock(group->mutex);
@@ -1778,7 +1778,7 @@ int send_group_message_implementation(
                     }
                     continue;
                 }
-                GroupRegistry::instance().note_io_result(group->handle,
+                GroupRegistry::note_io_result(*group,
                     generation, failure.member.id, failure.member.generation,
                     SRT_GST_BROKEN, result_error(failure.result, true));
                 SocketRegistry::instance().close_failed(failure.member.id);
@@ -1836,8 +1836,8 @@ int send_group_message_implementation(
                                     == member.generation;
                         });
                     if (!failed) {
-                        GroupRegistry::instance().note_io_result(
-                            group->handle, generation, member.id,
+                        GroupRegistry::note_io_result(
+                            *group, generation, member.id,
                             member.generation, SRT_GST_IDLE,
                             SRT_SUCCESS);
                     }
@@ -1867,12 +1867,12 @@ int send_group_message_implementation(
         if (group_type == SRT_GTYPE_BROADCAST || dispatch_sender) {
             for (const auto& failure : failed_members) {
                 if (failure.result.status == MessageIoStatus::would_block) {
-                    GroupRegistry::instance().note_io_result(group->handle,
+                    GroupRegistry::note_io_result(*group,
                         generation, failure.member.id,
                         failure.member.generation, SRT_GST_IDLE, SRT_EASYNCSND);
                     continue;
                 }
-                GroupRegistry::instance().note_io_result(group->handle,
+                GroupRegistry::note_io_result(*group,
                     generation, failure.member.id, failure.member.generation,
                     SRT_GST_BROKEN, result_error(failure.result, true));
                 SocketRegistry::instance().close_failed(failure.member.id);
@@ -2086,7 +2086,7 @@ int receive_group_message_implementation(
                         ReadinessSignal::notify(*group->readiness_source);
                     }
                 }
-                GroupRegistry::instance().note_io_result(group->handle,
+                GroupRegistry::note_io_result(*group,
                     generation, selected->id, selected->generation,
                     selected->terminal ? SRT_GST_BROKEN : SRT_GST_RUNNING,
                     static_cast<int>(result.bytes));
@@ -2096,7 +2096,7 @@ int receive_group_message_implementation(
                             && member.generation == selected->generation) {
                             continue;
                         }
-                        GroupRegistry::instance().note_io_result(group->handle,
+                        GroupRegistry::note_io_result(*group,
                             generation, member.id, member.generation,
                             member.terminal ? SRT_GST_BROKEN : SRT_GST_IDLE,
                             member.terminal ? SRT_ECONNLOST : SRT_SUCCESS);
