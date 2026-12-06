@@ -407,7 +407,10 @@ closed handles return `-1` with `SRT_EINVSOCK`; it is not a wall-clock value.
 `SRTO_MSS` is a pre-bind `int32_t` and defaults to 1,500 bytes. Values from
 76 through 1,500 are accepted. The value includes the IP, UDP, and SRT
 headers, is advertised in the handshake, and both peers use the lower
-advertised value. The transport subtracts 44 bytes for IPv4 or 64 bytes for
+advertised value. In Caller/Listener mode the listener sends that minimum in
+its CONCLUSION response. A Haivision 1.5.7 caller adopts the MSS in that
+response ([reference caller behavior](https://github.com/Haivision/srt/blob/899348d8318eb9a3c5a5b6ec43c4a1114288773a/srtcore/core.cpp#L4960-L4975)).
+The transport subtracts 44 bytes for IPv4 or 64 bytes for
 IPv6 when deriving its data-payload ceiling. Changing MSS also realigns the
 compatible SRT buffer byte values to `MSS - 28`, matching the reference API's
 packet-slot convention, and constrains `SRTO_PAYLOADSIZE`. MSS values above

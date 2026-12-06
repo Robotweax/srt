@@ -6522,7 +6522,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             listener_transcript = acp1_transcript_with_local_responder(
                 caller_transcript,
                 admission.initial.message.packet.initial_sequence,
-                static_cast<std::uint32_t>(public_options.maximum_segment_size),
+                std::min(static_cast<std::uint32_t>(
+                             public_options.maximum_segment_size),
+                    conclusion.packet.maximum_transmission_unit),
                 advertised_flow_window(native_options, public_options),
                 wire_enc, admission.validated_cookie,
                 native_options.handshake_parameters(),
