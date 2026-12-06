@@ -42,6 +42,7 @@ SendBuffer::SendBuffer(SequenceNumber initial_sequence,
     , retransmission_queue_(capacity_packets)
     , drop_request_queue_(capacity_packets)
     , first_sequence_(initial_sequence)
+    , capacity_(capacity_packets)
     , maximum_payload_size_(maximum_payload_size)
 {
 }
@@ -82,8 +83,9 @@ Error SendBuffer::enqueue_message(
     if (message.empty()) {
         return Error::invalid_state;
     }
-    const std::size_t packet_count =
-        (message.size() + maximum_payload_size_ - 1U) / maximum_payload_size_;
+    const std::size_t packet_count = message.size() <= maximum_payload_size_
+        ? 1U
+        : (message.size() + maximum_payload_size_ - 1U) / maximum_payload_size_;
     if (packet_count > available()) {
         return Error::buffer_too_small;
     }
@@ -94,8 +96,7 @@ Error SendBuffer::enqueue_message(
     }
     std::size_t consumed = 0;
     for (std::size_t packet_index = 0; packet_index < packet_count; ++packet_index) {
-        const std::size_t slot_index =
-            (head_ + sequence_span_) % capacity();
+        const std::size_t slot_index = wrap(head_, sequence_span_);
         auto& slot = slots_[slot_index];
         std::construct_at(&slot.metadata.live);
         const std::size_t payload_size = std::min(
@@ -199,7 +200,7 @@ Error SendBuffer::import_group_original(const DataHeader& header,
     const auto tag_size = suite ? suite->authentication_tag_size : 0U;
     if (wire_payload.size() != plaintext_size + tag_size)
         return Error::invalid_payload_size;
-    auto& slot = slots_[(head_ + sequence_span_) % capacity()];
+    auto& slot = slots_[wrap(head_, sequence_span_)];
     slot = Slot {};
     slot.header = header;
     slot.sequence_position = next_sequence_position_++;
@@ -273,7 +274,7 @@ SendBuffer::Slot* SendBuffer::find(SequenceNumber sequence) noexcept
     if (offset >= sequence_span_) {
         return nullptr;
     }
-    auto& slot = slots_[(head_ + offset) % capacity()];
+    auto& slot = slots_[wrap(head_, offset)];
     return slot.occupied ? &slot : nullptr;
 }
 
@@ -353,7 +354,7 @@ void SendBuffer::refresh_first_buffered_enqueue_time() noexcept
     const std::size_t offset = first_occupied_offset();
     if (offset < sequence_span_) {
         first_buffered_enqueue_microseconds_ =
-            slots_[(head_ + offset) % capacity()].enqueue_microseconds;
+            slots_[wrap(head_, offset)].enqueue_microseconds;
     }
 }
 
@@ -364,7 +365,7 @@ void SendBuffer::refresh_buffered_enqueue_time_bounds() noexcept
         return;
     }
     for (std::size_t offset = sequence_span_; offset > 0U; --offset) {
-        const auto& slot = slots_[(head_ + offset - 1U) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset - 1U)];
         if (slot.occupied) {
             last_buffered_enqueue_microseconds_ = slot.enqueue_microseconds;
             return;
@@ -378,17 +379,16 @@ void SendBuffer::compact_drop_request_queue() noexcept
     std::size_t kept = 0;
     for (std::size_t index = 0; index < drop_request_size_; ++index) {
         const SequenceNumber sequence =
-            drop_request_queue_[(original_head + index) % capacity()];
+            drop_request_queue_[wrap(original_head, index)];
         const std::int32_t signed_offset =
             sequence.distance_from(first_sequence_);
         if (signed_offset < 0
             || static_cast<std::size_t>(signed_offset) >= sequence_span_) {
             continue;
         }
-        auto& slot = slots_[(head_ + static_cast<std::size_t>(signed_offset))
-            % capacity()];
+        auto& slot = slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
         if (slot.dropped && slot.drop_request_queued) {
-            drop_request_queue_[(original_head + kept) % capacity()] = sequence;
+            drop_request_queue_[wrap(original_head, kept)] = sequence;
             ++kept;
         }
     }
@@ -407,7 +407,7 @@ bool SendBuffer::queue_drop_request(SequenceNumber sequence) noexcept
     }
 
     std::size_t first_offset = static_cast<std::size_t>(signed_offset);
-    auto& candidate = slots_[(head_ + first_offset) % capacity()];
+    auto& candidate = slots_[wrap(head_, first_offset)];
     if (!candidate.dropped) {
         return false;
     }
@@ -415,7 +415,7 @@ bool SendBuffer::queue_drop_request(SequenceNumber sequence) noexcept
         candidate.metadata.dropped.message_first.distance_from(first_sequence_);
     first_offset = static_cast<std::size_t>(std::max(message_offset, 0));
 
-    auto& first = slots_[(head_ + first_offset) % capacity()];
+    auto& first = slots_[wrap(head_, first_offset)];
     if (first.drop_request_queued) {
         return true;
     }
@@ -425,8 +425,7 @@ bool SendBuffer::queue_drop_request(SequenceNumber sequence) noexcept
             return false;
         }
     }
-    const std::size_t tail =
-        (drop_request_head_ + drop_request_size_) % capacity();
+    const std::size_t tail = wrap(drop_request_head_, drop_request_size_);
     drop_request_queue_[tail] =
         first_sequence_.advanced(static_cast<std::uint32_t>(first_offset));
     ++drop_request_size_;
@@ -442,11 +441,11 @@ void SendBuffer::compact_retransmission_queue() noexcept
     // retransmission_queued set and can then never be re-queued.
     std::size_t kept = 0;
     for (std::size_t index = 0; index < retransmission_size_; ++index) {
-        const auto sequence = retransmission_queue_[
-            (retransmission_head_ + index) % capacity()];
+        const auto sequence =
+            retransmission_queue_[wrap(retransmission_head_, index)];
         const auto* slot = find(sequence);
         if (slot != nullptr && slot->retransmission_queued) {
-            retransmission_queue_[(retransmission_head_ + kept) % capacity()] =
+            retransmission_queue_[wrap(retransmission_head_, kept)] =
                 sequence;
             ++kept;
         }
@@ -464,8 +463,7 @@ bool SendBuffer::queue_retransmission(
         return false;
     }
     auto& stored =
-        slots_[(head_ + static_cast<std::size_t>(signed_offset))
-            % capacity()];
+        slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
     if (stored.dropped) {
         return queue_drop_request(sequence);
     }
@@ -485,7 +483,7 @@ bool SendBuffer::queue_retransmission(
         }
     }
     const std::size_t tail =
-        (retransmission_head_ + retransmission_size_) % capacity();
+        wrap(retransmission_head_, retransmission_size_);
     retransmission_queue_[tail] = sequence;
     ++retransmission_size_;
     if (new_work)
@@ -497,7 +495,7 @@ bool SendBuffer::queue_retransmission(
 std::optional<OutboundPacket> SendBuffer::peek_new_packet() const noexcept
 {
     for (auto offset = next_unsent_offset_; offset < sequence_span_; ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset)];
         if (slot.occupied && (!slot.sent || slot.unicast_pending)) {
             return OutboundPacket {.header = slot.header,
                 .payload = payloads_.get(slot.payload_index),
@@ -515,7 +513,7 @@ std::optional<OutboundPacket> SendBuffer::next_packet(
 {
     while (allow_retransmission && retransmission_size_ > 0U) {
         const auto sequence = retransmission_queue_[retransmission_head_];
-        retransmission_head_ = (retransmission_head_ + 1U) % capacity();
+        retransmission_head_ = wrap(retransmission_head_, 1U);
         --retransmission_size_;
         auto* slot = find(sequence);
         if (slot == nullptr || !slot->retransmission_queued) {
@@ -536,7 +534,7 @@ std::optional<OutboundPacket> SendBuffer::next_packet(
     }
 
     while (next_unsent_offset_ < sequence_span_) {
-        auto& slot = slots_[(head_ + next_unsent_offset_) % capacity()];
+        auto& slot = slots_[wrap(head_, next_unsent_offset_)];
         ++next_unsent_offset_;
         if (slot.occupied && (!slot.sent || slot.unicast_pending)) {
             if (!slot.sent)
@@ -576,7 +574,7 @@ std::optional<OutboundPacket> SendBuffer::peek_retransmission_packet() noexcept
                 .canonical_group = slot->external_original,
                 .plaintext_size = slot->plaintext_size};
         }
-        retransmission_head_ = (retransmission_head_ + 1U) % capacity();
+        retransmission_head_ = wrap(retransmission_head_, 1U);
         --retransmission_size_;
     }
     return std::nullopt;
@@ -595,7 +593,7 @@ bool SendBuffer::retains_packet(SequenceNumber sequence) const noexcept
 {
     const auto offset = sequence.distance_from(first_sequence_);
     return offset >= 0 && static_cast<std::size_t>(offset) < sequence_span_
-        && slots_[(head_ + static_cast<std::size_t>(offset)) % capacity()]
+        && slots_[wrap(head_, static_cast<std::size_t>(offset))]
                .occupied;
 }
 
@@ -654,7 +652,7 @@ bool SendBuffer::has_pending_retransmission() noexcept
         if (slot != nullptr && slot->retransmission_queued) {
             return true;
         }
-        retransmission_head_ = (retransmission_head_ + 1U) % capacity();
+        retransmission_head_ = wrap(retransmission_head_, 1U);
         --retransmission_size_;
     }
     return false;
@@ -684,7 +682,7 @@ SendBuffer::group_original_submission(SequenceNumber sequence) const noexcept
     if (offset < 0 || static_cast<std::size_t>(offset) >= sequence_span_)
         return std::nullopt;
     const auto& slot =
-        slots_[(head_ + static_cast<std::size_t>(offset)) % capacity()];
+        slots_[wrap(head_, static_cast<std::size_t>(offset))];
     if (!slot.occupied || !slot.external_original)
         return std::nullopt;
     return GroupOriginalSubmission {sequence, slot.sequence_position};
@@ -736,6 +734,9 @@ bool SendBuffer::note_group_unicast_submitted(
 
 std::size_t SendBuffer::new_packet_flow_count() const noexcept
 {
+    if (pending_group_unicast_count_ == 0U) {
+        return packets_in_flight_;
+    }
     const auto next = peek_new_packet();
     return next && next->canonical_group
         ? static_cast<std::size_t>(
@@ -749,7 +750,7 @@ SendBuffer::first_pending_group_unicast() const noexcept
     if (!pending_group_unicast_count_)
         return {};
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset)];
         if (slot.occupied && (slot.unicast_pending || slot.unicast_selected))
             return OutboundPacket {.header = slot.header,
                 .payload = payloads_.get(slot.payload_index),
@@ -769,7 +770,7 @@ SendBuffer::GroupRecovery SendBuffer::group_recovery(
         return {.error = Error::buffer_too_small};
     GroupRecovery result;
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset)];
         if (!slot.occupied || !slot.external_original)
             return {.error = Error::invalid_state};
         const auto expiration = slot.metadata.live.expiration_microseconds;
@@ -795,7 +796,7 @@ SendBuffer::GroupRecovery SendBuffer::recover_group_prefix(
     if (result.error != Error::none)
         return result;
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
-        auto& slot = slots_[(head_ + offset) % capacity()];
+        auto& slot = slots_[wrap(head_, offset)];
         if (slot.unicast_pending || slot.unicast_selected)
             continue;
         if (slot.submitted) {
@@ -824,7 +825,7 @@ Error SendBuffer::acknowledge_submitted_before(SequenceNumber sequence) noexcept
     // Validate the whole prefix before retiring any data. Dropped messages
     // remain valid cumulative ACK progress, even if never transmitted.
     for (std::size_t index = 0; index < count; ++index) {
-        const auto& slot = slots_[(head_ + index) % capacity()];
+        const auto& slot = slots_[wrap(head_, index)];
         if (!slot.occupied || slot.submitted)
             continue;
         if (!slot.external_original)
@@ -848,10 +849,10 @@ Error SendBuffer::acknowledge_before(SequenceNumber sequence) noexcept
     }
     const auto count = static_cast<std::size_t>(signed_count);
     for (std::size_t index = 0; index < count; ++index) {
-        auto& slot = slots_[(head_ + index) % capacity()];
+        auto& slot = slots_[wrap(head_, index)];
         discard_slot(slot);
     }
-    head_ = (head_ + count) % capacity();
+    head_ = wrap(head_, count);
     sequence_span_ -= count;
     next_unsent_offset_ -= std::min(next_unsent_offset_, count);
     first_sequence_ = sequence;
@@ -867,7 +868,7 @@ SendBuffer::first_unsubmitted_group_original() const noexcept
     if (external_unsubmitted_count_ == 0U)
         return std::nullopt;
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset)];
         if (slot.occupied && slot.external_original && !slot.submitted)
             return first_sequence_.advanced(static_cast<std::uint32_t>(offset));
     }
@@ -913,7 +914,8 @@ std::size_t SendBuffer::first_occupied_offset() const noexcept
     if (physical == capacity()) {
         physical = first_non_dropped_from(0U);
     }
-    const std::size_t offset = (physical + capacity() - head_) % capacity();
+    const std::size_t offset =
+        physical >= head_ ? physical - head_ : physical + capacity_ - head_;
     assert(offset < sequence_span_ && slots_[physical].occupied);
     return offset;
 }
@@ -936,7 +938,7 @@ Error SendBuffer::validate_retransmission_range(
         // for ordinary send buffers and fully submitted group histories.
         for (auto offset = static_cast<std::size_t>(first_offset);
             offset <= static_cast<std::size_t>(last_offset); ++offset) {
-            const auto& slot = slots_[(head_ + offset) % capacity()];
+            const auto& slot = slots_[wrap(head_, offset)];
             if (slot.occupied && slot.external_original && !slot.submitted)
                 return Error::invalid_control_payload;
         }
@@ -948,7 +950,7 @@ Error SendBuffer::validate_retransmission_range(
         std::max(static_cast<std::size_t>(first_offset), next_unsent_offset_);
     const auto end = static_cast<std::size_t>(last_offset) + 1U;
     if (begin < end) {
-        const auto physical = (head_ + begin) % capacity();
+        const auto physical = wrap(head_, begin);
         const auto count = end - begin;
         const auto first_count = std::min(count, capacity() - physical);
         const auto dropped = dropped_prefix(physical + first_count)
@@ -1034,7 +1036,7 @@ SendBuffer::oldest_outstanding_microseconds() const noexcept
     if (offset >= sequence_span_) {
         return std::nullopt;
     }
-    const auto& slot = slots_[(head_ + offset) % capacity()];
+    const auto& slot = slots_[wrap(head_, offset)];
     const bool sent = slot.sent && !(slot.external_original && !slot.submitted);
     return sent ? slot.first_send_microseconds : slot.enqueue_microseconds;
 }
@@ -1042,7 +1044,7 @@ SendBuffer::oldest_outstanding_microseconds() const noexcept
 bool SendBuffer::request_retransmission_of_last_sent() noexcept
 {
     for (std::size_t offset = sequence_span_; offset > 0U; --offset) {
-        const auto& slot = slots_[(head_ + offset - 1U) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset - 1U)];
         if (slot.occupied && slot.sent && !slot.dropped
             && (!slot.external_original || slot.submitted)) {
             return queue_retransmission(slot.header.sequence);
@@ -1055,7 +1057,7 @@ std::size_t SendBuffer::request_retransmission_of_all_sent() noexcept
 {
     std::size_t queued = 0;
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
-        auto& slot = slots_[(head_ + offset) % capacity()];
+        auto& slot = slots_[wrap(head_, offset)];
         if (!slot.occupied || !slot.sent
             || (slot.external_original && !slot.submitted)
             || slot.retransmission_queued) {
@@ -1073,7 +1075,7 @@ std::optional<SendDropResult> SendBuffer::next_pending_drop_request() noexcept
 {
     while (drop_request_size_ > 0U) {
         const SequenceNumber sequence = drop_request_queue_[drop_request_head_];
-        drop_request_head_ = (drop_request_head_ + 1U) % capacity();
+        drop_request_head_ = wrap(drop_request_head_, 1U);
         --drop_request_size_;
 
         const std::int32_t signed_offset =
@@ -1084,7 +1086,7 @@ std::optional<SendDropResult> SendBuffer::next_pending_drop_request() noexcept
         }
         const std::size_t first_offset =
             static_cast<std::size_t>(signed_offset);
-        auto& first = slots_[(head_ + first_offset) % capacity()];
+        auto& first = slots_[wrap(head_, first_offset)];
         if (!first.dropped || !first.drop_request_queued) {
             continue;
         }
@@ -1119,17 +1121,32 @@ std::optional<SendDropResult> SendBuffer::next_pending_drop_request() noexcept
 
 bool SendBuffer::has_pending_drop_request() noexcept
 {
-    if (drop_request_size_ != 0U) {
-        compact_drop_request_queue();
+    // Discard stale entries from the head only (matching
+    // has_pending_retransmission) so queries stay amortized O(1).
+    while (drop_request_size_ != 0U) {
+        const SequenceNumber sequence = drop_request_queue_[drop_request_head_];
+        const std::int32_t signed_offset =
+            sequence.distance_from(first_sequence_);
+        if (signed_offset >= 0
+            && static_cast<std::size_t>(signed_offset) < sequence_span_) {
+            const auto& slot =
+                slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
+            if (slot.dropped && slot.drop_request_queued) {
+                return true;
+            }
+        }
+        drop_request_head_ = wrap(drop_request_head_, 1U);
+        --drop_request_size_;
     }
-    return drop_request_size_ != 0U || !range_drop_request_queue_.empty();
+    drop_request_head_ = 0U;
+    return !range_drop_request_queue_.empty();
 }
 
 std::size_t SendBuffer::queue_retained_drop_requests() noexcept
 {
     std::size_t queued = 0U;
     for (std::size_t offset = 0U; offset < sequence_span_;) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset)];
         if (!slot.dropped) {
             ++offset;
             continue;
@@ -1142,8 +1159,8 @@ std::size_t SendBuffer::queue_retained_drop_requests() noexcept
         do {
             ++offset;
         } while (offset < sequence_span_
-            && slots_[(head_ + offset) % capacity()].dropped
-            && slots_[(head_ + offset) % capacity()].header.message_number
+            && slots_[wrap(head_, offset)].dropped
+            && slots_[wrap(head_, offset)].header.message_number
                 == message_number);
     }
     return queued;
@@ -1205,7 +1222,7 @@ SendDropResult SendBuffer::drop_messages_older_than(
     if (first_live_offset >= sequence_span_) {
         return result;
     }
-    const auto& first = slots_[(head_ + first_live_offset) % capacity()];
+    const auto& first = slots_[wrap(head_, first_live_offset)];
     if (!first.sent || (first.external_original && !first.submitted)
         || first.first_send_microseconds > cutoff_microseconds) {
         return result;
@@ -1216,7 +1233,7 @@ SendDropResult SendBuffer::drop_messages_older_than(
     bool dropped_any_live = false;
     for (std::size_t offset = first_live_offset; offset < sequence_span_;
         ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset)];
         if (!slot.occupied) {
             continue;
         }
@@ -1248,7 +1265,7 @@ SendDropResult SendBuffer::drop_messages_older_than(
     result.sequences.last = first_sequence_.advanced(
         static_cast<std::uint32_t>(retired_slots - 1U));
     for (std::size_t offset = 0U; offset < retired_slots; ++offset) {
-        auto& slot = slots_[(head_ + offset) % capacity()];
+        auto& slot = slots_[wrap(head_, offset)];
         if (slot.occupied) {
             diagnostics::trace_tlpktdrop(now_microseconds, cutoff_microseconds,
                 slot.header.sequence.value(), slot.enqueue_microseconds,
@@ -1259,7 +1276,7 @@ SendDropResult SendBuffer::drop_messages_older_than(
         }
         discard_slot(slot);
     }
-    head_ = (head_ + retired_slots) % capacity();
+    head_ = wrap(head_, retired_slots);
     sequence_span_ -= retired_slots;
     next_unsent_offset_ -= std::min(next_unsent_offset_, retired_slots);
     first_sequence_ = result.sequences.last.next();
@@ -1277,7 +1294,7 @@ SendDropResult SendBuffer::drop_expired_message(
     }
     std::uint64_t next_earliest = (std::numeric_limits<std::uint64_t>::max)();
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
-        auto& first = slots_[(head_ + offset) % capacity()];
+        auto& first = slots_[wrap(head_, offset)];
         if (!first.occupied
             || first.metadata.live.expiration_microseconds == 0U) {
             continue;
@@ -1294,7 +1311,7 @@ SendDropResult SendBuffer::drop_expired_message(
         std::size_t message_offset = offset;
         while (message_offset < sequence_span_) {
             auto& slot =
-                slots_[(head_ + message_offset) % capacity()];
+                slots_[wrap(head_, message_offset)];
             if (!slot.occupied
                 || slot.header.message_number
                     != result.first_message_number) {
@@ -1310,7 +1327,7 @@ SendDropResult SendBuffer::drop_expired_message(
             static_cast<std::uint32_t>(result.packets - 1U));
         std::size_t remaining_bytes = 0;
         for (auto i = message_offset; i > offset; --i) {
-            auto& slot = slots_[(head_ + i - 1U) % capacity()];
+            auto& slot = slots_[wrap(head_, i - 1U)];
             remaining_bytes += slot.plaintext_size;
             slot.metadata.dropped.message_last = result.sequences.last;
             slot.metadata.dropped.remaining_bytes = remaining_bytes;

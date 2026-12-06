@@ -71,7 +71,7 @@ public:
     SendBuffer& operator=(SendBuffer&&) noexcept = default;
     SendBuffer& operator=(const SendBuffer& other);
 
-    [[nodiscard]] std::size_t capacity() const noexcept { return slots_.size(); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] std::size_t maximum_payload_size() const noexcept
     {
         return maximum_payload_size_;
@@ -347,6 +347,14 @@ private:
     static_assert(std::is_trivially_copyable_v<Slot>);
     static_assert(sizeof(Slot) <= 80U, "sender slot metadata budget exceeded");
 
+    // Precondition: base < capacity_ and offset <= capacity_.
+    [[nodiscard]] std::size_t wrap(
+        std::size_t base, std::size_t offset) const noexcept
+    {
+        const std::size_t index = base + offset;
+        return index >= capacity_ ? index - capacity_ : index;
+    }
+
     [[nodiscard]] Slot* find(SequenceNumber sequence) noexcept;
     void record_submission(Slot& slot) noexcept;
     void record_group_submission(Slot&, std::uint64_t now) noexcept;
@@ -371,6 +379,7 @@ private:
     SequenceNumber first_sequence_;
     std::uint64_t next_sequence_position_ = 0;
     std::optional<GroupOriginalSubmission> highest_submitted_;
+    std::size_t capacity_ = 0;
     std::size_t maximum_payload_size_ = maximum_data_payload_size;
     std::size_t head_ = 0;
     // The wire-sequence span includes retained drop tombstones, whereas

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace robotweax::srt {
@@ -75,7 +76,7 @@ public:
     ReceiveBuffer& operator=(ReceiveBuffer&&) noexcept = default;
     ReceiveBuffer& operator=(const ReceiveBuffer& other);
 
-    [[nodiscard]] std::size_t capacity() const noexcept { return slots_.size(); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] std::size_t occupied() const noexcept { return occupied_; }
     [[nodiscard]] std::size_t available() const noexcept { return capacity() - occupied_; }
     // Sequence space available beyond the furthest received or resolved slot.
@@ -172,8 +173,17 @@ private:
     [[nodiscard]] std::optional<BufferedMessageInfo>
     query_first_buffered_packet(std::size_t* inspected) const noexcept;
 
+    void update_bit_index(std::span<std::uint64_t> index,
+        std::size_t position, bool occupied) noexcept;
     void index_occupied(
         std::size_t position, bool occupied, bool storage = true) noexcept;
+    // Precondition: base < capacity_ and offset <= capacity_.
+    [[nodiscard]] std::size_t wrap(
+        std::size_t base, std::size_t offset) const noexcept
+    {
+        const std::size_t index = base + offset;
+        return index >= capacity_ ? index - capacity_ : index;
+    }
     void advance_frontier(std::size_t packets) noexcept;
     [[nodiscard]] std::optional<std::size_t> next_occupied_bit(
         std::size_t level, std::size_t begin, std::size_t end,
@@ -196,24 +206,34 @@ private:
         received_packets,
     };
 
+    // Empty slots can carry a gap deadline; occupied slots carry a delivery
+    // query run epoch. The two states are mutually exclusive (has_gap_deadline
+    // is cleared before a slot becomes occupied).
+    union SlotTiming {
+        std::uint64_t gap_deadline_microseconds = 0;
+        std::uint64_t run_epoch;
+    };
+
     struct Slot {
-        DataHeader header{};
+        mutable SlotTiming timing {};
+        DataHeader header {};
         std::uint32_t payload_index = 0;
+        // Hint for the complete-message search, current only while
+        // timing.run_epoch equals the buffer's run_epoch_. run_known says that
+        // every packet from run_first, a first fragment, up to this one is
+        // held and continues the same message. Not known means that the run
+        // is broken somewhere before this packet.
+        mutable SequenceNumber run_first {};
         std::uint16_t payload_size = 0;
         std::uint16_t payload_offset = 0;
         bool rejected_payload = false;
         bool occupied = false;
         bool dropped = false;
-        std::uint64_t gap_deadline_microseconds = 0;
-        // Hint for the complete-message search, current only while
-        // run_epoch equals the buffer's run_epoch_. run_known says that
-        // every packet from run_first, a first fragment, up to this one is
-        // held and continues the same message. Not known means that the run
-        // is broken somewhere before this packet.
-        mutable SequenceNumber run_first {};
-        mutable std::uint64_t run_epoch = 0;
+        bool has_gap_deadline = false;
         mutable bool run_known = false;
     };
+    static_assert(std::is_trivially_copyable_v<Slot>);
+    static_assert(sizeof(Slot) <= 48U, "receive slot metadata budget exceeded");
 
     [[nodiscard]] Slot* find(SequenceNumber sequence) noexcept;
     [[nodiscard]] const Slot* find(SequenceNumber sequence) const noexcept;
@@ -274,6 +294,7 @@ private:
     std::size_t occupied_levels_ = 0;
     SequenceNumber first_stored_sequence_;
     SequenceNumber next_ack_sequence_;
+    std::size_t capacity_ = 0;
     std::size_t head_ = 0;
     // ReliabilitySession has classified every slot below this offset as
     // settled or tracked loss. Settling a slot cannot invalidate classification;

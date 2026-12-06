@@ -49,6 +49,7 @@ FileRateController::FileRateController(
     , last_rate_control_microseconds_(configuration_.start_microseconds)
     , random_state_(0x6d2b'79f5U ^ initial_acknowledgement.value())
 {
+    refresh_cached_outputs();
 }
 
 void FileRateController::observe_acknowledgement_rate(
@@ -126,6 +127,7 @@ void FileRateController::leave_slow_start(
     packet_sending_period_microseconds_ = 1'000'000.0 / receiving_rate;
     packet_sending_period_microseconds_ =
         std::max(packet_sending_period_microseconds_, 1.0);
+    refresh_cached_outputs();
 }
 
 void FileRateController::on_ack(
@@ -219,6 +221,7 @@ void FileRateController::on_ack(
                     + interval);
         }
     }
+    refresh_cached_outputs();
 }
 
 void FileRateController::on_loss(
@@ -274,6 +277,7 @@ void FileRateController::on_loss(
             last_decrease_sequence_ = last_sent_sequence;
         }
     }
+    refresh_cached_outputs();
 }
 
 void FileRateController::on_timeout(
@@ -288,8 +292,12 @@ void FileRateController::on_timeout(
 void FileRateController::set_maximum_bandwidth(
     std::uint64_t bytes_per_second) noexcept
 {
+    if (configuration_.maximum_bandwidth_bytes_per_second == bytes_per_second) {
+        return;
+    }
     configuration_.maximum_bandwidth_bytes_per_second =
         bytes_per_second;
+    refresh_cached_outputs();
 }
 
 double FileRateController::packet_sending_period_microseconds() const noexcept
@@ -306,25 +314,22 @@ double FileRateController::packet_sending_period_microseconds() const noexcept
         packet_sending_period_microseconds_, minimum_period);
 }
 
-std::size_t FileRateController::congestion_window_packets() const noexcept
+void FileRateController::refresh_cached_outputs() noexcept
 {
     const double limited = std::clamp(
         congestion_window_packets_, 1.0,
         static_cast<double>(std::numeric_limits<std::size_t>::max()));
-    return static_cast<std::size_t>(limited);
-}
-
-std::uint64_t FileRateController::pacing_rate_bytes_per_second() const noexcept
-{
+    cached_congestion_window_packets_ = static_cast<std::size_t>(limited);
     const long double rate =
         static_cast<long double>(configuration_.packet_size_bytes)
         * 1'000'000.0L
         / static_cast<long double>(
             std::max(packet_sending_period_microseconds(), 1.0));
-    return static_cast<std::uint64_t>(std::clamp<long double>(
-        rate, 1.0L,
-        static_cast<long double>(
-            std::numeric_limits<std::uint64_t>::max())));
+    cached_pacing_rate_bytes_per_second_ =
+        static_cast<std::uint64_t>(std::clamp<long double>(
+            rate, 1.0L,
+            static_cast<long double>(
+                std::numeric_limits<std::uint64_t>::max())));
 }
 
 std::uint32_t FileRateController::next_random(

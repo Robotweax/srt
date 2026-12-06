@@ -248,7 +248,7 @@ Error ReliabilitySession::queue_message(std::span<const std::byte> message,
 #endif
     if (message.empty())
         return Error::invalid_state;
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && message.size() > send_buffer_.maximum_payload_size()) {
         return Error::invalid_payload_size;
     }
@@ -295,7 +295,7 @@ Error ReliabilitySession::queue_group_message(
     if (experimental_error_ != Error::none)
         return experimental_error_;
 #endif
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && message.size() > send_buffer_.maximum_payload_size()) {
         return Error::invalid_payload_size;
     }
@@ -814,6 +814,9 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
     case PacketFilterArqLevel::never:
         return;
     }
+    if (!losses->has_pending_report()) {
+        return;
+    }
     const std::size_t range_count = losses->take_pending_reports(
         actions.available_loss_range_storage(), now_microseconds);
     if (range_count != 0U) {
@@ -823,7 +826,7 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
 
 void ReliabilitySession::compact_sensor_retired_prefix() noexcept
 {
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && send_buffer_.available() == 0U) {
         if (const auto prefix = send_buffer_.retired_prefix()) {
             const auto first = sensor_retired_prefix_.has_value()
@@ -889,7 +892,7 @@ void ReliabilitySession::append_pending_drop_requests(
             .kind = ReliabilityActionKind::drop_request,
             .drop =
                 {
-                    .message_number = packet_filter_policy_.sensor_profile()
+                    .message_number = is_sensor_profile_
                         ? 0U
                         : dropped->first_message_number,
                     .sequences = sequences,
@@ -989,20 +992,28 @@ ReliabilityAction ReliabilitySession::make_acknowledgement(
     acknowledgement.kind = kind;
     acknowledgement.next_sequence =
         limit_member_ack(receive_buffer_.next_ack_sequence());
+    if (kind == AcknowledgementKind::lite) {
+        return {
+            .kind = ReliabilityActionKind::acknowledgement,
+            .acknowledgement = acknowledgement,
+        };
+    }
     acknowledgement.round_trip_time_microseconds = rtt_.smoothed_microseconds();
     acknowledgement.round_trip_time_variance_microseconds = rtt_.variation_microseconds();
     acknowledgement.available_receive_buffer_packets =
         explicit_available_packets.value_or(
             current_advertised_receive_window());
-    const auto rates = arrival_rate_estimator_.rates();
-    if (rates.valid) {
-        acknowledgement.receive_rate_packets_per_second = rates.packets_per_second;
-        acknowledgement.receive_rate_bytes_per_second = rates.bytes_per_second;
-        acknowledgement.estimated_link_capacity_packets_per_second =
-            rates.link_capacity_packets_per_second;
-        acknowledgement.has_rate_metrics = true;
-    }
     if (kind == AcknowledgementKind::full) {
+        const auto rates = arrival_rate_estimator_.rates();
+        if (rates.valid) {
+            acknowledgement.receive_rate_packets_per_second =
+                rates.packets_per_second;
+            acknowledgement.receive_rate_bytes_per_second =
+                rates.bytes_per_second;
+            acknowledgement.estimated_link_capacity_packets_per_second =
+                rates.link_capacity_packets_per_second;
+            acknowledgement.has_rate_metrics = true;
+        }
         acknowledgement.acknowledgement_number =
             acknowledgement_numbers_.take();
         record_full_acknowledgement_window(
@@ -1050,7 +1061,7 @@ ReliabilitySession::receive_negative_acknowledgement(
         fail(Error::invalid_control_payload);
         return;
     }
-    if (packet_filter_policy_.sensor_profile()) {
+    if (is_sensor_profile_) {
         // The sensor contract never replays source DATA. Validate the
         // control payload, then ignore even a delayed or nonconforming
         // peer NAK; retirement is driven by the sender's TTL timer.
@@ -1283,7 +1294,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
         if (filter_disposition
             == PacketFilterReceiveDisposition::
                 consume_filter_control) {
-            if (packet_filter_policy_.sensor_profile()) {
+            if (is_sensor_profile_) {
                 const auto expired =
                     expire_sensor_receive_gaps(now_microseconds);
                 if (!expired) {
@@ -1304,7 +1315,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             result.error = Error::invalid_payload_size;
             return result;
         }
-        if (packet_filter_policy_.sensor_profile()) {
+        if (is_sensor_profile_) {
             const auto expired = expire_sensor_receive_gaps(now_microseconds);
             if (!expired) {
                 result = expired;
@@ -1316,7 +1327,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 result.actions.push(expired.actions.values[index]);
             }
         }
-        if (packet_filter_policy_.sensor_profile()
+        if (is_sensor_profile_
             && (packet.data.boundary != MessageBoundary::solo
                 || (packet.data.retransmitted && !context.filter_supplied))) {
             fail(Error::invalid_control_payload);
@@ -1436,7 +1447,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 return result;
             }
         }
-        if (packet_filter_policy_.sensor_profile() && inserted.has_gap) {
+        if (is_sensor_profile_ && inserted.has_gap) {
             const std::uint64_t maximum =
                 std::numeric_limits<std::uint64_t>::max();
             const std::uint64_t deadline =
@@ -1505,16 +1516,21 @@ ReliabilityProcessResult ReliabilitySession::receive(
         ReceiveLossRemoval recovered_loss;
         if (result.receiver_packet_accepted_unique
             || inserted.status == ReceiveStatus::duplicate) {
-            const auto removed_filter =
-                filter_loss_list_.remove(packet.data.sequence);
-            if (removed_filter.capacity_exhausted) {
-                fail(Error::buffer_too_small);
-                return result;
+            if (!filter_loss_list_.empty()) {
+                const auto removed_filter =
+                    filter_loss_list_.remove(packet.data.sequence);
+                if (removed_filter.capacity_exhausted) {
+                    fail(Error::buffer_too_small);
+                    return result;
+                }
             }
-            recovered_loss = receive_loss_list_.remove(packet.data.sequence);
-            if (recovered_loss.capacity_exhausted) {
-                fail(Error::buffer_too_small);
-                return result;
+            if (!receive_loss_list_.empty()) {
+                recovered_loss =
+                    receive_loss_list_.remove(packet.data.sequence);
+                if (recovered_loss.capacity_exhausted) {
+                    fail(Error::buffer_too_small);
+                    return result;
+                }
             }
         }
         if (!context.filter_supplied && physical_distance > 0
@@ -1552,7 +1568,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
         has_received_data_ = true;
         timer_scheduler_.on_data_received(now_microseconds);
         if (!context.filter_supplied
-            && result.receiver_packet_accepted_unique) {
+            && result.receiver_packet_accepted_unique
+            && receive_loss_list_.has_fresh()) {
             receive_loss_list_.age_fresh();
         }
         if (!context.defer_feedback) {
@@ -1630,7 +1647,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                     sensor_prefix_repeat_cursor_ = boundary;
             }
         }
-        if (packet_filter_policy_.sensor_profile()
+        if (is_sensor_profile_
             && !send_buffer_.has_retained_drop()
             && !sensor_retired_prefix_.has_value()) {
             next_sensor_retirement_repeat_microseconds_ = 0U;
@@ -1774,7 +1791,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             result.error = decoded.error;
             return result;
         }
-        if (packet_filter_policy_.sensor_profile()
+        if (is_sensor_profile_
             && decoded.request.sequences.first
                 != decoded.request.sequences.last) {
             result.error = Error::invalid_control_payload;
@@ -1890,7 +1907,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 effective.has_value() ? 0U : decoded.request.message_number);
         }
         update_loss_timer(now_microseconds);
-        if (packet_filter_policy_.sensor_profile()) {
+        if (is_sensor_profile_) {
             // Re-ACK duplicate DROPREQs as well. This closes the retirement
             // cycle when the previous cumulative ACK was the lost packet.
             result.actions.push(make_acknowledgement(
@@ -1995,7 +2012,7 @@ ReliabilityActions ReliabilitySession::drop_expired_sender_message(
     const auto dropped =
         send_buffer_.drop_expired_message(now_microseconds);
     if (dropped) {
-        const bool sensor_profile = packet_filter_policy_.sensor_profile();
+        const bool sensor_profile = is_sensor_profile_;
         actions.push({
             .kind = ReliabilityActionKind::drop_request,
             .drop =
@@ -2026,7 +2043,7 @@ ReliabilitySession::next_sender_retirement_deadline() const noexcept
 {
     std::optional<std::uint64_t> deadline =
         send_buffer_.next_expiration_microseconds();
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && (send_buffer_.has_retained_drop()
             || sensor_retired_prefix_.has_value())
         && next_sensor_retirement_repeat_microseconds_ != 0U
@@ -2113,7 +2130,7 @@ ReceivedMessageResult ReliabilitySession::pop_message_at(
             return {.error = Error::would_block};
         }
     }
-    auto result = packet_filter_policy_.sensor_profile()
+    auto result = is_sensor_profile_
         ? receive_buffer_.pop_message_unordered(destination)
         : receive_buffer_.pop_message(destination);
     if (result) {
@@ -2171,7 +2188,7 @@ bool ReliabilitySession::message_ready_at(
 {
     const auto message = receive_buffer_.first_complete_message();
     if (!message.has_value()
-        || (!packet_filter_policy_.sensor_profile()
+        || (!is_sensor_profile_
             && message->first_sequence
                 != receive_buffer_.first_stored_sequence())) {
         return false;
@@ -2444,7 +2461,7 @@ ReliabilityProcessResult ReliabilitySession::expire_sensor_receive_gaps(
     std::uint64_t now_microseconds) noexcept
 {
     ReliabilityProcessResult result;
-    if (!packet_filter_policy_.sensor_profile()) {
+    if (!is_sensor_profile_) {
         return result;
     }
 
@@ -2477,7 +2494,7 @@ ReliabilityProcessResult ReliabilitySession::expire_sensor_receive_gaps(
 std::optional<std::uint64_t>
 ReliabilitySession::next_sensor_receive_gap_deadline() const noexcept
 {
-    return packet_filter_policy_.sensor_profile()
+    return is_sensor_profile_
         ? receive_buffer_.next_gap_deadline()
         : std::nullopt;
 }
@@ -2642,7 +2659,7 @@ ReliabilityActions ReliabilitySession::poll_timers(
     std::uint64_t now_microseconds) noexcept
 {
     ReliabilityActions actions;
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && (send_buffer_.has_retained_drop()
             || sensor_retired_prefix_.has_value())
         && next_sensor_retirement_repeat_microseconds_ != 0U
@@ -2775,7 +2792,7 @@ bool ReliabilitySession::poll_sender_retransmission_timeout(
     // fec-sensor-v1 is a deliberate no-ARQ delivery contract. Disarming the
     // RTO here prevents the generic flight-tail fallback from reintroducing
     // retransmissions behind the packet-filter policy.
-    if (packet_filter_policy_.sensor_profile()) {
+    if (is_sensor_profile_) {
         sender_retransmission_timer_.on_no_packets_in_flight();
         return false;
     }

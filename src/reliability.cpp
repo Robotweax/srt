@@ -24,7 +24,9 @@ ReceiveDecision ReceiveWindow::observe(SequenceNumber sequence) noexcept
         return {.status = ReceiveStatus::beyond_window};
     }
 
-    const std::size_t slot = (head_ + offset) % slots_.size();
+    const std::size_t capacity = slots_.size();
+    const std::size_t sum = head_ + offset;
+    const std::size_t slot = sum >= capacity ? sum - capacity : sum;
     if (slots_[slot] != 0U) {
         return {.status = ReceiveStatus::duplicate};
     }
@@ -44,7 +46,10 @@ ReceiveDecision ReceiveWindow::observe(SequenceNumber sequence) noexcept
 
     while (slots_[head_] != 0U) {
         slots_[head_] = 0U;
-        head_ = (head_ + 1U) % slots_.size();
+        ++head_;
+        if (head_ == capacity) {
+            head_ = 0U;
+        }
         first_expected_ = first_expected_.next();
         ++decision.contiguous_advance;
     }
@@ -135,14 +140,17 @@ bool ReceiveLossList::insert_sorted(
     if (range.last.distance_from(range.first) < 0) {
         return false;
     }
-    std::size_t position = 0;
-    while (position < size_) {
-        const SequenceRange& entry = entries_[position].range;
-        if (entry.first.distance_from(range.first) >= 0) {
-            break;
+    std::size_t low = 0;
+    std::size_t high = size_;
+    while (low < high) {
+        const std::size_t middle = low + (high - low) / 2U;
+        if (entries_[middle].range.first.distance_from(range.first) < 0) {
+            low = middle + 1U;
+        } else {
+            high = middle;
         }
-        ++position;
     }
+    const std::size_t position = low;
     // Skip fully covered ranges, but reject partial overlaps without mutation.
     if (position > 0U) {
         const SequenceRange& previous = entries_[position - 1U].range;
@@ -344,12 +352,17 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
     if (range.last.distance_from(range.first) < 0) {
         return false;
     }
-    std::size_t index = 0;
+    // Single pass from the first entry ending at or after range.first: trim at
+    // most one leading tail and one trailing head, and compact any contiguous
+    // run of fully covered entries once to avoid quadratic shifting.
+    std::size_t index = lower_bound(range.first);
+    std::size_t erase_begin = size_;
+    std::size_t erase_end = size_;
     while (index < size_) {
         auto& entry = entries_[index];
         if (range.last.distance_from(entry.range.first) < 0) {
             // Entries are sorted; nothing later can overlap.
-            return true;
+            break;
         }
         if (range.first.distance_from(entry.range.last) > 0) {
             ++index;
@@ -360,13 +373,16 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
         const bool covers_tail =
             range.last.distance_from(entry.range.last) >= 0;
         if (covers_head && covers_tail) {
-            erase(index);
+            if (erase_begin == size_) {
+                erase_begin = index;
+            }
+            erase_end = index + 1U;
+            ++index;
             continue;
         }
         if (covers_head) {
             entry.range.first = range.last.next();
-            ++index;
-            continue;
+            break;
         }
         if (covers_tail) {
             entry.range.last = range.first.advanced(SequenceNumber::mask);
@@ -387,6 +403,20 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
         note_added(entries_[index + 1U]);
         ++size_;
         return true;
+    }
+    if (erase_begin < erase_end) {
+        for (std::size_t i = erase_begin; i < erase_end; ++i) {
+            note_removed(entries_[i]);
+        }
+        const std::size_t removed = erase_end - erase_begin;
+        const std::size_t previous_size = size_;
+        size_ -= removed;
+        for (std::size_t i = erase_begin; i < size_; ++i) {
+            entries_[i] = entries_[i + removed];
+        }
+        for (std::size_t i = size_; i < previous_size; ++i) {
+            entries_[i] = {};
+        }
     }
     return true;
 }
@@ -484,11 +514,6 @@ std::size_t ReceiveLossList::take_pending_reports(
         --pending_count_;
     }
     return written;
-}
-
-bool ReceiveLossList::has_pending_report() const noexcept
-{
-    return pending_count_ != 0U;
 }
 
 } // namespace robotweax::srt

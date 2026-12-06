@@ -413,6 +413,7 @@ public:
     {
         packet_filter_policy_ = PacketFilterPolicy{
             configuration, reconstruction_available};
+        is_sensor_profile_ = packet_filter_policy_.sensor_profile();
     }
     [[nodiscard]] const PacketFilterPolicy&
     packet_filter_policy() const noexcept
@@ -520,7 +521,7 @@ public:
     [[nodiscard]] ReceivedMessageResult pop_message(
         std::span<std::byte> destination) noexcept
     {
-        return packet_filter_policy_.sensor_profile()
+        return is_sensor_profile_
             ? receive_buffer_.pop_message_unordered(destination)
             : receive_buffer_.pop_message(destination);
     }
@@ -786,7 +787,7 @@ private:
     [[nodiscard]] std::uint32_t
     current_advertised_receive_window() const noexcept
     {
-        const std::size_t available = packet_filter_policy_.sensor_profile()
+        const std::size_t available = is_sensor_profile_
             ? receive_buffer_.window_available()
             : receive_buffer_.available();
         return static_cast<std::uint32_t>(std::min<std::size_t>(
@@ -906,6 +907,7 @@ private:
     // which built-in or extension implementation calculates its sending rate.
     enum class ReliabilityMode : std::uint8_t { unconfigured, live, file };
     ReliabilityMode reliability_mode_ = ReliabilityMode::unconfigured;
+    bool is_sensor_profile_ = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
     std::unique_ptr<extensions::ControllerInstance,
         extensions::SessionControllerDeleter>

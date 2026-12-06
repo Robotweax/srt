@@ -299,19 +299,15 @@ PaceDecision PacketPacer::query(std::uint64_t now_microseconds,
 void PacketPacer::on_packet_sent(std::size_t bytes,
     std::uint64_t now_microseconds) noexcept
 {
-    // Whole microseconds for this packet plus the fraction carried from the
-    // packets before it, so the schedule averages the configured rate. A
-    // rounded-up interval alone loses up to a microsecond per packet, which
-    // at a 2.5 us period is a sixth of the rate.
-    const std::uint64_t scaled =
-        static_cast<std::uint64_t>(bytes) * 1'000'000ULL + interval_remainder_;
-    std::uint64_t interval = scaled / bytes_per_second_;
-    std::uint64_t remainder = scaled % bytes_per_second_;
-    if (interval == 0U) {
-        // No more than one packet per microsecond, as before.
-        interval = 1U;
-        remainder = 0U;
+    if (!has_cached_interval_ || bytes != cached_packet_bytes_) {
+        const std::uint64_t scaled_packet =
+            static_cast<std::uint64_t>(bytes) * 1'000'000ULL;
+        cached_packet_bytes_ = bytes;
+        cached_quotient_ = scaled_packet / bytes_per_second_;
+        cached_remainder_ = scaled_packet % bytes_per_second_;
+        has_cached_interval_ = true;
     }
+
 #if ROBOTWEAX_SRT_SUBMILLISECOND_TIMER_PACING
     // Keep the ideal schedule while this send is no later than the credit
     // after its slot; otherwise start a fresh schedule at the send time.
@@ -319,15 +315,49 @@ void PacketPacer::on_packet_sent(std::size_t bytes,
         && now_microseconds <= next_send_microseconds_
                 + schedule_credit_microseconds_
                 + coalescing_quantum_microseconds_;
+#else
+    const bool keeps_schedule = has_schedule_;
+#endif
+
+    std::uint64_t interval = 0;
+    std::uint64_t remainder = 0;
     if (!keeps_schedule) {
         // A fresh schedule owes nothing to the one it replaces. Its first
         // interval is rounded up so a restart never runs ahead of the rate.
-        interval = std::max<std::uint64_t>(1U,
-            (static_cast<std::uint64_t>(bytes) * 1'000'000ULL
-                + bytes_per_second_ - 1U)
-                / bytes_per_second_);
-        remainder = 0U;
+        interval = std::max<std::uint64_t>(
+            1U, cached_quotient_ + (cached_remainder_ != 0U ? 1U : 0U));
+    } else if (interval_remainder_ < bytes_per_second_) {
+        // Whole microseconds for this packet plus the fraction carried from the
+        // packets before it, so the schedule averages the configured rate. A
+        // rounded-up interval alone loses up to a microsecond per packet, which
+        // at a 2.5 us period is a sixth of the rate.
+        interval = cached_quotient_;
+        const std::uint64_t headroom = bytes_per_second_ - cached_remainder_;
+        if (interval_remainder_ >= headroom) {
+            ++interval;
+            remainder = interval_remainder_ - headroom;
+        } else {
+            remainder = cached_remainder_ + interval_remainder_;
+        }
+        if (interval == 0U) {
+            // No more than one packet per microsecond, as before.
+            interval = 1U;
+            remainder = 0U;
+        }
+    } else {
+        // Rare fallback when set_rate() lowered bytes_per_second_ below the
+        // previously carried remainder.
+        const std::uint64_t scaled =
+            static_cast<std::uint64_t>(bytes) * 1'000'000ULL
+            + interval_remainder_;
+        interval = scaled / bytes_per_second_;
+        remainder = scaled % bytes_per_second_;
+        if (interval == 0U) {
+            interval = 1U;
+            remainder = 0U;
+        }
     }
+#if ROBOTWEAX_SRT_SUBMILLISECOND_TIMER_PACING
     // A fresh schedule starts at the send time. With a coalescing quantum a
     // late send has two parts: the wait the owner chose, up to the quantum,
     // and the lateness of the wake-up. Only the second is forgiven, so the
@@ -346,14 +376,7 @@ void PacketPacer::on_packet_sent(std::size_t bytes,
     // Preserve the previous schedule on Windows and other platforms: a late
     // send starts the next interval at its actual send time. The very first
     // interval is rounded up, like the first of a fresh schedule above.
-    if (!has_schedule_) {
-        interval = std::max<std::uint64_t>(1U,
-            (static_cast<std::uint64_t>(bytes) * 1'000'000ULL
-                + bytes_per_second_ - 1U)
-                / bytes_per_second_);
-        remainder = 0U;
-        has_schedule_ = true;
-    }
+    has_schedule_ = true;
     next_send_microseconds_ =
         std::max(next_send_microseconds_, now_microseconds) + interval;
 #endif
@@ -443,7 +466,12 @@ void CoarseTimerProbeSpacing::on_wake(
 
 void PacketPacer::set_rate(std::uint64_t bytes_per_second) noexcept
 {
-    bytes_per_second_ = std::max<std::uint64_t>(bytes_per_second, 1U);
+    const std::uint64_t clamped = std::max<std::uint64_t>(bytes_per_second, 1U);
+    if (clamped == bytes_per_second_) {
+        return;
+    }
+    bytes_per_second_ = clamped;
+    has_cached_interval_ = false;
 }
 
 void PacketPacer::set_flow_window(std::size_t packets) noexcept
