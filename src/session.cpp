@@ -800,6 +800,32 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
     }
 }
 
+void ReliabilitySession::compact_file_retired_prefix() noexcept
+{
+    // A File peer cannot ACK an expired, never-transmitted tail until later
+    // DATA establishes its send horizon. Free the slots for that DATA and
+    // retain the named contiguous range for recovery if the DROPREQ is lost.
+    if (reliability_mode_ != ReliabilityMode::file || !message_api_
+        || !send_buffer_.has_retained_drop())
+        return;
+    std::uint32_t message_number = 0;
+    const auto prefix = send_buffer_.retired_prefix(&message_number);
+    if (!prefix)
+        return;
+    if (file_retired_prefix_) {
+        const auto& previous = file_retired_prefix_->sequences;
+        const auto distance = prefix->last.distance_from(previous.first);
+        if (previous.last.next() != prefix->first || distance < 0
+            || distance >= maximum_peer_drop_distance)
+            return;
+        file_retired_prefix_->sequences.last = prefix->last;
+    } else {
+        file_retired_prefix_ = DropRequest {message_number, *prefix};
+    }
+    send_buffer_.release_retired_prefix();
+    // Keep the last actual peer window and its ACK number for ordered updates.
+}
+
 void ReliabilitySession::compact_sensor_retired_prefix() noexcept
 {
     if (is_sensor_profile_ && send_buffer_.available() == 0U) {
@@ -862,6 +888,17 @@ void ReliabilitySession::append_pending_drop_requests(
                 continue;
             if (sequences.first.distance_from(peer_acknowledged_sequence_) < 0)
                 sequences.first = peer_acknowledged_sequence_;
+        }
+        if (dropped->first_message_number == 0U && file_retired_prefix_
+            && sequences.first.distance_from(
+                   file_retired_prefix_->sequences.first)
+                >= 0
+            && sequences.last.distance_from(
+                   file_retired_prefix_->sequences.last)
+                <= 0) {
+            actions.push({.kind = ReliabilityActionKind::drop_request,
+                .drop = *file_retired_prefix_});
+            continue;
         }
         actions.push({
             .kind = ReliabilityActionKind::drop_request,
@@ -1604,9 +1641,18 @@ ReliabilityProcessResult ReliabilitySession::receive(
         const auto acknowledgement_progress =
             acknowledged.distance_from(first_before);
         const bool acknowledgement_is_current = acknowledgement_progress >= 0;
+        // A Full ACK can reopen a zero receive window while the peer is still
+        // inside a locally retired File prefix. Order those updates by the
+        // real cumulative peer ACK, independently of local ring reclamation.
+        const bool current_file_window = file_retired_prefix_
+            && acknowledged.distance_from(peer_acknowledged_sequence_) >= 0;
         if (acknowledged.distance_from(peer_acknowledged_sequence_) > 0) {
             peer_acknowledged_sequence_ = acknowledged;
         }
+        if (file_retired_prefix_
+            && acknowledged.distance_from(file_retired_prefix_->sequences.last)
+                > 0)
+            file_retired_prefix_.reset();
         if (sensor_retired_prefix_.has_value()) {
             const auto boundary = acknowledged;
             if (boundary.distance_from(sensor_retired_prefix_->last) > 0) {
@@ -1649,7 +1695,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             if (has_ack_number && ack_number >= 0x8000'0000U) {
                 peer_uses_32bit_ack_numbers_ = true;
             }
-            if (acknowledgement_is_current) {
+            if (acknowledgement_is_current || current_file_window) {
                 const bool newer_sequence =
                     !last_peer_window_sequence_.has_value()
                     || acknowledged.distance_from(*last_peer_window_sequence_)
@@ -2002,6 +2048,7 @@ ReliabilityActions ReliabilitySession::drop_expired_sender_message(
                 + sensor_retirement_repeat_interval_microseconds;
         }
     }
+    compact_file_retired_prefix();
     compact_sensor_retired_prefix();
     if (send_buffer_.packets_in_flight() == 0U) {
         sender_retransmission_timer_.on_no_packets_in_flight();
@@ -2225,6 +2272,7 @@ Error ReliabilitySession::apply_peer_drop_range(SequenceRange range,
         }
     } else {
         std::size_t newly_dropped = 0U;
+        const auto ack_before = receive_buffer_.next_ack_sequence();
         const Error error = receive_buffer_.drop_range_impl(range,
             message_number, &newly_dropped,
             message_api_ ? ReceiveBuffer::DropPreservation::complete_messages
@@ -2233,6 +2281,9 @@ Error ReliabilitySession::apply_peer_drop_range(SequenceRange range,
             return error;
         }
         result.receiver_drop_packets += newly_dropped;
+        if (reliability_mode_ == ReliabilityMode::file && message_api_
+            && receive_buffer_.next_ack_sequence() != ack_before)
+            timer_scheduler_.on_receive_buffer_released(now_microseconds, true);
     }
     // Retire losses in the applied range, including any identified prefix.
     if (!receive_loss_list_.remove_range(range)

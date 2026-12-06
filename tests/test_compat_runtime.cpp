@@ -8693,6 +8693,74 @@ TEST(compat_runtime_data_packet_publishes_elapsed_delivery_readiness_once)
     exercise_elapsed_delivery_readiness(true);
 }
 
+TEST(compat_runtime_ack_of_only_tombstones_publishes_send_capacity)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const auto peer = Ipv4Endpoint::loopback(11011);
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::send_buffer_packets, 4), Error::none);
+    std::uint64_t now = 1000;
+    ConnectionRuntime runtime {{.channel = channel,
+        .peer = peer,
+        .peer_socket_id = 301,
+        .initial_sequence = SequenceNumber {100},
+        .options = options,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now}};
+    const std::array<std::byte, 1> payload {};
+    for (int i = 0; i < 4; ++i)
+        REQUIRE_EQ(runtime.queue_message(payload, 0, true, false, -1, 1).status,
+            MessageIoStatus::success);
+    now += 2000;
+    for (int i = 0; i < 4; ++i)
+        (void)runtime.poll();
+    REQUIRE(!runtime.writable());
+    ReadinessObserver observer;
+    ReadinessWatch watch {observer, 42, false};
+    REQUIRE(watch.bind(runtime.readiness_source()));
+    const auto before = observer.arm_wait();
+    std::array<std::byte, 32> bytes {};
+    const auto encoded = encode_acknowledgement_payload(
+        {.kind = AcknowledgementKind::lite,
+            .next_sequence = SequenceNumber {104}},
+        bytes);
+    REQUIRE(encoded);
+    runtime.process_packet(
+        {.kind = PacketKind::control,
+            .control = {.type = ControlType::acknowledgement,
+                .destination_socket_id = 301},
+            .payload = std::span {bytes}.first(encoded.bytes_written)},
+        peer);
+    REQUIRE(runtime.writable());
+    REQUIRE(observer.generation() != before);
+}
+
+TEST(compat_runtime_draining_group_skip_publishes_readiness_once)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    ConnectionRuntime runtime {{.channel = channel,
+        .peer = Ipv4Endpoint::loopback(11012),
+        .peer_socket_id = 301,
+        .initial_sequence = SequenceNumber {100},
+        .origin = ConnectionRuntime::Clock::now()}};
+    REQUIRE_EQ(runtime.skip_group_sequences(SequenceNumber {102}).status,
+        MessageIoStatus::success);
+    ReadinessObserver observer;
+    ReadinessWatch watch {observer, 42, false};
+    REQUIRE(watch.bind(runtime.readiness_source()));
+    const auto before = observer.arm_wait();
+    (void)runtime.poll();
+    REQUIRE(observer.generation() != before);
+    const auto after = observer.arm_wait();
+    (void)runtime.poll();
+    REQUIRE_EQ(observer.generation(), after);
+}
+
 TEST(compat_runtime_packet_refill_signals_without_an_intervening_poll)
 {
     const auto channel = std::make_shared<DatagramChannel>();

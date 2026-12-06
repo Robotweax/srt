@@ -8293,6 +8293,76 @@ TEST(session_file_message_drop_request_from_mid_message_unblocks_delivery)
     }
 }
 
+TEST(session_file_expired_tail_allows_next_data_and_recovers_lost_drop)
+{
+    const SequenceNumber first {SequenceNumber::mask - 1U};
+    ReliabilitySession sender {{.local_initial_sequence = first,
+        .send_capacity_packets = 4,
+        .receive_capacity_packets = 8,
+        .maximum_payload_size = 1}};
+    ReliabilitySession receiver {{.peer_initial_sequence = first,
+        .send_capacity_packets = 4,
+        .receive_capacity_packets = 8,
+        .maximum_payload_size = 1}};
+    sender.configure_file(true);
+    receiver.configure_file(true);
+    const std::array<std::byte, 4> message {};
+    REQUIRE_EQ(sender.queue_message(message, {}, true, 1, 100), Error::none);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto packet = sender.next_data_packet();
+        REQUIRE(packet);
+        REQUIRE(receiver.receive(view_of(*packet), 10));
+    }
+    std::array<std::byte, 64> wire {};
+    const auto ack = receiver.poll_timers(11'000);
+    REQUIRE(ack.size > 0);
+    REQUIRE(sender.receive(encode_and_decode(ack.values[0], wire), 11'001));
+    REQUIRE_EQ(sender.queue_message(
+                   std::span {message}.first(2), {}, true, 11'002, 12'000),
+        Error::none);
+    REQUIRE_EQ(sender.send_buffer().available(), 0U);
+    REQUIRE_EQ(sender.drop_expired_sender_message(13'000).size, 1U);
+    REQUIRE_EQ(sender.drop_expired_sender_message(13'000).size, 1U);
+    const auto window = sender.receive(
+        encode_and_decode(
+            {.kind = ReliabilityActionKind::acknowledgement,
+                .acknowledgement = {.kind = AcknowledgementKind::full,
+                    .acknowledgement_number = 2,
+                    .next_sequence = first.advanced(2),
+                    .available_receive_buffer_packets = 6}},
+            wire),
+        13'000);
+    REQUIRE(window);
+    REQUIRE_EQ(window.peer_available_receive_buffer_packets, 6U);
+    // Both initial DROPREQs are lost. New DATA proves the abandoned horizon.
+    REQUIRE_EQ(
+        sender.queue_message(std::span {message}.first(1), {}, true, 13'001),
+        Error::none);
+    const auto next = sender.next_data_packet();
+    REQUIRE(next);
+    REQUIRE(receiver.receive(view_of(*next), 13'002));
+    const auto retry = sender.receive(
+        encode_and_decode({.kind = ReliabilityActionKind::loss_report,
+                              .loss = {first.advanced(2), first.advanced(5)}},
+            wire),
+        13'003);
+    REQUIRE(retry);
+    REQUIRE_EQ(retry.actions.size, 1U);
+    REQUIRE_EQ(retry.actions.values[0].drop.message_number, 1U);
+    REQUIRE(receiver.receive(
+        encode_and_decode(retry.actions.values[0], wire), 13'004));
+    const auto released = receiver.poll_timers(13'004);
+    REQUIRE(released.size > 0U);
+    REQUIRE_EQ(released.values[0].kind, ReliabilityActionKind::acknowledgement);
+    REQUIRE_EQ(
+        released.values[0].acknowledgement.next_sequence, first.advanced(7));
+    REQUIRE(
+        sender.receive(encode_and_decode(released.values[0], wire), 13'005));
+    std::array<std::byte, 1> output {};
+    REQUIRE_EQ(receiver.pop_message(output).message_number, 3U);
+    REQUIRE_EQ(sender.send_buffer().sequence_span(), 0U);
+}
+
 TEST(session_mid_message_drop_retires_prefix_losses_on_each_delivery_path)
 {
     enum class Timing { immediate, overtaken, grace };

@@ -1186,11 +1186,14 @@ std::size_t SendBuffer::queue_retained_drop_requests() noexcept
     return queued;
 }
 
-std::optional<SequenceRange> SendBuffer::retired_prefix() const noexcept
+std::optional<SequenceRange> SendBuffer::retired_prefix(
+    std::uint32_t* first_message_number) const noexcept
 {
     const std::size_t count = first_occupied_offset();
     if (count == 0U)
         return std::nullopt;
+    if (first_message_number)
+        *first_message_number = slots_[head_].header.message_number;
     return SequenceRange {first_sequence_,
         first_sequence_.advanced(static_cast<std::uint32_t>(count - 1U))};
 }
