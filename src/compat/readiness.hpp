@@ -56,6 +56,9 @@ public:
     ReadinessObserver(const ReadinessObserver&) = delete;
     ReadinessObserver& operator=(const ReadinessObserver&) = delete;
     [[nodiscard]] std::uint64_t generation() noexcept;
+    // Clears pending dirty flags without allocating and returns the current
+    // generation so subsequent targeted or global notifications wake wait_until().
+    [[nodiscard]] std::uint64_t arm_wait() noexcept;
     void invalidate_all() noexcept;
     void wake() noexcept;
     void wait_until(std::uint64_t generation,

@@ -1407,8 +1407,12 @@ int send_group_message_implementation(
                 Clock::time_point {std::chrono::duration_cast<Clock::duration>(
                     std::chrono::microseconds {expires})};
         }
+        std::optional<ReadinessObserver> observer;
+        std::optional<ReadinessWatch> group_watch;
+        std::optional<ReadinessWatch> coordinator_watch;
         for (;;) {
-            const auto observed = ReadinessSignal::generation();
+            const std::uint64_t observed =
+                observer.has_value() ? observer->arm_wait() : 0U;
             const auto before = coordinator->snapshot();
             const auto result = coordinator->send(bytes,
                 PacketTimestamp {static_cast<std::uint32_t>(relative)},
@@ -1464,20 +1468,42 @@ int send_group_message_implementation(
             if (now >= deadline)
                 return fail(SRT_ETIMEOUT);
             // A member admission was busy: the coordinator refuses sends
-            // until its retry gate opens. The global readiness signal
-            // changes with every receiver's traffic, so waiting on it would
-            // spin through refused calls; sleep out the gate instead.
+            // until its retry gate opens. Sleep out the gate instead of
+            // spinning through refused calls.
             const auto retry_wait = coordinator->snapshot().retry_wait;
-            if (result == Status::busy && retry_wait > Clock::duration::zero())
+            if (result == Status::busy && retry_wait > Clock::duration::zero()) {
                 std::this_thread::sleep_until(
                     std::min(deadline, now + retry_wait));
-            else
-                ReadinessSignal::wait_until(observed, deadline);
+            } else if (!observer.has_value()) {
+                observer.emplace();
+                group_watch.emplace(*observer, group->handle, false);
+                (void)group_watch->bind(group->readiness_source);
+                if (auto coord_source = coordinator->readiness_source();
+                    coord_source != nullptr
+                    && coord_source != group->readiness_source) {
+                    coordinator_watch.emplace(*observer, group->handle, false);
+                    (void)coordinator_watch->bind(std::move(coord_source));
+                }
+            } else {
+                observer->wait_until(observed, deadline);
+            }
         }
     }
 
+    std::optional<ReadinessObserver> send_observer;
+    std::optional<ReadinessWatch> send_watch;
+    const auto wait_for_group_send = [&](std::uint64_t observed) noexcept {
+        if (!send_observer.has_value()) {
+            send_observer.emplace();
+            send_watch.emplace(*send_observer, group->handle, false);
+            (void)send_watch->bind(group->readiness_source);
+            return;
+        }
+        send_observer->wait_until(observed, deadline);
+    };
     for (;;) {
-        const std::uint64_t observed = ReadinessSignal::generation();
+        const std::uint64_t observed =
+            send_observer.has_value() ? send_observer->arm_wait() : 0U;
         auto members = group_members(group);
         if (members.empty()) {
             if (!dispatch_sender) {
@@ -1861,7 +1887,7 @@ int send_group_message_implementation(
                 if (ReadinessSignal::Clock::now() >= deadline) {
                     return fail(SRT_ETIMEOUT);
                 }
-                ReadinessSignal::wait_until(observed, deadline);
+                wait_for_group_send(observed);
                 continue;
             }
         }
@@ -1877,7 +1903,7 @@ int send_group_message_implementation(
             if (ReadinessSignal::Clock::now() >= deadline) {
                 return fail(SRT_ETIMEOUT);
             }
-            ReadinessSignal::wait_until(observed, deadline);
+            wait_for_group_send(observed);
             continue;
         }
         if (dispatch_sender && hard_failure && !would_block) {
@@ -1894,7 +1920,7 @@ int send_group_message_implementation(
         if (ReadinessSignal::Clock::now() >= deadline) {
             return fail(SRT_ETIMEOUT);
         }
-        ReadinessSignal::wait_until(observed, deadline);
+        wait_for_group_send(observed);
     }
 }
 
@@ -1944,9 +1970,12 @@ int receive_group_message_implementation(
     const auto deadline = io_deadline(timeout, entered);
     auto bytes = std::as_writable_bytes(std::span{
         buffer, static_cast<std::size_t>(length)});
+    std::optional<ReadinessObserver> receive_observer;
+    std::optional<ReadinessWatch> receive_watch;
 
     for (;;) {
-        const std::uint64_t observed = ReadinessSignal::generation();
+        const std::uint64_t observed =
+            receive_observer.has_value() ? receive_observer->arm_wait() : 0U;
         GroupReadVersion snapshot_version;
         const auto members = group_receive_members(group, &snapshot_version);
         if (members.empty()) {
@@ -2103,10 +2132,16 @@ int receive_group_message_implementation(
         if (ReadinessSignal::Clock::now() >= deadline) {
             return fail(SRT_ETIMEOUT);
         }
+        if (!receive_observer.has_value()) {
+            receive_observer.emplace();
+            receive_watch.emplace(*receive_observer, group->handle, false);
+            (void)receive_watch->bind(group->readiness_source);
+            continue;
+        }
         const auto wake_deadline = decision.next_delivery.has_value()
             ? std::min(deadline, *decision.next_delivery)
             : deadline;
-        ReadinessSignal::wait_until(observed, wake_deadline);
+        receive_observer->wait_until(observed, wake_deadline);
     }
 }
 

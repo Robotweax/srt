@@ -106,6 +106,15 @@ std::uint64_t ReadinessObserver::generation() noexcept
     std::lock_guard lock(mutex_);
     return generation_;
 }
+std::uint64_t ReadinessObserver::arm_wait() noexcept
+{
+    std::lock_guard lock(mutex_);
+    all_dirty_ = false;
+    while (dirty_ != nullptr) {
+        remove_dirty(*dirty_);
+    }
+    return generation_;
+}
 void ReadinessObserver::wake() noexcept
 {
     std::lock_guard lock(mutex_);

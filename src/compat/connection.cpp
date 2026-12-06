@@ -8243,9 +8243,13 @@ SRTSOCKET accept_bond_sockets(
                 std::min<std::int64_t>(timeout_milliseconds, maximum)};
     }();
 
+    std::optional<ReadinessObserver> observer;
+    std::vector<std::unique_ptr<ReadinessWatch>> watches;
+    bool use_legacy_signal = false;
     for (;;) {
-        const std::uint64_t generation =
-            ReadinessSignal::generation();
+        const std::uint64_t generation = use_legacy_signal
+            ? ReadinessSignal::generation()
+            : (observer.has_value() ? observer->arm_wait() : 0U);
         for (const auto& listener : bonded) {
             {
                 std::lock_guard lock(listener.socket->mutex);
@@ -8271,7 +8275,26 @@ SRTSOCKET accept_bond_sockets(
             && Clock::now() >= deadline) {
             return fail_accept(SRT_ETIMEOUT);
         }
-        ReadinessSignal::wait_until(generation, deadline);
+        if (use_legacy_signal) {
+            ReadinessSignal::wait_until(generation, deadline);
+        } else if (!observer.has_value()) {
+            try {
+                observer.emplace();
+                watches.reserve(bonded.size());
+                for (const auto& listener : bonded) {
+                    auto watch = std::make_unique<ReadinessWatch>(
+                        *observer, listener.handle, false);
+                    (void)watch->bind(listener.socket->readiness_source);
+                    watches.push_back(std::move(watch));
+                }
+            } catch (...) {
+                watches.clear();
+                observer.reset();
+                use_legacy_signal = true;
+            }
+        } else {
+            observer->wait_until(generation, deadline);
+        }
     }
 }
 
