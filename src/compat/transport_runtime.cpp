@@ -1708,12 +1708,27 @@ void DatagramChannel::dispatch(const PacketView& packet,
             gap_sequence_ = packet.data.sequence.advanced(SequenceNumber::mask);
         }
         if (ingress_only) {
-            // Multicast ingress does not poll this runtime. Wake its control
-            // channel so newly armed ACK/NAK deadlines are serviced even if
-            // no unicast traffic arrives to wake that channel itself.
-            const auto owner = runtime->channel_.lock();
-            if (owner != nullptr && owner.get() != this) {
-                owner->notify_send_work();
+            // Multicast ingress does not poll this runtime. Coalesce owner
+            // channel wakes across the receive slice so newly armed ACK/NAK
+            // deadlines are serviced without per-packet lifecycle locking.
+            if (auto owner = runtime->channel_.lock();
+                owner != nullptr && owner.get() != this) {
+                bool recorded = false;
+                for (std::size_t i = 0; i < pending_ingress_wake_count_; ++i) {
+                    if (pending_ingress_wakes_[i].get() == owner.get()) {
+                        recorded = true;
+                        break;
+                    }
+                }
+                if (!recorded) {
+                    if (pending_ingress_wake_count_
+                        < pending_ingress_wakes_.size()) {
+                        pending_ingress_wakes_[pending_ingress_wake_count_++] =
+                            std::move(owner);
+                    } else {
+                        owner->notify_send_work();
+                    }
+                }
             }
         }
     } else if (setup_inbox != nullptr) {
@@ -1831,6 +1846,13 @@ RuntimePollResult DatagramChannel::finish_receive_slice(
 {
     if (gap_runtime_)
         flush_gap_recheck();
+    for (std::size_t i = 0; i < pending_ingress_wake_count_; ++i) {
+        auto owner = std::move(pending_ingress_wakes_[i]);
+        if (owner != nullptr) {
+            owner->notify_send_work();
+        }
+    }
+    pending_ingress_wake_count_ = 0U;
     // Sparse traffic: no datagram for several short-poll intervals. A
     // readiness wake costs two thread hops, so it only beats the poll when
     // datagrams are far apart; denser traffic keeps the poll, which
@@ -2450,12 +2472,18 @@ MessageIoResult ConnectionRuntime::queue_message(
         ? Clock::now() + std::chrono::milliseconds{timeout_milliseconds}
         : Clock::time_point{};
     for (;;) {
+        const bool had_unsent = session_.send_buffer().has_ordinary_unsent();
         const auto result = try_queue_message_locked(
             message, source_time_microseconds, in_order, ttl_milliseconds);
         if (result.status == MessageIoStatus::success) {
+            const bool became_full = session_.send_buffer().available() == 0U;
             lock.unlock();
-            notify_channel_send_work();
-            notify_readiness();
+            if (!had_unsent) {
+                notify_channel_send_work();
+            }
+            if (became_full) {
+                notify_readiness();
+            }
             return result;
         }
         if (result.status != MessageIoStatus::would_block) {
@@ -2621,9 +2649,11 @@ MessageIoResult ConnectionRuntime::queue_group_message(
         message_expiration_microseconds(
             now, source_time_microseconds,
             origin_epoch_microseconds_, ttl_milliseconds);
+    const bool had_unsent = session_.send_buffer().has_ordinary_unsent();
     const Error queued = session_.queue_group_message(message, first_sequence,
-        message_number, packet_timestamp(source_time_microseconds, now), in_order,
-        now, expiration_microseconds, live_input_framing_per_packet());
+        message_number, packet_timestamp(source_time_microseconds, now),
+        in_order, now, expiration_microseconds,
+        live_input_framing_per_packet());
     if (queued == Error::buffer_too_small) {
         note_not_ready(SRT_EPOLL_OUT);
         return {.status = MessageIoStatus::would_block};
@@ -2633,7 +2663,8 @@ MessageIoResult ConnectionRuntime::queue_group_message(
     }
     statistics_.update_send_duration(now, true);
     sample_sender_buffer_statistics(now);
-    if (session_.send_buffer().available() == 0U) {
+    const bool became_full = session_.send_buffer().available() == 0U;
+    if (became_full) {
         note_not_ready(SRT_EPOLL_OUT);
     }
     const MessageIoResult result {
@@ -2644,8 +2675,12 @@ MessageIoResult ConnectionRuntime::queue_group_message(
         .next_sequence = session_.send_buffer().next_sequence(),
     };
     lock.unlock();
-    notify_channel_send_work();
-    notify_readiness();
+    if (!had_unsent) {
+        notify_channel_send_work();
+    }
+    if (became_full) {
+        notify_readiness();
+    }
     return result;
 }
 
@@ -2718,11 +2753,18 @@ MessageIoResult ConnectionRuntime::receive_message(
         : Clock::time_point{};
     for (;;) {
         const std::uint64_t now = now_microseconds();
-        const auto result = try_receive_message_locked(destination, now);
+        bool wake_channel = false;
+        bool became_not_ready = false;
+        const auto result = try_receive_message_locked(
+            destination, now, wake_channel, became_not_ready);
         if (result.status == MessageIoStatus::success) {
             lock.unlock();
-            notify_channel_receive_release();
-            notify_readiness();
+            if (wake_channel) {
+                notify_channel_receive_release();
+            }
+            if (became_not_ready) {
+                notify_readiness();
+            }
             return result;
         }
         if (result.status != MessageIoStatus::would_block) {
@@ -2750,7 +2792,8 @@ MessageIoResult ConnectionRuntime::receive_message(
 }
 
 MessageIoResult ConnectionRuntime::try_receive_message_locked(
-    std::span<std::byte> destination, std::uint64_t now) noexcept
+    std::span<std::byte> destination, std::uint64_t now, bool& wake_channel,
+    bool& became_not_ready) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_
@@ -2769,9 +2812,11 @@ MessageIoResult ConnectionRuntime::try_receive_message_locked(
         if (receive_pop_hook_for_testing_ != nullptr) {
             receive_pop_hook_for_testing_(receive_pop_context_for_testing_);
         }
-        session_.note_receive_buffer_released(now);
+        wake_channel = session_.note_receive_buffer_released_needs_wakeup(now)
+            || peer_closed_;
         sample_receiver_buffer_statistics(now);
-        if (!session_.data_ready_at(now)) {
+        became_not_ready = !session_.data_ready_at(now);
+        if (became_not_ready) {
             readiness_source_->note_not_ready(SRT_EPOLL_IN);
         }
         std::int64_t source_time = 0;
@@ -2978,12 +3023,14 @@ MessageIoResult ConnectionRuntime::queue_stream(
             now, session_.send_buffer().size() != 0U);
         const std::uint32_t message_number =
             session_.next_message_number();
+        const bool had_unsent = session_.send_buffer().has_ordinary_unsent();
         const auto queued = session_.queue_stream(
             bytes, packet_timestamp(0, now), now, live_input_framing_per_packet());
         if (queued) {
             statistics_.update_send_duration(now, true);
             sample_sender_buffer_statistics(now);
-            if (session_.send_buffer().available() == 0U) {
+            const bool became_full = session_.send_buffer().available() == 0U;
+            if (became_full) {
                 note_not_ready(SRT_EPOLL_OUT);
             }
             const MessageIoResult result {
@@ -2992,8 +3039,12 @@ MessageIoResult ConnectionRuntime::queue_stream(
                 .message_number = message_number,
             };
             lock.unlock();
-            notify_channel_send_work();
-            notify_readiness();
+            if (!had_unsent) {
+                notify_channel_send_work();
+            }
+            if (became_full) {
+                notify_readiness();
+            }
             return result;
         }
         if (queued.error != Error::buffer_too_small) {
@@ -3037,9 +3088,12 @@ MessageIoResult ConnectionRuntime::receive_stream(
         }
         const auto received = session_.pop_stream_at(destination, now);
         if (received) {
-            session_.note_receive_buffer_released(now);
+            const bool wake_channel =
+                session_.note_receive_buffer_released_needs_wakeup(now)
+                || peer_closed_;
             sample_receiver_buffer_statistics(now);
-            if (!session_.data_ready_at(now)) {
+            const bool became_not_ready = !session_.data_ready_at(now);
+            if (became_not_ready) {
                 readiness_source_->note_not_ready(SRT_EPOLL_IN);
             }
             const MessageIoResult result {
@@ -3049,8 +3103,12 @@ MessageIoResult ConnectionRuntime::receive_stream(
                 .first_sequence = received.first_sequence,
             };
             lock.unlock();
-            notify_channel_receive_release();
-            notify_readiness();
+            if (wake_channel) {
+                notify_channel_receive_release();
+            }
+            if (became_not_ready) {
+                notify_readiness();
+            }
             return result;
         }
         if (locally_closed_) {

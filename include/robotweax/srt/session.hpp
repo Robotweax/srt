@@ -644,6 +644,16 @@ public:
         timer_scheduler_.on_receive_buffer_released(
             now_microseconds, last_advertised_receive_window_packets_ == 0U);
     }
+    // Returns true when releasing receive space armed a previously idle ACK
+    // timer or expedited a zero-window reopen (so the channel must be woken).
+    [[nodiscard]] bool note_receive_buffer_released_needs_wakeup(
+        std::uint64_t now_microseconds) noexcept
+    {
+        const bool expedite = last_advertised_receive_window_packets_ == 0U;
+        const bool wake = expedite || !timer_scheduler_.acknowledgement_dirty();
+        timer_scheduler_.on_receive_buffer_released(now_microseconds, expedite);
+        return wake;
+    }
     void rearm_loss_report(std::span<const std::byte> payload) noexcept;
     void note_packet_sent(std::uint64_t now_microseconds) noexcept
     {

@@ -605,6 +605,8 @@ private:
     std::size_t stop_waiters_ = 0;
     bool task_active_ = false;
     bool received_valid_datagram_in_slice_ = false;
+    std::array<std::shared_ptr<DatagramChannel>, 8> pending_ingress_wakes_ {};
+    std::size_t pending_ingress_wake_count_ = 0;
     bool send_work_notification_pending_ = false;
     bool receive_release_pending_ = false;
     std::atomic_bool running_ = false;
@@ -1077,7 +1079,8 @@ private:
         std::int32_t ttl_milliseconds) noexcept;
     [[nodiscard]] std::size_t live_input_framing_per_packet() const noexcept;
     [[nodiscard]] MessageIoResult try_receive_message_locked(
-        std::span<std::byte> destination, std::uint64_t now) noexcept;
+        std::span<std::byte> destination, std::uint64_t now,
+        bool& wake_channel, bool& became_not_ready) noexcept;
     [[nodiscard]] RuntimePollResult poll_locked() noexcept;
     [[nodiscard]] std::uint64_t now_microseconds() const noexcept;
     [[nodiscard]] PacketTimestamp packet_timestamp(

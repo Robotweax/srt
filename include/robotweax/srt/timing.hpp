@@ -52,6 +52,10 @@ public:
     // Change cadence without resetting the last DATA send time.
     void set_keepalive_interval(std::uint64_t microseconds) noexcept;
     void on_data_received(std::uint64_t now_microseconds) noexcept;
+    [[nodiscard]] bool acknowledgement_dirty() const noexcept
+    {
+        return acknowledgement_dirty_;
+    }
     void on_receive_buffer_released(
         std::uint64_t now_microseconds, bool expedite = true) noexcept;
     // Force the pending full acknowledgement out of cadence, e.g. on close, so

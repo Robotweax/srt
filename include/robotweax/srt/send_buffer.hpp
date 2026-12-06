@@ -113,6 +113,10 @@ public:
         return next_sequence_position_;
     }
     [[nodiscard]] std::size_t new_packet_flow_count() const noexcept;
+    [[nodiscard]] bool has_ordinary_unsent() const noexcept
+    {
+        return ordinary_unsent_count_ != 0U;
+    }
     [[nodiscard]] std::size_t pending_group_unicast() const noexcept
     {
         return pending_group_unicast_count_;

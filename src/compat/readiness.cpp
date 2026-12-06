@@ -222,8 +222,10 @@ namespace {
 struct SignalState {
     ::robotweax::srt::compat::lks::Mutex<> mutex;
     ::robotweax::srt::compat::lks::ConditionVariable changed;
-    std::atomic<std::uint64_t> generation {1};
-    std::atomic<std::size_t> waiters {0};
+    // Starts odd and advances by 2 modulo 2^64 so generation never reaches 0
+    // without a compare_exchange retry loop.
+    alignas(64) std::atomic<std::uint64_t> generation {1};
+    alignas(64) std::atomic<std::size_t> waiters {0};
     void retire_at_exit() noexcept { }
 };
 
@@ -308,20 +310,13 @@ namespace {
 void notify_legacy_waiters() noexcept
 {
     auto& state = signal_state();
-    std::uint64_t generation = state.generation.load();
-    for (;;) {
-        const std::uint64_t next =
-            generation == std::numeric_limits<std::uint64_t>::max()
-            ? 1U
-            : generation + 1U;
-        if (state.generation.compare_exchange_weak(generation, next)) {
-            break;
-        }
-    }
+    // Advancing an odd generation by 2 wraps UINT64_MAX -> 1, avoiding 0 with
+    // a single atomic RMW instead of a CAS loop.
+    (void)state.generation.fetch_add(2U, std::memory_order_seq_cst);
     // Sequential consistency across generation and waiters ensures that a
     // notifier either observes a previously registered waiter or that a
     // subsequently registered waiter observes the published generation.
-    if (state.waiters.load() == 0U) {
+    if (state.waiters.load(std::memory_order_seq_cst) == 0U) {
         return;
     }
     // A registered waiter holds this mutex until it either observes the new
