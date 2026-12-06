@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace robotweax::srt {
@@ -75,52 +76,73 @@ inline constexpr std::size_t maximum_loss_ranges_per_report =
     maximum_data_payload_size / (2U * sizeof(std::uint32_t));
 
 struct ReliabilityActions {
-    std::array<ReliabilityAction, 4> values{};
+    struct UninitializedStorage {};
+    // Only the first `size` actions and `loss_range_storage_size` loss ranges
+    // hold valid values. Unrestricted unions keep the unused tails unwritten
+    // even though ReliabilityAction and SequenceRange carry default member
+    // initializers: this result is built on every received packet and every
+    // timer poll, and almost none carry actions or loss reports.
+    union {
+        UninitializedStorage values_uninitialized_;
+        std::array<ReliabilityAction, 4> values;
+    };
     std::size_t size = 0;
-    // Only the first loss_range_storage_size ranges hold values. The rest is
-    // left unwritten: this result is built for every received packet and
-    // every timer poll, and almost none of them carry a loss report.
-    std::array<SequenceRange, maximum_loss_ranges_per_report>
-        loss_range_storage;
+    union {
+        UninitializedStorage loss_range_storage_uninitialized_;
+        std::array<SequenceRange, maximum_loss_ranges_per_report>
+            loss_range_storage;
+    };
     std::size_t loss_range_storage_size = 0;
 
-    constexpr ReliabilityActions() noexcept { }
-    constexpr ReliabilityActions(const ReliabilityActions& other) noexcept
-        : values(other.values)
+    ReliabilityActions() noexcept
+        : values_uninitialized_()
+        , loss_range_storage_uninitialized_()
+    {
+    }
+    ReliabilityActions(const ReliabilityActions& other) noexcept
+        : values_uninitialized_()
         , size(other.size)
+        , loss_range_storage_uninitialized_()
         , loss_range_storage_size(other.loss_range_storage_size)
     {
+        copy_values(other);
         copy_loss_ranges(other);
     }
-    constexpr ReliabilityActions& operator=(
-        const ReliabilityActions& other) noexcept
+    ReliabilityActions(ReliabilityActions&& other) noexcept
+        : ReliabilityActions(static_cast<const ReliabilityActions&>(other))
+    {
+    }
+    ReliabilityActions& operator=(const ReliabilityActions& other) noexcept
     {
         if (this != &other) {
-            values = other.values;
             size = other.size;
             loss_range_storage_size = other.loss_range_storage_size;
+            copy_values(other);
             copy_loss_ranges(other);
         }
         return *this;
     }
-    constexpr ~ReliabilityActions() = default;
+    ReliabilityActions& operator=(ReliabilityActions&& other) noexcept
+    {
+        return *this = static_cast<const ReliabilityActions&>(other);
+    }
+    ~ReliabilityActions() = default;
 
-    constexpr void push(ReliabilityAction action) noexcept
+    void push(ReliabilityAction action) noexcept
     {
         if (size < values.size()) {
-            values[size++] = action;
+            std::construct_at(&values[size++], action);
         }
     }
 
-    [[nodiscard]] constexpr std::span<SequenceRange>
+    [[nodiscard]] std::span<SequenceRange>
     available_loss_range_storage() noexcept
     {
         return std::span{loss_range_storage}.subspan(
             loss_range_storage_size);
     }
 
-    constexpr void commit_loss_report(
-        std::size_t range_count) noexcept
+    void commit_loss_report(std::size_t range_count) noexcept
     {
         const std::size_t available =
             loss_range_storage.size() - loss_range_storage_size;
@@ -138,14 +160,25 @@ struct ReliabilityActions {
         });
     }
 
-    constexpr void copy_loss_ranges(const ReliabilityActions& other) noexcept
+    void copy_values(const ReliabilityActions& other) noexcept
     {
-        for (std::size_t index = 0; index < loss_range_storage_size; ++index) {
-            loss_range_storage[index] = other.loss_range_storage[index];
+        const std::size_t count = std::min(size, values.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            std::construct_at(&values[index], other.values[index]);
         }
     }
 
-    [[nodiscard]] constexpr std::span<const SequenceRange>
+    void copy_loss_ranges(const ReliabilityActions& other) noexcept
+    {
+        const std::size_t count =
+            std::min(loss_range_storage_size, loss_range_storage.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            std::construct_at(
+                &loss_range_storage[index], other.loss_range_storage[index]);
+        }
+    }
+
+    [[nodiscard]] std::span<const SequenceRange>
     loss_ranges(const ReliabilityAction& action) const noexcept
     {
         if (action.loss_range_count == 0U) {
@@ -163,6 +196,11 @@ struct ReliabilityActions {
             action.loss_range_offset, action.loss_range_count);
     }
 };
+
+static_assert(std::is_trivially_copyable_v<ReliabilityAction>);
+static_assert(std::is_trivially_destructible_v<ReliabilityAction>);
+static_assert(std::is_trivially_copyable_v<SequenceRange>);
+static_assert(std::is_trivially_destructible_v<SequenceRange>);
 
 struct ReliabilityProcessResult {
     Error error = Error::none;
@@ -805,6 +843,9 @@ private:
             && (!live_options_.retransmit_flag
                 || reorder_tolerance_packets_ == 0U);
     }
+    void receive_negative_acknowledgement(std::span<const std::byte> payload,
+        std::uint64_t now_microseconds,
+        ReliabilityProcessResult& result) noexcept;
     void append_pending_loss_report(ReliabilityActions& actions,
         bool action_slot_available, std::uint64_t now_microseconds) noexcept;
     void append_pending_drop_requests(ReliabilityActions& actions) noexcept;
