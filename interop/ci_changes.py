@@ -191,6 +191,57 @@ HYBRID_TOKENS = (
     "platform_timer",
     "runtime_scheduler",
 )
+# Sources whose names carry none of the tokens above but which contain code
+# behind an experimental or private build option (ACP1, PEERAUTH, hybrid
+# control, AG1). Only the experimental qualification job compiles that code,
+# so a change to one of these files selects it, on Linux.
+# interop/tests/test_ci_changes.py checks this list against the tree.
+EXPERIMENTAL_BUILD_MACRO_PATTERN = (
+    r"ROBOTWEAX_SRT_(PRIVATE_AG1|EXPERIMENTAL_(ACP1|PEERAUTH|HYBRID))"
+)
+EXPERIMENTAL_GATED_SOURCES = frozenset((
+    "include/robotweax/srt/crypto.hpp",
+    "include/robotweax/srt/crypto_provider.hpp",
+    "include/robotweax/srt/handshake.hpp",
+    "include/robotweax/srt/handshake_datagram.hpp",
+    "include/robotweax/srt/handshake_extensions.hpp",
+    "include/robotweax/srt/socket_options.hpp",
+    "src/compat/connection.cpp",
+    "src/compat/connection.hpp",
+    "src/compat/group_api.cpp",
+    "src/compat/group_config.cpp",
+    "src/compat/group_registry.cpp",
+    "src/compat/group_registry.hpp",
+    "src/compat/group_runtime_admission.cpp",
+    "src/compat/group_runtime_admission.hpp",
+    "src/compat/group_send_coordinator.cpp",
+    "src/compat/group_send_coordinator.hpp",
+    "src/compat/handshake_flight_assembler.hpp",
+    "src/compat/listener_connection_setup.hpp",
+    "src/compat/listener_connection_setup_sources.cpp",
+    "src/compat/listener_connection_setup_sources.hpp",
+    "src/compat/listener_handshake_router.cpp",
+    "src/compat/message_io.cpp",
+    "src/compat/peer_credentials.hpp",
+    "src/compat/peer_setup_observation.hpp",
+    "src/compat/public_socket_options.hpp",
+    "src/compat/socket_options.cpp",
+    "src/compat/socket_registry.cpp",
+    "src/compat/socket_registry.hpp",
+    "src/compat/srt_api.cpp",
+    "src/compat/transport_runtime.cpp",
+    "src/compat/transport_runtime.hpp",
+    "src/crypto.cpp",
+    "src/crypto_bcrypt.cpp",
+    "src/crypto_mbedtls.cpp",
+    "src/crypto_openssl.cpp",
+    "src/crypto_openssl_p256.hpp",
+    "src/handshake.cpp",
+    "src/handshake_datagram.cpp",
+    "src/handshake_extensions.cpp",
+    "src/rendezvous.cpp",
+    "src/socket_options.cpp",
+))
 BROAD_INTEROP_TOKENS = {
     "connection",
     "handshake",
@@ -598,6 +649,8 @@ def enable_cpp(change_set: ChangeSet, path: str) -> None:
         change_set.experimental = True
     if any(token in normalized for token in ACP1_TOKENS + PEERAUTH_TOKENS):
         change_set.experimental_interop = True
+    if path in EXPERIMENTAL_GATED_SOURCES:
+        change_set.experimental = True
     if any(token in normalized for token in ("platform_timer", "runtime_scheduler")):
         change_set.experimental_windows = True
 
@@ -794,9 +847,21 @@ def enable_interop_profiles(change_set: ChangeSet, path: str) -> None:
     change_set.enable_all_interop()
 
 
+# Interop scripts that the Windows BCrypt job runs. Their names select the
+# reference profiles only, so the job is named here. A test checks that every
+# interop script a workflow job runs selects that job.
+BCRYPT_INTEROP_SCRIPTS = frozenset({
+    "interop/run_aead_interop.py",
+    "interop/run_encrypted_file_interop.py",
+    "interop/run_encrypted_interop.py",
+})
+
+
 def enable_python_interop(change_set: ChangeSet, path: str) -> None:
     change_set.code = True
     change_set.python = True
+    if path in BCRYPT_INTEROP_SCRIPTS:
+        change_set.bcrypt = True
     enable_interop_profiles(change_set, path)
 
 
