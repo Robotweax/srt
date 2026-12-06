@@ -619,6 +619,12 @@ Group-wide security and peer-idle defaults apply to subsequently created
 members. See [Connection Groups](connection-groups.md) for inheritance and
 failover boundaries.
 
+`SRTO_PEERIDLETIMEO=0` reads back as zero. A connected socket continues
+to accept peer keepalives and expires after sustained silence. For zero,
+the receive inactivity threshold is at least 5.1 seconds and increases
+with the estimated round-trip time and its variation. This follows the
+[Haivision v1.5.7 response expiration check](https://github.com/Haivision/srt/blob/899348d8318eb9a3c5a5b6ec43c4a1114288773a/srtcore/core.cpp#L12153-L12175).
+
 `SRTO_STREAMID` is a pre-connection string with an empty default and a maximum
 length of 512 bytes. The Caller sends a non-empty value in the HSv5 type-5
 extension. The Listener reads it from the connected socket returned by

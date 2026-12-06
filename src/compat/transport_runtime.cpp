@@ -2050,7 +2050,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
               : ipv4_statistics_packet_header_bytes)
     , origin_(configuration.origin)
     , origin_epoch_microseconds_(epoch_microseconds(configuration.origin))
-    , peer_idle_timeout_microseconds_(
+    , configured_peer_idle_timeout_microseconds_(
           static_cast<std::uint64_t>(
               configuration.peer_idle_timeout_milliseconds)
           * 1'000U)
@@ -2096,7 +2096,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     // cadence for budgets of four seconds or longer, and cap idle heartbeat
     // traffic at 100 controls/s for unusually small configured timeouts.
     session_.configure_keepalive_interval(std::clamp<std::uint64_t>(
-        peer_idle_timeout_microseconds_ / 4U, 10'000U, 1'000'000U));
+        peer_idle_timeout_microseconds() / 4U, 10'000U, 1'000'000U));
     const std::size_t receive_capacity =
         effective_receive_capacity(configuration);
     session_.configure_efficient_retransmission(
@@ -3346,7 +3346,7 @@ std::optional<std::chrono::microseconds> ConnectionRuntime::quiet_receive_wait(
     const auto remaining = (std::numeric_limits<std::uint64_t>::max)()
         - last_peer_activity_microseconds_;
     bound(last_peer_activity_microseconds_
-        + std::min(remaining, peer_idle_timeout_microseconds_ + 1U));
+        + std::min(remaining, peer_idle_timeout_microseconds() + 1U));
     if (const auto deadline = session_.next_sender_retirement_deadline()) {
         bound(*deadline);
     }
@@ -3385,7 +3385,7 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
     const auto remaining = std::numeric_limits<std::uint64_t>::max()
         - last_peer_activity_microseconds_;
     bound(last_peer_activity_microseconds_
-        + std::min(remaining, peer_idle_timeout_microseconds_ + 1U));
+        + std::min(remaining, peer_idle_timeout_microseconds() + 1U));
     if (const auto deadline = session_.next_sender_retirement_deadline())
         bound(*deadline);
     if (const auto deadline = session_.next_receive_delivery_time()) {
@@ -3877,7 +3877,7 @@ bool ConnectionRuntime::defer_send_error(
         // A route can recover without replacing the UDP socket. Keep its
         // datagram in the FIFO, but do not retry a persistent failure forever
         // while inbound traffic continues to refresh the peer idle timer.
-        const auto retry_window = std::min(peer_idle_timeout_microseconds_,
+        const auto retry_window = std::min(peer_idle_timeout_microseconds(),
             maximum_transient_send_retry_microseconds);
         if (now >= *transient_send_failure_since_
             && now - *transient_send_failure_since_ >= retry_window) {
@@ -4777,7 +4777,7 @@ bool ConnectionRuntime::service_key_rotation(
     // retries beyond half the locally configured peer-idle horizon. Large
     // legitimate RTT profiles can raise that horizon without changing keys.
     const auto retry_ceiling =
-        std::max<std::uint64_t>(10'000U, peer_idle_timeout_microseconds_ / 2U);
+        std::max<std::uint64_t>(10'000U, peer_idle_timeout_microseconds() / 2U);
     const std::uint64_t retry_interval_microseconds = rtt.has_sample()
         ? std::min(retry_ceiling,
               std::max<std::uint64_t>(
@@ -4786,7 +4786,7 @@ bool ConnectionRuntime::service_key_rotation(
     // Cover two lost attempts, a successful round trip and scheduling/RTT
     // variation. A bounded observed peak also counts TTL/group sequence gaps.
     const std::uint64_t horizon =
-        std::min<std::uint64_t>(peer_idle_timeout_microseconds_,
+        std::min<std::uint64_t>(peer_idle_timeout_microseconds(),
             (rtt.has_sample() ? rtt.smoothed_microseconds() : 100'000U)
                 + 2U * retry_interval_microseconds
                 + 4ULL * rtt.variation_microseconds() + 10'000U);
@@ -6212,7 +6212,7 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
             return pending_send_poll_result(now);
         }
         const std::uint64_t interval = std::clamp<std::uint64_t>(
-            peer_idle_timeout_microseconds_ / 4U, 10'000U, 1'000'000U);
+            peer_idle_timeout_microseconds() / 4U, 10'000U, 1'000'000U);
         if (ag1_precommit_next_keepalive_us_ == 0U) {
             ag1_precommit_next_keepalive_us_ = now + interval;
         }
@@ -6247,11 +6247,11 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
 #endif
     if (now > last_peer_activity_microseconds_
         && now - last_peer_activity_microseconds_
-            > peer_idle_timeout_microseconds_) {
+            > peer_idle_timeout_microseconds()) {
         notify_idle_expiry_locked(now);
         idle_retirement_deadline_ = Clock::now()
             + std::chrono::microseconds {std::min<std::uint64_t>(
-                peer_idle_timeout_microseconds_, 30'000'000U)};
+                peer_idle_timeout_microseconds(), 30'000'000U)};
         break_locked(0);
         return {};
     }
@@ -6676,7 +6676,7 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         }
         const auto maximum = (std::numeric_limits<std::uint64_t>::max)();
         const auto timeout = last_peer_activity_microseconds_
-            + std::min(peer_idle_timeout_microseconds_ + 1U,
+            + std::min(peer_idle_timeout_microseconds() + 1U,
                 maximum - last_peer_activity_microseconds_);
         auto deadline =
             std::min(timeout, session_.next_control_deadline(current));
@@ -7665,6 +7665,23 @@ ROBOTWEAX_SRT_RTTDATA_V1 ConnectionRuntime::rtt_data() const noexcept
     return result;
 }
 
+std::uint64_t ConnectionRuntime::peer_idle_timeout_microseconds() const noexcept
+{
+    if (configured_peer_idle_timeout_microseconds_ != 0U)
+        return configured_peer_idle_timeout_microseconds_;
+
+    // v1.5.7 checkExpTimer measures each EXP deadline from the last
+    // response. Zero removes the configured delay; EXP 17 still has to
+    // expire. Its 10 ms sync interval is added once, outside the multiplier.
+    constexpr std::uint64_t expiry_count = 17;
+    constexpr std::uint64_t minimum_interval = 300'000;
+    const auto& rtt = session_.rtt();
+    const std::uint64_t interval =
+        rtt.smoothed_microseconds() + 4ULL * rtt.variation_microseconds();
+    return std::max(
+        expiry_count * minimum_interval, expiry_count * interval + 10'000U);
+}
+
 RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
 {
     std::lock_guard lock(mutex_);
@@ -7672,7 +7689,7 @@ RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
     return {
         .now_microseconds = now_microseconds(),
         .last_response_microseconds = last_peer_activity_microseconds_,
-        .peer_idle_timeout_microseconds = peer_idle_timeout_microseconds_,
+        .peer_idle_timeout_microseconds = peer_idle_timeout_microseconds(),
         .smoothed_rtt_microseconds = session_.rtt().smoothed_microseconds(),
         .rtt_variation_microseconds = session_.rtt().variation_microseconds(),
         .peer_latency_microseconds =
@@ -7811,7 +7828,7 @@ void ConnectionRuntime::service_standby_rtt(std::uint64_t now) noexcept
         return;
     const auto maximum = UINT64_MAX;
     const auto idle_deadline = last_peer_activity_microseconds_
-        + std::min(peer_idle_timeout_microseconds_,
+        + std::min(peer_idle_timeout_microseconds(),
             maximum - last_peer_activity_microseconds_);
     const auto request = state.measurement.prepare_request(
         now, idle_deadline, state.lease.generation, eligible);
@@ -7847,7 +7864,7 @@ void ConnectionRuntime::receive_standby_rtt(
     if (pending_datagram_size_ != 0
         || (now >= last_peer_activity_microseconds_
             && now - last_peer_activity_microseconds_
-                >= peer_idle_timeout_microseconds_))
+                >= peer_idle_timeout_microseconds()))
         return;
     // Validate correlation/direction and the per-member bound before charging
     // the process echo budget. Budget contention drops this attempt honestly.

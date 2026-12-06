@@ -1600,6 +1600,15 @@ TEST(srt_compat_exposes_reference_defaults_and_validated_live_options)
                    static_cast<int>(sizeof(integer_value))),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+    integer_value = 0;
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_PEERIDLETIMEO, &integer_value,
+                   sizeof(integer_value)),
+        0);
+    integer_value = -1;
+    size = sizeof(integer_value);
+    REQUIRE_EQ(
+        srt_getsockflag(socket, SRTO_PEERIDLETIMEO, &integer_value, &size), 0);
+    REQUIRE_EQ(integer_value, 0);
     integer_value = 7'500;
     REQUIRE_EQ(srt_setsockflag(socket, SRTO_PEERIDLETIMEO,
                    &integer_value,
