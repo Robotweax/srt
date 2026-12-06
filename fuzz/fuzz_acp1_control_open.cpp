@@ -108,9 +108,12 @@ void open_key_material_and_fec(
         std::array<std::byte, 1500> response {};
         std::size_t response_size = 0;
         if (fixture.listener.seal(true, body, response, response_size)
-            == Error::none) {
-            (void)fixture.caller.open(
-                true, std::span {response}.first(response_size), opened);
+                != Error::none
+            || !fixture.caller.open(
+                true, std::span {response}.first(response_size), opened)
+            || !std::equal(
+                opened.begin(), opened.end(), body.begin(), body.end())) {
+            std::abort();
         }
     }
 
