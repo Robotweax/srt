@@ -68,6 +68,33 @@ version returned by `srt_getversion()`.
 - A listener-side connection ignores setup packets that would undo its state.
   One unauthenticated rejection packet could end an established connection
   ([#502](https://github.com/Robotweax/srt/pull/502)).
+- File mode: after a loss, the congestion controller ends its decrease
+  period at the last packet sent, not at the last packet queued. With a deep
+  send queue, later losses had stopped reducing the rate
+  ([#503](https://github.com/Robotweax/srt/pull/503)).
+- A NAK is split to fit the negotiated segment size and the peer's address
+  family, so a long loss list no longer produces a datagram larger than the
+  path allows ([#504](https://github.com/Robotweax/srt/pull/504)).
+- Timestamp-based delivery: a DATA packet the receiver rejects as belated no
+  longer moves the timestamp base, and keepalives keep the idle reference
+  current when the drift tracer is off ([#505](https://github.com/Robotweax/srt/pull/505)).
+- Packet filter (FEC) with AES-GCM: parity that arrives before the first
+  source packet of its group is no longer turned away because the slot still
+  holds an expired group ([#506](https://github.com/Robotweax/srt/pull/506)).
+- Groups: the poll thread no longer spins on the CPU while a datagram waits
+  for the group's send budget and a received message is still unread ([#508](https://github.com/Robotweax/srt/pull/508)).
+- The idle SHUTDOWN notice no longer lowers a send budget that is already
+  exhausted ([#518](https://github.com/Robotweax/srt/pull/518)).
+- Groups: a blocking group send that `srt_close` on the group wakes fails
+  with `SRT_ESCLOSED` ([#519](https://github.com/Robotweax/srt/pull/519)).
+- A datagram the network stack refuses for its size (`EMSGSIZE`) counts as
+  sent and lost instead of breaking the connection, as in Haivision SRT
+  1.5.7. `EADDRNOTAVAIL` is retried like the other transient route errors.
+  The multicast egress, monitoring and hybrid send paths are unchanged
+  ([#521](https://github.com/Robotweax/srt/pull/521)).
+- File stream mode: when a DROPREQ for missing data breaks the connection,
+  the receiver first sends one SHUTDOWN, so the peer does not wait for its
+  idle timeout ([#523](https://github.com/Robotweax/srt/pull/523)).
 
 ## 0.3.7 — Supported opt-ins and transport fixes
 
