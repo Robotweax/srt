@@ -534,6 +534,11 @@ RowFecDecoder::Group* RowFecDecoder::group_for(
         groups_[static_cast<std::size_t>(
             row % groups_.size())];
     if (!group.active || group.row != row) {
+        // Unvalidated parity may not displace a group that is still
+        // retained. A group below the retention floor has expired and
+        // gives its slot to whichever packet of a later group comes first.
+        if (group.active && group.row < minimum_retained_row_)
+            group.active = false;
         if (validator_.function != nullptr && group.active && !source)
             return nullptr;
         if (validator_.function != nullptr && source && group.collected == 0)
@@ -1460,6 +1465,10 @@ ColumnFecDecoder::Group* ColumnFecDecoder::group_for(
         && group.ordinal == ordinal) {
         return &group;
     }
+    // As in the row decoder: an expired group gives up its slot, also to
+    // parity that arrives before the first source of a later group.
+    if (group.active && group.series < minimum_retained_series_)
+        group.active = false;
     if (validator_.function != nullptr && group.active && !source)
         return nullptr;
     if (validator_.function != nullptr && source && group.collected == 0)

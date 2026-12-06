@@ -6215,7 +6215,7 @@ TEST(peer_drop_queue_balanced_admission_is_bounded_in_descending_wire_order)
         REQUIRE_EQ(queue.next_to_inspect(), detail::PeerDropQueue::none);
         REQUIRE_EQ(queue.storage_bytes(),
             static_cast<std::size_t>(capacity)
-                * (capacity <= 65535U ? 24U : 32U));
+                * (capacity <= 65535U ? 32U : 40U));
         REQUIRE(queue.insert({SequenceNumber {0}, SequenceNumber {0}}, 0));
         REQUIRE_EQ(queue.initialized_slots(), capacity);
         REQUIRE_EQ(queue.allocated_slots(), allocation);
@@ -6345,6 +6345,13 @@ struct SessionTestAccess {
     {
         session.live_rate_controller_.reset();
         session.file_rate_controller_.reset();
+    }
+
+    static double file_sending_period(
+        const ReliabilitySession& session) noexcept
+    {
+        return session.file_rate_controller_
+            ->packet_sending_period_microseconds();
     }
 
     static std::size_t classify_window(ReliabilitySession& session) noexcept
@@ -8142,4 +8149,284 @@ TEST(session_hardens_drop_request_for_file_stream_forged_remainder_and_discard)
             standby.discard_received_before(target, 2'000 + step), Error::none);
     }
     REQUIRE(!standby.next_receive_delivery_time().has_value());
+}
+
+TEST(session_file_message_drop_request_from_mid_message_unblocks_delivery)
+{
+    // File message mode against a reference sender with a message TTL: the
+    // DROPREQ starts at the fragment being retransmitted, not at the start
+    // of the message. `held` covers a lost tail with nothing received after
+    // it, so the request waits as a remainder until later DATA arrives.
+    const std::array<std::byte, 1> payload {std::byte {'t'}};
+    for (const bool held : {false, true}) {
+        std::array<std::byte, 64> storage {};
+        ReliabilitySession receiver {{
+            .local_initial_sequence = SequenceNumber {1},
+            .peer_initial_sequence = SequenceNumber {50},
+            .send_capacity_packets = 16,
+            .receive_capacity_packets = 16,
+        }};
+        receiver.configure_file(true);
+        PacketView data;
+        data.kind = PacketKind::data;
+        data.payload = payload;
+        data.data.message_number = 4;
+        data.data.sequence = SequenceNumber {50};
+        data.data.boundary = MessageBoundary::first;
+        REQUIRE(receiver.receive(data, 100));
+        data.data.sequence = SequenceNumber {51};
+        data.data.boundary = MessageBoundary::subsequent;
+        REQUIRE(receiver.receive(data, 110));
+
+        PacketView next = data;
+        next.data.message_number = 5;
+        next.data.sequence = SequenceNumber {54};
+        next.data.boundary = MessageBoundary::solo;
+        if (!held) {
+            REQUIRE(receiver.receive(next, 120));
+        }
+        const auto processed = receiver.receive(
+            encode_and_decode(
+                {.kind = ReliabilityActionKind::drop_request,
+                    .drop = {4, {SequenceNumber {52}, SequenceNumber {53}}}},
+                storage),
+            200);
+        REQUIRE(processed);
+        if (held) {
+            REQUIRE_EQ(processed.receiver_drop_packets, 0U);
+            const auto arrived = receiver.receive(next, 300);
+            REQUIRE(arrived);
+            REQUIRE_EQ(arrived.receiver_drop_packets, 4U);
+            REQUIRE_EQ(arrived.receiver_loss_packets, 0U);
+        } else {
+            REQUIRE_EQ(processed.receiver_drop_packets, 4U);
+        }
+        REQUIRE_EQ(receiver.receive_buffer().first_stored_sequence(),
+            SequenceNumber {54});
+        std::array<std::byte, 4> output {};
+        const auto popped = receiver.pop_message(output);
+        REQUIRE(popped);
+        REQUIRE_EQ(popped.message_number, 5U);
+        REQUIRE_EQ(
+            receiver.receive_buffer().next_ack_sequence(), SequenceNumber {55});
+    }
+}
+
+TEST(session_mid_message_drop_retires_prefix_losses_on_each_delivery_path)
+{
+    enum class Timing { immediate, overtaken, grace };
+    const std::array payload {std::byte {'m'}};
+    for (const Timing timing :
+        {Timing::immediate, Timing::overtaken, Timing::grace}) {
+        ReliabilitySession receiver {
+            {.peer_initial_sequence = SequenceNumber {50},
+                .send_capacity_packets = 16,
+                .receive_capacity_packets = 16}};
+        if (timing == Timing::grace) {
+            receiver.configure_live({.receive_tsbpd = true,
+                                        .too_late_packet_drop = true,
+                                        .receive_delay_milliseconds = 100},
+                0, PacketTimestamp {0});
+        } else {
+            receiver.configure_file(true);
+        }
+        std::uint64_t now = 1000;
+        const auto receive_fragment = [&](unsigned seq, unsigned msg,
+                                          MessageBoundary boundary) {
+            PacketView data;
+            data.kind = PacketKind::data;
+            data.data.sequence = SequenceNumber {seq};
+            data.data.message_number = msg;
+            data.data.boundary = boundary;
+            data.data.timestamp = PacketTimestamp {1000};
+            data.payload = payload;
+            REQUIRE(receiver.receive(data, ++now));
+        };
+        receive_fragment(50, 4, MessageBoundary::first);
+        // Sequence 51 is missing inside the abandoned message.
+        receive_fragment(52, 4, MessageBoundary::subsequent);
+        if (timing != Timing::overtaken)
+            receive_fragment(55, 5, MessageBoundary::solo);
+        std::array<std::byte, 64> storage {};
+        const auto request = encode_and_decode(
+            {.kind = ReliabilityActionKind::drop_request,
+                .drop = {4, {SequenceNumber {53}, SequenceNumber {54}}}},
+            storage);
+        const auto processed = receiver.receive(request, ++now);
+        REQUIRE(processed);
+        if (timing == Timing::overtaken) {
+            receive_fragment(53, 4, MessageBoundary::subsequent);
+            receive_fragment(55, 5, MessageBoundary::solo);
+        } else if (timing == Timing::grace) {
+            REQUIRE_EQ(processed.receiver_drop_packets, 0U);
+            const auto expired = receiver.drop_too_late_receiver(100000);
+            REQUIRE(expired);
+            REQUIRE_EQ(expired.receiver_drop_packets, 5U);
+        } else {
+            REQUIRE_EQ(processed.receiver_drop_packets, 5U);
+        }
+        REQUIRE_EQ(receiver.receive_buffer().first_stored_sequence(),
+            SequenceNumber {55});
+        REQUIRE_EQ(
+            receiver.receive_buffer().next_ack_sequence(), SequenceNumber {56});
+        std::array<std::byte, 4> output {};
+        REQUIRE_EQ(receiver.pop_message(output).message_number, 5U);
+        REQUIRE(receiver.idle_for_receive_wait());
+    }
+}
+
+TEST(session_file_loss_decrease_period_ends_at_the_last_sent_packet)
+{
+    using robotweax::srt::detail::SessionTestAccess;
+    const std::array<std::byte, 16> payload {};
+    std::array<std::byte, 64> storage {};
+    ReliabilitySession sender {{
+        .local_initial_sequence = SequenceNumber {200},
+        .peer_initial_sequence = SequenceNumber {1},
+        .send_capacity_packets = 64,
+        .receive_capacity_packets = 64,
+        .maximum_payload_size = 16,
+    }};
+    sender.configure_file(false);
+    // Submit 200..214. The runtime has selected 215 but UDP is blocked.
+    for (unsigned i = 0; i < 40; ++i)
+        REQUIRE(sender.queue_stream(payload, PacketTimestamp {i}, i));
+    PacketPacer pacer {1'000'000'000ULL, 64U};
+    for (unsigned i = 0; i < 15; ++i)
+        REQUIRE(sender.next_paced_data_packet(pacer, i * 100U).has_value());
+
+    const auto deferred = sender.next_paced_data_packet(pacer, 1'500U, 0, true);
+    REQUIRE(deferred.has_value());
+    REQUIRE_EQ(deferred->header.sequence, SequenceNumber {215});
+
+    const auto report_loss = [&](std::uint32_t sequence, std::uint64_t now) {
+        const ReliabilityAction nak {
+            .kind = ReliabilityActionKind::loss_report,
+            .loss = {SequenceNumber {sequence}, SequenceNumber {sequence}},
+        };
+        REQUIRE(sender.receive(encode_and_decode(nak, storage), now));
+    };
+    // The first loss ends slow start and opens a decrease period that lasts
+    // to the highest submitted packet, 214.
+    report_loss(202, 5'000U);
+    sender.note_packet_submitted(deferred->header.sequence);
+
+    const ReliabilityAction full_ack {
+        .kind = ReliabilityActionKind::acknowledgement,
+        .acknowledgement =
+            {
+                .kind = AcknowledgementKind::full,
+                .acknowledgement_number = 1,
+                .next_sequence = SequenceNumber {215},
+                .round_trip_time_microseconds = 10'000,
+                .round_trip_time_variance_microseconds = 2'000,
+                .available_receive_buffer_packets = 64,
+            },
+    };
+    REQUIRE(sender.receive(encode_and_decode(full_ack, storage), 12'000U));
+    std::uint64_t now = 1'000'000U;
+    unsigned sent = 0;
+    while (sent < 10U) {
+        if (sender.next_paced_data_packet(pacer, now).has_value())
+            ++sent;
+        now += 1'000'000U;
+        REQUIRE(now < 600'000'000U);
+    }
+
+    // Loss of 215 starts a fresh period. Counting its earlier selection as
+    // submission would keep it in the old period and skip the fifth decrease.
+    const double before = SessionTestAccess::file_sending_period(sender);
+    for (std::uint32_t sequence = 215; sequence < 220; ++sequence)
+        report_loss(sequence, now += 1'000U);
+    const double after = SessionTestAccess::file_sending_period(sender);
+    REQUIRE(after > before * 1.03 * 1.03 * 1.03 * 1.03 * 1.029);
+}
+
+TEST(session_belated_packets_cannot_move_the_tsbpd_epoch)
+{
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {100},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+    }};
+    receiver.configure_live(
+        {
+            .receive_tsbpd = true,
+            .retransmit_flag = true,
+        },
+        1'000, PacketTimestamp {0});
+
+    const std::array<std::byte, 1> payload {std::byte {'t'}};
+    std::array<std::byte, 1> output {};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.sequence = SequenceNumber {10};
+    packet.data.message_number = 1;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.data.timestamp = PacketTimestamp {50};
+    packet.payload = payload;
+    REQUIRE(receiver.receive(packet, 1'050));
+    REQUIRE(receiver.pop_message_at(output, 1'050));
+
+    // Two copies of a delivered packet, each stamped almost half a wrap
+    // ahead of the last. Both are rejected as belated.
+    for (const std::uint32_t stamp : {0x7fff0000U, 0xfffe0000U}) {
+        packet.data.timestamp = PacketTimestamp {stamp};
+        const auto belated = receiver.receive(packet, 1'100);
+        REQUIRE(belated);
+        REQUIRE(belated.receiver_packet_belated);
+        REQUIRE(!belated.receiver_packet_accepted_unique);
+    }
+
+    // The next genuine packet is still due at its own time, not one
+    // timestamp wrap (71.6 minutes) later.
+    packet.data.sequence = SequenceNumber {11};
+    packet.data.message_number = 2;
+    packet.data.timestamp = PacketTimestamp {300};
+    REQUIRE(receiver.receive(packet, 1'300));
+    REQUIRE(receiver.pop_message_at(output, 1'300));
+}
+
+TEST(session_keepalives_keep_the_idle_epoch_without_the_drift_tracer)
+{
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+    }};
+    receiver.configure_live(
+        {.receive_tsbpd = true}, 1'000'000, PacketTimestamp {0});
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::drift_tracer, 0), Error::none);
+    REQUIRE_EQ(receiver.apply_dynamic_options(options), Error::none);
+
+    // Forty minutes with keepalives only: more than half a timestamp wrap.
+    constexpr std::uint64_t idle = 2'400'000'000ULL;
+    PacketView keepalive;
+    keepalive.kind = PacketKind::control;
+    keepalive.control.type = ControlType::keepalive;
+    const std::array<std::byte, 4> padding {};
+    keepalive.payload = padding;
+    for (std::uint64_t elapsed = 1'000'000U; elapsed < idle;
+        elapsed += 1'000'000U) {
+        keepalive.control.timestamp =
+            PacketTimestamp {static_cast<std::uint32_t>(elapsed)};
+        REQUIRE(receiver.receive(keepalive, 1'000'000U + elapsed));
+    }
+
+    const std::array<std::byte, 1> payload {std::byte {'k'}};
+    std::array<std::byte, 1> output {};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.sequence = SequenceNumber {10};
+    packet.data.message_number = 1;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.data.timestamp = PacketTimestamp {static_cast<std::uint32_t>(idle)};
+    packet.payload = payload;
+    REQUIRE(receiver.receive(packet, 1'000'000U + idle));
+    // Before its own time the packet is held; at its time it is delivered.
+    REQUIRE(!receiver.pop_message_at(output, 1'000'000U + idle - 1U));
+    REQUIRE(receiver.pop_message_at(output, 1'000'000U + idle));
 }

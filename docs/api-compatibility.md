@@ -183,8 +183,14 @@ for final process cleanup or asynchronous linger completion.
 
 `srt_getsockstate` reports `SRTS_CLOSED` for the most recent 4096 completed
 closes in each of the socket and group registries. Older closed handles report
-`SRTS_NONEXIST`; existing epoll subscriptions still report their terminal
-error event. Applications must remove unused subscriptions themselves.
+`SRTS_NONEXIST`. Once a closed socket or group has been released, each
+epoll subscription to it reports `SRT_EPOLL_ERR` to one wait, if it watches
+for errors, and is then removed from the set. Haivision SRT 1.5.7 removes
+the subscription at `srt_close` and a waiter may not see the event at all; the
+one report is a deliberate difference. A set left without subscriptions
+fails a wait with `SRT_EPOLLEMPTY` unless `SRT_EPOLL_ENABLE_EMPTY` is set. A
+socket that broke but has not been closed keeps its subscription and keeps
+reporting the error.
 Numeric socket/group IDs are never recycled during the loaded runtime's
 lifetime, including across cleanup/startup cycles. Exhausting the positive
 30-bit ID space makes creation fail rather than alias a stale handle.
