@@ -340,6 +340,12 @@ private:
     void release_channels(
         std::chrono::steady_clock::time_point now, bool all) noexcept
     {
+        {
+            std::lock_guard lock(mutex_);
+            if (retired_channel_count_ == 0U) {
+                return;
+            }
+        }
         for (std::size_t i = 0; i < retired_channels_.size(); ++i) {
             std::shared_ptr<DatagramChannel> channel;
             {
@@ -788,6 +794,10 @@ SRT_SOCKSTATUS SocketRegistry::refresh_state(
         state = record->state;
         if (state == SRTS_CONNECTED && record->runtime != nullptr
             && record->group_id != SRT_INVALID_SOCK
+            && record->member_generation != 0U
+            && record->receive_activity_reported_generation.load(
+                   std::memory_order_acquire)
+                != record->member_generation
             && record->runtime->has_received_data()) {
             group = record->group_id;
             socket = static_cast<SRTSOCKET>(record->protocol_socket_id);
@@ -800,8 +810,11 @@ SRT_SOCKSTATUS SocketRegistry::refresh_state(
     }
     // No runtime or socket lock is held while publishing group metadata.
     if (group != SRT_INVALID_SOCK && member_generation != 0U) {
-        GroupRegistry::instance().note_receive_activity(
-            group, group_generation, socket, member_generation);
+        if (GroupRegistry::instance().note_receive_activity(
+                group, group_generation, socket, member_generation)) {
+            record->receive_activity_reported_generation.store(
+                member_generation, std::memory_order_release);
+        }
     }
     return state;
 }

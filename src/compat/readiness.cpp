@@ -248,7 +248,7 @@ SocketReadinessSnapshot socket_readiness(SRTSOCKET handle) noexcept
     }
     // Synchronize runtime terminal state into the socket and group snapshots.
     // Readiness queries must not depend on a prior srt_getsockstate call.
-    (void)SocketRegistry::instance().state(handle);
+    (void)SocketRegistry::instance().refresh_state(socket);
 
     SocketReadinessSnapshot readiness{};
     readiness.exists = true;

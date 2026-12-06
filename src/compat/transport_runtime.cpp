@@ -419,6 +419,12 @@ bool HandshakeInbox::ready() noexcept
     return size_ != 0U || closed_;
 }
 
+bool HandshakeInbox::empty() noexcept
+{
+    std::lock_guard lock(mutex_);
+    return size_ == 0U;
+}
+
 void HandshakeInbox::close() noexcept
 {
     ReadyFunction handler = nullptr;
@@ -726,6 +732,7 @@ bool DatagramChannel::register_connection_locked(
         route.previous->next = &route;
         route.next->previous = &route;
     }
+    ++poll_route_count_;
     return true;
 }
 
@@ -1007,6 +1014,7 @@ void DatagramChannel::unregister_connection(std::uint32_t protocol_socket_id,
             next_poll_route_ = node.next;
         }
     }
+    --poll_route_count_;
     routes_.erase(route);
 }
 
@@ -1177,7 +1185,7 @@ bool DatagramChannel::start_with_affinity(
     if (running()) {
         return true;
     }
-    if (scheduler == nullptr || !scheduler->snapshot().accepting) {
+    if (scheduler == nullptr || !scheduler->accepting()) {
         return false;
     }
     scheduler_ = std::move(scheduler);
@@ -1338,9 +1346,11 @@ void DatagramChannel::stop() noexcept
     {
         std::unique_lock lifecycle_lock(lifecycle_mutex_);
         if (task_active_ && active_thread_ != std::this_thread::get_id()) {
+            ++stop_waiters_;
             lifecycle_idle_.wait(lifecycle_lock, [this] {
                 return !task_active_;
             });
+            --stop_waiters_;
         }
         scheduler_.reset();
         scheduled_work_context_.reset();
@@ -1371,8 +1381,9 @@ bool DatagramChannel::schedule_next_locked(bool immediate,
         scheduled_coarse_timer_probe_ = false;
         return true;
     }
-    const auto deadline =
-        absolute_deadline.value_or(std::chrono::steady_clock::now() + delay);
+    const auto deadline = absolute_deadline.has_value()
+        ? *absolute_deadline
+        : std::chrono::steady_clock::now() + delay;
     const RuntimeScheduler::ScheduleResult scheduled =
         scheduler_->schedule_at(affinity_, deadline, std::move(task));
     if (scheduled.status != RuntimeScheduler::SubmitStatus::accepted) {
@@ -1491,10 +1502,12 @@ void DatagramChannel::run_scheduled(const ScheduledWorkContext* context,
         result = run_once();
     }
     bool scheduling_failed = false;
+    bool notify_idle = false;
     {
         std::lock_guard lifecycle_lock(lifecycle_mutex_);
         task_active_ = false;
         active_thread_ = {};
+        notify_idle = stop_waiters_ != 0U;
         if (running_.load(std::memory_order_relaxed)
             && scheduled_work_context_.get() == context) {
             const bool send_work_notification_pending =
@@ -1540,7 +1553,9 @@ void DatagramChannel::run_scheduled(const ScheduledWorkContext* context,
             }
         }
     }
-    lifecycle_idle_.notify_all();
+    if (notify_idle) {
+        lifecycle_idle_.notify_all();
+    }
     if (scheduling_failed) {
         mark_connections_broken(0);
     }
@@ -1773,6 +1788,7 @@ bool DatagramChannel::accept_received(
     }
     const auto ingress = std::chrono::steady_clock::now();
     last_datagram_time_ = ingress;
+    received_valid_datagram_in_slice_ = true;
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
     ag1_stamped_.fetch_add(1U, std::memory_order_release);
 #endif
@@ -1819,8 +1835,13 @@ RuntimePollResult DatagramChannel::finish_receive_slice(
     // readiness wake costs two thread hops, so it only beats the poll when
     // datagrams are far apart; denser traffic keeps the poll, which
     // coalesces datagrams into one wake.
-    slice_quiet_ = std::chrono::steady_clock::now() - last_datagram_time_
-        >= quiet_traffic_intervals * idle_wait_;
+    if (received_valid_datagram_in_slice_) {
+        received_valid_datagram_in_slice_ = false;
+        slice_quiet_ = false;
+    } else {
+        slice_quiet_ = std::chrono::steady_clock::now() - last_datagram_time_
+            >= quiet_traffic_intervals * idle_wait_;
+    }
     auto result = poll_connections();
     // A full slice can leave UDP input unread. After would_block, however,
     // the receive queue is drained: preserve the connection poll deadline
@@ -1889,7 +1910,7 @@ RuntimePollResult DatagramChannel::poll_connections(
     {
         std::lock_guard lock(routes_mutex_);
         if (poll_round_remaining_ == 0U) {
-            poll_round_remaining_ = routes_.size();
+            poll_round_remaining_ = poll_route_count_;
             poll_round_immediate_ = false;
             poll_round_receive_wait_safe_ = true;
             poll_round_deadline_.reset();
@@ -2060,7 +2081,10 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
               ? configuration.handshake_replay_response
               : HandshakeAction {})
     , handshake_replay_peer_cookie_(configuration.handshake_replay_peer_cookie)
-    , acp1_caller_transcript_(configuration.acp1_caller_transcript)
+    , acp1_caller_transcript_(configuration.acp1_caller_transcript.size != 0U
+              ? std::make_unique<Acp1CallerTranscript>(
+                    configuration.acp1_caller_transcript)
+              : nullptr)
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     , live_ag1_(std::move(configuration.live_ag1))
 #endif
@@ -2210,15 +2234,14 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     const std::size_t fec_payload_size =
         effective_fec_payload_size(configuration, crypto_);
     if (row_only_fec) {
-        row_fec_encoder_.emplace(
+        row_fec_encoder_ = std::make_unique<RowFecEncoder>(
             filter, configuration.initial_sequence, fec_payload_size);
-        if (filter.columns
-            <= receive_capacity) {
-            row_fec_decoder_.emplace(filter, peer_initial_sequence,
-                receive_capacity, fec_payload_size);
+        if (filter.columns <= receive_capacity) {
+            row_fec_decoder_ = std::make_unique<RowFecDecoder>(filter,
+                peer_initial_sequence, receive_capacity, fec_payload_size);
         }
     } else if (column_only_fec) {
-        column_fec_encoder_.emplace(
+        column_fec_encoder_ = std::make_unique<ColumnFecEncoder>(
             filter, configuration.initial_sequence, fec_payload_size);
         const std::uint64_t rows =
             static_cast<std::uint64_t>(
@@ -2228,23 +2251,21 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
             static_cast<std::uint64_t>(
                 filter.columns)
             * rows;
-        if (matrix_size
-            <= receive_capacity) {
-            column_fec_decoder_.emplace(filter, peer_initial_sequence,
-                receive_capacity, fec_payload_size);
+        if (matrix_size <= receive_capacity) {
+            column_fec_decoder_ = std::make_unique<ColumnFecDecoder>(filter,
+                peer_initial_sequence, receive_capacity, fec_payload_size);
         }
     } else if (matrix_fec) {
-        matrix_fec_encoder_.emplace(
+        matrix_fec_encoder_ = std::make_unique<MatrixFecEncoder>(
             filter, configuration.initial_sequence, fec_payload_size);
         const std::uint64_t matrix_size =
             static_cast<std::uint64_t>(
                 filter.columns)
             * static_cast<std::uint64_t>(
                 filter.rows);
-        if (matrix_size
-            <= receive_capacity) {
-            matrix_fec_decoder_.emplace(filter, peer_initial_sequence,
-                receive_capacity, fec_payload_size);
+        if (matrix_size <= receive_capacity) {
+            matrix_fec_decoder_ = std::make_unique<MatrixFecDecoder>(filter,
+                peer_initial_sequence, receive_capacity, fec_payload_size);
         }
     }
     if (crypto_ != nullptr && crypto_->authenticated_data_enabled()) {
@@ -2264,9 +2285,9 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
             matrix_fec_decoder_->set_recovery_validator(validator);
     }
     session_.configure_packet_filter(
-        filter, row_fec_decoder_.has_value()
-            || column_fec_decoder_.has_value()
-            || matrix_fec_decoder_.has_value());
+        filter, static_cast<bool>(row_fec_decoder_)
+            || static_cast<bool>(column_fec_decoder_)
+            || static_cast<bool>(matrix_fec_decoder_));
     // ARQ-first FEC is re-checked against the negotiated filter and the
     // final connection shape: live, TSBPD, a matrix encoder with arq:always,
     // no group and no rendezvous. Anything else fails setup, as the
@@ -2274,7 +2295,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     if (configuration.options.fec_policy() == FecPolicy::arqfirst
         && (configuration.group || configuration.options.rendezvous()
             || !configuration.options.supports_arqfirst_fec()
-            || !matrix_fec_encoder_.has_value()
+            || !matrix_fec_encoder_
             || !configuration.negotiated_options.send_tsbpd)) {
         throw std::runtime_error("unsupported ARQ-first FEC profile");
     }
@@ -2365,10 +2386,11 @@ std::uint64_t ConnectionRuntime::now_microseconds() const noexcept
 }
 
 PacketTimestamp ConnectionRuntime::packet_timestamp(
-    std::int64_t source_time_microseconds) const noexcept
+    std::int64_t source_time_microseconds,
+    std::uint64_t now_microseconds) const noexcept
 {
     const std::int64_t relative = source_time_microseconds == 0
-        ? static_cast<std::int64_t>(now_microseconds())
+        ? static_cast<std::int64_t>(now_microseconds)
         : source_time_microseconds - origin_epoch_microseconds_;
     // A source time at or before the connection origin must not wrap to a large
     // 32-bit timestamp: the peer would read it as a value almost a full period
@@ -2381,6 +2403,9 @@ PacketTimestamp ConnectionRuntime::packet_timestamp(
 void ConnectionRuntime::sample_sender_buffer_statistics(
     std::uint64_t now) noexcept
 {
+    if (!statistics_.should_sample_sender_buffer(now)) {
+        return;
+    }
     const auto& sender = session_.send_buffer();
     statistics_.sample_sender_buffer(
         now, sender.size(),
@@ -2391,6 +2416,9 @@ void ConnectionRuntime::sample_sender_buffer_statistics(
 void ConnectionRuntime::sample_receiver_buffer_statistics(
     std::uint64_t now) noexcept
 {
+    if (!statistics_.should_sample_receiver_buffer(now)) {
+        return;
+    }
     const auto& receiver = session_.receive_buffer();
     statistics_.sample_receiver_buffer(
         now, receiver.occupied(),
@@ -2527,7 +2555,7 @@ MessageIoResult ConnectionRuntime::try_queue_message_locked(
     const SequenceNumber first_sequence =
         session_.send_buffer().next_sequence();
     const Error queued = session_.queue_message(message,
-        packet_timestamp(source_time_microseconds), in_order, now,
+        packet_timestamp(source_time_microseconds, now), in_order, now,
         expiration_microseconds, live_input_framing_per_packet());
     if (queued == Error::none) {
         statistics_.update_send_duration(now, true);
@@ -2594,7 +2622,7 @@ MessageIoResult ConnectionRuntime::queue_group_message(
             now, source_time_microseconds,
             origin_epoch_microseconds_, ttl_milliseconds);
     const Error queued = session_.queue_group_message(message, first_sequence,
-        message_number, packet_timestamp(source_time_microseconds), in_order,
+        message_number, packet_timestamp(source_time_microseconds, now), in_order,
         now, expiration_microseconds, live_input_framing_per_packet());
     if (queued == Error::buffer_too_small) {
         note_not_ready(SRT_EPOLL_OUT);
@@ -2883,10 +2911,10 @@ bool ConnectionRuntime::discard_received_before(
 bool ConnectionRuntime::discard_received_before_locked(
     SequenceNumber next_sequence) noexcept
 {
+    const std::uint64_t now = now_microseconds();
     const SequenceNumber previous_sequence =
         session_.receive_buffer().first_stored_sequence();
-    const Error result = session_.discard_received_before(
-        next_sequence, now_microseconds());
+    const Error result = session_.discard_received_before(next_sequence, now);
     if (result != Error::none) {
         return false;
     }
@@ -2899,8 +2927,8 @@ bool ConnectionRuntime::discard_received_before_locked(
         crypto_->note_accepted_receive_sequence(EncryptionKey::none,
             current_sequence.advanced(SequenceNumber::mask));
     }
-    sample_receiver_buffer_statistics(now_microseconds());
-    if (!session_.data_ready_at(now_microseconds())) {
+    sample_receiver_buffer_statistics(now);
+    if (!session_.data_ready_at(now)) {
         readiness_source_->note_not_ready(SRT_EPOLL_IN);
     }
     notify_readiness();
@@ -2951,7 +2979,7 @@ MessageIoResult ConnectionRuntime::queue_stream(
         const std::uint32_t message_number =
             session_.next_message_number();
         const auto queued = session_.queue_stream(
-            bytes, packet_timestamp(0), now, live_input_framing_per_packet());
+            bytes, packet_timestamp(0, now), now, live_input_framing_per_packet());
         if (queued) {
             statistics_.update_send_duration(now, true);
             sample_sender_buffer_statistics(now);
@@ -3091,7 +3119,7 @@ bool ConnectionRuntime::service_receiver_tlpktdrop_locked(
             return false;
         }
         receive_ready_.notify_all();
-        ReadinessSignal::notify();
+        notify_readiness();
     }
 
     const auto dropped =
@@ -3411,7 +3439,8 @@ bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
         return true;
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
-    std::array<std::byte, DatagramEnvelope::maximum_size> protected_control {};
+    // Kept uninitialized unless seal_control() writes [0, written).
+    std::array<std::byte, DatagramEnvelope::maximum_size> protected_control;
     if (options_.experimental_acp1()) {
         const auto decoded = decode_packet(bytes);
         if (!decoded) {
@@ -3579,7 +3608,7 @@ bool ConnectionRuntime::stageable_datagram(
 #endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
     // A controller may read what completion advances before the next pick.
-    return false;
+    return !session_.has_experimental_controller();
 #else
     return true;
 #endif
@@ -4229,6 +4258,34 @@ bool ConnectionRuntime::send_data(
             return false;
         }
         datagram_size = packet_header_size + prepared.bytes_written;
+    } else if (crypto_ != nullptr && crypto_->enabled()
+        && !encrypted_retransmission) {
+        if (packet.payload.size() > datagram.size() - packet_header_size) {
+            break_locked(0);
+            return false;
+        }
+        // Encode header only and encrypt out-of-place directly into datagram,
+        // avoiding an intermediate plaintext copy.
+        const auto encoded_header = encode_packet(view, datagram);
+        auto payload = std::span {datagram}.subspan(
+            packet_header_size, packet.payload.size());
+        EncryptionKey key = EncryptionKey::none;
+        if (!encoded_header
+            || encoded_header.bytes_written != packet_header_size
+            || crypto_->encrypt(
+                   packet.header.sequence, packet.payload, payload, key)
+                != Error::none
+            || key != view.data.encryption_key) {
+            break_locked(0);
+            return false;
+        }
+        if (session_.preserve_encrypted_payload(
+                packet.header.sequence, key, payload)
+            != Error::none) {
+            break_locked(0);
+            return false;
+        }
+        datagram_size = packet_header_size + packet.payload.size();
     } else {
         view.payload = packet.payload;
         const auto encoded = encode_packet(view, datagram);
@@ -4237,24 +4294,6 @@ bool ConnectionRuntime::send_data(
             return false;
         }
         datagram_size = encoded.bytes_written;
-        if (crypto_ != nullptr && crypto_->enabled()
-            && !encrypted_retransmission) {
-            auto payload = std::span {datagram}.subspan(
-                packet_header_size, packet.payload.size());
-            EncryptionKey key = EncryptionKey::none;
-            if (crypto_->encrypt(packet.header.sequence, payload, payload, key)
-                    != Error::none
-                || key != view.data.encryption_key) {
-                break_locked(0);
-                return false;
-            }
-            if (session_.preserve_encrypted_payload(
-                    packet.header.sequence, key, payload)
-                != Error::none) {
-                break_locked(0);
-                return false;
-            }
-        }
     }
     const std::size_t application_payload_size = authenticated_data
             && encrypted_retransmission
@@ -4371,7 +4410,8 @@ bool ConnectionRuntime::send_filter_control(
             crypto_->active_sender_key();
     }
     view.payload = packet->payload;
-    std::array<std::byte, maximum_data_payload_size> authenticated_parity {};
+    // seal_fec() writes [0, written) and encode_packet() writes [0, bytes_written).
+    std::array<std::byte, maximum_data_payload_size> authenticated_parity;
     if (options_.session_authentication()) {
         std::size_t written = 0;
         if (crypto_ == nullptr || crypto_->session_authentication() == nullptr
@@ -4383,7 +4423,7 @@ bool ConnectionRuntime::send_filter_control(
         }
         view.payload = std::span {authenticated_parity}.first(written);
     }
-    std::array<std::byte, 1500> datagram{};
+    std::array<std::byte, 1500> datagram;
     const auto encoded = encode_packet(view, datagram);
     if (!encoded) {
         break_locked(0);
@@ -4396,68 +4436,58 @@ bool ConnectionRuntime::send_filter_control(
 
 bool ConnectionRuntime::fec_encoder_active() const noexcept
 {
-    return row_fec_encoder_.has_value()
-        || column_fec_encoder_.has_value()
-        || matrix_fec_encoder_.has_value();
+    return row_fec_encoder_ != nullptr || column_fec_encoder_ != nullptr
+        || matrix_fec_encoder_ != nullptr;
 }
 
 Error ConnectionRuntime::feed_fec_source(
     const PacketView& wire_packet) noexcept
 {
-    if (row_fec_encoder_.has_value()) {
-        return row_fec_encoder_->feed_source(
-            wire_packet);
+    if (row_fec_encoder_) {
+        return row_fec_encoder_->feed_source(wire_packet);
     }
-    if (column_fec_encoder_.has_value()) {
-        return column_fec_encoder_->feed_source(
-            wire_packet);
+    if (column_fec_encoder_) {
+        return column_fec_encoder_->feed_source(wire_packet);
     }
-    if (matrix_fec_encoder_.has_value()) {
-        return matrix_fec_encoder_->feed_source(
-            wire_packet);
+    if (matrix_fec_encoder_) {
+        return matrix_fec_encoder_->feed_source(wire_packet);
     }
     return Error::invalid_state;
 }
 
 bool ConnectionRuntime::fec_control_ready() const noexcept
 {
-    if (row_fec_encoder_.has_value()) {
-        return row_fec_encoder_
-            ->control_packet_ready();
+    if (row_fec_encoder_) {
+        return row_fec_encoder_->control_packet_ready();
     }
-    if (column_fec_encoder_.has_value()) {
-        return column_fec_encoder_
-            ->control_packet_ready();
+    if (column_fec_encoder_) {
+        return column_fec_encoder_->control_packet_ready();
     }
-    return matrix_fec_encoder_.has_value()
-        && matrix_fec_encoder_
-            ->control_packet_ready();
+    return matrix_fec_encoder_ && matrix_fec_encoder_->control_packet_ready();
 }
 
 std::optional<OutboundPacket>
 ConnectionRuntime::fec_control_packet() const noexcept
 {
-    if (row_fec_encoder_.has_value()) {
+    if (row_fec_encoder_) {
         return row_fec_encoder_->control_packet();
     }
-    if (column_fec_encoder_.has_value()) {
-        return column_fec_encoder_
-            ->control_packet();
+    if (column_fec_encoder_) {
+        return column_fec_encoder_->control_packet();
     }
-    return matrix_fec_encoder_.has_value()
+    return matrix_fec_encoder_
         ? matrix_fec_encoder_->control_packet()
         : std::nullopt;
 }
 
 void ConnectionRuntime::consume_fec_control() noexcept
 {
-    if (row_fec_encoder_.has_value()) {
+    if (row_fec_encoder_) {
         row_fec_encoder_->consume_control_packet();
-    } else if (column_fec_encoder_.has_value()) {
+    } else if (column_fec_encoder_) {
         column_fec_encoder_->consume_control_packet();
-    } else if (matrix_fec_encoder_.has_value()) {
-        matrix_fec_encoder_
-            ->consume_control_packet();
+    } else if (matrix_fec_encoder_) {
+        matrix_fec_encoder_->consume_control_packet();
     }
 }
 
@@ -4468,7 +4498,8 @@ bool ConnectionRuntime::authenticate_fec_recovery(
         return false;
     const auto protected_payload = decode_protected_payload(packet.payload,
         options_.payload_budget(peer_.wire_family(), CryptoMode::aes_gcm));
-    std::array<std::byte, maximum_data_payload_size> plaintext {};
+    // crypto_->open() writes the plaintext prefix or erases it on rejection.
+    std::array<std::byte, maximum_data_payload_size> plaintext;
     CryptoSession::PendingReceivePosition unused_position;
     if (!protected_payload || protected_payload.payload.ciphertext.empty()
         || crypto_->open(packet.data, protected_payload.payload.ciphertext,
@@ -4485,9 +4516,8 @@ bool ConnectionRuntime::authenticate_fec_recovery(
 
 bool ConnectionRuntime::fec_decoder_active() const noexcept
 {
-    return row_fec_decoder_.has_value()
-        || column_fec_decoder_.has_value()
-        || matrix_fec_decoder_.has_value();
+    return row_fec_decoder_ != nullptr || column_fec_decoder_ != nullptr
+        || matrix_fec_decoder_ != nullptr;
 }
 
 ConnectionRuntime::FecReceiveBatch
@@ -4496,7 +4526,7 @@ ConnectionRuntime::receive_fec_packet(
 {
     const SequenceNumber receive_floor =
         session_.receive_buffer().first_stored_sequence();
-    if (matrix_fec_decoder_.has_value()) {
+    if (matrix_fec_decoder_) {
         const auto result =
             matrix_fec_decoder_->receive(wire_packet, receive_floor);
         return {
@@ -4511,9 +4541,9 @@ ConnectionRuntime::receive_fec_packet(
     }
     RowFecReceiveResult result{
         .error = Error::invalid_state};
-    if (row_fec_decoder_.has_value()) {
+    if (row_fec_decoder_) {
         result = row_fec_decoder_->receive(wire_packet, receive_floor);
-    } else if (column_fec_decoder_.has_value()) {
+    } else if (column_fec_decoder_) {
         result = column_fec_decoder_->receive(wire_packet, receive_floor);
     }
     std::span<const PacketView> reconstructed;
@@ -4773,29 +4803,43 @@ bool ConnectionRuntime::service_key_rotation(
         return true;
     }
     const auto& rtt = session_.rtt();
-    // Peer ACK estimates are unauthenticated. Do not let one estimate defer
-    // retries beyond half the locally configured peer-idle horizon. Large
-    // legitimate RTT profiles can raise that horizon without changing keys.
-    const auto retry_ceiling =
-        std::max<std::uint64_t>(10'000U, peer_idle_timeout_microseconds_ / 2U);
-    const std::uint64_t retry_interval_microseconds = rtt.has_sample()
-        ? std::min(retry_ceiling,
-              std::max<std::uint64_t>(
-                  10'000U, 3ULL * rtt.smoothed_microseconds() / 2ULL))
-        : std::min<std::uint64_t>(100'000U, retry_ceiling);
-    // Cover two lost attempts, a successful round trip and scheduling/RTT
-    // variation. A bounded observed peak also counts TTL/group sequence gaps.
-    const std::uint64_t horizon =
-        std::min<std::uint64_t>(peer_idle_timeout_microseconds_,
-            (rtt.has_sample() ? rtt.smoothed_microseconds() : 100'000U)
-                + 2U * retry_interval_microseconds
-                + 4ULL * rtt.variation_microseconds() + 10'000U);
-    const auto maximum = std::numeric_limits<std::uint64_t>::max();
-    const auto scaled = key_peak_sequence_rate_ > maximum / horizon
-        ? maximum
-        : key_peak_sequence_rate_ * horizon;
-    crypto_->set_preannouncement_floor(
-        scaled / 1'000'000U + (scaled % 1'000'000U != 0U ? 1U : 0U));
+    const bool rtt_has_sample = rtt.has_sample();
+    const std::uint32_t rtt_smoothed = rtt.smoothed_microseconds();
+    const std::uint32_t rtt_variation = rtt.variation_microseconds();
+    if (!key_floor_cache_valid_ || rtt_has_sample != cached_key_rtt_has_sample_
+        || rtt_smoothed != cached_key_rtt_smoothed_
+        || rtt_variation != cached_key_rtt_variation_
+        || key_peak_sequence_rate_ != cached_key_peak_rate_) {
+        // Peer ACK estimates are unauthenticated. Do not let one estimate defer
+        // retries beyond half the locally configured peer-idle horizon. Large
+        // legitimate RTT profiles can raise that horizon without changing keys.
+        const auto retry_ceiling = std::max<std::uint64_t>(
+            10'000U, peer_idle_timeout_microseconds_ / 2U);
+        cached_key_retry_interval_ = rtt_has_sample
+            ? std::min(retry_ceiling,
+                  std::max<std::uint64_t>(10'000U, 3ULL * rtt_smoothed / 2ULL))
+            : std::min<std::uint64_t>(100'000U, retry_ceiling);
+        // Cover two lost attempts, a successful round trip and scheduling/RTT
+        // variation. A bounded observed peak also counts TTL/group sequence gaps.
+        const std::uint64_t horizon =
+            std::min<std::uint64_t>(peer_idle_timeout_microseconds_,
+                (rtt_has_sample ? rtt_smoothed : 100'000U)
+                    + 2U * cached_key_retry_interval_
+                    + 4ULL * rtt_variation + 10'000U);
+        const auto maximum = std::numeric_limits<std::uint64_t>::max();
+        const auto scaled = key_peak_sequence_rate_ > maximum / horizon
+            ? maximum
+            : key_peak_sequence_rate_ * horizon;
+        crypto_->set_preannouncement_floor(
+            scaled / 1'000'000U + (scaled % 1'000'000U != 0U ? 1U : 0U));
+        cached_key_rtt_has_sample_ = rtt_has_sample;
+        cached_key_rtt_smoothed_ = rtt_smoothed;
+        cached_key_rtt_variation_ = rtt_variation;
+        cached_key_peak_rate_ = key_peak_sequence_rate_;
+        key_floor_cache_valid_ = true;
+    }
+    const std::uint64_t retry_interval_microseconds =
+        cached_key_retry_interval_;
     if (crypto_->prepare_rotation() != Error::none) {
         break_locked(0);
         return false;
@@ -5723,7 +5767,16 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         return;
     }
 
-    const std::uint64_t now = now_microseconds();
+    std::uint64_t now = 0U;
+    if (now_function_ == nullptr && ingress.has_value()) {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                *ingress - origin_)
+                .count();
+        now = elapsed <= 0 ? 0U : static_cast<std::uint64_t>(elapsed);
+    } else {
+        now = now_microseconds();
+    }
     statistics_.update_send_duration(
         now, session_.send_buffer().size() != 0U);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_FILTERS
@@ -6110,13 +6163,14 @@ bool ConnectionRuntime::process_handshake(
             return false;
         Acp1Transcript replay_transcript {};
         if (options_.experimental_acp1()) {
-            if (acp1_caller_transcript_.size == 0U
+            if (acp1_caller_transcript_ == nullptr
+                || acp1_caller_transcript_->size == 0U
                 || !message.has_handshake_extension
                 || message.extension_type
                     != HandshakeExtensionType::handshake_response)
                 return false;
             replay_transcript = acp1_transcript_with_wire_responder(
-                acp1_caller_transcript_, message);
+                *acp1_caller_transcript_, message);
         }
         if (!crypto_->session_authentication()->verify_handshake(false,
                 message.key_material.view(), message.session_authentication,
@@ -6389,7 +6443,8 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         if (pending_datagram_size_ != 0U) {
             break;
         }
-        if (fec_control_ready() && !retransmission_ready(now_microseconds())) {
+        const bool retransmission = retransmission_ready(packet_time);
+        if (fec_control_ready() && !retransmission) {
             // ARQ-first FEC: a ready repair packet is withheld while two ARQ
             // rounds still fit the negotiated latency window. Withholding
             // costs no bandwidth, so it is decided before pacing.
@@ -6434,7 +6489,7 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
             continue;
         }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_FILTERS
-        if (experimental_filter_ && !retransmission_ready(now_microseconds())) {
+        if (experimental_filter_ && !retransmission) {
             if (const auto repair = experimental_filter_->pending()) {
                 pacer_.set_rate(session_.live_pacing_rate_bytes_per_second());
                 if (!pacer_.query(packet_time, 0).ready)
@@ -6451,9 +6506,9 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
             }
         }
 #endif
-        if (crypto_ != nullptr && crypto_->enabled()
-            && !retransmission_ready(now_microseconds())) {
-            const auto candidate = session_.send_buffer().peek_new_packet();
+        std::optional<OutboundPacket> candidate;
+        if (crypto_ != nullptr && crypto_->enabled() && !retransmission) {
+            candidate = session_.send_buffer().peek_new_packet();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
             if (live_ag1_ && !live_ag1_->member && candidate.has_value()) {
                 const auto limits = ag1::key_lifetime_limits();
@@ -6499,14 +6554,11 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         }
         // New data needs the next key acknowledgement. A retransmission
         // already owns its original ciphertext and does not depend on it.
-        if (crypto_ != nullptr && crypto_->enabled()
+        if (crypto_ != nullptr && crypto_->enabled() && !retransmission
             && !crypto_->ready_to_send_data()
-            && !(session_.send_buffer().peek_new_packet()
-                && session_.send_buffer().peek_new_packet()->canonical_group)
-            && !retransmission_ready(now_microseconds())) {
+            && !(candidate && candidate->canonical_group)) {
             break;
         }
-        const bool retransmission = retransmission_ready(now_microseconds());
         if (!retransmission
             && group_data_egress_.mode == GroupDataEgress::Mode::suppress) {
             // No datagram leaves here, so neither pacing nor the flow
@@ -6559,12 +6611,13 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
     }
 #endif
 
+    const std::uint64_t current = now_microseconds();
     if (group_budget_pending_)
-        return group_budget_poll_result(now_microseconds());
+        return group_budget_poll_result(current);
     if (pending_datagram_size_ != 0U) {
-        return pending_send_poll_result(now_microseconds());
+        return pending_send_poll_result(current);
     }
-    const bool retransmission = retransmission_ready(now_microseconds());
+    const bool retransmission = retransmission_ready(current);
     const bool pending = session_.has_pending_send_work();
     std::size_t effective_window = flow_window_packets_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
@@ -6596,14 +6649,15 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
     // runnable work makes the channel spin and can starve the peer that must
     // produce the response, especially when another group member is behind a
     // black hole. Flow-window waits have the same inbound-event dependency.
-    const bool crypto_blocked = !retransmission && crypto_ != nullptr
-        && crypto_->enabled() && !crypto_->ready_to_send_data()
-        && !(session_.send_buffer().peek_new_packet()
-            && session_.send_buffer().peek_new_packet()->canonical_group);
-    statistics_.update_key_pause(now_microseconds(), crypto_blocked && pending);
+    bool crypto_blocked = false;
+    if (!retransmission && crypto_ != nullptr && crypto_->enabled()
+        && !crypto_->ready_to_send_data()) {
+        const auto next_new = session_.send_buffer().peek_new_packet();
+        crypto_blocked = !(next_new && next_new->canonical_group);
+    }
+    statistics_.update_key_pause(current, crypto_blocked && pending);
     const bool paced_work =
         filter_pending || (pending && !flow_blocked && !crypto_blocked);
-    const std::uint64_t current = now_microseconds();
     auto retirement_deadline = session_.next_sender_retirement_deadline();
     const auto receive_gap_deadline =
         session_.next_sensor_receive_gap_deadline();
@@ -6822,7 +6876,8 @@ void ConnectionRuntime::notify_idle_expiry_locked(std::uint64_t now) noexcept
     std::span<const std::byte> bytes =
         std::span {datagram}.first(encoded.bytes_written);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
-    std::array<std::byte, DatagramEnvelope::maximum_size> protected_control {};
+    // Kept uninitialized unless seal_control() writes [0, written).
+    std::array<std::byte, DatagramEnvelope::maximum_size> protected_control;
     if (options_.experimental_acp1()) {
         std::size_t written = 0;
         if (crypto_ == nullptr || crypto_->session_authentication() == nullptr
@@ -7444,16 +7499,14 @@ SocketReadinessSnapshot ConnectionRuntime::readiness_snapshot(
         return readiness;
     }
     const bool data_ready = !locally_closed_ && session_.data_ready_at(now);
-    const auto wakeup = locally_closed_ ? std::nullopt
-        : data_ready ? std::optional<Clock::time_point> {Clock::now()}
-                     : next_receive_wakeup_locked(now);
+    const auto wakeup = (locally_closed_ || data_ready)
+        ? std::nullopt
+        : next_receive_wakeup_locked(now);
     if ((socket_broken || broken_) && peer_closed_) {
-        if (wakeup.has_value()) {
-            if (data_ready) {
-                readiness.events = SRT_EPOLL_IN;
-            } else {
-                readiness.read_wakeup = wakeup;
-            }
+        if (data_ready) {
+            readiness.events = SRT_EPOLL_IN;
+        } else if (wakeup.has_value()) {
+            readiness.read_wakeup = wakeup;
         } else {
             readiness.events = SRT_EPOLL_IN | SRT_EPOLL_OUT | SRT_EPOLL_ERR;
         }

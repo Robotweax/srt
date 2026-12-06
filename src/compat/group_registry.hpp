@@ -386,8 +386,9 @@ public:
     [[nodiscard]] int set_io_option(
         SRTSOCKET group, SRT_SOCKOPT option,
         const void* value, int value_size) noexcept;
-    void note_receive_activity(SRTSOCKET group, std::uint64_t group_generation,
-        SRTSOCKET socket, std::uint64_t member_generation) noexcept;
+    bool note_receive_activity(SRTSOCKET group,
+        std::uint64_t group_generation, SRTSOCKET socket,
+        std::uint64_t member_generation) noexcept;
     void note_io_result(
         SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation,

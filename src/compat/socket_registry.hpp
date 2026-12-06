@@ -172,6 +172,7 @@ struct SocketRecord {
     std::uint64_t group_generation = 0;
     bool coordinated_member = false;
     std::uint64_t member_generation = 0;
+    std::atomic<std::uint64_t> receive_activity_reported_generation {0};
     SRT_GROUP_TYPE group_type = SRT_GTYPE_UNDEFINED;
     std::uint16_t group_weight = 0;
     // Endpoint-only Backup override; zero inherits the group's minimum.

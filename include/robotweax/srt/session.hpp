@@ -436,6 +436,10 @@ public:
         std::uint64_t now) noexcept;
     [[nodiscard]] Error poll_experimental_controller(
         std::uint64_t now) noexcept;
+    [[nodiscard]] bool has_experimental_controller() const noexcept
+    {
+        return static_cast<bool>(experimental_controller_);
+    }
     [[nodiscard]] Error experimental_controller_error() const noexcept
     {
         return experimental_error_;

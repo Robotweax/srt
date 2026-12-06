@@ -263,6 +263,7 @@ RuntimeScheduler::SubmitStatus RuntimeScheduler::submit(
     }
 
     Shard& shard = *shards_[shard_for(affinity)];
+    bool should_notify = false;
     {
         std::lock_guard lock(shard.mutex);
         if (!accepting_.load(std::memory_order_relaxed)
@@ -270,17 +271,21 @@ RuntimeScheduler::SubmitStatus RuntimeScheduler::submit(
             rejected_stopped_.fetch_add(1U, std::memory_order_relaxed);
             return SubmitStatus::stopped;
         }
-        if (shard.size == shard.entries.size()) {
-            rejected_full_.fetch_add(1U, std::memory_order_relaxed);
+        const std::size_t capacity = shard.entries.size();
+        if (shard.size == capacity) {
+            ++shard.rejected_full;
             return SubmitStatus::full;
         }
-        const std::size_t tail =
-            (shard.head + shard.size) % shard.entries.size();
+        const std::size_t sum = shard.head + shard.size;
+        const std::size_t tail = sum >= capacity ? sum - capacity : sum;
         shard.entries[tail] = std::move(task);
         ++shard.size;
-        accepted_.fetch_add(1U, std::memory_order_relaxed);
+        ++shard.accepted;
+        should_notify = shard.waiting;
     }
-    shard.ready.notify_one();
+    if (should_notify) {
+        shard.ready.notify_one();
+    }
     return SubmitStatus::accepted;
 }
 
@@ -300,6 +305,7 @@ RuntimeScheduler::ScheduleResult RuntimeScheduler::schedule_at(
     const std::size_t shard_index = shard_for(affinity);
     Shard& shard = *shards_[shard_index];
     TimerToken token;
+    bool should_notify = false;
     {
         std::lock_guard lock(shard.mutex);
         if (!accepting_.load(std::memory_order_relaxed)
@@ -308,7 +314,7 @@ RuntimeScheduler::ScheduleResult RuntimeScheduler::schedule_at(
             return {.status = SubmitStatus::stopped};
         }
         if (shard.free_timer_slots.empty()) {
-            rejected_full_.fetch_add(1U, std::memory_order_relaxed);
+            ++shard.rejected_full;
             return {.status = SubmitStatus::full};
         }
         const std::size_t slot = shard.add_timer(std::move(task), deadline);
@@ -317,10 +323,15 @@ RuntimeScheduler::ScheduleResult RuntimeScheduler::schedule_at(
             .slot = slot,
             .generation = shard.timer_slots[slot].generation,
         };
-        accepted_.fetch_add(1U, std::memory_order_relaxed);
-        timers_scheduled_.fetch_add(1U, std::memory_order_relaxed);
+        ++shard.accepted;
+        ++shard.timers_scheduled;
+        should_notify = shard.waiting
+            && (!shard.waiting_deadline.has_value()
+                || deadline < *shard.waiting_deadline);
     }
-    shard.ready.notify_one();
+    if (should_notify) {
+        shard.ready.notify_one();
+    }
     return {
         .status = SubmitStatus::accepted,
         .token = token,
@@ -344,7 +355,7 @@ bool RuntimeScheduler::cancel_timer(TimerToken token) noexcept
             return false;
         }
         canceled = shard.remove_timer(slot.heap_position);
-        timers_canceled_.fetch_add(1U, std::memory_order_relaxed);
+        ++shard.timers_canceled;
     }
     // Removing a timer cannot make the next deadline earlier. A worker
     // sleeping until the old deadline may wake early, but cannot miss work.
@@ -413,6 +424,7 @@ RuntimeScheduler::SubmitStatus RuntimeScheduler::notify_service(
     if (!accepting_.load(std::memory_order_acquire))
         return SubmitStatus::stopped;
     auto& shard = *shards_[token.shard];
+    bool should_notify = false;
     {
         std::lock_guard lock(shard.mutex);
         if (!accepting_.load(std::memory_order_relaxed) || shard.stop_requested)
@@ -422,15 +434,18 @@ RuntimeScheduler::SubmitStatus RuntimeScheduler::notify_service(
         auto& slot = shard.service_slots[token.slot];
         if (!slot.reserved || slot.generation != token.generation)
             return SubmitStatus::invalid;
-        service_wakes_.fetch_add(1U, std::memory_order_relaxed);
+        ++shard.service_wakes;
         if (slot.pending)
-            service_coalesced_.fetch_add(1U, std::memory_order_relaxed);
+            ++shard.service_coalesced;
         else {
             slot.pending = true;
             ++shard.service_pending;
+            should_notify = shard.waiting;
         }
     }
-    shard.ready.notify_one();
+    if (should_notify) {
+        shard.ready.notify_one();
+    }
     return SubmitStatus::accepted;
 }
 
@@ -443,6 +458,7 @@ RuntimeScheduler::SubmitStatus RuntimeScheduler::schedule_service_at(
     if (!accepting_.load(std::memory_order_acquire))
         return SubmitStatus::stopped;
     auto& shard = *shards_[token.shard];
+    bool should_notify = false;
     {
         std::lock_guard lock(shard.mutex);
         if (!accepting_.load(std::memory_order_relaxed) || shard.stop_requested)
@@ -452,9 +468,17 @@ RuntimeScheduler::SubmitStatus RuntimeScheduler::schedule_service_at(
         auto& slot = shard.service_slots[token.slot];
         if (!slot.reserved || slot.generation != token.generation)
             return SubmitStatus::invalid;
+        if (!slot.deadline.has_value()) {
+            ++shard.service_timer_count;
+        }
         slot.deadline = deadline;
+        should_notify = shard.waiting
+            && (!shard.waiting_deadline.has_value()
+                || deadline < *shard.waiting_deadline);
     }
-    shard.ready.notify_one();
+    if (should_notify) {
+        shard.ready.notify_one();
+    }
     return SubmitStatus::accepted;
 }
 
@@ -472,6 +496,7 @@ bool RuntimeScheduler::cancel_service_timer(ServiceToken token) noexcept
         || !slot.deadline.has_value())
         return false;
     slot.deadline.reset();
+    --shard.service_timer_count;
     // Cancellation cannot advance a deadline; an early clock wake is harmless.
     return true;
 }
@@ -491,7 +516,10 @@ bool RuntimeScheduler::release_service(ServiceToken token) noexcept
         if (!slot.reserved || slot.generation != token.generation)
             return false;
         slot.reserved = false;
-        slot.deadline.reset();
+        if (slot.deadline.has_value()) {
+            slot.deadline.reset();
+            --shard.service_timer_count;
+        }
         if (slot.pending) {
             slot.pending = false;
             --shard.service_pending;
@@ -553,9 +581,10 @@ void RuntimeScheduler::stop() noexcept
             slot.deadline.reset();
         }
         shard->service_pending = 0;
+        shard->service_timer_count = 0;
         while (!shard->timer_heap.empty()) {
             Task canceled = shard->remove_timer(0U);
-            timers_canceled_.fetch_add(1U, std::memory_order_relaxed);
+            ++shard->timers_canceled;
             lock.unlock();
             canceled = {};
             lock.lock();
@@ -603,28 +632,28 @@ RuntimeScheduler::Snapshot RuntimeScheduler::snapshot() const noexcept
             * configuration_.queue_capacity_per_shard,
         .timer_capacity = configuration_.shard_count
             * configuration_.timer_capacity_per_shard,
-        .accepted = accepted_.load(std::memory_order_relaxed),
-        .completed = completed_.load(std::memory_order_acquire),
-        .rejected_full = rejected_full_.load(std::memory_order_relaxed),
         .rejected_stopped = rejected_stopped_.load(std::memory_order_relaxed),
         .rejected_invalid = rejected_invalid_.load(std::memory_order_relaxed),
-        .timers_scheduled = timers_scheduled_.load(std::memory_order_relaxed),
-        .timers_canceled = timers_canceled_.load(std::memory_order_relaxed),
         .accepting = accepting_.load(std::memory_order_acquire),
         .service_capacity = configuration_.shard_count
             * configuration_.service_capacity_per_shard,
         .service_storage_bytes = configuration_.shard_count
             * configuration_.service_capacity_per_shard
             * sizeof(Shard::ServiceSlot),
-        .service_wakes = service_wakes_.load(std::memory_order_relaxed),
-        .service_coalesced = service_coalesced_.load(std::memory_order_relaxed),
-        .service_runs = service_runs_.load(std::memory_order_acquire),
     };
     for (const auto& shard : shards_) {
         std::lock_guard lock(shard->mutex);
         result.queued += shard->size;
         result.timers += shard->timer_heap.size();
         result.executing += shard->executing ? 1U : 0U;
+        result.accepted += shard->accepted;
+        result.completed += shard->completed;
+        result.rejected_full += shard->rejected_full;
+        result.timers_scheduled += shard->timers_scheduled;
+        result.timers_canceled += shard->timers_canceled;
+        result.service_wakes += shard->service_wakes;
+        result.service_coalesced += shard->service_coalesced;
+        result.service_runs += shard->service_runs;
         for (const auto& slot : shard->service_slots) {
             result.services_reserved += slot.reserved ? 1U : 0U;
             result.services_pending += slot.pending ? 1U : 0U;
@@ -646,36 +675,69 @@ void RuntimeScheduler::run(std::size_t shard_index) noexcept
     Shard& shard = *shards_[shard_index];
     std::optional<std::chrono::steady_clock::time_point> idle_timer_wake;
     std::uint64_t idle_timer_order_limit = 0;
+    Task previous_task;
+    bool had_previous = false;
+    std::optional<std::size_t> previous_service;
     for (;;) {
         Task task;
+        Task retired;
         bool timer_dispatch = false;
         std::optional<std::size_t> service_dispatch;
         std::optional<std::chrono::steady_clock::time_point> timer_wake;
         {
             std::unique_lock lock(shard.mutex);
+            if (had_previous) {
+                shard.executing = false;
+                if (previous_service.has_value()) {
+                    auto& slot = shard.service_slots[*previous_service];
+                    slot.executing = false;
+                    if (!slot.reserved) {
+                        retired = std::move(slot.task);
+                        slot.task = {};
+                    }
+                    ++shard.service_runs;
+                } else {
+                    ++shard.completed;
+                }
+                had_previous = false;
+                previous_service.reset();
+            }
             for (;;) {
                 std::optional<std::chrono::steady_clock::time_point>
                     wake_deadline;
-                std::optional<std::chrono::steady_clock::time_point>
-                    service_now;
-                for (auto& slot : shard.service_slots) {
-                    if (!slot.deadline.has_value())
-                        continue;
-                    if (!service_now.has_value())
-                        service_now = std::chrono::steady_clock::now();
-                    if (*service_now >= *slot.deadline) {
-                        slot.deadline.reset();
-                        if (!slot.pending) {
-                            slot.pending = true;
-                            ++shard.service_pending;
+                std::optional<std::chrono::steady_clock::time_point> now_cache;
+                const auto current_now = [&]() noexcept {
+                    if (!now_cache.has_value()) {
+                        now_cache = std::chrono::steady_clock::now();
+                    }
+                    return *now_cache;
+                };
+                if (shard.service_timer_count != 0U) {
+                    std::size_t remaining_timers = shard.service_timer_count;
+                    const auto now = current_now();
+                    for (auto& slot : shard.service_slots) {
+                        if (!slot.deadline.has_value()) {
+                            continue;
                         }
-                    } else if (!wake_deadline.has_value()
-                        || *slot.deadline < *wake_deadline)
-                        wake_deadline = slot.deadline;
+                        if (now >= *slot.deadline) {
+                            slot.deadline.reset();
+                            --shard.service_timer_count;
+                            if (!slot.pending) {
+                                slot.pending = true;
+                                ++shard.service_pending;
+                            }
+                        } else if (!wake_deadline.has_value()
+                            || *slot.deadline < *wake_deadline) {
+                            wake_deadline = slot.deadline;
+                        }
+                        if (--remaining_timers == 0U) {
+                            break;
+                        }
+                    }
                 }
                 const bool timer_due = shard.service_pending != 0U
                     && !shard.timer_heap.empty()
-                    && std::chrono::steady_clock::now()
+                    && current_now()
                         >= shard.timer_slots[shard.timer_heap.front()].deadline;
                 // Alternate services with ordinary work. Ordinary turns also
                 // alternate due timers and FIFO jobs, so a rearming timer
@@ -683,11 +745,11 @@ void RuntimeScheduler::run(std::size_t shard_index) noexcept
                 if (shard.service_pending != 0U
                     && (shard.service_turn
                         || (!timer_due && shard.size == 0U))) {
-                    for (std::size_t count = 0;
-                        count < shard.service_slots.size(); ++count) {
+                    const std::size_t slot_count = shard.service_slots.size();
+                    for (std::size_t count = 0; count < slot_count; ++count) {
                         const auto index = shard.next_service;
                         shard.next_service =
-                            (index + 1U) % shard.service_slots.size();
+                            index + 1U == slot_count ? 0U : index + 1U;
                         auto& slot = shard.service_slots[index];
                         if (!slot.pending)
                             continue;
@@ -706,7 +768,7 @@ void RuntimeScheduler::run(std::size_t shard_index) noexcept
                     const std::size_t timer_slot = shard.timer_heap.front();
                     const auto deadline =
                         shard.timer_slots[timer_slot].deadline;
-                    if (std::chrono::steady_clock::now() >= deadline
+                    if (current_now() >= deadline
                         && (shard.timer_turn || shard.size == 0U)) {
                         // Reuse the same idle wake for the timers already due
                         // at that wake. Time spent in preceding callbacks is
@@ -732,11 +794,23 @@ void RuntimeScheduler::run(std::size_t shard_index) noexcept
                     idle_timer_wake.reset();
                     task = std::move(shard.entries[shard.head]);
                     shard.entries[shard.head] = {};
-                    shard.head = (shard.head + 1U) % shard.entries.size();
+                    const std::size_t next_head = shard.head + 1U;
+                    shard.head =
+                        next_head == shard.entries.size() ? 0U : next_head;
                     --shard.size;
                     shard.service_turn = true;
                     shard.timer_turn = true;
                     break;
+                }
+                // Release finished/retired task contexts strictly outside
+                // shard.mutex before exiting or parking on the CV.
+                if (previous_task.context != nullptr
+                    || retired.context != nullptr) {
+                    lock.unlock();
+                    retired = {};
+                    previous_task = {};
+                    lock.lock();
+                    continue;
                 }
                 if (shard.stop_requested) {
                     return;
@@ -749,10 +823,17 @@ void RuntimeScheduler::run(std::size_t shard_index) noexcept
                 }
                 if (!wake_deadline.has_value()) {
                     idle_timer_wake.reset();
+                    shard.waiting = true;
+                    shard.waiting_deadline.reset();
                     shard.ready.wait(lock);
+                    shard.waiting = false;
                     continue;
                 }
+                shard.waiting = true;
+                shard.waiting_deadline = *wake_deadline;
                 shard.ready.wait_until(lock, *wake_deadline);
+                shard.waiting = false;
+                shard.waiting_deadline.reset();
                 const auto woke_at = std::chrono::steady_clock::now();
                 idle_timer_wake = woke_at >= *wake_deadline
                     ? std::optional {woke_at}
@@ -764,29 +845,19 @@ void RuntimeScheduler::run(std::size_t shard_index) noexcept
             }
             shard.executing = true;
         }
+        // Destroy finished/retired task contexts outside shard.mutex before
+        // running the newly picked callback.
+        retired = {};
+        previous_task = {};
 
         if (timer_dispatch && task.timer_function != nullptr) {
             task.timer_function(task.context.get(), timer_wake);
         } else {
             task.function(task.context.get());
         }
-        Task retired;
-        {
-            std::lock_guard lock(shard.mutex);
-            shard.executing = false;
-            if (service_dispatch.has_value()) {
-                auto& slot = shard.service_slots[*service_dispatch];
-                slot.executing = false;
-                if (!slot.reserved) {
-                    retired = std::move(slot.task);
-                    slot.task = {};
-                }
-            }
-        }
-        if (service_dispatch.has_value())
-            service_runs_.fetch_add(1U, std::memory_order_release);
-        else
-            completed_.fetch_add(1U, std::memory_order_release);
+        previous_task = std::move(task);
+        previous_service = service_dispatch;
+        had_previous = true;
     }
 }
 

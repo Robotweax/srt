@@ -6698,16 +6698,20 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     // One bounded scratch batch avoids repeated full-inbox compaction. The
     // route is already installed, so excess or unencodable queued duplicates
     // can be dropped; a valid retry arrives directly in the setup inbox.
-    const auto queued_handshakes = std::unique_ptr<HandshakeEnvelope[]>(
-        new (std::nothrow) HandshakeEnvelope[setup_inbox_capacity]);
-    if (queued_handshakes == nullptr) {
-        return close_with_error(SRT_ENOBUF);
-    }
-    const auto extracted = listener_inbox->extract_matching(
-        {queued_handshakes.get(), setup_inbox_capacity}, initial.peer,
-        caller_socket_id);
-    for (std::size_t index = 0; index < extracted.copied; ++index) {
-        (void)enqueue_setup_handshake(*setup_inbox, queued_handshakes[index]);
+    // Skip allocating the scratch batch when the listener inbox is already empty.
+    if (!listener_inbox->empty()) {
+        const auto queued_handshakes = std::unique_ptr<HandshakeEnvelope[]>(
+            new (std::nothrow) HandshakeEnvelope[setup_inbox_capacity]);
+        if (queued_handshakes == nullptr) {
+            return close_with_error(SRT_ENOBUF);
+        }
+        const auto extracted = listener_inbox->extract_matching(
+            {queued_handshakes.get(), setup_inbox_capacity}, initial.peer,
+            caller_socket_id);
+        for (std::size_t index = 0; index < extracted.copied; ++index) {
+            (void)enqueue_setup_handshake(
+                *setup_inbox, queued_handshakes[index]);
+        }
     }
 
     const std::shared_ptr<RuntimeScheduler> scheduler =
