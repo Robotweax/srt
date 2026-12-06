@@ -166,6 +166,16 @@ void bind_loopback(
         0);
 }
 }
+TEST(acp1_rendezvous_confirmation_preserves_negotiated_initial_sequence)
+{
+    Exchange exchange;
+    auto agreement = exchange.complete_initiator();
+    const auto negotiated = exchange.second.peer_initial_sequence();
+    agreement.packet.initial_sequence = negotiated.next();
+    REQUIRE(connected(exchange.second.receive(agreement)));
+    REQUIRE_EQ(exchange.second.peer_initial_sequence(), negotiated);
+}
+
 TEST(acp1_rendezvous_requires_final_proof_and_recovers_lost_agreement)
 {
     Exchange exchange;

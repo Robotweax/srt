@@ -1214,6 +1214,16 @@ void ListenerConnectionSetupActor::handle_result(
             return;
         }
     }
+    // A final agreement confirms the admitted conclusion. Publish the
+    // negotiation snapshot, including its timestamp, from that conclusion.
+    if (peer_handshake != nullptr
+        && peer_handshake->packet.request == HandshakeRequest::agreement
+        && actor_result.setup.outcome
+            == ListenerConnectionSetupOutcome::connected) {
+        actor_result.used_admitted_conclusion = true;
+        peer_handshake = &admission_.conclusion.message;
+        peer_control = &admission_.conclusion.control;
+    }
     if (peer_handshake != nullptr) {
         actor_result.peer_handshake = *peer_handshake;
         actor_result.has_peer_handshake = true;
