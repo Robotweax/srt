@@ -130,15 +130,8 @@ public:
             || written != static_cast<int>(input.size())) {
             return Error::cryptographic_failure;
         }
-        int final_written = 0;
-        if (EVP_EncryptFinal_ex(context_.get(),
-                reinterpret_cast<unsigned char*>(output.data())
-                    + written,
-                &final_written)
-                != 1
-            || final_written != 0) {
-            return Error::cryptographic_failure;
-        }
+        // AES-CTR with padding disabled is a stream cipher that emits all
+        // bytes inside EVP_EncryptUpdate(); EVP_EncryptFinal_ex() is a no-op.
         return Error::none;
     }
 
@@ -227,7 +220,7 @@ public:
                 || written != static_cast<int>(plaintext.size()))) {
             return fail();
         }
-        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output {};
+        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output;
         int final_written = 0;
         if (EVP_EncryptFinal_ex(
                 encryption_context_.get(), final_output.data(), &final_written)
@@ -295,7 +288,7 @@ public:
             != 1) {
             return reject(Error::cryptographic_failure);
         }
-        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output {};
+        std::array<unsigned char, EVP_MAX_BLOCK_LENGTH> final_output;
         int final_written = 0;
         if (EVP_DecryptFinal_ex(
                 decryption_context_.get(), final_output.data(), &final_written)

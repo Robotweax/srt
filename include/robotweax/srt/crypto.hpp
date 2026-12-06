@@ -978,11 +978,15 @@ private:
     SequenceNumber highest_receive_sequence_{};
     std::int64_t highest_receive_position_ = 0;
     bool highest_receive_sequence_known_ = false;
-    // Selector of the most recent successful decrypt(), so the selector-less
-    // note_accepted_receive_sequence() can attribute that packet.
+    // Selector and route outcome of the most recent successful decrypt(), so
+    // note_accepted_receive_sequence() can attribute that packet without
+    // re-running select_receive_generation(). Invalidated on any receive-key
+    // installation or frontier advance.
     bool last_ctr_route_known_ = false;
+    bool last_ctr_route_unique_ = false;
     EncryptionKey last_ctr_route_key_ = EncryptionKey::none;
     SequenceNumber last_ctr_route_sequence_ {};
+    ReceivePositionBounds* last_ctr_route_accepted_ = nullptr;
     KeyMaterialBuffer pending_key_material_{};
     KeyMaterialBuffer key_material_response_{};
     KeyMaterialHistory received_key_material_history_{};
