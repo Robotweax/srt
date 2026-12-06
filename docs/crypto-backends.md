@@ -50,6 +50,9 @@ Use an existing compatible dependency prefix, or build the pinned qualification
 dependency. The helper verifies the official release archive's SHA-256 before
 extracting or building it; it does not install globally.
 
+The dependency builder requires Python with the `tarfile.data_filter` backport
+(3.10.12+, 3.11.4+, or a distribution providing the same feature).
+
 ```sh
 ./tools/python tools/build_mbedtls.py --output output/mbedtls-dependency
 cmake -S . -B build-mbedtls -DCMAKE_BUILD_TYPE=Release \

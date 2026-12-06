@@ -82,6 +82,9 @@ human cryptographic audit.
 
 ## Running Locally
 
+The dependency builder requires Python with the `tarfile.data_filter` backport
+(3.10.12+, 3.11.4+, or a distribution providing the same feature).
+
 Requires an OCaml compiler (`brew install ocaml` on macOS or
 `sudo apt-get install -y ocaml` on Ubuntu):
 
