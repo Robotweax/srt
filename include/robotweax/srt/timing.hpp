@@ -281,6 +281,10 @@ public:
     [[nodiscard]] bool too_late(PacketTimestamp timestamp,
         std::uint64_t now_microseconds,
         std::uint32_t tolerance_microseconds) noexcept;
+    // Keeps the DATA epoch on the local elapsed time while only controls
+    // arrive, so the first DATA after a long idle interval unwraps correctly.
+    // Takes no drift sample.
+    void observe_idle_arrival(std::uint64_t arrival_microseconds) noexcept;
     [[nodiscard]] DriftUpdate observe_arrival(PacketTimestamp timestamp,
         std::uint64_t arrival_microseconds,
         std::optional<std::uint32_t> round_trip_time_microseconds,
@@ -288,6 +292,7 @@ public:
 
 private:
     friend class compat::ConnectionRuntime;
+    void advance_idle_epoch(std::uint64_t arrival_microseconds) noexcept;
     // Only the compatibility runtime opts group members into this shared
     // clock. Ordinary connections retain their allocation-free local clock.
     void share_group_clock(std::shared_ptr<TsbpdClockState>& state);
