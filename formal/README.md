@@ -2,13 +2,13 @@
 
 This directory contains executable [ProVerif 2.05](https://proverif.inria.fr/)
 symbolic protocol models for Robotweax SRT's experimental authenticated
-runtime-control profile (`ACP1`, `v3`–`v6`), mutual peer authentication
+runtime-control profile (`ACP1`, Caller/Listener `v3` and `v5`), mutual peer authentication
 (`PEERAUTH`, `0x7f16`), and authenticated Backup-group member (`AG1`, `0x7f17`)
 profiles, together with negative regression mutants that check non-vacuity.
 
 ## Models and Proved Properties
 
-1. **`acp1_session_auth.pv`** (`ACP1`, `v3`–`v6`):
+1. **`acp1_session_auth.pv`** (`ACP1`, Caller/Listener `v3` and `v5`):
    - Confidentiality of initial and rotated `AES-GCM` stream traffic keys (`SEK`)
      and payloads against attackers without the shared passphrase.
    - Mutual injective agreement between Caller and Listener on the full
@@ -56,6 +56,19 @@ profiles, together with negative regression mutants that check non-vacuity.
      Slot-1 hijack trace (`RESULT ... is false.`), confirming non-vacuity.
 
 ## Scope and Assurance Boundary
+
+The models follow the order of checks in the code. In `PEERAUTH` and `AG1` the
+Caller computes the ECDH secret and checks the Listener's confirmation tag
+before it verifies the pinned signature on `M2`
+(`Exchange::prepare_confirmation`); the Listener verifies the pinned signature
+on `M3` before it evaluates the passphrase-dependent tag
+(`Exchange::accept_confirmation`).
+
+`acp1_session_auth.pv` models the Caller/Listener handshake only. It does not
+model the Rendezvous handshake (`v4`, `v6`), the `0x7f04` `KMRSP` reply, or the
+authenticated `FEC` configuration; the `dom_kmrsp` and `dom_fec` constants are
+declared but no process uses them. No claim in this directory covers those
+paths.
 
 Symbolic verification idealizes P-256 group operations, ECDSA, `SHA-256`,
 `HMAC-SHA256`, `PBKDF2`, AES key wrap, and `AES-GCM` under the Dolev-Yao model.
