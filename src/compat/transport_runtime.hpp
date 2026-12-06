@@ -284,6 +284,9 @@ public:
     DatagramChannel& operator=(const DatagramChannel&) = delete;
 
     UdpSocket socket;
+    // Serialises a receive/poll slice. The scheduled task holds it for each
+    // slice; a test that drives a slice of a running channel from its own
+    // thread must hold it too, because the slice state has no other lock.
     ::robotweax::srt::compat::lks::Mutex<> receive_mutex;
 
     [[nodiscard]] UdpIoResult send_datagram(

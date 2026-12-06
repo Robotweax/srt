@@ -1472,7 +1472,11 @@ void DatagramChannel::run_scheduled(const ScheduledWorkContext* context,
         active_thread_ = std::this_thread::get_id();
     }
 
-    const RuntimePollResult result = run_once();
+    RuntimePollResult result;
+    {
+        std::lock_guard slice_lock(receive_mutex);
+        result = run_once();
+    }
     bool scheduling_failed = false;
     {
         std::lock_guard lifecycle_lock(lifecycle_mutex_);
