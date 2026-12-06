@@ -127,6 +127,9 @@ private:
     };
 
     void erase(std::size_t index) noexcept;
+    // Capacity and disjointness have already been checked.
+    void insert_disjoint(
+        SequenceRange range, std::uint32_t initial_ttl) noexcept;
     [[nodiscard]] bool can_append(
         std::span<const SequenceRange> ranges) const noexcept;
     // Index of the first entry whose range ends at or after `sequence`

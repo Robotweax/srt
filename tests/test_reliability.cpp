@@ -603,6 +603,62 @@ TEST(receive_loss_list_sorted_batch_rejects_overlap_without_mutation)
     REQUIRE(!losses.take_pending_report().has_value());
 }
 
+TEST(receive_loss_list_rejects_overlapping_long_ranges_transactionally)
+{
+    const SequenceRange first {
+        SequenceNumber {0}, SequenceNumber {1'000'000'000U}};
+    const SequenceRange second {
+        SequenceNumber {900'000'000U}, SequenceNumber {1'900'000'000U}};
+    ReceiveLossList losses {4};
+    const std::array batch {first, second};
+    REQUIRE(!losses.can_insert_all_sorted(batch));
+    REQUIRE(!losses.insert_sorted_batch(batch, 0));
+    REQUIRE(losses.empty());
+    REQUIRE(!losses.has_pending_report());
+
+    REQUIRE(losses.add(second, 0));
+    const std::array incoming {SequenceRange {SequenceNumber {2'000'000'000U},
+                                   SequenceNumber {2'000'000'000U}},
+        first};
+    REQUIRE(!losses.insert_sorted_batch(incoming, 0));
+    REQUIRE_EQ(losses.size(), 1U);
+    const auto retained = losses.take_pending_report();
+    REQUIRE(retained.has_value());
+    REQUIRE_EQ(retained->first, second.first);
+    REQUIRE_EQ(retained->last, second.last);
+}
+
+TEST(receive_loss_list_removes_ranges_across_multiple_epochs)
+{
+    const auto point = [](std::uint32_t n) {
+        return SequenceRange {SequenceNumber {n}, SequenceNumber {n}};
+    };
+    const std::array points {point(0), point(800'000'000U),
+        point(1'600'000'000U), point(2'000'000'000U)};
+    ReceiveLossList losses {4};
+    REQUIRE(losses.add_all(points, 0));
+    REQUIRE(losses.remove_range(points.front()));
+    REQUIRE_EQ(losses.size(), 3U);
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        const auto report = losses.take_pending_report();
+        REQUIRE(report.has_value());
+        REQUIRE_EQ(report->first, points[i].first);
+        REQUIRE_EQ(report->last, points[i].last);
+    }
+    REQUIRE(!losses.has_pending_report());
+
+    ReceiveLossList wrapped {4};
+    REQUIRE(wrapped.add_all(points, 0));
+    REQUIRE(wrapped.remove_range({points.back().first, points.front().last}));
+    REQUIRE_EQ(wrapped.size(), 2U);
+    for (std::size_t i = 1; i <= 2; ++i) {
+        const auto report = wrapped.take_pending_report();
+        REQUIRE(report.has_value());
+        REQUIRE_EQ(report->first, points[i].first);
+        REQUIRE_EQ(report->last, points[i].last);
+    }
+}
+
 TEST(receive_loss_list_sorted_batch_rejects_full_space_wraparound_overlap)
 {
     ReceiveLossList losses {8};

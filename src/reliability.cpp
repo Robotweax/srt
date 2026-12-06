@@ -110,14 +110,18 @@ std::size_t ReceiveLossList::lower_bound(SequenceNumber sequence) const noexcept
 
 namespace {
 
-[[nodiscard]] bool ranges_overlap(
-    const SequenceRange& left, const SequenceRange& right) noexcept
+[[nodiscard]] bool range_contains(
+    SequenceRange range, SequenceNumber value) noexcept
 {
-    const bool left_starts_by_right_end =
-        left.first.distance_from(right.last) <= 0;
-    const bool right_starts_by_left_end =
-        right.first.distance_from(left.last) <= 0;
-    return left_starts_by_right_end && right_starts_by_left_end;
+    const auto offset = value.distance_from(range.first);
+    return offset >= 0 && offset <= range.last.distance_from(range.first);
+}
+
+[[nodiscard]] bool ranges_overlap(
+    SequenceRange left, SequenceRange right) noexcept
+{
+    return range_contains(left, right.first)
+        || range_contains(right, left.first);
 }
 
 [[nodiscard]] bool is_strictly_sorted_disjoint(
@@ -208,6 +212,23 @@ bool ReceiveLossList::insert_sorted(
     if (range.last.distance_from(range.first) < 0) {
         return false;
     }
+    if (!can_insert_all_sorted(std::span<const SequenceRange> {&range, 1U})) {
+        // A fully covered range succeeds even when the list is at capacity.
+        for (std::size_t i = 0; i < size_; ++i) {
+            if (range_contains(entries_[i].range, range.first)
+                && range_contains(entries_[i].range, range.last)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    insert_disjoint(range, initial_ttl);
+    return true;
+}
+
+void ReceiveLossList::insert_disjoint(
+    SequenceRange range, std::uint32_t initial_ttl) noexcept
+{
     std::size_t position = 0;
     SequenceNumber origin {};
     const bool keep_single_epoch = size_ == 0U
@@ -233,23 +254,6 @@ bool ReceiveLossList::insert_sorted(
             ++position;
         }
     }
-    // Skip fully covered ranges, but reject partial overlaps without mutation.
-    if (position > 0U) {
-        const SequenceRange& previous = entries_[position - 1U].range;
-        if (range.first.distance_from(previous.last) <= 0) {
-            return range.last.distance_from(previous.last) <= 0;
-        }
-    }
-    if (position < size_) {
-        const SequenceRange& following = entries_[position].range;
-        if (following.first.distance_from(range.last) <= 0) {
-            return range.first == following.first
-                && range.last.distance_from(following.last) <= 0;
-        }
-    }
-    if (size_ >= admission_capacity_) {
-        return false;
-    }
     single_epoch_ = keep_single_epoch;
     for (std::size_t source = size_; source > position; --source) {
         entries_[source] = entries_[source - 1U];
@@ -262,7 +266,6 @@ bool ReceiveLossList::insert_sorted(
     };
     note_added(entries_[position]);
     ++size_;
-    return true;
 }
 
 bool ReceiveLossList::can_insert_all_sorted(
@@ -426,7 +429,7 @@ bool ReceiveLossList::insert_sorted_batch(
         return false;
     }
     for (const SequenceRange& range : ranges) {
-        (void)insert_sorted(range, initial_ttl);
+        insert_disjoint(range, initial_ttl);
     }
     return true;
 }
@@ -564,71 +567,62 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
     if (range.last.distance_from(range.first) < 0) {
         return false;
     }
-    // Single pass from the first entry ending at or after range.first: trim at
-    // most one leading tail and one trailing head, and compact any contiguous
-    // run of fully covered entries once to avoid quadratic shifting.
-    std::size_t index = lower_bound(range.first);
-    std::size_t erase_begin = size_;
-    std::size_t erase_end = size_;
-    while (index < size_) {
-        auto& entry = entries_[index];
-        if (range.last.distance_from(entry.range.first) < 0) {
-            // Entries are sorted; nothing later can overlap.
-            break;
-        }
-        if (range.first.distance_from(entry.range.last) > 0) {
-            ++index;
-            continue;
-        }
-        const bool covers_head =
-            range.first.distance_from(entry.range.first) <= 0;
-        const bool covers_tail =
-            range.last.distance_from(entry.range.last) >= 0;
-        if (covers_head && covers_tail) {
-            if (erase_begin == size_) {
-                erase_begin = index;
-            }
-            erase_end = index + 1U;
-            ++index;
-            continue;
-        }
-        if (covers_head) {
-            entry.range.first = range.last.next();
-            break;
-        }
-        if (covers_tail) {
-            entry.range.last = range.first.advanced(SequenceNumber::mask);
-            ++index;
-            continue;
-        }
-        // The range lies strictly inside this entry: split it.
-        if (size_ == entries_.size()) {
-            return false;
-        }
-        const Entry upper = entry;
-        for (std::size_t source = size_; source > index + 1U; --source) {
-            entries_[source] = entries_[source - 1U];
-        }
-        entry.range.last = range.first.advanced(SequenceNumber::mask);
-        entries_[index + 1U] = upper;
-        entries_[index + 1U].range.first = range.last.next();
-        note_added(entries_[index + 1U]);
-        ++size_;
+    if (size_ == 0U) {
         return true;
     }
-    if (erase_begin < erase_end) {
-        for (std::size_t i = erase_begin; i < erase_end; ++i) {
-            note_removed(entries_[i]);
+    SequenceNumber origin {};
+    const bool ordered = single_epoch_
+        && shares_single_sequence_origin(entries_[0].range,
+            entries_[size_ - 1U].range, range, range, origin);
+    // Across epochs the matching entries may be anywhere in the list.
+    std::size_t read = ordered ? lower_bound(range.first) : 0U;
+    std::size_t write = read;
+    for (; read < size_; ++read) {
+        auto& entry = entries_[read];
+        if (ordered && range.last.distance_from(entry.range.first) < 0) {
+            break;
         }
-        const std::size_t removed = erase_end - erase_begin;
-        const std::size_t previous_size = size_;
-        size_ -= removed;
-        for (std::size_t i = erase_begin; i < size_; ++i) {
-            entries_[i] = entries_[i + removed];
+        if (ranges_overlap(range, entry.range)) {
+            const bool covers_head = range_contains(range, entry.range.first);
+            const bool covers_tail = range_contains(range, entry.range.last);
+            if (covers_head && covers_tail) {
+                note_removed(entry);
+                continue;
+            }
+            if (covers_head) {
+                entry.range.first = range.last.next();
+            } else if (covers_tail) {
+                entry.range.last = range.first.advanced(SequenceNumber::mask);
+            } else {
+                // A cut strictly inside one disjoint entry affects only it.
+                if (size_ == entries_.size()) {
+                    return false;
+                }
+                for (std::size_t i = size_; i > read + 1U; --i) {
+                    entries_[i] = entries_[i - 1U];
+                }
+                entries_[read + 1U] = entry;
+                entries_[read + 1U].range.first = range.last.next();
+                entry.range.last = range.first.advanced(SequenceNumber::mask);
+                note_added(entries_[read + 1U]);
+                ++size_;
+                return true;
+            }
         }
-        for (std::size_t i = size_; i < previous_size; ++i) {
+        if (write != read) {
+            entries_[write] = entry;
+        }
+        ++write;
+    }
+    if (write != read) {
+        const auto new_size = size_ - (read - write);
+        for (; read < size_; ++read) {
+            entries_[write++] = entries_[read];
+        }
+        for (std::size_t i = new_size; i < size_; ++i) {
             entries_[i] = {};
         }
+        size_ = new_size;
         if (size_ <= 1U) {
             single_epoch_ = true;
         }
