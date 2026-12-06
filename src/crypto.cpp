@@ -217,14 +217,18 @@ make_srt_gcm_initialization_vector(SequenceNumber sequence,
 std::array<std::byte, srt_gcm_additional_data_size>
 make_srt_gcm_additional_authenticated_data(const DataHeader& header) noexcept
 {
-    std::array<std::byte, srt_gcm_additional_data_size> result {};
-    DataHeader authenticated_header = header;
-    authenticated_header.retransmitted = false;
-    const MutablePacketView packet {
-        .kind = PacketKind::data,
-        .data = authenticated_header,
-    };
-    [[maybe_unused]] const auto encoded = encode_packet(packet, result);
+    std::array<std::byte, srt_gcm_additional_data_size> result;
+    const std::uint32_t word0 = header.sequence.value();
+    // Canonical DATA header with the retransmission bit (bit 26) cleared.
+    const std::uint32_t word1 =
+        (static_cast<std::uint32_t>(header.boundary) << 30U)
+        | (static_cast<std::uint32_t>(header.in_order) << 29U)
+        | (static_cast<std::uint32_t>(header.encryption_key) << 27U)
+        | (header.message_number & 0x03ff'ffffU);
+    write_u32(result.data(), word0);
+    write_u32(result.data() + 4U, word1);
+    write_u32(result.data() + 8U, header.timestamp.value());
+    write_u32(result.data() + 12U, header.destination_socket_id);
     return result;
 }
 
@@ -367,6 +371,21 @@ SharedTransmitKeySchedule::SharedTransmitKeySchedule(
     configuration_.preannouncement_packets =
         std::min<std::uint64_t>(configuration_.preannouncement_packets,
             (configuration_.refresh_rate_packets - 1U) / 2U);
+    announcement_threshold_ = configuration_.refresh_rate_packets
+        - configuration_.preannouncement_packets;
+    refresh_is_power_of_two_ = (configuration_.refresh_rate_packets
+                                   & (configuration_.refresh_rate_packets - 1U))
+        == 0U;
+    if (refresh_is_power_of_two_) {
+        refresh_mask_ = configuration_.refresh_rate_packets - 1U;
+        std::uint64_t value = configuration_.refresh_rate_packets;
+        unsigned shift = 0;
+        while (value > 1U) {
+            value >>= 1U;
+            ++shift;
+        }
+        refresh_shift_ = shift;
+    }
 }
 
 SharedTransmitKeySchedule::~SharedTransmitKeySchedule()
@@ -484,20 +503,6 @@ Error SharedTransmitKeySchedule::advance_unused(
     frontier_position_ = position;
     frontier_sequence_ = first.advanced(packets);
     return Error::none;
-}
-
-std::uint64_t SharedTransmitKeySchedule::generation_at(
-    std::uint64_t position) const noexcept
-{
-    return position / configuration_.refresh_rate_packets;
-}
-
-bool SharedTransmitKeySchedule::announcement_due(
-    std::uint64_t position) const noexcept
-{
-    return position % configuration_.refresh_rate_packets
-        >= configuration_.refresh_rate_packets
-        - configuration_.preannouncement_packets;
 }
 
 Error SharedTransmitKeySchedule::generate_locked(
@@ -770,10 +775,19 @@ Error CryptoSession::derive_key_encryption_key(KeyEncryptionKeyUse use,
         return Error::none;
     }
 #endif
-    if (cache.length == destination.size()
-        && std::equal(salt.begin(), salt.end(), cache.salt.begin())) {
-        std::copy_n(cache.key.begin(), destination.size(), destination.begin());
-        return Error::none;
+    // Under passphrase mode (never PEERAUTH), KEK is a deterministic function
+    // of (passphrase, salt, key_length) independent of direction. Reuse either
+    // cached entry to avoid a duplicate PBKDF2 on initial bidirectional KM.
+    for (const auto& entry : kek_cache_) {
+        if (entry.length == destination.size()
+            && std::equal(salt.begin(), salt.end(), entry.salt.begin())) {
+            std::copy_n(
+                entry.key.begin(), destination.size(), destination.begin());
+            if (cache_result && &entry != &cache) {
+                cache_key_encryption_key(use, salt, destination);
+            }
+            return Error::none;
+        }
     }
     const Error result = provider_.pbkdf2_hmac_sha1(
         std::span {passphrase_}.first(passphrase_size_), salt,
@@ -875,6 +889,7 @@ Error CryptoSession::install_receive_key(EncryptionKey key_selection,
         && constant_time_equal(salt, current->salt)) {
         return Error::none;
     }
+    last_ctr_route_known_ = false;
 
     KeySlot replacement;
     const Error result = install_key(replacement, key, salt, mode);
@@ -1169,21 +1184,24 @@ Error CryptoSession::ensure_shared_key(
                                             : Error::invalid_state;
 }
 
-Error CryptoSession::prepare_data_sequence(SequenceNumber sequence) noexcept
+Error CryptoSession::prepare_data_position(std::uint64_t position) noexcept
 {
     if (!enabled() || shared_schedule_ == nullptr) {
         return Error::none;
     }
-    KeySlot* slot = nullptr;
-    EncryptionKey selector = EncryptionKey::even;
-    const Error ready = ensure_shared_key(sequence, slot, selector);
-    if (ready != Error::none) {
-        return ready;
+    const std::uint64_t generation = shared_schedule_->generation_at(position);
+    const Error installed = install_shared_generation(generation);
+    if (installed != Error::none) {
+        return installed;
+    }
+    const EncryptionKey selector =
+        SharedTransmitKeySchedule::selector_of(generation);
+    KeySlot* const slot = transmit_slot(selector);
+    if (slot == nullptr || !slot->ready()) {
+        return Error::invalid_state;
     }
     shared_prepared_selector_ = selector;
     active_sender_key_ = selector;
-    const std::uint64_t position = shared_schedule_->position_of(sequence);
-    const std::uint64_t generation = shared_schedule_->generation_at(position);
     if (shared_schedule_->announcement_due(position)
         && (!shared_announced_known_
             || shared_announced_generation_ < generation + 1U)) {
@@ -1204,6 +1222,14 @@ Error CryptoSession::prepare_data_sequence(SequenceNumber sequence) noexcept
         }
     }
     return Error::none;
+}
+
+Error CryptoSession::prepare_data_sequence(SequenceNumber sequence) noexcept
+{
+    if (!enabled() || shared_schedule_ == nullptr) {
+        return Error::none;
+    }
+    return prepare_data_position(shared_schedule_->position_of(sequence));
 }
 
 EncryptionKey CryptoSession::sender_key_for(SequenceNumber sequence) noexcept
@@ -1358,11 +1384,14 @@ bool CryptoSession::needs_receive_key_derivation(
     if (!decoded) {
         return false;
     }
-    const auto& cache =
-        kek_cache_[static_cast<std::size_t>(KeyEncryptionKeyUse::receive)];
     const auto salt = decoded.key_material.salt.last<pbkdf2_salt_size>();
-    return cache.length != decoded.key_material.key_length
-        || !std::equal(salt.begin(), salt.end(), cache.salt.begin());
+    for (const auto& cache : kek_cache_) {
+        if (cache.length == decoded.key_material.key_length
+            && std::equal(salt.begin(), salt.end(), cache.salt.begin())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 Error CryptoSession::accept_key_material(
@@ -1596,6 +1625,11 @@ Error CryptoSession::accept_key_material(
     }
     effective_mode_ = selection.effective_mode;
     receiver_state_ = CryptoState::secured;
+    // unwrap_key() and key installation succeeded: cache the validated receive
+    // KEK before prepare_bidirectional_sender() so reusing the handshake salt
+    // does not run a second PBKDF2.
+    cache_key_encryption_key(KeyEncryptionKeyUse::receive, pbkdf_salt,
+        std::span {kek}.first(material.key_length));
     if (clone_for_bidirectional_sender
         && !transmit_even_.ready()
         && !transmit_odd_.ready()) {
@@ -1609,8 +1643,6 @@ Error CryptoSession::accept_key_material(
             return result;
         }
     }
-    cache_key_encryption_key(KeyEncryptionKeyUse::receive, pbkdf_salt,
-        std::span {kek}.first(material.key_length));
     provider_.secure_erase(kek);
     provider_.secure_erase(plaintext);
     provider_.secure_erase(salt);
@@ -2100,6 +2132,12 @@ CryptoSession::ReceiveSelection CryptoSession::select_receive_generation(
     const std::int64_t position =
         frontier + sequence.distance_from(highest_receive_sequence_);
     selection.position = position;
+    if (history->size == 0U && !history->discarded_sequence_ceiling_known
+        && current->ready()
+        && (companion == nullptr
+            || (companion->size == 0U && !companion->current_accepted.known))) {
+        return selection;
+    }
     const auto recent = [frontier](std::int64_t value) {
         return value > frontier - SequenceNumber::half_range;
     };
@@ -2393,13 +2431,25 @@ void CryptoSession::note_accepted_receive_sequence(
 void CryptoSession::note_accepted_receive_sequence(
     EncryptionKey key, SequenceNumber sequence) noexcept
 {
+    const bool hit = last_ctr_route_known_ && last_ctr_route_key_ == key
+        && last_ctr_route_sequence_ == sequence;
+    const bool cached_unique = last_ctr_route_unique_;
+    ReceivePositionBounds* const cached_accepted = last_ctr_route_accepted_;
     last_ctr_route_known_ = false;
+    last_ctr_route_accepted_ = nullptr;
     if (key == EncryptionKey::none || effective_mode_ == CryptoMode::aes_gcm) {
         note_authenticated_receive_sequence(sequence);
         return;
     }
-    // Route again exactly as decrypt() did for this packet; no key state
-    // changes between a decrypt and the transport's acceptance of it.
+    if (hit) {
+        ReceiveSelection cached;
+        cached.accepted = cached_accepted;
+        cached.unique = cached_unique;
+        commit_accepted_receive_position(cached, sequence);
+        return;
+    }
+    // Route again exactly as decrypt() did for this packet when the cached
+    // selection is absent or was invalidated.
     const ReceiveSelection selection = select_receive_generation(key, sequence);
     if (selection.slot == nullptr) {
         note_authenticated_receive_sequence(sequence);
@@ -2411,6 +2461,8 @@ void CryptoSession::note_accepted_receive_sequence(
 void CryptoSession::note_authenticated_receive_sequence(
     SequenceNumber sequence) noexcept
 {
+    last_ctr_route_known_ = false;
+    last_ctr_route_accepted_ = nullptr;
     if (!highest_receive_sequence_known_) {
         highest_receive_sequence_ = sequence;
         highest_receive_position_ = 0;
@@ -2506,7 +2558,9 @@ Error CryptoSession::decrypt(
         return Error::unsupported;
     }
     last_ctr_route_known_ = false;
-    KeySlot* slot = receive_slot_for_packet(key, sequence);
+    last_ctr_route_accepted_ = nullptr;
+    const ReceiveSelection selection = select_receive_generation(key, sequence);
+    KeySlot* slot = selection.slot;
     if (slot == nullptr || !slot->ready()) {
         return Error::cryptographic_failure;
     }
@@ -2521,8 +2575,10 @@ Error CryptoSession::decrypt(
     if (result == Error::none) {
         slot->received_payload = true;
         last_ctr_route_known_ = true;
+        last_ctr_route_unique_ = selection.unique;
         last_ctr_route_key_ = key;
         last_ctr_route_sequence_ = sequence;
+        last_ctr_route_accepted_ = selection.accepted;
     }
     return result;
 }
@@ -2664,12 +2720,29 @@ Error CryptoSession::open(const DataHeader& header,
         return reject(Error::authentication_failure);
     }
     const auto aad = make_srt_gcm_additional_authenticated_data(header);
-    // Providers may write unauthenticated output before reporting failure.
-    // Decrypt into bounded scratch and publish plaintext only after a tag
-    // verified; the caller's destination may overlap the inputs.
-    // Only the output prefix is written, published and erased.
+    // When destination overlaps either input, decrypt into bounded scratch so
+    // a failed attempt leaves encrypted input untouched. When disjoint (the
+    // common runtime path), decrypt directly into plaintext and erase the full
+    // destination via reject() on any failure before returning.
+    const auto overlaps_output =
+        [&](std::span<const std::byte> input) noexcept {
+            if (input.empty() || ciphertext.empty()) {
+                return false;
+            }
+            const auto begin =
+                reinterpret_cast<std::uintptr_t>(plaintext.data());
+            const auto end = begin + ciphertext.size();
+            const auto input_begin =
+                reinterpret_cast<std::uintptr_t>(input.data());
+            const auto input_end = input_begin + input.size();
+            return std::max(begin, input_begin) < std::min(end, input_end);
+        };
+    const bool use_scratch =
+        overlaps_output(ciphertext) || overlaps_output(authentication_tag);
     std::array<std::byte, maximum_data_payload_size> scratch;
-    const auto output = std::span {scratch}.first(ciphertext.size());
+    const auto output = use_scratch
+        ? std::span {scratch}.first(ciphertext.size())
+        : plaintext.first(ciphertext.size());
     const auto attempt = [&](KeySlot& candidate) noexcept {
         const auto iv =
             make_srt_gcm_initialization_vector(header.sequence, candidate.salt);
@@ -2701,7 +2774,9 @@ Error CryptoSession::open(const DataHeader& header,
         }
     }
     if (result == Error::none) {
-        std::copy(output.begin(), output.end(), plaintext.begin());
+        if (use_scratch) {
+            std::copy(output.begin(), output.end(), plaintext.begin());
+        }
         // A verified tag identifies the generation even where the position
         // alone left several possible. Callers using this overload commit the
         // position once their receive window accepts the packet.
@@ -2710,7 +2785,9 @@ Error CryptoSession::open(const DataHeader& header,
         pending_position.install_batch_ = selection.install_batch;
         pending_position.valid_ = true;
     }
-    provider_.secure_erase(output);
+    if (use_scratch) {
+        provider_.secure_erase(output);
+    }
     if (result != Error::none) {
         return reject(result);
     }

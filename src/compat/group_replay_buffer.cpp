@@ -39,7 +39,9 @@ bool GroupReplayBuffer::ensure_storage() noexcept
 const GroupReplayBuffer::Entry& GroupReplayBuffer::entry_at(
     std::size_t index) const noexcept
 {
-    return entries_[(entry_head_ + index) % message_capacity_];
+    const std::size_t slot = entry_head_ + index;
+    return entries_[slot >= message_capacity_ ? slot - message_capacity_
+                                              : slot];
 }
 
 void GroupReplayBuffer::discard_front() noexcept
@@ -53,6 +55,9 @@ void GroupReplayBuffer::discard_front() noexcept
     byte_size_ -= entry.payload_size;
     entry_head_ = (entry_head_ + 1U) % message_capacity_;
     --entry_size_;
+    if (entry_size_ <= 1U) {
+        ordered_ = true;
+    }
     if (entry_size_ == 0U) {
         byte_head_ = 0U;
         byte_size_ = 0U;
@@ -89,6 +94,16 @@ GroupReplayBuffer::AppendResult GroupReplayBuffer::append(
             payload.end(), bytes_.get());
     }
 
+    if (ordered_ && entry_size_ != 0U) {
+        const SequenceNumber previous =
+            entry_at(entry_size_ - 1U).message.first_sequence;
+        const SequenceNumber first = entry_at(0U).message.first_sequence;
+        if (message.first_sequence.distance_from(previous) <= 0
+            || message.first_sequence.distance_from(first) < 0) {
+            ordered_ = false;
+        }
+    }
+
     const std::size_t tail =
         (entry_head_ + entry_size_) % message_capacity_;
     entries_[tail] = {
@@ -118,6 +133,7 @@ void GroupReplayBuffer::clear() noexcept
     byte_size_ = 0U;
     entry_head_ = 0U;
     entry_size_ = 0U;
+    ordered_ = true;
 }
 
 void GroupReplayBuffer::release_storage() noexcept
@@ -141,6 +157,38 @@ bool GroupReplayBuffer::copy_starting_at(
 bool GroupReplayBuffer::begin_at(
     SequenceNumber sequence, Cursor& cursor) const noexcept
 {
+    if (ordered_ && entry_size_ != 0U) {
+        const SequenceNumber first = entry_at(0U).message.first_sequence;
+        const SequenceNumber last =
+            entry_at(entry_size_ - 1U).message.first_sequence;
+        const std::int32_t span = last.distance_from(first);
+        const std::int32_t target = sequence.distance_from(first);
+        if (span >= 0) {
+            if (target >= 0 && target <= span) {
+                std::size_t low = 0;
+                std::size_t high = entry_size_;
+                while (low < high) {
+                    const std::size_t mid = low + (high - low) / 2U;
+                    const std::int32_t mid_offset =
+                        entry_at(mid).message.first_sequence.distance_from(
+                            first);
+                    if (mid_offset < target) {
+                        low = mid + 1U;
+                    } else {
+                        high = mid;
+                    }
+                }
+                if (low < entry_size_
+                    && entry_at(low).message.first_sequence == sequence) {
+                    cursor.index_ = low;
+                    cursor.remaining_ = entry_size_ - low;
+                    return true;
+                }
+            }
+            cursor = Cursor {};
+            return false;
+        }
+    }
     for (std::size_t index = 0; index < entry_size_; ++index) {
         const Entry& entry = entry_at(index);
         if (entry.message.first_sequence != sequence) {

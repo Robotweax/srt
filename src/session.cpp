@@ -13,6 +13,14 @@
 #include <algorithm>
 #include <limits>
 
+#if defined(_MSC_VER)
+#define ROBOTWEAX_SRT_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define ROBOTWEAX_SRT_NOINLINE __attribute__((noinline))
+#else
+#define ROBOTWEAX_SRT_NOINLINE
+#endif
+
 namespace robotweax::srt {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
 void extensions::SessionControllerDeleter::operator()(
@@ -217,7 +225,7 @@ Error ReliabilitySession::queue_message(std::span<const std::byte> message,
 #endif
     if (message.empty())
         return Error::invalid_state;
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && message.size() > send_buffer_.maximum_payload_size()) {
         return Error::invalid_payload_size;
     }
@@ -264,7 +272,7 @@ Error ReliabilitySession::queue_group_message(
     if (experimental_error_ != Error::none)
         return experimental_error_;
 #endif
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && message.size() > send_buffer_.maximum_payload_size()) {
         return Error::invalid_payload_size;
     }
@@ -753,10 +761,9 @@ bool ReliabilitySession::add_unsettled_receive_losses(SequenceRange range,
     // recorded later losses already; insert into that list without resetting
     // the TTL or retry cadence of any existing loss.
     if (!receive_loss_list_.add_all(filter_loss_ranges_, initial_ttl)) {
-        if (!receive_loss_list_.can_insert_all_sorted(filter_loss_ranges_))
+        if (!receive_loss_list_.insert_sorted_batch(
+                filter_loss_ranges_, initial_ttl))
             return false;
-        for (const auto& loss : filter_loss_ranges_)
-            (void)receive_loss_list_.insert_sorted(loss, initial_ttl);
     }
     added_packets += count;
     if (end >= begin)
@@ -783,6 +790,9 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
     case PacketFilterArqLevel::never:
         return;
     }
+    if (losses == nullptr || !losses->has_pending_report()) {
+        return;
+    }
     const std::size_t range_count = losses->take_pending_reports(
         actions.available_loss_range_storage(), now_microseconds);
     if (range_count != 0U) {
@@ -792,8 +802,7 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
 
 void ReliabilitySession::compact_sensor_retired_prefix() noexcept
 {
-    if (packet_filter_policy_.sensor_profile()
-        && send_buffer_.available() == 0U) {
+    if (is_sensor_profile_ && send_buffer_.available() == 0U) {
         if (const auto prefix = send_buffer_.retired_prefix()) {
             const auto first = sensor_retired_prefix_.has_value()
                 ? sensor_retired_prefix_->first
@@ -858,9 +867,8 @@ void ReliabilitySession::append_pending_drop_requests(
             .kind = ReliabilityActionKind::drop_request,
             .drop =
                 {
-                    .message_number = packet_filter_policy_.sensor_profile()
-                        ? 0U
-                        : dropped->first_message_number,
+                    .message_number =
+                        is_sensor_profile_ ? 0U : dropped->first_message_number,
                     .sequences = sequences,
                 },
         });
@@ -958,20 +966,28 @@ ReliabilityAction ReliabilitySession::make_acknowledgement(
     acknowledgement.kind = kind;
     acknowledgement.next_sequence =
         limit_member_ack(receive_buffer_.next_ack_sequence());
+    if (kind == AcknowledgementKind::lite) {
+        return {
+            .kind = ReliabilityActionKind::acknowledgement,
+            .acknowledgement = acknowledgement,
+        };
+    }
     acknowledgement.round_trip_time_microseconds = rtt_.smoothed_microseconds();
     acknowledgement.round_trip_time_variance_microseconds = rtt_.variation_microseconds();
     acknowledgement.available_receive_buffer_packets =
         explicit_available_packets.value_or(
             current_advertised_receive_window());
-    const auto rates = arrival_rate_estimator_.rates();
-    if (rates.valid) {
-        acknowledgement.receive_rate_packets_per_second = rates.packets_per_second;
-        acknowledgement.receive_rate_bytes_per_second = rates.bytes_per_second;
-        acknowledgement.estimated_link_capacity_packets_per_second =
-            rates.link_capacity_packets_per_second;
-        acknowledgement.has_rate_metrics = true;
-    }
     if (kind == AcknowledgementKind::full) {
+        const auto rates = arrival_rate_estimator_.rates();
+        if (rates.valid) {
+            acknowledgement.receive_rate_packets_per_second =
+                rates.packets_per_second;
+            acknowledgement.receive_rate_bytes_per_second =
+                rates.bytes_per_second;
+            acknowledgement.estimated_link_capacity_packets_per_second =
+                rates.link_capacity_packets_per_second;
+            acknowledgement.has_rate_metrics = true;
+        }
         acknowledgement.acknowledgement_number =
             acknowledgement_numbers_.take();
         record_full_acknowledgement_window(
@@ -1006,34 +1022,257 @@ ReliabilitySession::make_staged_receive_acknowledgement(
     return action;
 }
 
+ROBOTWEAX_SRT_NOINLINE void
+ReliabilitySession::receive_negative_acknowledgement(
+    std::span<const std::byte> payload, std::uint64_t now_microseconds,
+    ReliabilityProcessResult& result) noexcept
+{
+    const auto fail = [&](Error error) noexcept {
+        result = {};
+        result.error = error;
+    };
+    if (payload.empty()) {
+        fail(Error::invalid_control_payload);
+        return;
+    }
+    if (is_sensor_profile_) {
+        // The sensor contract never replays source DATA. Validate the
+        // control payload, then ignore even a delayed or nonconforming
+        // peer NAK; retirement is driven by the sender's TTL timer.
+        while (!payload.empty()) {
+            const auto loss = decode_loss_range(payload);
+            if (!loss) {
+                fail(loss.error);
+                return;
+            }
+            payload = payload.subspan(loss.bytes_consumed);
+        }
+        return;
+    }
+    std::array<SequenceRange, maximum_loss_words_per_packet> stale_ranges {};
+    std::size_t stale_range_count = 0;
+    std::array<SequenceRange, maximum_loss_words_per_packet> current_ranges {};
+    std::size_t current_range_count = 0;
+
+    // A canonical group original can be lost on the wire, and reported,
+    // before the group tells this member that it was submitted. Honor the
+    // report below the oldest such original and leave the rest to the
+    // receiver's next report, instead of failing the whole packet. An
+    // unsubmitted original is never repaired.
+    const auto unsubmitted = send_buffer_.first_unsubmitted_group_original();
+    const auto first = send_buffer_.first_sequence();
+    bool current_sorted = true;
+    std::int32_t previous_current_first = 0;
+    // Validate and classify the complete report first. No retransmission
+    // or DROPREQ state changes until every range is known to be safe.
+    auto validation_payload = payload;
+    while (!validation_payload.empty()) {
+        const auto loss = decode_loss_range(validation_payload);
+        if (!loss) {
+            fail(loss.error);
+            return;
+        }
+        auto slices = split_nak_range(send_buffer_, loss.range);
+        if (!slices) {
+            fail(slices.error);
+            return;
+        }
+        if (slices.current.has_value() && unsubmitted.has_value()
+            && slices.current->first.distance_from(*unsubmitted) >= 0) {
+            slices.current.reset();
+        } else if (slices.current.has_value() && unsubmitted.has_value()
+            && slices.current->last.distance_from(*unsubmitted) >= 0) {
+            slices.current->last = unsubmitted->advanced(SequenceNumber::mask);
+        }
+        if (slices.current.has_value()) {
+            if (current_range_count == current_ranges.size()) {
+                fail(Error::buffer_too_small);
+                return;
+            }
+            const std::int32_t dist =
+                slices.current->first.distance_from(first);
+            if (current_range_count != 0U && dist < previous_current_first) {
+                current_sorted = false;
+            }
+            previous_current_first = dist;
+            current_ranges[current_range_count++] = *slices.current;
+        }
+        if (slices.stale.has_value()) {
+            auto stale = *slices.stale;
+            // A delayed NAK can arrive after the cumulative ACK released
+            // this source. Sending DROPREQ then would delete data still
+            // waiting in the peer's TSBPD buffer. Only abandoned sources
+            // not yet cumulatively acknowledged need a repeated DROPREQ.
+            if (stale.last.distance_from(peer_acknowledged_sequence_) >= 0) {
+                if (stale.first.distance_from(peer_acknowledged_sequence_) < 0)
+                    stale.first = peer_acknowledged_sequence_;
+                if (stale_range_count == stale_ranges.size()) {
+                    fail(Error::buffer_too_small);
+                    return;
+                }
+                stale_ranges[stale_range_count++] = stale;
+            }
+        }
+        validation_payload = validation_payload.subspan(loss.bytes_consumed);
+    }
+    // Normalize relative to the send window, not raw wire values: the
+    // window may cross sequence rollover. Duplicate/overlapping ranges
+    // must not multiply slot scans or congestion-loss accounting.
+    auto current = std::span {current_ranges}.first(current_range_count);
+    if (!current_sorted) {
+        std::sort(current.begin(), current.end(),
+            [first](const auto& a, const auto& b) {
+                return a.first.distance_from(first)
+                    < b.first.distance_from(first);
+            });
+    }
+    std::size_t unique_count = 0;
+    for (const auto range : current) {
+        if (unique_count != 0U
+            && range.first.distance_from(first)
+                <= current_ranges[unique_count - 1U].last.distance_from(first)
+                    + 1) {
+            auto& previous = current_ranges[unique_count - 1U];
+            if (range.last.distance_from(first)
+                > previous.last.distance_from(first))
+                previous.last = range.last;
+        } else {
+            current_ranges[unique_count++] = range;
+        }
+    }
+    current = current.first(unique_count);
+    for (const auto range : current) {
+        const auto error = send_buffer_.validate_retransmission_range(range);
+        if (error != Error::none) {
+            fail(error);
+            return;
+        }
+    }
+    if (pending_nak_count_ == 0U) {
+        if (current.size() > pending_nak_capacity) {
+            fail(Error::buffer_too_small);
+            return;
+        }
+        if (!send_buffer_.queue_range_drop_requests(
+                std::span {stale_ranges}.first(stale_range_count))) {
+            fail(Error::buffer_too_small);
+            return;
+        }
+        pending_nak_cursor_ = first;
+        std::copy(current.begin(), current.end(), pending_naks_.begin());
+        pending_nak_count_ = current.size();
+    } else {
+        // Preview the union transactionally. Storage is bounded independently
+        // of the peer's expanded sequence count. Old ACKed work is discarded.
+        std::array<SequenceRange,
+            pending_nak_capacity + maximum_loss_words_per_packet + 1U>
+            merged {};
+        std::size_t merged_count = 0;
+        for (std::size_t i = 0; i < pending_nak_count_; ++i) {
+            auto range = pending_naks_[i];
+            if (range.last.distance_from(first) < 0)
+                continue;
+            if (range.first.distance_from(first) < 0)
+                range.first = first;
+            merged[merged_count++] = range;
+        }
+        for (const auto range : current)
+            merged[merged_count++] = range;
+        std::sort(merged.begin(), merged.begin() + merged_count,
+            [first](const auto& a, const auto& b) {
+                return a.first.distance_from(first)
+                    < b.first.distance_from(first);
+            });
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < merged_count; ++i) {
+            const auto range = merged[i];
+            if (kept != 0U
+                && range.first.distance_from(first)
+                    <= merged[kept - 1U].last.distance_from(first) + 1) {
+                if (range.last.distance_from(first)
+                    > merged[kept - 1U].last.distance_from(first))
+                    merged[kept - 1U].last = range.last;
+            } else
+                merged[kept++] = range;
+        }
+        if (kept > pending_nak_capacity) {
+            fail(Error::buffer_too_small);
+            return;
+        }
+        if (!send_buffer_.queue_range_drop_requests(
+                std::span {stale_ranges}.first(stale_range_count))) {
+            fail(Error::buffer_too_small);
+            return;
+        }
+        std::copy_n(merged.begin(), kept, pending_naks_.begin());
+        pending_nak_count_ = kept;
+    }
+
+    std::size_t lost_packets = 0;
+    std::optional<SequenceNumber> first_lost;
+    for (const auto range : current) {
+        if (!first_lost.has_value())
+            first_lost = range.first;
+        lost_packets +=
+            static_cast<std::size_t>(range.last.distance_from(range.first))
+            + 1U;
+    }
+    auto expanded = service_pending_naks(now_microseconds);
+    result.sender_loss_packets = expanded.sender_loss_packets;
+    result.sender_loss_bytes = expanded.sender_loss_bytes;
+    result.actions = expanded.actions;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
+    if (experimental_feedback(extensions::ControllerEventKind::loss,
+            now_microseconds, 0,
+            static_cast<std::uint32_t>(
+                std::min<std::size_t>(lost_packets, UINT32_MAX)))
+        != Error::none) {
+        fail(experimental_error_);
+        return;
+    }
+#endif
+    if (file_rate_controller_ && first_lost) {
+        if (const auto submitted = send_buffer_.highest_submitted_sequence())
+            file_rate_controller_->on_loss(*first_lost, *submitted,
+                lost_packets, send_buffer_.packets_in_flight(), 0,
+                rtt_.smoothed_microseconds());
+    }
+}
+
 ReliabilityProcessResult ReliabilitySession::receive(
     const PacketView& packet,
     std::uint64_t now_microseconds,
     ReliabilityReceiveContext context) noexcept
 {
-#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
-    if (experimental_error_ != Error::none)
-        return {.error = experimental_error_};
-#endif
     ReliabilityProcessResult result;
+    const auto fail = [&](Error error) noexcept {
+        result = {};
+        result.error = error;
+    };
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
+    if (experimental_error_ != Error::none) {
+        result.error = experimental_error_;
+        return result;
+    }
+#endif
     if (packet.kind == PacketKind::data) {
         const auto filter_disposition =
             packet_filter_policy_.inspect(packet);
         if (filter_disposition
             == PacketFilterReceiveDisposition::
                 invalid_filter_control) {
-            return {
-                .error =
-                    Error::invalid_control_payload};
+            result.error = Error::invalid_control_payload;
+            return result;
         }
         if (filter_disposition
             == PacketFilterReceiveDisposition::
                 consume_filter_control) {
-            if (packet_filter_policy_.sensor_profile()) {
+            if (is_sensor_profile_) {
                 const auto expired =
                     expire_sensor_receive_gaps(now_microseconds);
                 if (!expired) {
-                    return expired;
+                    result = expired;
+                    return result;
                 }
                 result.receiver_drop_packets = expired.receiver_drop_packets;
                 for (std::size_t index = 0U; index < expired.actions.size;
@@ -1046,12 +1285,14 @@ ReliabilityProcessResult ReliabilitySession::receive(
         }
         if (packet.payload.empty()
             || packet.payload.size() > maximum_data_payload_size) {
-            return {.error = Error::invalid_payload_size};
+            result.error = Error::invalid_payload_size;
+            return result;
         }
-        if (packet_filter_policy_.sensor_profile()) {
+        if (is_sensor_profile_) {
             const auto expired = expire_sensor_receive_gaps(now_microseconds);
             if (!expired) {
-                return expired;
+                result = expired;
+                return result;
             }
             result.receiver_drop_packets = expired.receiver_drop_packets;
             for (std::size_t index = 0U; index < expired.actions.size;
@@ -1059,10 +1300,11 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 result.actions.push(expired.actions.values[index]);
             }
         }
-        if (packet_filter_policy_.sensor_profile()
+        if (is_sensor_profile_
             && (packet.data.boundary != MessageBoundary::solo
                 || (packet.data.retransmitted && !context.filter_supplied))) {
-            return {.error = Error::invalid_control_payload};
+            fail(Error::invalid_control_payload);
+            return result;
         }
         const std::uint32_t initial_loss_ttl =
             live_options_.retransmit_flag
@@ -1091,7 +1333,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
                     packet.data.sequence.advanced(SequenceNumber::mask),
                     now_microseconds, result);
                 skip_error != Error::none) {
-                return {.error = skip_error};
+                fail(skip_error);
+                return result;
             }
             // An abandoned sequence that arrives anyway needs no drop.
             if (peer_drop_remainder_.has_value()
@@ -1152,7 +1395,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
             receive_buffer_.next_ack_sequence();
         const auto inserted = receive_buffer_.insert(packet);
         if (!inserted) {
-            return {.error = inserted.error};
+            fail(inserted.error);
+            return result;
         }
         if (inserted.status == ReceiveStatus::beyond_window
             && !context.filter_supplied
@@ -1171,10 +1415,12 @@ ReliabilityProcessResult ReliabilitySession::receive(
             std::size_t added_packets = 0;
             if (last.distance_from(first) >= 0
                 && !add_unsettled_receive_losses(
-                    {first, last}, 0U, added_packets))
-                return {.error = Error::buffer_too_small};
+                    {first, last}, 0U, added_packets)) {
+                fail(Error::buffer_too_small);
+                return result;
+            }
         }
-        if (packet_filter_policy_.sensor_profile() && inserted.has_gap) {
+        if (is_sensor_profile_ && inserted.has_gap) {
             const std::uint64_t maximum =
                 std::numeric_limits<std::uint64_t>::max();
             const std::uint64_t deadline =
@@ -1206,7 +1452,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
             };
             const Error dropped = receive_buffer_.drop_range(discarded);
             if (dropped != Error::none) {
-                return {.error = dropped};
+                fail(dropped);
+                return result;
             }
         }
         result.receiver_member_copy_behind_group =
@@ -1242,14 +1489,22 @@ ReliabilityProcessResult ReliabilitySession::receive(
         ReceiveLossRemoval recovered_loss;
         if (result.receiver_packet_accepted_unique
             || inserted.status == ReceiveStatus::duplicate) {
-            const auto removed_filter =
-                filter_loss_list_.remove(packet.data.sequence);
-            if (removed_filter.capacity_exhausted) {
-                return {.error = Error::buffer_too_small};
+            if (!filter_loss_list_.empty()) {
+                const auto removed_filter =
+                    filter_loss_list_.remove(packet.data.sequence);
+                if (removed_filter.capacity_exhausted) {
+                    fail(Error::buffer_too_small);
+                    return result;
+                }
             }
-            recovered_loss = receive_loss_list_.remove(packet.data.sequence);
-            if (recovered_loss.capacity_exhausted)
-                return {.error = Error::buffer_too_small};
+            if (!receive_loss_list_.empty()) {
+                recovered_loss =
+                    receive_loss_list_.remove(packet.data.sequence);
+                if (recovered_loss.capacity_exhausted) {
+                    fail(Error::buffer_too_small);
+                    return result;
+                }
+            }
         }
         if (!context.filter_supplied && physical_distance > 0
             && (result.receiver_packet_accepted_unique
@@ -1259,8 +1514,10 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 const SequenceRange gap {highest_received_sequence_.next(),
                     packet.data.sequence.advanced(SequenceNumber::mask)};
                 if (!add_unsettled_receive_losses(
-                        gap, initial_loss_ttl, result.receiver_loss_packets))
-                    return {.error = Error::buffer_too_small};
+                        gap, initial_loss_ttl, result.receiver_loss_packets)) {
+                    fail(Error::buffer_too_small);
+                    return result;
+                }
             }
             // A late original of a reconstructed source is still a physical
             // observation, even when its payload is now a duplicate/retired.
@@ -1283,8 +1540,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
 
         has_received_data_ = true;
         timer_scheduler_.on_data_received(now_microseconds);
-        if (!context.filter_supplied
-            && result.receiver_packet_accepted_unique) {
+        if (!context.filter_supplied && result.receiver_packet_accepted_unique
+            && receive_loss_list_.has_fresh()) {
             receive_loss_list_.age_fresh();
         }
         if (!context.defer_feedback) {
@@ -1310,14 +1567,16 @@ ReliabilityProcessResult ReliabilitySession::receive(
     }
 
     if (!has_valid_control_payload_shape(packet.payload)) {
-        return {.error = Error::invalid_control_payload};
+        result.error = Error::invalid_control_payload;
+        return result;
     }
 
     switch (packet.control.type) {
     case ControlType::acknowledgement: {
         const auto decoded = decode_acknowledgement(packet);
         if (!decoded) {
-            return {.error = decoded.error};
+            result.error = decoded.error;
+            return result;
         }
         const auto first_before = send_buffer_.first_sequence();
         const auto buffered_before = send_buffer_.size();
@@ -1330,7 +1589,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
         const auto error = send_buffer_.acknowledge_submitted_before(
             decoded.acknowledgement.next_sequence);
         if (error != Error::none) {
-            return {.error = error};
+            result.error = error;
+            return result;
         }
         // The peer's number, except when the ACK ran ahead of a canonical
         // group original whose submission is still unreported: then it is
@@ -1359,8 +1619,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                     sensor_prefix_repeat_cursor_ = boundary;
             }
         }
-        if (packet_filter_policy_.sensor_profile()
-            && !send_buffer_.has_retained_drop()
+        if (is_sensor_profile_ && !send_buffer_.has_retained_drop()
             && !sensor_retired_prefix_.has_value()) {
             next_sensor_retirement_repeat_microseconds_ = 0U;
         }
@@ -1446,198 +1705,22 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 experimental_controller_
                     ? bytes_before - send_buffer_.buffered_payload_bytes()
                     : 0U)
-            != Error::none)
-            return {.error = experimental_error_};
+            != Error::none) {
+            fail(experimental_error_);
+            return result;
+        }
 #endif
         return result;
     }
     case ControlType::negative_acknowledgement: {
-        auto payload = packet.payload;
-        if (payload.empty()) {
-            return {.error = Error::invalid_control_payload};
-        }
-        if (packet_filter_policy_.sensor_profile()) {
-            // The sensor contract never replays source DATA. Validate the
-            // control payload, then ignore even a delayed or nonconforming
-            // peer NAK; retirement is driven by the sender's TTL timer.
-            while (!payload.empty()) {
-                const auto loss = decode_loss_range(payload);
-                if (!loss) {
-                    return {.error = loss.error};
-                }
-                payload = payload.subspan(loss.bytes_consumed);
-            }
-            return result;
-        }
-        std::array<SequenceRange, maximum_loss_words_per_packet>
-            stale_ranges {};
-        std::size_t stale_range_count = 0;
-        std::array<SequenceRange, maximum_loss_words_per_packet>
-            current_ranges {};
-        std::size_t current_range_count = 0;
-
-        // A canonical group original can be lost on the wire, and reported,
-        // before the group tells this member that it was submitted. Honor the
-        // report below the oldest such original and leave the rest to the
-        // receiver's next report, instead of failing the whole packet. An
-        // unsubmitted original is never repaired.
-        const auto unsubmitted =
-            send_buffer_.first_unsubmitted_group_original();
-        // Validate and classify the complete report first. No retransmission
-        // or DROPREQ state changes until every range is known to be safe.
-        auto validation_payload = payload;
-        while (!validation_payload.empty()) {
-            const auto loss = decode_loss_range(validation_payload);
-            if (!loss) {
-                return {.error = loss.error};
-            }
-            auto slices = split_nak_range(send_buffer_, loss.range);
-            if (!slices) {
-                return {.error = slices.error};
-            }
-            if (slices.current.has_value() && unsubmitted.has_value()
-                && slices.current->first.distance_from(*unsubmitted) >= 0) {
-                slices.current.reset();
-            } else if (slices.current.has_value() && unsubmitted.has_value()
-                && slices.current->last.distance_from(*unsubmitted) >= 0) {
-                slices.current->last =
-                    unsubmitted->advanced(SequenceNumber::mask);
-            }
-            if (slices.current.has_value()) {
-                if (current_range_count == current_ranges.size()) {
-                    return {.error = Error::buffer_too_small};
-                }
-                current_ranges[current_range_count++] = *slices.current;
-            }
-            if (slices.stale.has_value()) {
-                auto stale = *slices.stale;
-                // A delayed NAK can arrive after the cumulative ACK released
-                // this source. Sending DROPREQ then would delete data still
-                // waiting in the peer's TSBPD buffer. Only abandoned sources
-                // not yet cumulatively acknowledged need a repeated DROPREQ.
-                if (stale.last.distance_from(peer_acknowledged_sequence_)
-                    >= 0) {
-                    if (stale.first.distance_from(peer_acknowledged_sequence_)
-                        < 0)
-                        stale.first = peer_acknowledged_sequence_;
-                    if (stale_range_count == stale_ranges.size()) {
-                        return {.error = Error::buffer_too_small};
-                    }
-                    stale_ranges[stale_range_count++] = stale;
-                }
-            }
-            validation_payload =
-                validation_payload.subspan(loss.bytes_consumed);
-        }
-        // Normalize relative to the send window, not raw wire values: the
-        // window may cross sequence rollover. Duplicate/overlapping ranges
-        // must not multiply slot scans or congestion-loss accounting.
-        const auto first = send_buffer_.first_sequence();
-        auto current = std::span {current_ranges}.first(current_range_count);
-        std::sort(current.begin(), current.end(),
-            [first](const auto& a, const auto& b) {
-                return a.first.distance_from(first)
-                    < b.first.distance_from(first);
-            });
-        std::size_t unique_count = 0;
-        for (const auto range : current) {
-            if (unique_count != 0U
-                && range.first.distance_from(first)
-                    <= current_ranges[unique_count - 1U].last.distance_from(
-                           first)
-                        + 1) {
-                auto& previous = current_ranges[unique_count - 1U];
-                if (range.last.distance_from(first)
-                    > previous.last.distance_from(first))
-                    previous.last = range.last;
-            } else {
-                current_ranges[unique_count++] = range;
-            }
-        }
-        current = current.first(unique_count);
-        for (const auto range : current) {
-            const auto error =
-                send_buffer_.validate_retransmission_range(range);
-            if (error != Error::none)
-                return {.error = error};
-        }
-        // Preview the union transactionally. Storage is bounded independently
-        // of the peer's expanded sequence count. Old ACKed work is discarded.
-        std::array<SequenceRange,
-            pending_nak_capacity + maximum_loss_words_per_packet + 1U>
-            merged {};
-        std::size_t merged_count = 0;
-        for (std::size_t i = 0; i < pending_nak_count_; ++i) {
-            auto range = pending_naks_[i];
-            if (range.last.distance_from(first) < 0)
-                continue;
-            if (range.first.distance_from(first) < 0)
-                range.first = first;
-            merged[merged_count++] = range;
-        }
-        for (const auto range : current)
-            merged[merged_count++] = range;
-        std::sort(merged.begin(), merged.begin() + merged_count,
-            [first](const auto& a, const auto& b) {
-                return a.first.distance_from(first)
-                    < b.first.distance_from(first);
-            });
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < merged_count; ++i) {
-            const auto range = merged[i];
-            if (kept != 0U
-                && range.first.distance_from(first)
-                    <= merged[kept - 1U].last.distance_from(first) + 1) {
-                if (range.last.distance_from(first)
-                    > merged[kept - 1U].last.distance_from(first))
-                    merged[kept - 1U].last = range.last;
-            } else
-                merged[kept++] = range;
-        }
-        if (kept > pending_nak_capacity)
-            return {.error = Error::buffer_too_small};
-        if (!send_buffer_.queue_range_drop_requests(
-                std::span {stale_ranges}.first(stale_range_count))) {
-            return {.error = Error::buffer_too_small};
-        }
-        if (pending_nak_count_ == 0U)
-            pending_nak_cursor_ = first;
-        std::copy_n(merged.begin(), kept, pending_naks_.begin());
-        pending_nak_count_ = kept;
-
-        std::size_t lost_packets = 0;
-        std::optional<SequenceNumber> first_lost;
-        for (const auto range : current) {
-            if (!first_lost.has_value())
-                first_lost = range.first;
-            lost_packets +=
-                static_cast<std::size_t>(range.last.distance_from(range.first))
-                + 1U;
-        }
-        auto expanded = service_pending_naks(now_microseconds);
-        result.sender_loss_packets = expanded.sender_loss_packets;
-        result.sender_loss_bytes = expanded.sender_loss_bytes;
-        result.actions = expanded.actions;
-#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
-        if (experimental_feedback(extensions::ControllerEventKind::loss,
-                now_microseconds, 0,
-                static_cast<std::uint32_t>(
-                    std::min<std::size_t>(lost_packets, UINT32_MAX)))
-            != Error::none)
-            return {.error = experimental_error_};
-#endif
-        if (file_rate_controller_ && first_lost) {
-            if (const auto submitted =
-                    send_buffer_.highest_submitted_sequence())
-                file_rate_controller_->on_loss(*first_lost, *submitted,
-                    lost_packets, send_buffer_.packets_in_flight(), 0,
-                    rtt_.smoothed_microseconds());
-        }
+        receive_negative_acknowledgement(
+            packet.payload, now_microseconds, result);
         return result;
     }
     case ControlType::acknowledgement_of_ack: {
         if (!is_zero_word_payload(packet.payload)) {
-            return {.error = Error::invalid_control_payload};
+            result.error = Error::invalid_control_payload;
+            return result;
         }
         const std::uint32_t acknowledgement_number =
             decode_ackack_number(packet);
@@ -1676,12 +1759,14 @@ ReliabilityProcessResult ReliabilitySession::receive(
     case ControlType::drop_request: {
         const auto decoded = decode_drop_request(packet);
         if (!decoded) {
-            return {.error = decoded.error};
+            result.error = decoded.error;
+            return result;
         }
-        if (packet_filter_policy_.sensor_profile()
+        if (is_sensor_profile_
             && decoded.request.sequences.first
                 != decoded.request.sequences.last) {
-            return {.error = Error::invalid_control_payload};
+            result.error = Error::invalid_control_payload;
+            return result;
         }
         // Keep every endpoint and the inclusive span within a quarter of the
         // sequence space. A peer may abandon more than our storage window
@@ -1698,7 +1783,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
             || first_distance > maximum_peer_drop_distance
             || last_distance < -maximum_peer_drop_distance
             || last_distance > maximum_peer_drop_distance) {
-            return {.error = Error::invalid_control_payload};
+            result.error = Error::invalid_control_payload;
+            return result;
         }
         if (reliability_mode_ == ReliabilityMode::file && !message_api_) {
             // Lossless File byte streams have no message boundaries: dropping
@@ -1723,7 +1809,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
             for (std::uint32_t offset = begin_offset; offset <= end_offset;
                 ++offset) {
                 if (!receive_buffer_.contains_data(floor.advanced(offset))) {
-                    return {.error = Error::unrecoverable_peer_drop};
+                    result.error = Error::unrecoverable_peer_drop;
+                    return result;
                 }
             }
             return result;
@@ -1777,7 +1864,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 decoded.request.message_number, defer_drop, deadline,
                 now_microseconds, result);
             if (error != Error::none) {
-                return {.error = error};
+                fail(error);
+                return result;
             }
         }
         if (remainder.has_value()
@@ -1790,7 +1878,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
                 effective.has_value() ? 0U : decoded.request.message_number);
         }
         update_loss_timer(now_microseconds);
-        if (packet_filter_policy_.sensor_profile()) {
+        if (is_sensor_profile_) {
             // Re-ACK duplicate DROPREQs as well. This closes the retirement
             // cycle when the previous cumulative ACK was the lost packet.
             result.actions.push(make_acknowledgement(
@@ -1800,23 +1888,27 @@ ReliabilityProcessResult ReliabilitySession::receive(
     }
     case ControlType::keepalive:
         if (!is_zero_word_payload(packet.payload)) {
-            return {.error = Error::invalid_control_payload};
+            result.error = Error::invalid_control_payload;
+            return result;
         }
         observe_tsbpd_drift(packet.control.timestamp, now_microseconds, false);
         return result;
     case ControlType::congestion_warning:
     case ControlType::shutdown:
         if (!is_zero_word_payload(packet.payload)) {
-            return {.error = Error::invalid_control_payload};
+            result.error = Error::invalid_control_payload;
+            return result;
         }
         return result;
     case ControlType::peer_error:
         if (!is_zero_word_payload(packet.payload)) {
-            return {.error = Error::invalid_control_payload};
+            result.error = Error::invalid_control_payload;
+            return result;
         }
         return result;
     default:
-        return {.error = Error::unsupported};
+        result.error = Error::unsupported;
+        return result;
     }
 }
 
@@ -1891,7 +1983,7 @@ ReliabilityActions ReliabilitySession::drop_expired_sender_message(
     const auto dropped =
         send_buffer_.drop_expired_message(now_microseconds);
     if (dropped) {
-        const bool sensor_profile = packet_filter_policy_.sensor_profile();
+        const bool sensor_profile = is_sensor_profile_;
         actions.push({
             .kind = ReliabilityActionKind::drop_request,
             .drop =
@@ -1922,7 +2014,7 @@ ReliabilitySession::next_sender_retirement_deadline() const noexcept
 {
     std::optional<std::uint64_t> deadline =
         send_buffer_.next_expiration_microseconds();
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && (send_buffer_.has_retained_drop()
             || sensor_retired_prefix_.has_value())
         && next_sensor_retirement_repeat_microseconds_ != 0U
@@ -2009,7 +2101,7 @@ ReceivedMessageResult ReliabilitySession::pop_message_at(
             return {.error = Error::would_block};
         }
     }
-    auto result = packet_filter_policy_.sensor_profile()
+    auto result = is_sensor_profile_
         ? receive_buffer_.pop_message_unordered(destination)
         : receive_buffer_.pop_message(destination);
     if (result) {
@@ -2067,7 +2159,7 @@ bool ReliabilitySession::message_ready_at(
 {
     const auto message = receive_buffer_.first_complete_message();
     if (!message.has_value()
-        || (!packet_filter_policy_.sensor_profile()
+        || (!is_sensor_profile_
             && message->first_sequence
                 != receive_buffer_.first_stored_sequence())) {
         return false;
@@ -2340,7 +2432,7 @@ ReliabilityProcessResult ReliabilitySession::expire_sensor_receive_gaps(
     std::uint64_t now_microseconds) noexcept
 {
     ReliabilityProcessResult result;
-    if (!packet_filter_policy_.sensor_profile()) {
+    if (!is_sensor_profile_) {
         return result;
     }
 
@@ -2373,9 +2465,8 @@ ReliabilityProcessResult ReliabilitySession::expire_sensor_receive_gaps(
 std::optional<std::uint64_t>
 ReliabilitySession::next_sensor_receive_gap_deadline() const noexcept
 {
-    return packet_filter_policy_.sensor_profile()
-        ? receive_buffer_.next_gap_deadline()
-        : std::nullopt;
+    return is_sensor_profile_ ? receive_buffer_.next_gap_deadline()
+                              : std::nullopt;
 }
 
 ReliabilityProcessResult
@@ -2451,11 +2542,8 @@ ReliabilitySession::report_filter_losses(
             ++result.receiver_filter_loss_packets;
         }
     }
-    if (!filter_loss_list_.can_insert_all_sorted(filter_loss_ranges_)) {
+    if (!filter_loss_list_.insert_sorted_batch(filter_loss_ranges_, 0U)) {
         return {.error = Error::buffer_too_small};
-    }
-    for (const auto& loss : filter_loss_ranges_) {
-        (void)filter_loss_list_.insert_sorted(loss, 0U);
     }
     append_pending_loss_report(result.actions, true, now_microseconds);
     update_loss_timer(now_microseconds);
@@ -2477,16 +2565,45 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
         pending_naks_[kept++] = range;
     }
     pending_nak_count_ = kept;
+    const SequenceNumber removed_sentinel =
+        floor.advanced(SequenceNumber::mask);
+    const std::uint64_t minimum_repeat = efficient_retransmission_
+            && (peer_periodic_nak_ || live_options_.peer_periodic_nak
+                || live_options_.periodic_nak)
+        ? rtt_.smoothed_microseconds()
+        : 0U;
+    std::size_t alive = pending_nak_count_;
+    const auto compact_removed = [&]() noexcept {
+        if (alive == pending_nak_count_) {
+            return;
+        }
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < pending_nak_count_; ++i) {
+            if (pending_naks_[i].last.distance_from(floor) >= 0) {
+                pending_naks_[write++] = pending_naks_[i];
+            }
+        }
+        pending_nak_count_ = write;
+    };
+    std::size_t index = 0;
+    if (alive != 0U && pending_nak_cursor_.distance_from(floor) >= 0) {
+        const auto cursor_offset = pending_nak_cursor_.distance_from(floor);
+        std::size_t low = 0;
+        std::size_t high = pending_nak_count_;
+        while (low < high) {
+            const std::size_t mid = low + (high - low) / 2U;
+            if (pending_naks_[mid].last.distance_from(floor) < cursor_offset) {
+                low = mid + 1U;
+            } else {
+                high = mid;
+            }
+        }
+        index = low == pending_nak_count_ ? 0U : low;
+    }
     std::size_t budget = 256;
-    while (budget != 0U && pending_nak_count_ != 0U) {
-        std::size_t index = 0;
-        if (pending_nak_cursor_.distance_from(floor) >= 0) {
-            while (index < pending_nak_count_
-                && pending_naks_[index].last.distance_from(floor)
-                    < pending_nak_cursor_.distance_from(floor))
-                ++index;
-            if (index == pending_nak_count_)
-                index = 0;
+    while (budget != 0U && alive != 0U) {
+        while (pending_naks_[index].last.distance_from(floor) < 0) {
+            index = index + 1U == pending_nak_count_ ? 0U : index + 1U;
         }
         auto range = pending_naks_[index];
         auto begin = range.first;
@@ -2497,14 +2614,10 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
             static_cast<std::size_t>(range.last.distance_from(begin)) + 1U);
         const auto end = begin.advanced(static_cast<std::uint32_t>(count - 1U));
         std::size_t packets = 0, bytes = 0;
-        const auto error = send_buffer_.request_retransmission({begin, end},
-            &packets, &bytes, now_microseconds,
-            efficient_retransmission_
-                    && (peer_periodic_nak_ || live_options_.peer_periodic_nak
-                        || live_options_.periodic_nak)
-                ? rtt_.smoothed_microseconds()
-                : 0U);
+        const auto error = send_buffer_.request_retransmission(
+            {begin, end}, &packets, &bytes, now_microseconds, minimum_repeat);
         if (error != Error::none) {
+            compact_removed();
             result.error = error;
             return result;
         }
@@ -2515,21 +2628,35 @@ ReliabilityProcessResult ReliabilitySession::service_pending_naks(
         // Keep both unprocessed pieces when a new report extends a partially
         // serviced range backwards. This must not starve its remaining tail.
         if (begin != range.first) {
-            pending_naks_[index].last = begin.advanced(SequenceNumber::mask);
+            const SequenceNumber trimmed_last =
+                begin.advanced(SequenceNumber::mask);
+            pending_naks_[index].last = trimmed_last;
             if (end != range.last) {
+                if (pending_nak_count_ == pending_naks_.size()) {
+                    compact_removed();
+                    for (index = 0; index < pending_nak_count_; ++index) {
+                        if (pending_naks_[index].last == trimmed_last) {
+                            break;
+                        }
+                    }
+                }
                 for (auto i = pending_nak_count_; i > index + 1U; --i)
                     pending_naks_[i] = pending_naks_[i - 1U];
                 pending_naks_[index + 1U] = {end.next(), range.last};
                 ++pending_nak_count_;
+                ++alive;
+            } else {
+                index = index + 1U == pending_nak_count_ ? 0U : index + 1U;
             }
         } else if (end != range.last) {
             pending_naks_[index].first = end.next();
         } else {
-            for (auto i = index + 1U; i < pending_nak_count_; ++i)
-                pending_naks_[i - 1U] = pending_naks_[i];
-            --pending_nak_count_;
+            pending_naks_[index].last = removed_sentinel;
+            --alive;
+            index = index + 1U == pending_nak_count_ ? 0U : index + 1U;
         }
     }
+    compact_removed();
     append_pending_drop_requests(result.actions);
     return result;
 }
@@ -2538,7 +2665,7 @@ ReliabilityActions ReliabilitySession::poll_timers(
     std::uint64_t now_microseconds) noexcept
 {
     ReliabilityActions actions;
-    if (packet_filter_policy_.sensor_profile()
+    if (is_sensor_profile_
         && (send_buffer_.has_retained_drop()
             || sensor_retired_prefix_.has_value())
         && next_sensor_retirement_repeat_microseconds_ != 0U
@@ -2671,7 +2798,7 @@ bool ReliabilitySession::poll_sender_retransmission_timeout(
     // fec-sensor-v1 is a deliberate no-ARQ delivery contract. Disarming the
     // RTO here prevents the generic flight-tail fallback from reintroducing
     // retransmissions behind the packet-filter policy.
-    if (packet_filter_policy_.sensor_profile()) {
+    if (is_sensor_profile_) {
         sender_retransmission_timer_.on_no_packets_in_flight();
         return false;
     }

@@ -349,7 +349,6 @@ void RuntimeStatisticsState::BufferMovingAverage::sample(
         return;
     }
 
-    constexpr std::uint64_t sampling_period_microseconds = 25'000;
     const std::uint64_t elapsed_microseconds =
         now_microseconds - last_sample_microseconds_;
     if (elapsed_microseconds < sampling_period_microseconds) {

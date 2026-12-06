@@ -162,6 +162,10 @@ public:
     [[nodiscard]] bool submit_unicast_repeat(
         std::uint64_t bytes, std::uint64_t now, Submit&& submit) noexcept
     {
+        if (!unicast_repeat_limited()) {
+            (void)submit();
+            return true;
+        }
         std::lock_guard lock(unicast_repeat_mutex_);
         if (!unicast_repeat_budget_.ready(bytes, now)) {
             unicast_repeat_waits_.fetch_add(1U, std::memory_order_relaxed);

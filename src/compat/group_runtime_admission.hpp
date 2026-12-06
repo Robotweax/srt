@@ -103,6 +103,10 @@ public:
             std::shared_ptr<const GroupPacketEncoder::Packet>) noexcept;
         [[nodiscard]] std::optional<Ticket> commit() noexcept;
         void release() noexcept;
+        [[nodiscard]] bool needs_channel_wake() const noexcept
+        {
+            return needs_channel_wake_;
+        }
 
     private:
         friend class GroupRuntimeAdmission;
@@ -114,7 +118,7 @@ public:
             DataHeader, std::size_t, std::uint64_t now,
             std::uint64_t expiration,
             std::optional<std::uint64_t> crypto_generation,
-            GroupOriginalDelivery) noexcept;
+            GroupOriginalDelivery, bool needs_channel_wake = true) noexcept;
         std::shared_ptr<ConnectionRuntime> runtime_;
         Binding binding_;
         RuntimeLock lock_;
@@ -126,6 +130,7 @@ public:
         std::optional<std::uint64_t> crypto_generation_;
         Status status_ = Status::invalid;
         bool committed_ = false;
+        bool needs_channel_wake_ = true;
         GroupOriginalDelivery delivery_ = GroupOriginalDelivery::multicast;
     };
 
@@ -141,8 +146,9 @@ public:
     [[nodiscard]] static Guard try_reserve(const Binding&, DataHeader original,
         std::size_t plaintext_size,
         Clock::time_point expiration = Clock::time_point::max(),
-        GroupOriginalDelivery delivery =
-            GroupOriginalDelivery::multicast) noexcept;
+        GroupOriginalDelivery delivery = GroupOriginalDelivery::multicast,
+        std::optional<std::uint64_t>* cached_schedule_position =
+            nullptr) noexcept;
     struct Recovery {
         Status status = Status::stale;
         SendBuffer::GroupRecovery prefix {};

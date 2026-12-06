@@ -148,11 +148,19 @@ public:
     [[nodiscard]] std::shared_ptr<SocketReadiness>
     acquire_socket_readiness() noexcept;
 
+    [[nodiscard]] bool accepting() const noexcept
+    {
+        return accepting_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::size_t shard_for(std::uint64_t affinity) const noexcept;
     [[nodiscard]] Snapshot snapshot() const noexcept;
 
 private:
-    struct Shard {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+    struct alignas(64) Shard {
         struct TimerSlot {
             Task task;
             std::chrono::steady_clock::time_point deadline {};
@@ -191,16 +199,30 @@ private:
         std::vector<std::size_t> free_timer_slots;
         std::vector<ServiceSlot> service_slots;
         std::size_t service_pending = 0;
+        std::size_t service_timer_count = 0;
         std::size_t next_service = 0;
         bool service_turn = true;
         bool timer_turn = true;
         std::size_t head = 0;
         std::size_t size = 0;
         std::uint64_t next_timer_order = 1U;
+        std::uint64_t accepted = 0;
+        std::uint64_t completed = 0;
+        std::uint64_t rejected_full = 0;
+        std::uint64_t timers_scheduled = 0;
+        std::uint64_t timers_canceled = 0;
+        std::uint64_t service_wakes = 0;
+        std::uint64_t service_coalesced = 0;
+        std::uint64_t service_runs = 0;
+        std::optional<std::chrono::steady_clock::time_point> waiting_deadline;
+        bool waiting = false;
         bool executing = false;
         bool stop_requested = false;
         std::thread worker;
     };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
     void run(std::size_t shard_index) noexcept;
 
@@ -217,16 +239,8 @@ private:
     std::shared_ptr<SocketReadiness> socket_readiness_;
     std::atomic_bool accepting_ = false;
     bool start_attempted_ = false;
-    std::atomic<std::uint64_t> accepted_ = 0;
-    std::atomic<std::uint64_t> completed_ = 0;
-    std::atomic<std::uint64_t> rejected_full_ = 0;
     std::atomic<std::uint64_t> rejected_stopped_ = 0;
     std::atomic<std::uint64_t> rejected_invalid_ = 0;
-    std::atomic<std::uint64_t> timers_scheduled_ = 0;
-    std::atomic<std::uint64_t> timers_canceled_ = 0;
-    std::atomic<std::uint64_t> service_wakes_ = 0;
-    std::atomic<std::uint64_t> service_coalesced_ = 0;
-    std::atomic<std::uint64_t> service_runs_ = 0;
 };
 
 } // namespace robotweax::srt::compat

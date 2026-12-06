@@ -169,6 +169,16 @@ public:
     void sample_buffers(
         std::uint64_t now_microseconds,
         BufferStatisticsSample sample) noexcept;
+    [[nodiscard]] bool should_sample_sender_buffer(
+        std::uint64_t now_microseconds) const noexcept
+    {
+        return sender_buffer_average_.should_sample(now_microseconds);
+    }
+    [[nodiscard]] bool should_sample_receiver_buffer(
+        std::uint64_t now_microseconds) const noexcept
+    {
+        return receiver_buffer_average_.should_sample(now_microseconds);
+    }
     void sample_sender_buffer(
         std::uint64_t now_microseconds,
         std::size_t packets,
@@ -191,6 +201,15 @@ public:
 private:
     class BufferMovingAverage {
     public:
+        static constexpr std::uint64_t sampling_period_microseconds = 25'000;
+
+        [[nodiscard]] bool should_sample(
+            std::uint64_t now_microseconds) const noexcept
+        {
+            return !initialized_ || now_microseconds < last_sample_microseconds_
+                || now_microseconds - last_sample_microseconds_
+                >= sampling_period_microseconds;
+        }
         void sample(
             std::uint64_t now_microseconds,
             std::size_t packets,

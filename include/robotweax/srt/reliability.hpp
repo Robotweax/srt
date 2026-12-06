@@ -79,6 +79,12 @@ public:
     // not matter.
     [[nodiscard]] bool can_insert_all_sorted(
         std::span<const SequenceRange> ranges) const noexcept;
+    // Transactional batch sorted insert matching can_insert_all_sorted() +
+    // insert_sorted() for each element, merging strictly sorted disjoint
+    // batches in O(L + B) time.
+    [[nodiscard]] bool insert_sorted_batch(
+        std::span<const SequenceRange> ranges,
+        std::uint32_t initial_ttl) noexcept;
     [[nodiscard]] ReceiveLossRemoval remove(
         SequenceNumber sequence) noexcept;
     void remove_through(SequenceNumber last) noexcept;
@@ -100,7 +106,14 @@ public:
         std::uint64_t now_microseconds = 0) noexcept;
     [[nodiscard]] std::optional<SequenceRange> take_pending_report(
         std::uint64_t now_microseconds = 0) noexcept;
-    [[nodiscard]] bool has_pending_report() const noexcept;
+    [[nodiscard]] bool has_fresh() const noexcept
+    {
+        return fresh_count_ != 0U;
+    }
+    [[nodiscard]] bool has_pending_report() const noexcept
+    {
+        return pending_count_ != 0U;
+    }
 
 private:
     struct Entry {
@@ -114,6 +127,9 @@ private:
     };
 
     void erase(std::size_t index) noexcept;
+    // Capacity and disjointness have already been checked.
+    void insert_disjoint(
+        SequenceRange range, std::uint32_t initial_ttl) noexcept;
     [[nodiscard]] bool can_append(
         std::span<const SequenceRange> ranges) const noexcept;
     // Index of the first entry whose range ends at or after `sequence`
@@ -130,6 +146,9 @@ private:
     // report pending. Both let the per-packet paths skip a full walk.
     std::size_t fresh_count_ = 0;
     std::size_t pending_count_ = 0;
+    // True while all entries advance monotonically within one half-range from
+    // entries_[0].range.first, permitting single-origin binary search/merge.
+    bool single_epoch_ = true;
 };
 
 } // namespace robotweax::srt

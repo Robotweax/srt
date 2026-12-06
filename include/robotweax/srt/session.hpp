@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace robotweax::srt {
@@ -75,94 +76,173 @@ inline constexpr std::size_t maximum_loss_ranges_per_report =
     maximum_data_payload_size / (2U * sizeof(std::uint32_t));
 
 struct ReliabilityActions {
-    std::array<ReliabilityAction, 4> values{};
+    struct UninitializedStorage { };
+    static constexpr std::size_t value_capacity = 4;
+
+    struct ActionStorage {
+        union Slot {
+            UninitializedStorage uninitialized;
+            ReliabilityAction value;
+
+            Slot() noexcept
+                : uninitialized()
+            {
+            }
+            ~Slot() = default;
+        };
+
+        std::array<Slot, value_capacity> slots;
+
+        ActionStorage() noexcept = default;
+        ~ActionStorage() = default;
+
+        [[nodiscard]] static constexpr std::size_t size() noexcept
+        {
+            return value_capacity;
+        }
+        [[nodiscard]] ReliabilityAction& operator[](std::size_t index) noexcept
+        {
+            return slots[index].value;
+        }
+        [[nodiscard]] const ReliabilityAction& operator[](
+            std::size_t index) const noexcept
+        {
+            return slots[index].value;
+        }
+    };
+
+    // Only the first `size` actions and `loss_range_storage_size` loss ranges
+    // hold valid values. Per-slot unions keep the enclosing array alive while
+    // leaving unused action slots unwritten, and `loss_range_storage_` is
+    // activated lazily on the first loss report so ordinary receives and timer
+    // polls never zero unused loss-range storage.
+    ActionStorage values;
     std::size_t size = 0;
-    // Only the first loss_range_storage_size ranges hold values. The rest is
-    // left unwritten: this result is built for every received packet and
-    // every timer poll, and almost none of them carry a loss report.
-    std::array<SequenceRange, maximum_loss_ranges_per_report>
-        loss_range_storage;
     std::size_t loss_range_storage_size = 0;
 
-    constexpr ReliabilityActions() noexcept { }
-    constexpr ReliabilityActions(const ReliabilityActions& other) noexcept
-        : values(other.values)
-        , size(other.size)
-        , loss_range_storage_size(other.loss_range_storage_size)
+    ReliabilityActions() noexcept
+        : loss_range_storage_uninitialized_()
     {
+    }
+    ReliabilityActions(const ReliabilityActions& other) noexcept
+        : size(other.size)
+        , loss_range_storage_size(other.loss_range_storage_size)
+        , loss_range_storage_uninitialized_()
+    {
+        copy_values(other);
         copy_loss_ranges(other);
     }
-    constexpr ReliabilityActions& operator=(
-        const ReliabilityActions& other) noexcept
+    ReliabilityActions(ReliabilityActions&& other) noexcept
+        : ReliabilityActions(static_cast<const ReliabilityActions&>(other))
+    {
+    }
+    ReliabilityActions& operator=(const ReliabilityActions& other) noexcept
     {
         if (this != &other) {
-            values = other.values;
             size = other.size;
             loss_range_storage_size = other.loss_range_storage_size;
+            copy_values(other);
             copy_loss_ranges(other);
         }
         return *this;
     }
-    constexpr ~ReliabilityActions() = default;
-
-    constexpr void push(ReliabilityAction action) noexcept
+    ReliabilityActions& operator=(ReliabilityActions&& other) noexcept
     {
-        if (size < values.size()) {
-            values[size++] = action;
+        return *this = static_cast<const ReliabilityActions&>(other);
+    }
+    ~ReliabilityActions() = default;
+
+    void push(ReliabilityAction action) noexcept
+    {
+        if (size < value_capacity) {
+            std::construct_at(&values.slots[size++].value, action);
         }
     }
 
-    [[nodiscard]] constexpr std::span<SequenceRange>
+    [[nodiscard]] std::span<SequenceRange>
     available_loss_range_storage() noexcept
     {
-        return std::span{loss_range_storage}.subspan(
-            loss_range_storage_size);
+        if (!loss_range_storage_active_) {
+            std::construct_at(&loss_range_storage_);
+            loss_range_storage_active_ = true;
+        }
+        return std::span {loss_range_storage_}.subspan(loss_range_storage_size);
     }
 
-    constexpr void commit_loss_report(
-        std::size_t range_count) noexcept
+    void commit_loss_report(std::size_t range_count) noexcept
     {
         const std::size_t available =
-            loss_range_storage.size() - loss_range_storage_size;
-        if (size == values.size() || range_count == 0U
-            || range_count > available) {
+            maximum_loss_ranges_per_report - loss_range_storage_size;
+        if (!loss_range_storage_active_ || size == value_capacity
+            || range_count == 0U || range_count > available) {
             return;
         }
         const std::size_t offset = loss_range_storage_size;
         loss_range_storage_size += range_count;
         push({
             .kind = ReliabilityActionKind::loss_report,
-            .loss = loss_range_storage[offset],
+            .loss = loss_range_storage_[offset],
             .loss_range_offset = offset,
             .loss_range_count = range_count,
         });
     }
 
-    constexpr void copy_loss_ranges(const ReliabilityActions& other) noexcept
-    {
-        for (std::size_t index = 0; index < loss_range_storage_size; ++index) {
-            loss_range_storage[index] = other.loss_range_storage[index];
-        }
-    }
-
-    [[nodiscard]] constexpr std::span<const SequenceRange>
-    loss_ranges(const ReliabilityAction& action) const noexcept
+    [[nodiscard]] std::span<const SequenceRange> loss_ranges(
+        const ReliabilityAction& action) const noexcept
     {
         if (action.loss_range_count == 0U) {
             return action.kind == ReliabilityActionKind::loss_report
-                ? std::span<const SequenceRange>{&action.loss, 1U}
-                : std::span<const SequenceRange>{};
+                ? std::span<const SequenceRange> {&action.loss, 1U}
+                : std::span<const SequenceRange> {};
         }
-        if (action.loss_range_offset > loss_range_storage_size
+        if (!loss_range_storage_active_
+            || action.loss_range_offset > loss_range_storage_size
             || action.loss_range_count
-                > loss_range_storage_size
-                    - action.loss_range_offset) {
+                > loss_range_storage_size - action.loss_range_offset) {
             return {};
         }
-        return std::span{loss_range_storage}.subspan(
+        return std::span {loss_range_storage_}.subspan(
             action.loss_range_offset, action.loss_range_count);
     }
+
+private:
+    void copy_values(const ReliabilityActions& other) noexcept
+    {
+        const std::size_t count = std::min(size, value_capacity);
+        for (std::size_t index = 0; index < count; ++index) {
+            std::construct_at(&values.slots[index].value, other.values[index]);
+        }
+    }
+
+    void copy_loss_ranges(const ReliabilityActions& other) noexcept
+    {
+        const std::size_t count =
+            std::min(loss_range_storage_size, maximum_loss_ranges_per_report);
+        if (count == 0U || !other.loss_range_storage_active_) {
+            loss_range_storage_size = 0U;
+            return;
+        }
+        if (!loss_range_storage_active_) {
+            std::construct_at(&loss_range_storage_);
+            loss_range_storage_active_ = true;
+        }
+        for (std::size_t index = 0; index < count; ++index) {
+            loss_range_storage_[index] = other.loss_range_storage_[index];
+        }
+    }
+
+    union {
+        UninitializedStorage loss_range_storage_uninitialized_;
+        std::array<SequenceRange, maximum_loss_ranges_per_report>
+            loss_range_storage_;
+    };
+    bool loss_range_storage_active_ = false;
 };
+
+static_assert(std::is_trivially_copyable_v<ReliabilityAction>);
+static_assert(std::is_trivially_destructible_v<ReliabilityAction>);
+static_assert(std::is_trivially_copyable_v<SequenceRange>);
+static_assert(std::is_trivially_destructible_v<SequenceRange>);
 
 struct ReliabilityProcessResult {
     Error error = Error::none;
@@ -347,6 +427,11 @@ public:
         std::size_t new_packet_wire_overhead = 0U,
         bool defer_pacing_commit = false,
         bool allow_retransmission = true) noexcept;
+    [[nodiscard]] std::span<std::byte> mutable_datagram_storage(
+        SequenceNumber sequence) noexcept
+    {
+        return send_buffer_.mutable_datagram_storage(sequence);
+    }
     [[nodiscard]] Error preserve_encrypted_payload(
         SequenceNumber sequence,
         EncryptionKey key,
@@ -375,6 +460,7 @@ public:
     {
         packet_filter_policy_ = PacketFilterPolicy{
             configuration, reconstruction_available};
+        is_sensor_profile_ = packet_filter_policy_.sensor_profile();
     }
     [[nodiscard]] const PacketFilterPolicy&
     packet_filter_policy() const noexcept
@@ -397,6 +483,10 @@ public:
         std::uint64_t now) noexcept;
     [[nodiscard]] Error poll_experimental_controller(
         std::uint64_t now) noexcept;
+    [[nodiscard]] bool has_experimental_controller() const noexcept
+    {
+        return static_cast<bool>(experimental_controller_);
+    }
     [[nodiscard]] Error experimental_controller_error() const noexcept
     {
         return experimental_error_;
@@ -482,7 +572,7 @@ public:
     [[nodiscard]] ReceivedMessageResult pop_message(
         std::span<std::byte> destination) noexcept
     {
-        return packet_filter_policy_.sensor_profile()
+        return is_sensor_profile_
             ? receive_buffer_.pop_message_unordered(destination)
             : receive_buffer_.pop_message(destination);
     }
@@ -600,6 +690,16 @@ public:
         // Only a previously closed window needs that deadline pulled forward.
         timer_scheduler_.on_receive_buffer_released(
             now_microseconds, last_advertised_receive_window_packets_ == 0U);
+    }
+    // Returns true when releasing receive space armed a previously idle ACK
+    // timer or expedited a zero-window reopen (so the channel must be woken).
+    [[nodiscard]] bool note_receive_buffer_released_needs_wakeup(
+        std::uint64_t now_microseconds) noexcept
+    {
+        const bool expedite = last_advertised_receive_window_packets_ == 0U;
+        const bool wake = expedite || !timer_scheduler_.acknowledgement_dirty();
+        timer_scheduler_.on_receive_buffer_released(now_microseconds, expedite);
+        return wake;
     }
     void rearm_loss_report(std::span<const std::byte> payload) noexcept;
     void note_packet_sent(std::uint64_t now_microseconds) noexcept
@@ -748,7 +848,7 @@ private:
     [[nodiscard]] std::uint32_t
     current_advertised_receive_window() const noexcept
     {
-        const std::size_t available = packet_filter_policy_.sensor_profile()
+        const std::size_t available = is_sensor_profile_
             ? receive_buffer_.window_available()
             : receive_buffer_.available();
         return static_cast<std::uint32_t>(std::min<std::size_t>(
@@ -805,6 +905,9 @@ private:
             && (!live_options_.retransmit_flag
                 || reorder_tolerance_packets_ == 0U);
     }
+    void receive_negative_acknowledgement(std::span<const std::byte> payload,
+        std::uint64_t now_microseconds,
+        ReliabilityProcessResult& result) noexcept;
     void append_pending_loss_report(ReliabilityActions& actions,
         bool action_slot_available, std::uint64_t now_microseconds) noexcept;
     void append_pending_drop_requests(ReliabilityActions& actions) noexcept;
@@ -865,6 +968,7 @@ private:
     // which built-in or extension implementation calculates its sending rate.
     enum class ReliabilityMode : std::uint8_t { unconfigured, live, file };
     ReliabilityMode reliability_mode_ = ReliabilityMode::unconfigured;
+    bool is_sensor_profile_ = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
     std::unique_ptr<extensions::ControllerInstance,
         extensions::SessionControllerDeleter>

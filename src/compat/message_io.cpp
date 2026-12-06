@@ -1407,8 +1407,12 @@ int send_group_message_implementation(
                 Clock::time_point {std::chrono::duration_cast<Clock::duration>(
                     std::chrono::microseconds {expires})};
         }
+        std::optional<ReadinessObserver> observer;
+        std::optional<ReadinessWatch> group_watch;
+        std::optional<ReadinessWatch> coordinator_watch;
         for (;;) {
-            const auto observed = ReadinessSignal::generation();
+            const std::uint64_t observed =
+                observer.has_value() ? observer->arm_wait() : 0U;
             const auto before = coordinator->snapshot();
             const auto result = coordinator->send(bytes,
                 PacketTimestamp {static_cast<std::uint32_t>(relative)},
@@ -1464,20 +1468,44 @@ int send_group_message_implementation(
             if (now >= deadline)
                 return fail(SRT_ETIMEOUT);
             // A member admission was busy: the coordinator refuses sends
-            // until its retry gate opens. The global readiness signal
-            // changes with every receiver's traffic, so waiting on it would
-            // spin through refused calls; sleep out the gate instead.
-            const auto retry_wait = coordinator->snapshot().retry_wait;
-            if (result == Status::busy && retry_wait > Clock::duration::zero())
+            // until its retry gate opens. Sleep out the gate instead of
+            // spinning through refused calls.
+            const auto retry_wait = result == Status::busy
+                ? coordinator->snapshot().retry_wait
+                : Clock::duration::zero();
+            if (retry_wait > Clock::duration::zero()) {
                 std::this_thread::sleep_until(
                     std::min(deadline, now + retry_wait));
-            else
-                ReadinessSignal::wait_until(observed, deadline);
+            } else if (!observer.has_value()) {
+                observer.emplace();
+                group_watch.emplace(*observer, group->handle, false);
+                (void)group_watch->bind(group->readiness_source);
+                if (auto coord_source = coordinator->readiness_source();
+                    coord_source != nullptr
+                    && coord_source != group->readiness_source) {
+                    coordinator_watch.emplace(*observer, group->handle, false);
+                    (void)coordinator_watch->bind(std::move(coord_source));
+                }
+            } else {
+                observer->wait_until(observed, deadline);
+            }
         }
     }
 
+    std::optional<ReadinessObserver> send_observer;
+    std::optional<ReadinessWatch> send_watch;
+    const auto wait_for_group_send = [&](std::uint64_t observed) noexcept {
+        if (!send_observer.has_value()) {
+            send_observer.emplace();
+            send_watch.emplace(*send_observer, group->handle, false);
+            (void)send_watch->bind(group->readiness_source);
+            return;
+        }
+        send_observer->wait_until(observed, deadline);
+    };
     for (;;) {
-        const std::uint64_t observed = ReadinessSignal::generation();
+        const std::uint64_t observed =
+            send_observer.has_value() ? send_observer->arm_wait() : 0U;
         auto members = group_members(group);
         if (members.empty()) {
             if (!dispatch_sender) {
@@ -1637,8 +1665,7 @@ int send_group_message_implementation(
                 }
                 succeeded = true;
                 successful_members.push_back({member.id, member.generation});
-                GroupRegistry::instance().note_io_result(
-                    group->handle, generation, member.id,
+                GroupRegistry::note_io_result(*group, generation, member.id,
                     member.generation, SRT_GST_RUNNING, length);
                 if (group_type == SRT_GTYPE_BACKUP) {
                     const bool is_probe =
@@ -1722,10 +1749,9 @@ int send_group_message_implementation(
                     && failure.member.generation
                         == backup_plan.probe_generation;
                 if (failure.result.status == MessageIoStatus::would_block) {
-                    GroupRegistry::instance().note_io_result(
-                        group->handle, generation, failure.member.id,
-                        failure.member.generation, SRT_GST_IDLE,
-                        SRT_EASYNCSND);
+                    GroupRegistry::note_io_result(*group, generation,
+                        failure.member.id, failure.member.generation,
+                        SRT_GST_IDLE, SRT_EASYNCSND);
                     if (failed_probe && succeeded) {
                         std::lock_guard lock(group->mutex);
                         if (group->probe_send_member
@@ -1740,10 +1766,9 @@ int send_group_message_implementation(
                 if (failed_probe && succeeded
                     && failure.result.status
                         == MessageIoStatus::invalid_state) {
-                    GroupRegistry::instance().note_io_result(
-                        group->handle, generation, failure.member.id,
-                        failure.member.generation, SRT_GST_IDLE,
-                        SRT_EINVOP);
+                    GroupRegistry::note_io_result(*group, generation,
+                        failure.member.id, failure.member.generation,
+                        SRT_GST_IDLE, SRT_EINVOP);
                     std::lock_guard lock(group->mutex);
                     if (group->probe_send_member == failure.member.id
                         && group->probe_send_generation
@@ -1752,8 +1777,8 @@ int send_group_message_implementation(
                     }
                     continue;
                 }
-                GroupRegistry::instance().note_io_result(group->handle,
-                    generation, failure.member.id, failure.member.generation,
+                GroupRegistry::note_io_result(*group, generation,
+                    failure.member.id, failure.member.generation,
                     SRT_GST_BROKEN, result_error(failure.result, true));
                 SocketRegistry::instance().close_failed(failure.member.id);
             }
@@ -1810,9 +1835,8 @@ int send_group_message_implementation(
                                     == member.generation;
                         });
                     if (!failed) {
-                        GroupRegistry::instance().note_io_result(
-                            group->handle, generation, member.id,
-                            member.generation, SRT_GST_IDLE,
+                        GroupRegistry::note_io_result(*group, generation,
+                            member.id, member.generation, SRT_GST_IDLE,
                             SRT_SUCCESS);
                     }
                 }
@@ -1841,13 +1865,13 @@ int send_group_message_implementation(
         if (group_type == SRT_GTYPE_BROADCAST || dispatch_sender) {
             for (const auto& failure : failed_members) {
                 if (failure.result.status == MessageIoStatus::would_block) {
-                    GroupRegistry::instance().note_io_result(group->handle,
-                        generation, failure.member.id,
-                        failure.member.generation, SRT_GST_IDLE, SRT_EASYNCSND);
+                    GroupRegistry::note_io_result(*group, generation,
+                        failure.member.id, failure.member.generation,
+                        SRT_GST_IDLE, SRT_EASYNCSND);
                     continue;
                 }
-                GroupRegistry::instance().note_io_result(group->handle,
-                    generation, failure.member.id, failure.member.generation,
+                GroupRegistry::note_io_result(*group, generation,
+                    failure.member.id, failure.member.generation,
                     SRT_GST_BROKEN, result_error(failure.result, true));
                 SocketRegistry::instance().close_failed(failure.member.id);
             }
@@ -1861,7 +1885,7 @@ int send_group_message_implementation(
                 if (ReadinessSignal::Clock::now() >= deadline) {
                     return fail(SRT_ETIMEOUT);
                 }
-                ReadinessSignal::wait_until(observed, deadline);
+                wait_for_group_send(observed);
                 continue;
             }
         }
@@ -1877,7 +1901,7 @@ int send_group_message_implementation(
             if (ReadinessSignal::Clock::now() >= deadline) {
                 return fail(SRT_ETIMEOUT);
             }
-            ReadinessSignal::wait_until(observed, deadline);
+            wait_for_group_send(observed);
             continue;
         }
         if (dispatch_sender && hard_failure && !would_block) {
@@ -1894,7 +1918,7 @@ int send_group_message_implementation(
         if (ReadinessSignal::Clock::now() >= deadline) {
             return fail(SRT_ETIMEOUT);
         }
-        ReadinessSignal::wait_until(observed, deadline);
+        wait_for_group_send(observed);
     }
 }
 
@@ -1944,9 +1968,12 @@ int receive_group_message_implementation(
     const auto deadline = io_deadline(timeout, entered);
     auto bytes = std::as_writable_bytes(std::span{
         buffer, static_cast<std::size_t>(length)});
+    std::optional<ReadinessObserver> receive_observer;
+    std::optional<ReadinessWatch> receive_watch;
 
     for (;;) {
-        const std::uint64_t observed = ReadinessSignal::generation();
+        const std::uint64_t observed =
+            receive_observer.has_value() ? receive_observer->arm_wait() : 0U;
         GroupReadVersion snapshot_version;
         const auto members = group_receive_members(group, &snapshot_version);
         if (members.empty()) {
@@ -2057,8 +2084,8 @@ int receive_group_message_implementation(
                         ReadinessSignal::notify(*group->readiness_source);
                     }
                 }
-                GroupRegistry::instance().note_io_result(group->handle,
-                    generation, selected->id, selected->generation,
+                GroupRegistry::note_io_result(*group, generation, selected->id,
+                    selected->generation,
                     selected->terminal ? SRT_GST_BROKEN : SRT_GST_RUNNING,
                     static_cast<int>(result.bytes));
                 if (group_type == SRT_GTYPE_BACKUP) {
@@ -2067,8 +2094,8 @@ int receive_group_message_implementation(
                             && member.generation == selected->generation) {
                             continue;
                         }
-                        GroupRegistry::instance().note_io_result(group->handle,
-                            generation, member.id, member.generation,
+                        GroupRegistry::note_io_result(*group, generation,
+                            member.id, member.generation,
                             member.terminal ? SRT_GST_BROKEN : SRT_GST_IDLE,
                             member.terminal ? SRT_ECONNLOST : SRT_SUCCESS);
                     }
@@ -2103,10 +2130,16 @@ int receive_group_message_implementation(
         if (ReadinessSignal::Clock::now() >= deadline) {
             return fail(SRT_ETIMEOUT);
         }
+        if (!receive_observer.has_value()) {
+            receive_observer.emplace();
+            receive_watch.emplace(*receive_observer, group->handle, false);
+            (void)receive_watch->bind(group->readiness_source);
+            continue;
+        }
         const auto wake_deadline = decision.next_delivery.has_value()
             ? std::min(deadline, *decision.next_delivery)
             : deadline;
-        ReadinessSignal::wait_until(observed, wake_deadline);
+        receive_observer->wait_until(observed, wake_deadline);
     }
 }
 

@@ -88,8 +88,32 @@ bool SessionAuthenticationParameters::matches(
                & static_cast<unsigned>(equal(proof, peer.proof)))
         != 0;
 }
+void SessionAuthentication::prepare_mac_contexts() noexcept
+{
+    clear_mac_contexts();
+    (void)provider_.make_hmac_sha256(key_, mac_context_);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    if (control_version(parameters_.version)) {
+        (void)provider_.make_hmac_sha256(
+            caller_control_key_, caller_control_mac_context_);
+        (void)provider_.make_hmac_sha256(
+            listener_control_key_, listener_control_mac_context_);
+    }
+#endif
+}
+
+void SessionAuthentication::clear_mac_contexts() noexcept
+{
+    mac_context_.reset();
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    caller_control_mac_context_.reset();
+    listener_control_mac_context_.reset();
+#endif
+}
+
 SessionAuthentication::~SessionAuthentication()
 {
+    clear_mac_contexts();
     provider_.secure_erase(key_);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     provider_.secure_erase(caller_control_key_);
@@ -109,6 +133,7 @@ Error SessionAuthentication::import_peer_key(
     parameters_.version = session_authentication_version;
     started_ = ready_ = peer_authentication_ = true;
     peer_authentication_ag1_ = ag1;
+    prepare_mac_contexts();
     return Error::none;
 }
 #endif
@@ -260,6 +285,7 @@ Error SessionAuthentication::establish(std::span<const std::byte> passphrase,
     }
 #endif
     ready_ = true;
+    prepare_mac_contexts();
     return Error::none;
 }
 Error SessionAuthentication::retract_unverified() noexcept
@@ -278,6 +304,7 @@ Error SessionAuthentication::retract_unverified() noexcept
     provider_.secure_erase(caller_control_key_);
     provider_.secure_erase(listener_control_key_);
 #endif
+    clear_mac_contexts();
     provider_.secure_erase(key_);
     provider_.secure_erase(parameters_.listener_nonce);
     provider_.secure_erase(parameters_.proof);
@@ -420,6 +447,7 @@ Error SessionAuthentication::establish_and_verify(
     }
 #endif
     ready_ = true;
+    prepare_mac_contexts();
     return Error::none;
 }
 
@@ -632,11 +660,10 @@ Error SessionAuthentication::fec_mac(bool caller, std::uint64_t counter,
             > maximum_data_payload_size - authenticated_fec_overhead
         || header.message_number != 0U)
         return Error::invalid_state;
-    std::array<std::byte, 32 + packet_header_size + maximum_data_payload_size>
-        bytes {};
+    std::array<std::byte, 32 + packet_header_size> header_bytes {};
     std::size_t prefix = 16U;
-    std::copy(domain_label.begin(), domain_label.end(), bytes.begin());
-    bytes[14] =
+    std::copy(domain_label.begin(), domain_label.end(), header_bytes.begin());
+    header_bytes[14] =
         std::byte {static_cast<unsigned char>('0' + parameters_.version)};
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (peer_authentication_) {
@@ -644,33 +671,44 @@ Error SessionAuthentication::fec_mac(bool caller, std::uint64_t counter,
             constexpr char label[] = "RWSRT-AG1-PEERAUTH-1";
             prefix = sizeof(label) - 1;
             for (std::size_t i = 0; i < prefix; ++i)
-                bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+                header_bytes[i] =
+                    std::byte {static_cast<unsigned char>(label[i])};
         } else {
             constexpr char label[] = "RWSRT-PEERAUTH-1";
             prefix = sizeof(label) - 1;
             for (std::size_t i = 0; i < prefix; ++i)
-                bytes[i] = std::byte {static_cast<unsigned char>(label[i])};
+                header_bytes[i] =
+                    std::byte {static_cast<unsigned char>(label[i])};
         }
     }
 #endif
-    bytes[prefix] = std::byte {4};
-    bytes[prefix + 1U] = static_cast<std::byte>(caller ? 1U : 2U);
-    put64(std::span {bytes}.subspan(prefix + 2U, 8U).first<8>(), counter);
-    bytes[prefix + 10U] = std::byte(parity.size() >> 8U);
-    bytes[prefix + 11U] = std::byte(parity.size());
+    header_bytes[prefix] = std::byte {4};
+    header_bytes[prefix + 1U] = static_cast<std::byte>(caller ? 1U : 2U);
+    put64(
+        std::span {header_bytes}.subspan(prefix + 2U, 8U).first<8>(), counter);
+    header_bytes[prefix + 10U] = std::byte(parity.size() >> 8U);
+    header_bytes[prefix + 11U] = std::byte(parity.size());
     MutablePacketView packet;
     packet.kind = PacketKind::data;
     packet.data = header;
-    const auto encoded = encode_packet(
-        packet, std::span {bytes}.subspan(prefix + 12U, packet_header_size));
+    const auto encoded = encode_packet(packet,
+        std::span {header_bytes}.subspan(prefix + 12U, packet_header_size));
     if (!encoded)
         return encoded.error;
-    std::copy(parity.begin(), parity.end(),
-        bytes.begin() + prefix + 12U + packet_header_size);
-    return provider_.hmac_sha256(key_,
-        std::span {bytes}.first(
-            prefix + 12U + packet_header_size + parity.size()),
-        output);
+    const std::size_t header_size = prefix + 12U + packet_header_size;
+    if (mac_context_ != nullptr) {
+        const std::array<std::span<const std::byte>, 2> chunks {
+            std::span {header_bytes}.first(header_size),
+            parity,
+        };
+        return mac_context_->compute(chunks, output);
+    }
+    std::array<std::byte, 32 + packet_header_size + maximum_data_payload_size>
+        bytes;
+    std::copy_n(header_bytes.begin(), header_size, bytes.begin());
+    std::copy(parity.begin(), parity.end(), bytes.begin() + header_size);
+    return provider_.hmac_sha256(
+        key_, std::span {bytes}.first(header_size + parity.size()), output);
 }
 
 Error SessionAuthentication::seal_fec(const DataHeader& header,
@@ -775,10 +813,35 @@ Error SessionAuthentication::control_mac(bool caller,
         return Error::invalid_state;
     // Keys already separate session, profile and direction. This domain
     // additionally separates envelope tags from key expansion.
-    std::array<std::byte, 16 + 1500> input {};
-    constexpr char label[] = "RWSRT-ACP1-MAC";
-    for (std::size_t i = 0; i < sizeof(label) - 1; ++i)
-        input[i] = std::byte {static_cast<unsigned char>(label[i])};
+    static constexpr std::array<std::byte, 16> label_bytes {
+        std::byte {'R'},
+        std::byte {'W'},
+        std::byte {'S'},
+        std::byte {'R'},
+        std::byte {'T'},
+        std::byte {'-'},
+        std::byte {'A'},
+        std::byte {'C'},
+        std::byte {'P'},
+        std::byte {'1'},
+        std::byte {'-'},
+        std::byte {'M'},
+        std::byte {'A'},
+        std::byte {'C'},
+        std::byte {0},
+        std::byte {0},
+    };
+    const auto& context =
+        caller ? caller_control_mac_context_ : listener_control_mac_context_;
+    if (context != nullptr) {
+        const std::array<std::span<const std::byte>, 2> chunks {
+            label_bytes,
+            wire,
+        };
+        return context->compute(chunks, tag);
+    }
+    std::array<std::byte, 16 + 1500> input;
+    std::copy(label_bytes.begin(), label_bytes.end(), input.begin());
     std::copy(wire.begin(), wire.end(), input.begin() + 16);
     return provider_.hmac_sha256(
         caller ? caller_control_key_ : listener_control_key_,
@@ -907,6 +970,7 @@ void SessionAuthentication::revoke_hybrid_control() noexcept
     hybrid_revoked_ = true;
     hybrid_peer_confirmed_ = false;
     hybrid_claimed_ = true;
+    clear_mac_contexts();
     provider_.secure_erase(key_);
     provider_.secure_erase(caller_control_key_);
     provider_.secure_erase(listener_control_key_);

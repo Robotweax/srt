@@ -63,7 +63,10 @@ public:
         std::uint64_t bytes_per_second) noexcept;
     void set_maximum_bandwidth(std::int64_t bytes_per_second) noexcept;
     void set_overhead_percent(std::uint32_t percent) noexcept;
-    [[nodiscard]] std::uint64_t pacing_rate_bytes_per_second() const noexcept;
+    [[nodiscard]] std::uint64_t pacing_rate_bytes_per_second() const noexcept
+    {
+        return cached_pacing_rate_bytes_per_second_;
+    }
     [[nodiscard]] std::uint64_t packet_interval_microseconds() const noexcept;
     [[nodiscard]] std::size_t average_payload_size() const noexcept
     {
@@ -71,9 +74,12 @@ public:
     }
 
 private:
+    void refresh_pacing_rate() noexcept;
+
     Configuration configuration_;
     std::size_t average_payload_size_ = 1;
     std::uint64_t estimated_input_bandwidth_ = 0;
+    std::uint64_t cached_pacing_rate_bytes_per_second_ = 125'000'000;
     std::uint64_t input_window_start_microseconds_ = 0;
     std::uint64_t input_window_bytes_ = 0;
     bool input_window_started_ = false;

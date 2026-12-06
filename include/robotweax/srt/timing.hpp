@@ -52,6 +52,10 @@ public:
     // Change cadence without resetting the last DATA send time.
     void set_keepalive_interval(std::uint64_t microseconds) noexcept;
     void on_data_received(std::uint64_t now_microseconds) noexcept;
+    [[nodiscard]] bool acknowledgement_dirty() const noexcept
+    {
+        return acknowledgement_dirty_;
+    }
     void on_receive_buffer_released(
         std::uint64_t now_microseconds, bool expedite = true) noexcept;
     // Force the pending full acknowledgement out of cadence, e.g. on close, so
@@ -207,6 +211,10 @@ private:
     // Whole-microsecond interval of the most recent packet, the estimate for
     // the packets that follow it.
     std::uint64_t last_interval_microseconds_ = 0;
+    std::size_t cached_packet_bytes_ = 0;
+    std::uint64_t cached_quotient_ = 0;
+    std::uint64_t cached_remainder_ = 0;
+    bool has_cached_interval_ = false;
     bool has_schedule_ = false;
 };
 

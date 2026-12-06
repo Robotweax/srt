@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <memory>
 #include <stdexcept>
 
 namespace robotweax::srt {
@@ -21,6 +22,7 @@ ReceiveBuffer::ReceiveBuffer(
     , slots_(capacity_packets)
     , first_stored_sequence_(initial_sequence)
     , next_ack_sequence_(initial_sequence)
+    , capacity_(capacity_packets)
 {
     if (capacity_packets == 0U || capacity_packets >= SequenceNumber::half_range) {
         throw std::invalid_argument("invalid receive-buffer capacity");
@@ -43,20 +45,12 @@ ReceiveBuffer::ReceiveBuffer(
             : no_rejected_node;
 }
 
-void ReceiveBuffer::index_occupied(
-    std::size_t position, bool occupied, bool storage) noexcept
+void ReceiveBuffer::update_bit_index(std::span<std::uint64_t> index,
+    std::size_t position, bool occupied) noexcept
 {
-    if (storage) {
-        // Update both hierarchies on insertion/removal. Payload rejection only
-        // removes readability; the reliability slot stays occupied.
-        occupied_index_.swap(storage_index_);
-        index_occupied(position, occupied, false);
-        occupied_index_.swap(storage_index_);
-    }
     for (std::size_t level = 0; level < occupied_levels_; ++level) {
         const auto word_position = position / 64U;
-        auto& word =
-            occupied_index_[occupied_level_offsets_[level] + word_position];
+        auto& word = index[occupied_level_offsets_[level] + word_position];
         const bool was_nonempty = word != 0U;
         const auto bit = std::uint64_t {1} << (position % 64U);
         if (occupied)
@@ -71,9 +65,22 @@ void ReceiveBuffer::index_occupied(
     }
 }
 
+void ReceiveBuffer::index_occupied(
+    std::size_t position, bool occupied, bool storage) noexcept
+{
+    update_bit_index(occupied_index_, position, occupied);
+    // While no payloads are rejected, storage_index_ is identical to
+    // occupied_index_; readers consult occupied_index_ directly, and
+    // discard_message_payload() clones it on the 0 -> 1 transition.
+    if (storage && rejected_root_ != no_rejected_node) {
+        update_bit_index(storage_index_, position, occupied);
+    }
+}
+
 void ReceiveBuffer::advance_frontier(std::size_t packets) noexcept
 {
-    head_ = (head_ + packets) % capacity();
+    head_ = packets <= capacity_ ? wrap(head_, packets)
+                                 : (head_ + packets) % capacity_;
     first_stored_sequence_ =
         first_stored_sequence_.advanced(static_cast<std::uint32_t>(packets));
     classified_loss_prefix_ -= std::min(packets, classified_loss_prefix_);
@@ -98,7 +105,9 @@ std::optional<std::size_t> ReceiveBuffer::next_occupied_bit(std::size_t level,
     const auto word_position = begin / 64U;
     if (word_reads != nullptr)
         ++*word_reads;
-    const auto& index = storage ? storage_index_ : occupied_index_;
+    const auto& index = (storage && rejected_root_ != no_rejected_node)
+        ? storage_index_
+        : occupied_index_;
     const auto word = index[occupied_level_offsets_[level] + word_position]
         & (~std::uint64_t {0} << (begin % 64U));
     if (word != 0U) {
@@ -125,14 +134,14 @@ std::optional<std::size_t> ReceiveBuffer::next_occupied_offset(
 {
     if (begin >= capacity())
         return std::nullopt;
-    const auto position = (head_ + begin) % capacity();
-    const auto end = std::min(capacity(), position + capacity() - begin);
+    const auto position = wrap(head_, begin);
+    const auto end = std::min(capacity_, position + capacity_ - begin);
     auto found = next_occupied_bit(0, position, end, word_reads);
     if (!found && position >= head_ && head_ != 0U)
         found = next_occupied_bit(0, 0, head_, word_reads);
     if (!found)
         return std::nullopt;
-    return (*found + capacity() - head_) % capacity();
+    return *found >= head_ ? *found - head_ : *found + capacity_ - head_;
 }
 
 ReceiveBuffer::Slot* ReceiveBuffer::find(SequenceNumber sequence) noexcept
@@ -141,7 +150,7 @@ ReceiveBuffer::Slot* ReceiveBuffer::find(SequenceNumber sequence) noexcept
     if (signed_offset < 0 || static_cast<std::size_t>(signed_offset) >= capacity()) {
         return nullptr;
     }
-    auto& slot = slots_[(head_ + static_cast<std::size_t>(signed_offset)) % capacity()];
+    auto& slot = slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
     return slot.occupied && !slot.rejected_payload
             && slot.header.sequence == sequence
         ? &slot
@@ -154,7 +163,8 @@ const ReceiveBuffer::Slot* ReceiveBuffer::find(SequenceNumber sequence) const no
     if (signed_offset < 0 || static_cast<std::size_t>(signed_offset) >= capacity()) {
         return nullptr;
     }
-    const auto& slot = slots_[(head_ + static_cast<std::size_t>(signed_offset)) % capacity()];
+    const auto& slot =
+        slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
     return slot.occupied && !slot.rejected_payload
             && slot.header.sequence == sequence
         ? &slot
@@ -167,8 +177,7 @@ bool ReceiveBuffer::is_settled(SequenceNumber sequence) const noexcept
     if (offset < 0 || static_cast<std::size_t>(offset) >= capacity()) {
         return false;
     }
-    const auto& slot =
-        slots_[(head_ + static_cast<std::size_t>(offset)) % capacity()];
+    const auto& slot = slots_[wrap(head_, static_cast<std::size_t>(offset))];
     // A dropped empty slot may have no DATA header; its logical sequence is
     // already fixed by the receive-window position.
     return slot.dropped || (slot.occupied && slot.header.sequence == sequence);
@@ -183,7 +192,9 @@ std::optional<std::size_t> ReceiveBuffer::previous_storage_bit(
     const auto position = (end - 1U) / 64U;
     if (word_reads != nullptr)
         ++*word_reads;
-    const auto word = storage_index_[occupied_level_offsets_[level] + position]
+    const auto& index =
+        rejected_root_ != no_rejected_node ? storage_index_ : occupied_index_;
+    const auto word = index[occupied_level_offsets_[level] + position]
         & (~std::uint64_t {0} >> (63U - ((end - 1U) % 64U)));
     if (word != 0U) {
         const auto found = position * 64U + 63U
@@ -198,8 +209,7 @@ std::optional<std::size_t> ReceiveBuffer::previous_storage_bit(
         return std::nullopt;
     if (word_reads != nullptr)
         ++*word_reads;
-    const auto next =
-        storage_index_[occupied_level_offsets_[level] + *previous];
+    const auto next = index[occupied_level_offsets_[level] + *previous];
     const auto found = *previous * 64U + 63U
         - static_cast<std::size_t>(std::countl_zero(next));
     return found >= begin ? std::optional {found} : std::nullopt;
@@ -333,8 +343,7 @@ void ReceiveBuffer::advance_acknowledgement() noexcept
             return;
         }
         const auto& slot =
-            slots_[(head_ + static_cast<std::size_t>(signed_offset))
-                % capacity()];
+            slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
         if (!slot.dropped
             && !(slot.occupied
                 && slot.header.sequence == next_ack_sequence_)) {
@@ -377,15 +386,15 @@ void ReceiveBuffer::trim_dropped_prefix() noexcept
             payloads_.release(slot.payload_index);
             slot.occupied = false;
             --occupied_;
+            index_occupied(head_, false);
+            remove_rejected_message(slot);
             if (slot.header.boundary == MessageBoundary::last
                 || slot.header.boundary == MessageBoundary::solo) {
                 discarding_message_.reset();
                 discarding_message_span_ = 0U;
             }
         }
-        index_occupied(head_, false);
         invalidate_delivery_queries();
-        remove_rejected_message(slot);
         slot.payload_size = 0;
         slot.payload_offset = 0;
         clear_gap_deadline(slot);
@@ -397,11 +406,14 @@ void ReceiveBuffer::discard_message_payload(SequenceNumber sequence) noexcept
 {
     if (auto* slot = find(sequence)) {
         invalidate_delivery_queries();
-        index_occupied((head_
-                           + static_cast<std::size_t>(
-                               sequence.distance_from(first_stored_sequence_)))
-                % capacity(),
-            false, false);
+        const std::size_t pos = wrap(head_,
+            static_cast<std::size_t>(
+                sequence.distance_from(first_stored_sequence_)));
+        if (rejected_root_ == no_rejected_node) {
+            std::copy(occupied_index_.begin(), occupied_index_.end(),
+                storage_index_.begin());
+        }
+        index_occupied(pos, false, false);
         slot->rejected_payload = true;
         add_rejected_message(slot->header.message_number);
         trim_dropped_prefix();
@@ -424,24 +436,26 @@ ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
         return {.status = ReceiveStatus::older_than_window};
     }
     const auto offset = static_cast<std::size_t>(signed_offset);
-    if (offset >= capacity()) {
+    if (offset >= capacity_) {
         return {.status = ReceiveStatus::beyond_window};
     }
-    auto& slot = slots_[(head_ + offset) % capacity()];
+    const std::size_t pos = wrap(head_, offset);
+    auto& slot = slots_[pos];
     if (slot.occupied || slot.dropped) {
         return {.status = ReceiveStatus::duplicate};
     }
 
     packet_query_valid_ = false;
+    clear_gap_deadline(slot);
+    std::construct_at(&slot.timing.run_epoch, 0U);
     slot.header = packet.data;
     slot.payload_index = payloads_.acquire(packet.payload);
     slot.payload_size = static_cast<std::uint16_t>(packet.payload.size());
     slot.payload_offset = 0;
     slot.rejected_payload = false;
     slot.occupied = true;
-    index_occupied((head_ + offset) % capacity(), true);
+    index_occupied(pos, true);
     slot.dropped = false;
-    clear_gap_deadline(slot);
     if (occupied_ == 0U) {
         first_buffered_sequence_ = sequence;
         last_buffered_sequence_ = sequence;
@@ -472,13 +486,15 @@ ReceiveInsertResult ReceiveBuffer::insert(const PacketView& packet) noexcept
             .first = next_ack_sequence_,
             .last = sequence.advanced(SequenceNumber::mask),
         };
+    } else if (ack_offset == 0) {
+        const auto previous_ack = next_ack_sequence_;
+        next_ack_sequence_ = next_ack_sequence_.next();
+        advance_acknowledgement();
+        const std::int32_t ack_advance =
+            next_ack_sequence_.distance_from(previous_ack);
+        result.contiguous_advance =
+            ack_advance > 0 ? static_cast<std::uint32_t>(ack_advance) : 0U;
     }
-    const auto previous_ack = next_ack_sequence_;
-    advance_acknowledgement();
-    const std::int32_t ack_advance =
-        next_ack_sequence_.distance_from(previous_ack);
-    result.contiguous_advance = ack_advance > 0
-        ? static_cast<std::uint32_t>(ack_advance) : 0U;
     if (rejected_root_ != no_rejected_node || discarding_message_.has_value()) {
         trim_dropped_prefix();
         refresh_buffered_timestamp_bounds();
@@ -510,12 +526,15 @@ template <typename Slot>
 // and each packet behind it is linked at most once per epoch.
 void ReceiveBuffer::note_inserted(std::size_t offset) noexcept
 {
+    if (!message_query_valid_) {
+        return;
+    }
     const auto slot_at = [this](std::size_t at) -> Slot& {
-        return slots_[(head_ + at) % capacity()];
+        return slots_[wrap(head_, at)];
     };
     auto& slot = slot_at(offset);
     const auto sequence = slot.header.sequence;
-    slot.run_epoch = run_epoch_;
+    slot.timing.run_epoch = run_epoch_;
     slot.run_known = false;
     std::optional<BufferedMessageInfo> completed;
     if (slot.header.boundary == MessageBoundary::solo) {
@@ -528,12 +547,12 @@ void ReceiveBuffer::note_inserted(std::size_t offset) noexcept
     } else if (offset != 0U) {
         const auto& previous = slot_at(offset - 1U);
         if (continues_message(previous, slot)) {
-            if (previous.run_epoch != run_epoch_) {
+            if (previous.timing.run_epoch != run_epoch_) {
                 // Not looked at since the last invalidation. A full search
                 // refreshes every packet in front of its result, so such a
                 // packet lies behind the cached message, or the query is
                 // invalid. Either way this insert cannot change the answer.
-                slot.run_epoch = 0;
+                slot.timing.run_epoch = 0;
                 return;
             }
             if (previous.run_known) {
@@ -545,14 +564,14 @@ void ReceiveBuffer::note_inserted(std::size_t offset) noexcept
     if (slot.run_known) {
         auto* last = &slot;
         for (auto at = offset; last->header.boundary != MessageBoundary::last
-            && at + 1U < capacity();
+            && at + 1U < capacity_;
             ++at) {
             auto& next = slot_at(at + 1U);
             if (!continues_message(*last, next))
                 break;
             next.run_known = true;
             next.run_first = slot.run_first;
-            next.run_epoch = run_epoch_;
+            next.timing.run_epoch = run_epoch_;
             last = &next;
         }
         if (last->header.boundary == MessageBoundary::last) {
@@ -565,7 +584,7 @@ void ReceiveBuffer::note_inserted(std::size_t offset) noexcept
             }
         }
     }
-    if (message_query_valid_ && completed.has_value()
+    if (completed.has_value()
         && (!message_query_.has_value()
             || completed->first_sequence.distance_from(
                    message_query_->first_sequence)
@@ -669,47 +688,74 @@ BufferedMessageCopies ReceiveBuffer::copy_complete_messages(
 ReceivedMessageResult ReceiveBuffer::pop_message(
     std::span<std::byte> destination) noexcept
 {
-    const auto* first = find(first_stored_sequence_);
-    if (first == nullptr) {
+    auto& first = slots_[head_];
+    if (!first.occupied || first.rejected_payload
+        || first.header.sequence != first_stored_sequence_) {
         return {.error = Error::would_block};
     }
-    const auto boundary = first->header.boundary;
+    const auto boundary = first.header.boundary;
     if (boundary != MessageBoundary::solo && boundary != MessageBoundary::first) {
         return {.error = Error::invalid_state};
     }
-    if (first->payload_offset != 0U) {
+    if (first.payload_offset != 0U) {
         return {.error = Error::invalid_state};
     }
 
-    const std::uint32_t message_number = first->header.message_number;
+    const std::uint32_t message_number = first.header.message_number;
     const SequenceNumber message_first_sequence = first_stored_sequence_;
-    const PacketTimestamp timestamp = first->header.timestamp;
-    std::size_t packet_count = 0;
-    std::size_t total_size = 0;
-    SequenceNumber sequence = first_stored_sequence_;
-    for (;;) {
-        const auto* slot = find(sequence);
-        if (slot == nullptr) {
-            return {.error = Error::would_block};
+    const PacketTimestamp timestamp = first.header.timestamp;
+    if (boundary == MessageBoundary::solo) {
+        const std::size_t size = first.payload_size;
+        if (destination.size() < size) {
+            return {.error = Error::buffer_too_small};
         }
-        if (slot->header.message_number != message_number
-            || slot->payload_offset != 0U
-            || (packet_count > 0U
-                && slot->header.boundary != MessageBoundary::subsequent
-                && slot->header.boundary != MessageBoundary::last)) {
+        invalidate_delivery_queries();
+        std::copy_n(payloads_.get(first.payload_index).begin(), size,
+            destination.begin());
+        buffered_payload_bytes_ -= size;
+        payloads_.release(first.payload_index);
+        index_occupied(head_, false);
+        first.occupied = false;
+        first.dropped = false;
+        first.payload_size = 0;
+        first.payload_offset = 0;
+        clear_gap_deadline(first);
+        advance_frontier(1U);
+        --occupied_;
+        trim_dropped_prefix();
+        refresh_first_buffered_timestamp();
+        return {
+            .bytes_written = size,
+            .message_number = message_number,
+            .first_sequence = message_first_sequence,
+            .timestamp = timestamp,
+        };
+    }
+
+    std::size_t packet_count = 1U;
+    std::size_t total_size = first.payload_size;
+    SequenceNumber sequence = first_stored_sequence_.next();
+    for (;;) {
+        if (packet_count >= capacity_) {
             return {.error = Error::invalid_state};
         }
-        total_size += slot->payload_size;
+        const auto& slot = slots_[wrap(head_, packet_count)];
+        if (!slot.occupied || slot.rejected_payload
+            || slot.header.sequence != sequence) {
+            return {.error = Error::would_block};
+        }
+        if (slot.header.message_number != message_number
+            || slot.payload_offset != 0U
+            || (slot.header.boundary != MessageBoundary::subsequent
+                && slot.header.boundary != MessageBoundary::last)) {
+            return {.error = Error::invalid_state};
+        }
+        total_size += slot.payload_size;
         ++packet_count;
-        const bool complete = slot->header.boundary == MessageBoundary::solo
-            || slot->header.boundary == MessageBoundary::last;
-        if (complete) {
+        if (slot.header.boundary == MessageBoundary::last) {
             break;
         }
         sequence = sequence.next();
-        if (packet_count >= capacity()) {
-            return {.error = Error::invalid_state};
-        }
     }
     if (destination.size() < total_size) {
         return {.error = Error::buffer_too_small};
@@ -718,14 +764,15 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
     invalidate_delivery_queries();
     std::size_t written = 0;
     for (std::size_t index = 0; index < packet_count; ++index) {
-        auto& slot = slots_[(head_ + index) % capacity()];
+        const std::size_t pos = wrap(head_, index);
+        auto& slot = slots_[pos];
         std::copy_n(payloads_.get(slot.payload_index).begin(),
             slot.payload_size,
             destination.begin() + static_cast<std::ptrdiff_t>(written));
         written += slot.payload_size;
         buffered_payload_bytes_ -= slot.payload_size;
         payloads_.release(slot.payload_index);
-        index_occupied((head_ + index) % capacity(), false);
+        index_occupied(pos, false);
         slot.occupied = false;
         slot.dropped = false;
         slot.payload_size = 0;
@@ -776,10 +823,9 @@ ReceivedMessageResult ReceiveBuffer::pop_message_unordered(
     buffered_payload_bytes_ -= size;
     --occupied_;
     index_occupied(
-        (head_
-            + static_cast<std::size_t>(
-                message->first_sequence.distance_from(first_stored_sequence_)))
-            % capacity(),
+        wrap(head_,
+            static_cast<std::size_t>(
+                message->first_sequence.distance_from(first_stored_sequence_))),
         false);
     slot->occupied = false;
     // A delivered marker remains in the fixed sequence slot until the
@@ -868,7 +914,7 @@ ReceivedMessageResult ReceiveBuffer::pop_stream(
 std::size_t ReceiveBuffer::window_available() const noexcept
 {
     for (std::size_t offset = capacity(); offset > 0U; --offset) {
-        const auto& slot = slots_[(head_ + offset - 1U) % capacity()];
+        const auto& slot = slots_[wrap(head_, offset - 1U)];
         if (slot.occupied || slot.dropped) {
             return capacity() - offset;
         }
@@ -890,11 +936,11 @@ void ReceiveBuffer::mark_gap(
         if (signed_offset >= 0
             && static_cast<std::size_t>(signed_offset) < capacity()) {
             auto& slot =
-                slots_[(head_ + static_cast<std::size_t>(signed_offset))
-                    % capacity()];
-            if (!slot.occupied && !slot.dropped
-                && slot.gap_deadline_microseconds == 0U) {
-                slot.gap_deadline_microseconds = deadline_microseconds;
+                slots_[wrap(head_, static_cast<std::size_t>(signed_offset))];
+            if (!slot.occupied && !slot.dropped && !slot.has_gap_deadline) {
+                slot.has_gap_deadline = true;
+                std::construct_at(&slot.timing.gap_deadline_microseconds,
+                    deadline_microseconds);
                 if (armed_gap_deadlines_ == 0U
                     || sequence.distance_from(armed_gap_end_) >= 0) {
                     armed_gap_end_ = sequence.next();
@@ -911,8 +957,9 @@ void ReceiveBuffer::mark_gap(
 
 void ReceiveBuffer::clear_gap_deadline(Slot& slot) noexcept
 {
-    if (slot.gap_deadline_microseconds != 0U) {
-        slot.gap_deadline_microseconds = 0;
+    if (slot.has_gap_deadline) {
+        slot.has_gap_deadline = false;
+        slot.timing.gap_deadline_microseconds = 0;
         --armed_gap_deadlines_;
     }
 }
@@ -929,13 +976,13 @@ std::optional<std::uint64_t> ReceiveBuffer::next_gap_deadline() const noexcept
     const auto end = armed_gap_end_.distance_from(first_stored_sequence_);
     const auto count = end <= 0
         ? std::size_t {0}
-        : std::min(capacity(), static_cast<std::size_t>(end));
+        : std::min(capacity_, static_cast<std::size_t>(end));
     for (std::size_t offset = 0; offset < count; ++offset) {
-        const auto& slot = slots_[(head_ + offset) % capacity()];
-        if (slot.gap_deadline_microseconds != 0U
+        const auto& slot = slots_[wrap(head_, offset)];
+        if (slot.has_gap_deadline
             && (!earliest.has_value()
-                || slot.gap_deadline_microseconds < *earliest)) {
-            earliest = slot.gap_deadline_microseconds;
+                || slot.timing.gap_deadline_microseconds < *earliest)) {
+            earliest = slot.timing.gap_deadline_microseconds;
         }
     }
     return earliest;
@@ -970,10 +1017,9 @@ std::optional<SequenceNumber> ReceiveBuffer::next_expired_gap(
     // Traverse the ring by offset and advance the sequence cursor once per scan.
     const auto limit = std::min(remaining_inspections, stop - offset);
     for (std::size_t i = 0; i < limit; ++i) {
-        const auto& slot = slots_[(head_ + offset + i) % size];
-        if (!slot.occupied && !slot.dropped
-            && slot.gap_deadline_microseconds != 0U
-            && slot.gap_deadline_microseconds <= now_microseconds) {
+        const auto& slot = slots_[wrap(head_, offset + i)];
+        if (!slot.occupied && !slot.dropped && slot.has_gap_deadline
+            && slot.timing.gap_deadline_microseconds <= now_microseconds) {
             const auto sequence =
                 cursor.advanced(static_cast<std::uint32_t>(i));
             cursor = sequence.next();
@@ -990,10 +1036,15 @@ bool ReceiveBuffer::has_complete_message() const noexcept
 {
     // Only a message starting at the head qualifies. A missing head packet
     // decides the answer without scanning the buffer behind the gap.
-    const auto* head = find(first_stored_sequence_);
-    if (head == nullptr
-        || (head->header.boundary != MessageBoundary::solo
-            && head->header.boundary != MessageBoundary::first)) {
+    const auto& head = slots_[head_];
+    if (!head.occupied || head.rejected_payload
+        || head.header.sequence != first_stored_sequence_) {
+        return false;
+    }
+    if (head.header.boundary == MessageBoundary::solo) {
+        return true;
+    }
+    if (head.header.boundary != MessageBoundary::first) {
         return false;
     }
     const auto message = first_complete_message();
@@ -1070,13 +1121,13 @@ std::optional<BufferedMessageInfo> ReceiveBuffer::query_first_complete_message(
         if (first->header.boundary != MessageBoundary::solo
             && first->header.boundary != MessageBoundary::first) {
             // A fragment that no walk from a first fragment reached below.
-            if (first->run_epoch != run_epoch_) {
-                first->run_epoch = run_epoch_;
+            if (first->timing.run_epoch != run_epoch_) {
+                first->timing.run_epoch = run_epoch_;
                 first->run_known = false;
             }
             continue;
         }
-        first->run_epoch = run_epoch_;
+        first->timing.run_epoch = run_epoch_;
         first->run_known = first->header.boundary == MessageBoundary::first;
         first->run_first = candidate;
 
@@ -1091,7 +1142,7 @@ std::optional<BufferedMessageInfo> ReceiveBuffer::query_first_complete_message(
         const std::uint32_t message_number =
             first->header.message_number;
         SequenceNumber sequence = candidate.next();
-        const std::size_t remaining = capacity() - *offset - 1U;
+        const std::size_t remaining = capacity_ - *offset - 1U;
         for (std::size_t fragment = 0;
              fragment < remaining;
              ++fragment) {
@@ -1106,7 +1157,7 @@ std::optional<BufferedMessageInfo> ReceiveBuffer::query_first_complete_message(
                         != MessageBoundary::last)) {
                 break;
             }
-            slot->run_epoch = run_epoch_;
+            slot->timing.run_epoch = run_epoch_;
             slot->run_known = true;
             slot->run_first = candidate;
             if (slot->header.boundary == MessageBoundary::last) {
@@ -1137,10 +1188,10 @@ Error ReceiveBuffer::discard_before(
 
     invalidate_delivery_queries();
     const auto count = static_cast<std::uint32_t>(distance);
-    const std::size_t inspected = std::min<std::size_t>(
-        count, slots_.size());
+    const std::size_t inspected = std::min<std::size_t>(count, capacity_);
     for (std::size_t index = 0; index < inspected; ++index) {
-        auto& slot = slots_[(head_ + index) % capacity()];
+        const std::size_t pos = wrap(head_, index);
+        auto& slot = slots_[pos];
         if (slot.occupied) {
             if (discarding_message_.has_value()
                 && (slot.header.message_number != *discarding_message_
@@ -1154,16 +1205,14 @@ Error ReceiveBuffer::discard_before(
                 - static_cast<std::size_t>(slot.payload_offset);
             payloads_.release(slot.payload_index);
             --occupied_;
+            index_occupied(pos, false);
+            remove_rejected_message(slot);
         }
-        index_occupied((head_ + index) % capacity(), false);
-        remove_rejected_message(slot);
         clear_gap_deadline(slot);
         slot = {};
     }
-    if (count >= slots_.size()) {
-        for (auto& slot : slots_) {
-            slot = {};
-        }
+    if (count >= capacity_) {
+        // Every physical slot in the ring was already cleared above.
         occupied_ = 0U;
         buffered_payload_bytes_ = 0U;
         armed_gap_deadlines_ = 0U;
@@ -1243,7 +1292,7 @@ std::optional<std::size_t> ReceiveBuffer::complete_message_last_offset(
     std::size_t offset) const noexcept
 {
     const auto slot_at = [this](std::size_t index) -> const Slot* {
-        const auto& slot = slots_[(head_ + index) % capacity()];
+        const auto& slot = slots_[wrap(head_, index)];
         return slot.occupied
                 && slot.header.sequence
                     == first_stored_sequence_.advanced(
@@ -1339,7 +1388,7 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange& range,
         && message_number != 0U && start_offset > 0
         && first_offset < capacity();
     const auto drop_slot = [&](std::size_t offset) {
-        auto& slot = slots_[(head_ + offset) % capacity()];
+        auto& slot = slots_[wrap(head_, offset)];
         if (!slot.dropped && newly_dropped_packets != nullptr) {
             ++*newly_dropped_packets;
         }
@@ -1349,7 +1398,7 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange& range,
                 static_cast<std::size_t>(slot.payload_size)
                 - static_cast<std::size_t>(slot.payload_offset);
             payloads_.release(slot.payload_index);
-            index_occupied((head_ + offset) % capacity(), false);
+            index_occupied(wrap(head_, offset), false);
             remove_rejected_message(slot);
             slot.occupied = false;
             slot.payload_size = 0;
@@ -1360,7 +1409,7 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange& range,
         clear_gap_deadline(slot);
     };
     for (std::size_t offset = first_offset; offset <= final_offset; ++offset) {
-        auto& slot = slots_[(head_ + offset) % capacity()];
+        auto& slot = slots_[wrap(head_, offset)];
         if (drop_earlier_fragments && slot.occupied
             && slot.header.message_number == message_number
             && (slot.header.boundary == MessageBoundary::first
@@ -1402,7 +1451,7 @@ Error ReceiveBuffer::drop_range_impl(SequenceRange& range,
     if (drop_earlier_fragments) {
         std::size_t prefix = first_offset;
         for (std::size_t offset = first_offset; offset-- > 0U;) {
-            auto& slot = slots_[(head_ + offset) % capacity()];
+            auto& slot = slots_[wrap(head_, offset)];
             if (!slot.occupied
                 || slot.header.sequence
                     != first_stored_sequence_.advanced(

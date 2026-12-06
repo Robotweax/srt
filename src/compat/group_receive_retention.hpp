@@ -19,6 +19,7 @@ struct RetainedGroupReceiveBatch {
     std::uint64_t retired_at_microseconds = 0;
     ConnectionRuntime::NowFunction now_function = nullptr;
     void* now_context = nullptr;
+    std::size_t head = 0;
 };
 
 // Bounded receive-only storage for complete unread messages of a member that

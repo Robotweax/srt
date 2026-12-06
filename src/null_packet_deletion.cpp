@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdint>
+#include <cstring>
 
 namespace robotweax::srt::npd {
 namespace {
@@ -13,6 +15,27 @@ constexpr auto canonical_null = [] {
     unit[3] = std::byte {0x10};
     return unit;
 }();
+
+[[nodiscard]] bool is_canonical_null_unit(const std::byte* unit) noexcept
+{
+    // Caller already verified unit[0] == 0x47. Reject non-null PIDs/headers
+    // before touching the remaining 184 payload bytes (23 x 8 B = 0xff...).
+    if (unit[1] != std::byte {0x1f} || unit[2] != std::byte {0xff}
+        || unit[3] != std::byte {0x10}) {
+        return false;
+    }
+    static_assert((unit_size - 4U) % sizeof(std::uint64_t) == 0U);
+    std::uint64_t all_ones = ~std::uint64_t {0};
+    const std::byte* cursor = unit + 4U;
+    for (std::size_t word = 0; word < (unit_size - 4U) / sizeof(std::uint64_t);
+        ++word) {
+        std::uint64_t value = 0;
+        std::memcpy(&value, cursor + word * sizeof(std::uint64_t),
+            sizeof(std::uint64_t));
+        all_ones &= value;
+    }
+    return all_ones == ~std::uint64_t {0};
+}
 
 constexpr std::array<std::byte, 4> record_header {
     static_cast<std::byte>(extension_command >> 8U),
@@ -60,7 +83,7 @@ Result encode_payload(std::span<const std::byte> application,
                 aligned = false;
                 break;
             }
-            if (std::equal(unit.begin(), unit.end(), canonical_null.begin())) {
+            if (is_canonical_null_unit(unit.data())) {
                 bitmap |= 1U << i;
             }
         }
@@ -76,17 +99,24 @@ Result encode_payload(std::span<const std::byte> application,
     }
     destination[0] = static_cast<std::byte>(bitmap);
     if (bitmap == 0) {
-        std::copy(
-            application.begin(), application.end(), destination.begin() + 1);
+        std::memcpy(
+            destination.data() + 1, application.data(), application.size());
     } else {
         std::size_t offset = 1;
-        for (std::size_t i = 0; i < units; ++i) {
-            if ((bitmap & (1U << i)) == 0) {
-                const auto unit = application.subspan(i * unit_size, unit_size);
-                std::copy(unit.begin(), unit.end(),
-                    destination.subspan(offset).begin());
-                offset += unit_size;
+        std::size_t i = 0;
+        while (i < units) {
+            if ((bitmap & (1U << i)) != 0U) {
+                ++i;
+                continue;
             }
+            const std::size_t run_begin = i;
+            while (i < units && (bitmap & (1U << i)) == 0U) {
+                ++i;
+            }
+            const std::size_t run_bytes = (i - run_begin) * unit_size;
+            std::memcpy(destination.data() + offset,
+                application.data() + run_begin * unit_size, run_bytes);
+            offset += run_bytes;
         }
     }
     return {.bytes_written = remaining + 1, .null_units = deleted};
@@ -120,19 +150,26 @@ Result decode_payload(
         return {.error = Error::buffer_too_small};
     }
     if (bitmap == 0) {
-        std::copy(rest.begin(), rest.end(), destination.begin());
+        std::memcpy(destination.data(), rest.data(), rest.size());
     } else {
+        const std::size_t total_units = size / unit_size;
         std::size_t offset = 0;
-        for (std::size_t i = 0; i < size / unit_size; ++i) {
-            const bool deleted = (bitmap & (1U << i)) != 0;
-            const auto unit = deleted
-                ? std::span<const std::byte> {canonical_null}
-                : rest.subspan(offset, unit_size);
-            std::copy(unit.begin(), unit.end(),
-                destination.subspan(i * unit_size).begin());
-            if (!deleted) {
-                offset += unit_size;
+        std::size_t i = 0;
+        while (i < total_units) {
+            if ((bitmap & (1U << i)) != 0U) {
+                std::memcpy(destination.data() + i * unit_size,
+                    canonical_null.data(), unit_size);
+                ++i;
+                continue;
             }
+            const std::size_t run_begin = i;
+            while (i < total_units && (bitmap & (1U << i)) == 0U) {
+                ++i;
+            }
+            const std::size_t run_bytes = (i - run_begin) * unit_size;
+            std::memcpy(destination.data() + run_begin * unit_size,
+                rest.data() + offset, run_bytes);
+            offset += run_bytes;
         }
     }
     return {.bytes_written = size, .null_units = restored};
