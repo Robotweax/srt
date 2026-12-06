@@ -35,6 +35,39 @@ version returned by `srt_getversion()`.
 - Qualify long-horizon (`>= 36` rotations) KMREQ/KMRSP replay protection across
   `SESSIONAUTH`, experimental `ACP1`, and experimental `PEERAUTH`, and document
   the compatible `#112` bounded-history boundary.
+- Epoll and listeners ([#495](https://github.com/Robotweax/srt/pull/495)):
+  `srt_epoll_wait` no longer loses an edge-triggered event when its output
+  arrays are too small. A listener whose work queue is full no longer stops
+  delivering accepted connections. Group admission is rolled back when a
+  member's setup ends before activation.
+- Experimental peer authentication
+  ([#496](https://github.com/Robotweax/srt/pull/496)): when a new setup
+  arrives while its source is at the cap, the listener evicts the oldest unverified setup
+  from that source with at least one second without peer progress. Listener
+  retries do not reset this timer. Before the caller's proof the listener
+  sends at most three times the bytes it received. A `PEERAUTH=OPTIONAL` listener can
+  admit unauthenticated setups beside pending authenticated ones.
+- Transport ([#497](https://github.com/Robotweax/srt/pull/497)): DATA packets
+  with an empty payload are rejected. A receiver that reopens a zero flow
+  window repeats its Full ACK until the sender has seen it. A File sender
+  limited by its congestion window sleeps instead of polling. In File stream
+  mode an in-window DROPREQ for missing data breaks the connection, because
+  the stream cannot continue; see [File mode](docs/file-mode.md).
+- Encryption ([#498](https://github.com/Robotweax/srt/pull/498)): an AES-GCM
+  receiver no longer moves its replay position for a packet outside the
+  receive window. A standby Backup member keeps its key position in step with
+  the group. In experimental ACP1 Rendezvous, the Responder verifies the
+  Initiator's `KMREQ` before committing to the session. Each role ignores up
+  to four `CONCLUSION` packets that fail the covered handshake checks,
+  including a wrong handshake extension type. A wire rejection can still end
+  setup immediately ([#500](https://github.com/Robotweax/srt/pull/500)).
+- File message mode: when a peer DROPREQ starts in the middle of an incomplete
+  message, the receiver also discards that message's earlier fragments so
+  they cannot block delivery. Completed messages remain deliverable
+  ([#501](https://github.com/Robotweax/srt/pull/501)).
+- A listener-side connection ignores setup packets that would undo its state.
+  One unauthenticated rejection packet could end an established connection
+  ([#502](https://github.com/Robotweax/srt/pull/502)).
 
 ## 0.3.7 — Supported opt-ins and transport fixes
 

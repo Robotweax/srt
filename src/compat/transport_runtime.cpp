@@ -3365,8 +3365,16 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
         + std::min(remaining, peer_idle_timeout_microseconds_ + 1U));
     if (const auto deadline = session_.next_sender_retirement_deadline())
         bound(*deadline);
-    if (const auto deadline = session_.next_receive_delivery_time())
-        bound(*deadline);
+    if (const auto deadline = session_.next_receive_delivery_time()) {
+        // A delivery that is already due stays due until the application
+        // reads it, and nothing here advances that. Keep the short poll, as
+        // quiet_receive_wait does, instead of reporting immediate work for
+        // as long as the budget holds the datagram.
+        if (*deadline > now)
+            bound(*deadline);
+        else
+            delay = std::min(delay, std::chrono::microseconds {1'000});
+    }
     if (const auto deadline = session_.next_tail_probe_due())
         bound(*deadline);
     return {.immediate_work = delay.count() == 0, .next_work_delay = delay};
@@ -4982,6 +4990,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
 #endif
     if (!processed) {
         if (processed.error == Error::unrecoverable_peer_drop) {
+            // Tell the peer once, so it does not wait for its idle timeout.
+            notify_idle_expiry_locked(now);
             break_locked(0);
         }
         return false;
@@ -6777,7 +6787,8 @@ void ConnectionRuntime::notify_idle_expiry_locked(std::uint64_t now) noexcept
         return;
     }
     // Null outside a poll: disconnect_peer() sends from the caller's thread.
-    if (poll_send_budget_ != nullptr)
+    // This notice bypasses the budget; an exhausted one must stay at zero.
+    if (poll_send_budget_ != nullptr && *poll_send_budget_ != 0U)
         --*poll_send_budget_;
     std::span<const std::byte> bytes =
         std::span {datagram}.first(encoded.bytes_written);
