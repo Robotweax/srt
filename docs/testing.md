@@ -279,8 +279,9 @@ workflows, and two manual release/diagnostic workflows):
 3. **Tier 3 (`v*` release tags, weekly Monday `schedule`, and `workflow_dispatch`)**:
    3-OS `debug_matrix`, macOS Mbed TLS 3.6, Windows BCrypt Shared Debug plus
    experimental `Win32`/`ARM64` cross-builds, cross-OS `experimental_qualification`,
-   3-OS `live_transmit_integration`, and full ecosystem builds (`FFmpeg`,
-   `GStreamer`, `VLC`, and Linux/Windows/macOS `OBS`).
+   and 3-OS `live_transmit_integration`. Release tags and manual runs add the
+   full ecosystem builds (`FFmpeg`, `GStreamer`, `VLC`, and Linux/Windows/macOS
+   `OBS`); the weekly run does not.
 
 Reference preparation builds only the peers required by the selected profiles,
 with `ROBOTWEAX_SRT_BUILD_TESTS=ON` (for rollover fixtures) and development tools
@@ -319,14 +320,16 @@ always retain the complete validation matrix.
 OBS Windows integration, OBS macOS integration, OBS Windows desktop and OBS
 macOS desktop use the separate `obs_platforms` selection. Ordinary PR and main
 pushes never select these four jobs, including broad build-system fallbacks.
-Linux OBS remains selected by relevant changes. To qualify platform integration
+They do not select Linux OBS either. To qualify platform integration
 changes before merging, dispatch the `CI` workflow manually on that branch.
-Manual runs, `v*` release-tag pushes and the weekly full run select all four jobs.
+Manual runs and `v*` release-tag pushes select all four jobs; the weekly run
+does not.
 Release tags now trigger the core CI matrix as well as the separate SDK workflow.
 
 ### Separate pre-release integration suite
 
-A full `CI` run already includes FFmpeg, GStreamer, VLC and all OBS profiles.
+A manually requested full `CI` run and a release-tag run already include
+FFmpeg, GStreamer, VLC and all OBS profiles.
 Do not also dispatch **Release integrations** for the same release merely to
 repeat that coverage. Use `release-integrations.yml` when only the complete
 ecosystem suite is needed, selecting the exact source ref:
