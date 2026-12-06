@@ -3171,6 +3171,49 @@ jobs:
             build-multicast/CMakeCache.txt
           retention-days: 7
 
+  openssl_floor:
+    name: OpenSSL 3.0.2 session authentication
+    needs: changes
+    if: needs.changes.outputs.mbedtls == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # CMake accepts any OpenSSL 3.0, and every other Linux job links the
+      # runner's current release. Ubuntu 22.04 ships OpenSSL 3.0.2, which does
+      # not restart a keyed HMAC context on a null-key init; a reused context
+      # there returned wrong tags from the second message on. Build against
+      # that release and run the session-authentication and ACP1 tests, which
+      # compute many tags per session. The version check fails the job if the
+      # image stops providing 3.0.2, so the coverage cannot lapse silently.
+      - name: Build and test against Ubuntu 22.04 OpenSSL 3.0.2
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                g++-12 cmake ninja-build libssl-dev openssl pkg-config python3 >/dev/null
+              openssl version
+              openssl version | grep -F "OpenSSL 3.0.2 "
+              cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12 \
+                -DENABLE_AEAD_API_PREVIEW=ON \
+                -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
+                -DROBOTWEAX_SRT_WARNINGS_AS_ERRORS=OFF \
+                -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF \
+                -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
+              cmake --build /build --parallel 4 --target robotweax_srt_tests
+              /build/robotweax_srt_tests --include session_authentication
+              /build/robotweax_srt_tests --include acp1 \
+                --exclude acp1_rendezvous acp1_groups acp1_group_rendezvous \
+                acp1_kmreq_long_horizon
+            '
+
   ci_gate:
     name: Required CI gate
     if: always()
@@ -3209,6 +3252,7 @@ jobs:
       - mbedtls_backend
       - windows_bcrypt
       - multicast_qualification
+      - openssl_floor
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -3251,8 +3295,10 @@ jobs:
           MBEDTLS_BACKEND: ${{ needs.mbedtls_backend.result }}
           WINDOWS_BCRYPT: ${{ needs.windows_bcrypt.result }}
           MULTICAST_QUALIFICATION: ${{ needs.multicast_qualification.result }}
+          OPENSSL_FLOOR: ${{ needs.openssl_floor.result }}
           EXPECT_multicast_qualification: ${{ needs.changes.outputs.multicast == 'true' }}
           EXPECT_mbedtls_backend: ${{ needs.changes.outputs.mbedtls == 'true' }}
+          EXPECT_openssl_floor: ${{ needs.changes.outputs.mbedtls == 'true' }}
           EXPECT_windows_bcrypt: ${{ needs.changes.outputs.bcrypt == 'true' }}
           EXPECT_changes: 'true'
           EXPECT_dco: 'true'
@@ -3316,7 +3362,8 @@ jobs:
             "gosrt-interop=$GOSRT_INTEROP" \
             "mbedtls-backend=$MBEDTLS_BACKEND" \
             "windows-bcrypt=$WINDOWS_BCRYPT" \
-            "multicast-qualification=$MULTICAST_QUALIFICATION"
+            "multicast-qualification=$MULTICAST_QUALIFICATION" \
+            "openssl-floor=$OPENSSL_FLOOR"
           do
             name="${entry%%=*}"
             result="${entry#*=}"

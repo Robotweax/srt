@@ -131,6 +131,18 @@ class CiChangeClassifierTests(unittest.TestCase):
         self.assertIn("EXPECT_mbedtls_backend: ${{ needs.changes.outputs.mbedtls == 'true' }}",
                       workflow)
 
+    def test_openssl_floor_job_pins_oldest_openssl_and_follows_crypto_changes(self) -> None:
+        workflow = (INTEROP_DIRECTORY.parent / ".github/workflows/ci.yml").read_text()
+        job = workflow.split("\n  openssl_floor:\n", 1)[1].split("\n  ci_gate:\n", 1)[0]
+        self.assertIn("if: needs.changes.outputs.mbedtls == 'true'", job)
+        self.assertRegex(job, r"ubuntu:22\.04@sha256:[0-9a-f]{64}")
+        # The job must fail, not pass on a newer library, if the image changes.
+        self.assertIn('openssl version | grep -F "OpenSSL 3.0.2 "', job)
+        self.assertIn("--include session_authentication", job)
+        self.assertIn("--include acp1", job)
+        self.assertIn("EXPECT_openssl_floor: ${{ needs.changes.outputs.mbedtls == 'true' }}",
+                      workflow)
+
     def test_package_manager_recipes_do_not_select_application_builds(self) -> None:
         for path in ("packaging/homebrew/robotweax-srt.rb",
                      "packaging/vcpkg/ports/robotweax-srt/portfile.cmake",
