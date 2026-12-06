@@ -4300,6 +4300,42 @@ TEST(session_authentication_hmac_sha256_rfc4231)
                            "9376c2e32cff7"));
 }
 
+// A provider may offer a reusable keyed authenticator. Every tag it returns,
+// not only the first, must equal the one-shot HMAC. OpenSSL 3.0.2 does not
+// restart a keyed context on a null-key init; there the provider must decline
+// (Error::unsupported) so callers use the one-shot path.
+TEST(session_authentication_reusable_hmac_matches_one_shot_on_every_call)
+{
+    std::array<std::byte, 32> key;
+    key.fill(std::byte {0x5a});
+    std::unique_ptr<MessageAuthenticator> authenticator;
+    const auto made =
+        default_crypto_provider().make_hmac_sha256(key, authenticator);
+    if (made == Error::unsupported) {
+        REQUIRE(authenticator == nullptr);
+        return;
+    }
+    REQUIRE_EQ(made, Error::none);
+    REQUIRE(authenticator != nullptr);
+    constexpr std::array<std::string_view, 4> messages {"first",
+        "the second message is longer than one SHA-256 block: "
+        "0123456789abcdef0123456789abcdef0123456789abcdef",
+        "third", "first"};
+    for (const auto message : messages) {
+        const auto bytes =
+            std::as_bytes(std::span {message.data(), message.size()});
+        const std::size_t split = bytes.size() / 2U;
+        const std::array<std::span<const std::byte>, 2> chunks {
+            bytes.first(split), bytes.subspan(split)};
+        std::array<std::byte, 32> reused {};
+        std::array<std::byte, 32> one_shot {};
+        REQUIRE_EQ(authenticator->compute(chunks, reused), Error::none);
+        REQUIRE_EQ(default_crypto_provider().hmac_sha256(key, bytes, one_shot),
+            Error::none);
+        REQUIRE_EQ(reused, one_shot);
+    }
+}
+
 namespace {
 void establish_session_auth_pair(
     SessionAuthentication& caller, SessionAuthentication& listener)

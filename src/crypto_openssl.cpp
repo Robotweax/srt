@@ -9,6 +9,7 @@
 #include <array>
 #include <climits>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <new>
 
@@ -409,6 +410,53 @@ private:
     bool valid_ = false;
 };
 
+// OpenSslHmacSha256 restarts its keyed context with a null key. Early
+// OpenSSL 3.0 releases (3.0.2, as shipped by Ubuntu 22.04) report success for
+// that call without restarting the HMAC, so every tag after the first is
+// wrong. Probe the linked library once: compute two tags with one context and
+// compare the second with a one-shot HMAC. The key and messages are public
+// test values.
+[[nodiscard]] bool probe_hmac_context_restart() noexcept
+{
+    std::array<std::byte, 32> key;
+    key.fill(std::byte {0x0b});
+    const std::array<std::byte, 8> first_message {std::byte {'r'},
+        std::byte {'e'}, std::byte {'s'}, std::byte {'t'}, std::byte {'a'},
+        std::byte {'r'}, std::byte {'t'}, std::byte {'1'}};
+    const std::array<std::byte, 8> second_message {std::byte {'r'},
+        std::byte {'e'}, std::byte {'s'}, std::byte {'t'}, std::byte {'a'},
+        std::byte {'r'}, std::byte {'t'}, std::byte {'2'}};
+    OpenSslHmacSha256 context {key};
+    if (!context.valid()) {
+        return false;
+    }
+    std::array<std::byte, 32> tag;
+    const std::array<std::span<const std::byte>, 1> first_chunks {
+        std::span<const std::byte> {first_message}};
+    const std::array<std::span<const std::byte>, 1> second_chunks {
+        std::span<const std::byte> {second_message}};
+    if (context.compute(first_chunks, tag) != Error::none
+        || context.compute(second_chunks, tag) != Error::none) {
+        return false;
+    }
+    std::array<unsigned char, 32> expected;
+    unsigned int size = 0;
+    if (HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+            reinterpret_cast<const unsigned char*>(second_message.data()),
+            second_message.size(), expected.data(), &size)
+            == nullptr
+        || size != expected.size()) {
+        return false;
+    }
+    return std::memcmp(tag.data(), expected.data(), expected.size()) == 0;
+}
+
+[[nodiscard]] bool hmac_context_restarts() noexcept
+{
+    static const bool restarts = probe_hmac_context_restart();
+    return restarts;
+}
+
 class OpenSslCryptoProvider final : public CryptoProvider {
 public:
     OpenSslCryptoProvider() noexcept
@@ -483,6 +531,10 @@ public:
         std::unique_ptr<MessageAuthenticator>& authenticator) noexcept override
     {
         authenticator.reset();
+        if (!hmac_context_restarts()) {
+            // Callers fall back to the one-shot hmac_sha256().
+            return Error::unsupported;
+        }
         auto prepared = std::unique_ptr<OpenSslHmacSha256> {
             new (std::nothrow) OpenSslHmacSha256 {key}};
         if (prepared == nullptr || !prepared->valid()) {
