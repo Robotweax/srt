@@ -8921,6 +8921,32 @@ TEST(compat_runtime_peer_error_wakes_a_blocked_sender_once)
         MessageIoStatus::would_block);
 }
 
+TEST(compat_runtime_encrypted_sender_polls_at_zero_idle_deadline)
+{
+    std::uint64_t now = 1000;
+    auto channel = std::make_shared<DatagramChannel>();
+    auto crypto = std::make_shared<CryptoSession>(
+        CryptoConfiguration {.passphrase = "zero-idle-test", .key_length = 16});
+    REQUIRE_EQ(crypto->start_initiator(), Error::none);
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    ConnectionRuntime runtime {{.channel = channel,
+        .peer = IpEndpoint::loopback(10000),
+        .peer_socket_id = 42,
+        .initial_sequence = SequenceNumber {100},
+        .origin = ConnectionRuntime::Clock::now(),
+        .handshake_arrival_microseconds = now,
+        .peer_idle_timeout_milliseconds = 0,
+        .crypto = crypto,
+        .now_function = injected_now,
+        .now_context = &now}};
+    (void)runtime.poll();
+    REQUIRE(!runtime.terminal());
+    ++now;
+    (void)runtime.poll();
+    REQUIRE(runtime.terminal());
+}
+
 TEST(compat_runtime_peer_idle_timeout_uses_last_valid_packet)
 {
     const auto channel = std::make_shared<DatagramChannel>();
