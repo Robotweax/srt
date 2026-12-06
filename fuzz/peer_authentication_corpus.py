@@ -20,12 +20,50 @@ def record(kind):
     return bytes(data)
 
 
-def payload(kind):
+def binding(kind, create):
+    """Group record and private 0x7f17 binding, as the AG1 profiles frame them."""
+    group = struct.pack("!HHII", 8, 2, 0x40000022 if kind == 2 else 0x40000011,
+                        2 << 24)
+    content = bytearray(80)
+    content[0:4] = bytes([0, 1, kind, 1 if create else 2])
+    content[4] = 2
+    if create:
+        content[8:24] = bytes([0x40 + kind]) * 16
+    content[24:40] = bytes(range(1, 17))
+    content[41] = 32
+    content[48:80] = bytes(range(0x90, 0xB0))
+    return group + struct.pack("!HH", 0x7F17, 20) + bytes(content)
+
+
+def payload(kind, extensions=b""):
     content = record(kind)
     header = struct.pack("!12I", 5, (2 << 16) | 4, 1000, 1500, 25600,
                          0xFFFFFFFE if kind == 3 else 0xFFFFFFFF,
                          456 if kind == 2 else 123, 0x12345678, 0, 0, 0, 0)
-    return header + struct.pack("!HH", 0x7F16, len(content) // 4) + content
+    return (header + extensions
+            + struct.pack("!HH", 0x7F16, len(content) // 4) + content)
+
+
+def exchange_seeds():
+    """Inputs for the two-sided exchange step: selector byte, then the body.
+
+    The selector's low two bits pick the profile (ordinary, AG1 join, AG1
+    create) and the next bits the step. Steps 0 and 2 take the body as a whole
+    M2 or M3; steps 1, 3 and 4 lay (offset, offset, value) triples over a
+    genuine M2, M3 or M1, so an empty body is the unchanged exchange.
+    """
+    for profile, name in enumerate(("ordinary", "join", "create")):
+        extensions = lambda kind: (
+            binding(kind, profile == 2) if profile else b"")
+        for step, kind in ((0, 2), (2, 3)):
+            yield (f"exchange-{name}-m{kind}",
+                   bytes([profile | step << 2]) + payload(kind, extensions(kind)))
+        for step, flight in ((1, 2), (3, 3), (4, 1)):
+            selector = bytes([profile | step << 2])
+            yield f"exchange-{name}-genuine-m{flight}", selector
+            # Last byte of the flight: inside the PEERAUTH record.
+            yield (f"exchange-{name}-changed-m{flight}",
+                   selector + bytes([0xFF, 0xFF, 0x01]))
 
 
 def main():
@@ -47,7 +85,17 @@ def main():
         "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
         "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
     (args.output / "point-and-signature").write_bytes(generator + bytes(64) + b"synthetic")
-    print("wrote 11 deterministic peer-authentication seeds")
+    written = 11
+    for kind in (1, 2, 3):
+        for create in (False, True):
+            name = f"binding-{'create' if create else 'join'}-{kind}"
+            (args.output / name).write_bytes(
+                header + payload(kind, binding(kind, create)))
+            written += 1
+    for name, data in exchange_seeds():
+        (args.output / name).write_bytes(data)
+        written += 1
+    print(f"wrote {written} deterministic peer-authentication seeds")
 
 
 if __name__ == "__main__":
