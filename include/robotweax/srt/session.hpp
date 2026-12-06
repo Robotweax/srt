@@ -563,9 +563,18 @@ public:
     [[nodiscard]] std::uint64_t next_control_deadline(
         std::uint64_t now) const noexcept
     {
-        return pending_nak_count_ != 0U
-            ? now
-            : timer_scheduler_.next_deadline(now, should_retry_window_reopen());
+        if (pending_nak_count_ != 0U) {
+            return now;
+        }
+        const auto deadline =
+            timer_scheduler_.next_deadline(now, should_retry_window_reopen());
+        if (!peer_window_may_be_spent()) {
+            return deadline;
+        }
+        // The repeat leaves on the ACK timer, not before its own wait ended.
+        return std::min(deadline,
+            std::max(spent_window_retry_deadline(),
+                timer_scheduler_.next_deadline(now, true)));
     }
     [[nodiscard]] bool poll_sender_retransmission_timeout(
         std::uint64_t now_microseconds) noexcept;
@@ -750,9 +759,24 @@ private:
         return !last_advertised_window_explicit_ && unconfirmed_zero_window_
             && current_advertised_receive_window() > 0U;
     }
+    // The peer subtracts lite-ACK progress from the window of the last Full
+    // ACK it received. Once that progress reaches the last window it is known
+    // to hold, it may be unable to send until a newer Full ACK arrives, and
+    // nothing else would make this side send one. libsrt 1.5.7 repeats a Full
+    // ACK until its ACKACK arrives; this is the same repeat, limited to the
+    // case that can stall.
+    [[nodiscard]] bool peer_window_may_be_spent() const noexcept;
+    [[nodiscard]] std::uint64_t spent_window_retry_deadline() const noexcept;
+    [[nodiscard]] bool should_retry_full_acknowledgement(
+        std::uint64_t now_microseconds) const noexcept
+    {
+        return should_retry_window_reopen()
+            || now_microseconds >= spent_window_retry_deadline();
+    }
     void record_full_acknowledgement_window(
         std::uint32_t acknowledgement_number, std::uint32_t advertised_window,
-        bool explicit_window, std::uint64_t now_microseconds) noexcept;
+        bool explicit_window, std::uint64_t now_microseconds,
+        SequenceNumber acknowledged_sequence) noexcept;
     [[nodiscard]] SequenceNumber limit_member_ack(
         SequenceNumber next) const noexcept;
     [[nodiscard]] ReliabilityAction make_acknowledgement(
@@ -817,6 +841,15 @@ private:
     std::uint64_t zero_window_generation_ = 0;
     bool unconfirmed_zero_window_ = false;
     bool last_advertised_window_explicit_ = false;
+    // Newest Full ACK that an ACKACK confirmed, and the newest one sent.
+    struct ConfirmedFullAcknowledgement {
+        std::uint32_t acknowledgement_number = 0;
+        std::uint32_t advertised_window = 0;
+        SequenceNumber acknowledged_sequence {};
+    };
+    std::optional<ConfirmedFullAcknowledgement> confirmed_full_acknowledgement_;
+    std::uint32_t last_full_acknowledgement_number_ = 0;
+    std::uint64_t last_full_acknowledgement_microseconds_ = 0;
     RttEstimator rtt_;
     ControlTimerScheduler timer_scheduler_;
     SenderRetransmissionTimer sender_retransmission_timer_;

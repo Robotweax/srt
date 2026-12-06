@@ -553,13 +553,20 @@ void collect_system_events(PollRecord& record)
     }
 }
 
-[[nodiscard]] bool valid_output(
-    const void* values, const int* count) noexcept
+// libsrt 1.5.7 reports into an output only when it has both its array and
+// its count, and ignores a lone half without an error.
+template <typename Socket>
+void pair_output(Socket*& values, int*& count) noexcept
 {
-    if (count == nullptr) {
-        return values == nullptr;
+    if (values == nullptr || count == nullptr) {
+        values = nullptr;
+        count = nullptr;
     }
-    return *count >= 0 && (*count == 0 || values != nullptr);
+}
+
+[[nodiscard]] int output_capacity(const int* count) noexcept
+{
+    return count == nullptr ? 0 : std::max(*count, 0);
 }
 
 [[nodiscard]] Clock::time_point deadline_from(
@@ -789,15 +796,15 @@ int epoll_wait(
     SYSSOCKET* system_readfds, int* system_read_count,
     SYSSOCKET* system_writefds, int* system_write_count) noexcept
 {
-    if (timeout_milliseconds < -1
-        || !valid_output(readfds, read_count)
-        || !valid_output(writefds, write_count)
-        || !valid_output(system_readfds, system_read_count)
-        || !valid_output(system_writefds, system_write_count)
-        || (timeout_milliseconds < 0
-            && read_count == nullptr && write_count == nullptr
-            && system_read_count == nullptr
-            && system_write_count == nullptr)) {
+    pair_output(readfds, read_count);
+    pair_output(writefds, write_count);
+    pair_output(system_readfds, system_read_count);
+    pair_output(system_writefds, system_write_count);
+    // Any negative timeout waits without limit, as in libsrt 1.5.7. With no
+    // output to report into, such a wait could never return a result.
+    if (timeout_milliseconds < 0 && read_count == nullptr
+        && write_count == nullptr && system_read_count == nullptr
+        && system_write_count == nullptr) {
         return fail(SRT_EINVPARAM);
     }
     const auto record = find_poll(eid);
@@ -805,12 +812,10 @@ int epoll_wait(
         return fail(SRT_EINVPOLLID);
     }
 
-    const int read_capacity = read_count == nullptr ? 0 : *read_count;
-    const int write_capacity = write_count == nullptr ? 0 : *write_count;
-    const int system_read_capacity =
-        system_read_count == nullptr ? 0 : *system_read_count;
-    const int system_write_capacity =
-        system_write_count == nullptr ? 0 : *system_write_count;
+    const int read_capacity = output_capacity(read_count);
+    const int write_capacity = output_capacity(write_count);
+    const int system_read_capacity = output_capacity(system_read_count);
+    const int system_write_capacity = output_capacity(system_write_count);
     if (read_count != nullptr) {
         *read_count = 0;
     }
@@ -840,15 +845,10 @@ int epoll_wait(
             }
             if ((record->flags & SRT_EPOLL_ENABLE_OUTPUTCHECK) != 0) {
                 if ((!record->user_sockets.empty()
-                        && (readfds == nullptr
-                            || read_capacity == 0
-                            || writefds == nullptr
-                            || write_capacity == 0))
+                        && (readfds == nullptr || writefds == nullptr))
                     || (!record->system_sockets.empty()
                         && (system_readfds == nullptr
-                            || system_read_capacity == 0
-                            || system_writefds == nullptr
-                            || system_write_capacity == 0))) {
+                            || system_writefds == nullptr))) {
                     return fail(SRT_EINVPARAM);
                 }
             }
@@ -872,13 +872,16 @@ int epoll_wait(
             int total = 0;
             const bool read_requested = readfds != nullptr;
             const bool write_requested = writefds != nullptr;
+            // Count readiness for zero-capacity pairs without consuming unwritten edges.
+            const bool count_reads = read_requested && read_capacity == 0;
+            const bool count_writes = write_requested && write_capacity == 0;
             for (const auto& event : user_ready) {
                 const bool read_open = read_requested && read_count != nullptr
                     && *read_count < read_capacity;
                 const bool write_open = write_requested
                     && write_count != nullptr && *write_count < write_capacity;
                 if ((read_requested || write_requested) && !read_open
-                    && !write_open) {
+                    && !write_open && !count_reads && !count_writes) {
                     break;
                 }
                 int consumed = 0;
@@ -888,6 +891,8 @@ int epoll_wait(
                             event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR);
                         readfds[*read_count] = event.fd;
                         ++*read_count;
+                        ++total;
+                    } else if (count_reads) {
                         ++total;
                     } else if (!read_requested) {
                         consumed |= event.events & SRT_EPOLL_IN;
@@ -899,6 +904,8 @@ int epoll_wait(
                             event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR);
                         writefds[*write_count] = event.fd;
                         ++*write_count;
+                        ++total;
+                    } else if (count_writes) {
                         ++total;
                     } else if (!write_requested) {
                         consumed |= event.events & SRT_EPOLL_OUT;
@@ -920,17 +927,23 @@ int epoll_wait(
             for (const auto& event : system_ready) {
                 if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0
                     && system_readfds != nullptr && system_read_count != nullptr
-                    && *system_read_count < system_read_capacity) {
-                    system_readfds[*system_read_count] = event.socket;
-                    ++*system_read_count;
+                    && (system_read_capacity == 0
+                        || *system_read_count < system_read_capacity)) {
+                    if (system_read_capacity != 0) {
+                        system_readfds[*system_read_count] = event.socket;
+                        ++*system_read_count;
+                    }
                     ++total;
                 }
                 if ((event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR)) != 0
                     && system_writefds != nullptr
                     && system_write_count != nullptr
-                    && *system_write_count < system_write_capacity) {
-                    system_writefds[*system_write_count] = event.socket;
-                    ++*system_write_count;
+                    && (system_write_capacity == 0
+                        || *system_write_count < system_write_capacity)) {
+                    if (system_write_capacity != 0) {
+                        system_writefds[*system_write_count] = event.socket;
+                        ++*system_write_count;
+                    }
                     ++total;
                 }
             }
@@ -984,8 +997,7 @@ int epoll_uwait(
     int eid, SRT_EPOLL_EVENT* events, int event_count,
     std::int64_t timeout_milliseconds) noexcept
 {
-    if (timeout_milliseconds < -1 || event_count < 0
-        || (event_count > 0 && events == nullptr)) {
+    if (event_count < 0 || (event_count > 0 && events == nullptr)) {
         return fail(SRT_EINVPARAM);
     }
     const auto record = find_poll(eid);

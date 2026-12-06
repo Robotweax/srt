@@ -17,7 +17,8 @@ AcknowledgementTracker::AcknowledgementTracker(std::size_t capacity)
 void AcknowledgementTracker::record(std::uint32_t acknowledgement_number,
     std::uint64_t sent_at_microseconds,
     std::uint32_t advertised_receive_window_packets,
-    std::uint64_t zero_window_generation) noexcept
+    std::uint64_t zero_window_generation,
+    std::uint32_t acknowledged_sequence) noexcept
 {
     if (acknowledgement_number == 0U) {
         return;
@@ -28,6 +29,7 @@ void AcknowledgementTracker::record(std::uint32_t acknowledgement_number,
         .sent_at_microseconds = sent_at_microseconds,
         .advertised_receive_window_packets = advertised_receive_window_packets,
         .zero_window_generation = zero_window_generation,
+        .acknowledged_sequence = acknowledged_sequence,
         .active = true,
     };
 }
@@ -48,6 +50,7 @@ AcknowledgementTracker::peek_confirmed(std::uint32_t acknowledgement_number,
         .advertised_receive_window_packets =
             entry.advertised_receive_window_packets,
         .zero_window_generation = entry.zero_window_generation,
+        .acknowledged_sequence = entry.acknowledged_sequence,
     };
 }
 

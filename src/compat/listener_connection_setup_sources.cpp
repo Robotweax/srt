@@ -986,8 +986,13 @@ void ListenerConnectionSetupActor::process_inbox() noexcept
                 !peer_authentication_->live_ag1() &&
 #endif
                 packet.packet.data.destination_socket_id == local_socket_id_
-                && early_data_.size() < 64)
-                early_data_.push_back(envelope);
+                && early_data_.size() < 64) {
+                // Early DATA that finds no memory is lost like any datagram.
+                try {
+                    early_data_.push_back(envelope);
+                } catch (...) {
+                }
+            }
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
             if (ag1_observations_ && peer_authentication_->live_ag1()) {
                 const auto& data = packet.packet.data;

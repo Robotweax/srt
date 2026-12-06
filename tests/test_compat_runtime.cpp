@@ -9758,11 +9758,15 @@ constexpr int temporary_buffer_error = WSAENOBUFS;
 constexpr int interrupted_send_error = WSAEINTR;
 constexpr int temporary_route_error = WSAEHOSTUNREACH;
 constexpr int permanent_send_error = WSAENOTSOCK;
+constexpr int oversize_send_error = WSAEMSGSIZE;
+constexpr int missing_source_address_error = WSAEADDRNOTAVAIL;
 #else
 constexpr int temporary_buffer_error = ENOBUFS;
 constexpr int interrupted_send_error = EINTR;
 constexpr int temporary_route_error = EHOSTUNREACH;
 constexpr int permanent_send_error = EBADF;
+constexpr int oversize_send_error = EMSGSIZE;
+constexpr int missing_source_address_error = EADDRNOTAVAIL;
 #endif
 
 } // namespace
@@ -9917,8 +9921,35 @@ TEST(compat_runtime_send_error_classifier_matches_native_platform_codes)
 #endif
         REQUIRE(UdpSocket::is_transient_send_error(error));
     }
+    REQUIRE(UdpSocket::is_transient_send_error(missing_source_address_error));
+    // A datagram refused for its size is lost, not retried.
+    REQUIRE(!UdpSocket::is_transient_send_error(oversize_send_error));
     REQUIRE(!UdpSocket::is_transient_send_error(permanent_send_error));
     REQUIRE(!UdpSocket::is_transient_send_error(0));
+}
+
+TEST(compat_runtime_datagram_refused_for_its_size_is_lost_not_fatal)
+{
+    BackpressureFixture fixture;
+    fixture.output.failure = Error::io_error;
+    fixture.output.system_error = oversize_send_error;
+    for (int message = 0; message < 3; ++message) {
+        fixture.enqueue();
+    }
+    for (int polls = 0; polls < 100 && fixture.output.attempts.size() < 3U;
+        ++polls) {
+        (void)fixture.runtime->poll();
+        fixture.now += 1'000;
+    }
+    REQUIRE(!fixture.runtime->broken());
+    // libsrt 1.5.7 counts each datagram as sent and does not retry it.
+    REQUIRE_EQ(fixture.output.attempts.size(), 3U);
+    REQUIRE(take_datagrams(fixture.output.accepted).empty());
+    REQUIRE_EQ(
+        fixture.runtime->statistics(false, true).total.sent_unique.packets, 3U);
+    (void)fixture.runtime->poll();
+    REQUIRE(!fixture.runtime->broken());
+    REQUIRE_EQ(fixture.output.attempts.size(), 3U);
 }
 
 TEST(compat_runtime_transient_send_errors_retry_original_data_once)
@@ -16028,6 +16059,144 @@ TEST(compat_runtime_rejects_empty_plaintext_ctr_and_gcm_data_without_eof)
     }
 }
 
+TEST(compat_runtime_recovers_when_the_full_ack_after_a_lite_ack_is_lost)
+{
+    const auto sender_channel = std::make_shared<DatagramChannel>();
+    const auto receiver_channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams sender_out;
+    CapturedDatagrams receiver_out;
+    sender_channel->set_send_hook_for_testing(capture_datagram, &sender_out);
+    receiver_channel->set_send_hook_for_testing(
+        capture_datagram, &receiver_out);
+
+    const Ipv4Endpoint sender_ep {{192, 0, 2, 92}, 15'092};
+    const Ipv4Endpoint receiver_ep {{192, 0, 2, 93}, 15'093};
+    SocketOptions receiver_opts;
+    REQUIRE_EQ(receiver_opts.set(SocketOption::receive_buffer_packets, 128),
+        Error::none);
+    SocketOptions sender_opts;
+    REQUIRE_EQ(
+        sender_opts.set(SocketOption::send_buffer_packets, 256), Error::none);
+    REQUIRE_EQ(sender_opts.set(SocketOption::maximum_bandwidth_bytes_per_second,
+                   1'000'000'000),
+        Error::none);
+
+    std::uint64_t now = 1'000;
+    ConnectionRuntime sender {{
+        .channel = sender_channel,
+        .peer = receiver_ep,
+        .peer_socket_id = 920,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 128,
+        .options = sender_opts,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+    ConnectionRuntime receiver {{
+        .channel = receiver_channel,
+        .peer = sender_ep,
+        .peer_socket_id = 921,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 128,
+        .options = receiver_opts,
+        .origin = ConnectionRuntime::Clock::now(),
+        .now_function = injected_now,
+        .now_context = &now,
+    }};
+    const auto to_receiver = [&](const std::vector<std::byte>& datagram) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        receiver.process_packet(decoded.packet, sender_ep);
+    };
+    const auto to_sender = [&](const std::vector<std::byte>& datagram) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        sender.process_packet(decoded.packet, receiver_ep);
+    };
+    // Deliver one receiver poll's controls and the sender's answers.
+    const auto exchange_controls = [&] {
+        now += 500;
+        (void)receiver.poll();
+        for (const auto& datagram : take_datagrams(receiver_out))
+            to_sender(datagram);
+        now += 500;
+        for (const auto& datagram : take_datagrams(sender_out))
+            to_receiver(datagram);
+    };
+    const auto flow_window = [&] {
+        return sender.statistics(false, true).instantaneous.flow_window_packets;
+    };
+
+    // 128 packets leave under the handshake window.
+    const std::array<std::byte, 4> payload {
+        std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+    for (unsigned index = 0; index < 128; ++index) {
+        REQUIRE_EQ(sender.queue_message(payload, 0, true, false, -1).status,
+            MessageIoStatus::success);
+    }
+    std::vector<std::vector<std::byte>> flight;
+    for (unsigned step = 0; step < 4'000 && flight.size() < 128U; ++step) {
+        now += 50;
+        (void)sender.poll();
+        for (auto& datagram : take_datagrams(sender_out))
+            flight.push_back(std::move(datagram));
+    }
+    REQUIRE_EQ(flight.size(), 128U);
+
+    // The first two arrive and a Full ACK confirms a window of 126.
+    to_receiver(flight[0]);
+    to_receiver(flight[1]);
+    now += 15'000;
+    exchange_controls();
+    REQUIRE_EQ(flow_window(), 126U);
+
+    // The other 126 arrive within the same ACK period: a lite ACK covers
+    // them, and the sender's window reaches zero with nothing in flight.
+    for (std::size_t index = 2; index < flight.size(); ++index)
+        to_receiver(flight[index]);
+    exchange_controls();
+    REQUIRE_EQ(flow_window(), 0U);
+
+    // The application reads, so this side never advertises a closed window.
+    // The Full ACK that reports the space is lost.
+    std::array<std::byte, 8> output {};
+    for (unsigned index = 0; index < 10; ++index) {
+        REQUIRE_EQ(receiver.receive_message(output, false, -1).status,
+            MessageIoStatus::success);
+    }
+    now += 10'000;
+    (void)receiver.poll();
+    const auto lost = take_datagrams(receiver_out);
+    REQUIRE_EQ(lost.size(), 1U);
+    const auto lost_ack = decode_packet(lost.front());
+    REQUIRE(lost_ack);
+    REQUIRE_EQ(lost_ack.packet.control.type, ControlType::acknowledgement);
+    REQUIRE_EQ(flow_window(), 0U);
+
+    // More DATA waits at the sender. From here every datagram is delivered.
+    REQUIRE_EQ(sender.queue_message(payload, 0, true, false, -1).status,
+        MessageIoStatus::success);
+    bool saw_new_data = false;
+    for (unsigned step = 0; step < 100 && !saw_new_data; ++step) {
+        now += 5'000;
+        (void)receiver.poll();
+        for (const auto& datagram : take_datagrams(receiver_out))
+            to_sender(datagram);
+        (void)sender.poll();
+        for (const auto& datagram : take_datagrams(sender_out)) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            saw_new_data |= decoded.packet.kind == PacketKind::data
+                && decoded.packet.data.sequence == SequenceNumber {628};
+            receiver.process_packet(decoded.packet, sender_ep);
+        }
+    }
+    REQUIRE(saw_new_data);
+    REQUIRE(!sender.broken());
+    REQUIRE(!receiver.broken());
+}
+
 TEST(compat_runtime_recovers_from_lost_zero_window_reopen_full_ack)
 {
     const auto sender_channel = std::make_shared<DatagramChannel>();
@@ -16332,6 +16501,13 @@ TEST(
     now += 1'000;
     send_drop_request({SequenceNumber {301}, SequenceNumber {301}});
     REQUIRE(receiver.broken());
+    // The peer learns of the break from one SHUTDOWN.
+    const auto notices = take_datagrams(output);
+    REQUIRE(!notices.empty());
+    const auto notice = decode_packet(notices.back());
+    REQUIRE(notice);
+    REQUIRE_EQ(notice.packet.kind, PacketKind::control);
+    REQUIRE_EQ(notice.packet.control.type, ControlType::shutdown);
     REQUIRE_EQ(receiver.receive_stream(read_out, false, -1).status,
         MessageIoStatus::broken);
     now += 50'000;
