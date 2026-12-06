@@ -1,13 +1,16 @@
 # File/Stream mode and FileCC
 
-Robotweax SRT File mode transports a continuous, reliable byte stream. It does
+By default, Robotweax SRT File mode transports a continuous, reliable byte stream. It does
 not preserve application write boundaries and does not schedule delivery with
 TSBPD. FileCC controls the packet window and sending period used to carry the
 stream.
 
 File mode is suitable for file transfer and other ordered byte-stream
-applications. Applications that need independent message boundaries or TSBPD
-release times should use Live/Message mode instead.
+applications. To preserve write boundaries with FileCC, set `SRTO_MESSAGEAPI`
+to true after selecting `SRTT_FILE` on both peers. In File message mode,
+a short receive buffer gets the prefix that fits. The receive returns the
+number of bytes copied and consumes the entire message. The next receive
+reads the following message.
 
 ## Selecting File/Stream mode
 

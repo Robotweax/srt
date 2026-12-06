@@ -1049,6 +1049,7 @@ int receive_message(
     std::int32_t maximum_payload_size = 0;
     bool message_api = true;
     bool tsbpd_mode = true;
+    ShortMessageBuffer short_buffer = ShortMessageBuffer::retain_message;
     {
         std::lock_guard lock(socket->mutex);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -1076,6 +1077,9 @@ int receive_message(
         maximum_payload_size = socket->public_options.maximum_payload_size;
         message_api = socket->public_options.message_api;
         tsbpd_mode = socket->public_options.tsbpd_mode;
+        if (socket->public_options.transmission_type == SRTT_FILE) {
+            short_buffer = ShortMessageBuffer::truncate_message;
+        }
     }
     // Haivision's Live Message API validates the application buffer against
     // the configured maximum payload before inspecting the receive queue.
@@ -1088,10 +1092,9 @@ int receive_message(
     auto bytes = std::as_writable_bytes(std::span{
         buffer, static_cast<std::size_t>(length)});
     const auto result = message_api
-        ? runtime->receive_message(bytes, blocking,
-              timeout_milliseconds)
-        : runtime->receive_stream(bytes, blocking,
-              timeout_milliseconds);
+        ? runtime->receive_message(
+              bytes, blocking, timeout_milliseconds, short_buffer)
+        : runtime->receive_stream(bytes, blocking, timeout_milliseconds);
     return map_receive_result(result, control);
 }
 
