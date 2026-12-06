@@ -922,6 +922,7 @@ public:
 private:
     friend class DatagramChannel;
     friend struct ConnectionRuntimeTestAccess;
+    friend struct KeyRotationTestAccess;
     friend struct MulticastIngressTestAccess;
     friend class GroupRuntimeAdmission;
     friend struct GroupRuntimeAdmissionTestAccess;

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MIT
+# GStreamer, OBS and VLC ecosystem builds. Install with: pip install --require-hashes -r <this file>
+# Hashes are the SHA-256 digests PyPI lists for every file of this release.
+meson==1.9.1 \
+    --hash=sha256:4e076606f2afff7881d195574bddcd8d89286f35a17b4977a216f535dc0c74ac \
+    --hash=sha256:f824ab770c041a202f532f69e114c971918ed2daff7ea56583d80642564598d0

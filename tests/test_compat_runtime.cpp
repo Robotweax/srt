@@ -16332,6 +16332,13 @@ TEST(
     now += 1'000;
     send_drop_request({SequenceNumber {301}, SequenceNumber {301}});
     REQUIRE(receiver.broken());
+    // The peer learns of the break from one SHUTDOWN.
+    const auto notices = take_datagrams(output);
+    REQUIRE(!notices.empty());
+    const auto notice = decode_packet(notices.back());
+    REQUIRE(notice);
+    REQUIRE_EQ(notice.packet.kind, PacketKind::control);
+    REQUIRE_EQ(notice.packet.control.type, ControlType::shutdown);
     REQUIRE_EQ(receiver.receive_stream(read_out, false, -1).status,
         MessageIoStatus::broken);
     now += 50'000;

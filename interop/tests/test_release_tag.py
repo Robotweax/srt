@@ -43,7 +43,7 @@ class ReleaseTagTests(unittest.TestCase):
         first = step.index("verify_release_tag.py")
         create = step.index("gh release create")
         second = step.index("verify_release_tag.py", first + 1)
-        upload = step.index("gh release upload")
+        upload = step.index("upload_draft_assets.py")
         self.assertLess(first, create)
         self.assertLess(create, second)
         self.assertLess(second, upload)
