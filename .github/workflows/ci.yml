@@ -2752,6 +2752,15 @@ jobs:
           fi
       - name: Build checksum-pinned Mbed TLS with allocation hooks
         run: python3 tools/build_mbedtls.py --output mbedtls-dependency --allocation-hooks
+      - name: Compile experimental peer authentication with mbedtls
+        if: needs.changes.outputs.experimental == 'true'
+        shell: bash
+        run: |
+          cmake -S . -B mbedtls-peerauth -DMbedTLS_ROOT="$PWD/mbedtls-dependency/install" \
+            -DCMAKE_BUILD_TYPE=Release -DROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls \
+            -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF
+          cmake --build mbedtls-peerauth --config Release --parallel 4 --target robotweax_srt
       - name: Reject unsupported dependency versions and configurations
         run: >-
           python3 tests/test_mbedtls_configuration.py --source .
@@ -2843,6 +2852,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Compile experimental peer authentication with bcrypt
+        if: matrix.mode == 'static' && needs.changes.outputs.experimental == 'true'
+        shell: bash
+        run: |
+          cmake -S . -B bcrypt-peerauth -A x64 \
+            -DCMAKE_BUILD_TYPE=Release -DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt \
+            -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF
+          cmake --build bcrypt-peerauth --config Release --parallel 4 --target robotweax_srt
       - name: Static x64 BCrypt, differential comparison, and installed consumer
         if: matrix.mode == 'static'
         shell: pwsh

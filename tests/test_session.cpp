@@ -8341,3 +8341,92 @@ TEST(session_file_loss_decrease_period_ends_at_the_last_sent_packet)
     const double after = SessionTestAccess::file_sending_period(sender);
     REQUIRE(after > before * 1.03 * 1.03 * 1.03 * 1.03 * 1.029);
 }
+
+TEST(session_belated_packets_cannot_move_the_tsbpd_epoch)
+{
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {100},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+    }};
+    receiver.configure_live(
+        {
+            .receive_tsbpd = true,
+            .retransmit_flag = true,
+        },
+        1'000, PacketTimestamp {0});
+
+    const std::array<std::byte, 1> payload {std::byte {'t'}};
+    std::array<std::byte, 1> output {};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.sequence = SequenceNumber {10};
+    packet.data.message_number = 1;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.data.timestamp = PacketTimestamp {50};
+    packet.payload = payload;
+    REQUIRE(receiver.receive(packet, 1'050));
+    REQUIRE(receiver.pop_message_at(output, 1'050));
+
+    // Two copies of a delivered packet, each stamped almost half a wrap
+    // ahead of the last. Both are rejected as belated.
+    for (const std::uint32_t stamp : {0x7fff0000U, 0xfffe0000U}) {
+        packet.data.timestamp = PacketTimestamp {stamp};
+        const auto belated = receiver.receive(packet, 1'100);
+        REQUIRE(belated);
+        REQUIRE(belated.receiver_packet_belated);
+        REQUIRE(!belated.receiver_packet_accepted_unique);
+    }
+
+    // The next genuine packet is still due at its own time, not one
+    // timestamp wrap (71.6 minutes) later.
+    packet.data.sequence = SequenceNumber {11};
+    packet.data.message_number = 2;
+    packet.data.timestamp = PacketTimestamp {300};
+    REQUIRE(receiver.receive(packet, 1'300));
+    REQUIRE(receiver.pop_message_at(output, 1'300));
+}
+
+TEST(session_keepalives_keep_the_idle_epoch_without_the_drift_tracer)
+{
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {10},
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+    }};
+    receiver.configure_live(
+        {.receive_tsbpd = true}, 1'000'000, PacketTimestamp {0});
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::drift_tracer, 0), Error::none);
+    REQUIRE_EQ(receiver.apply_dynamic_options(options), Error::none);
+
+    // Forty minutes with keepalives only: more than half a timestamp wrap.
+    constexpr std::uint64_t idle = 2'400'000'000ULL;
+    PacketView keepalive;
+    keepalive.kind = PacketKind::control;
+    keepalive.control.type = ControlType::keepalive;
+    const std::array<std::byte, 4> padding {};
+    keepalive.payload = padding;
+    for (std::uint64_t elapsed = 1'000'000U; elapsed < idle;
+        elapsed += 1'000'000U) {
+        keepalive.control.timestamp =
+            PacketTimestamp {static_cast<std::uint32_t>(elapsed)};
+        REQUIRE(receiver.receive(keepalive, 1'000'000U + elapsed));
+    }
+
+    const std::array<std::byte, 1> payload {std::byte {'k'}};
+    std::array<std::byte, 1> output {};
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.sequence = SequenceNumber {10};
+    packet.data.message_number = 1;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.data.timestamp = PacketTimestamp {static_cast<std::uint32_t>(idle)};
+    packet.payload = payload;
+    REQUIRE(receiver.receive(packet, 1'000'000U + idle));
+    // Before its own time the packet is held; at its time it is delivered.
+    REQUIRE(!receiver.pop_message_at(output, 1'000'000U + idle - 1U));
+    REQUIRE(receiver.pop_message_at(output, 1'000'000U + idle));
+}

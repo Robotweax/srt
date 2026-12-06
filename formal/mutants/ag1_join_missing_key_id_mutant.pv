@@ -76,11 +76,11 @@ let Ag1Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring,
     let (=expected_lid, nl: nonce, eph_l: point, =l_grp, =op, =sl, resp_inc: incarnation, =ctx) = m2_core in
     if (op = op_create || resp_inc = join_inc) && resp_inc <> zero_inc then
     let th_l = th_hash(lbl_ag1, (m1, m2_core)) in
-    if verify(pinned_vk_l, (ctx_ag1_listener, th_l), sig_l) = true then
     let hs = hmac_extract_zero(dh(eph_l, x)) in
     let l_key = hkdf_expand(hs, lbl_ag1, k_1, th_l) in
     let chain = hkdf_expand(hs, lbl_ag1, k_2, th_l) in
     if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ag1_listener, th_l), sig_l) = true then
     let m2_full = (m2_core, sig_l, tag_l) in
     let m3_core = (cid, expected_lid, nc, nl, c_grp, l_grp, op, sl, resp_inc, ctx) in
     let th_c = th_hash(lbl_ag1, (m1, m2_full, m3_core)) in

@@ -1192,9 +1192,10 @@ ReliabilityProcessResult ReliabilitySession::receive(
         }
         if (result.receiver_packet_belated
             && tsbpd_clock_.has_value()) {
+            // A packet that was not stored must not move the clock: its
+            // timestamp is only projected for the statistics.
             const std::uint64_t delivery =
-                tsbpd_clock_->delivery_time(
-                    packet.data.timestamp);
+                tsbpd_clock_->control_delivery_time(packet.data.timestamp);
             if (now_microseconds > delivery) {
                 result.receiver_belated_delay_microseconds =
                     now_microseconds - delivery;
@@ -1770,7 +1771,14 @@ ReliabilityProcessResult ReliabilitySession::receive(
 void ReliabilitySession::observe_tsbpd_drift(PacketTimestamp timestamp,
     std::uint64_t arrival_microseconds, bool advance_epoch) noexcept
 {
-    if (!drift_tracer_enabled_ || !tsbpd_clock_.has_value()) {
+    if (!tsbpd_clock_.has_value()) {
+        return;
+    }
+    if (!drift_tracer_enabled_) {
+        // Without the tracer a control still has to keep the idle epoch
+        // moving, or the first DATA after a long silence unwraps wrongly.
+        if (!advance_epoch)
+            tsbpd_clock_->observe_idle_arrival(arrival_microseconds);
         return;
     }
     const auto drift =

@@ -1690,3 +1690,79 @@ TEST(row_only_fec_rejects_oversized_geometry_before_allocation)
         REQUIRE(rejected);
     }
 }
+
+TEST(fec_validated_recovery_accepts_parity_first_after_the_group_ring_wraps)
+{
+    // Every group slot has held an older group by the time the last group
+    // arrives parity first. A slot whose group has expired must not turn
+    // that parity away.
+    const auto exercise = [](auto& encoder, auto& decoder, unsigned group_size,
+                              unsigned groups) {
+        unsigned validations = 0;
+        decoder.set_recovery_validator(
+            {[](void* context, const PacketView&) noexcept {
+                 ++*static_cast<unsigned*>(context);
+                 return true;
+             },
+                &validations});
+        const std::array payload {std::byte {'x'}};
+        const unsigned last_group_first = (groups - 1U) * group_size;
+        std::vector<DataHeader> headers;
+        std::vector<std::vector<std::byte>> controls;
+        for (unsigned i = 0; i < groups * group_size; ++i) {
+            const auto packet =
+                source_packet(100U + i, i, EncryptionKey::none, payload);
+            REQUIRE_EQ(encoder.feed_source(packet), Error::none);
+            while (encoder.control_packet_ready()) {
+                const auto control = encoder.control_packet();
+                REQUIRE(control.has_value());
+                if (i >= last_group_first) {
+                    headers.push_back(control->header);
+                    controls.emplace_back(
+                        control->payload.begin(), control->payload.end());
+                } else {
+                    REQUIRE(decoder.receive({.kind = PacketKind::data,
+                        .data = control->header,
+                        .payload = control->payload}));
+                }
+                encoder.consume_control_packet();
+            }
+            if (i < last_group_first)
+                REQUIRE(decoder.receive(packet));
+        }
+        REQUIRE(!controls.empty());
+        for (std::size_t i = 0; i < controls.size(); ++i)
+            REQUIRE(decoder.receive({.kind = PacketKind::data,
+                .data = headers[i],
+                .payload = controls[i]}));
+        // All of the last group but its second packet.
+        bool reconstructed = false;
+        for (unsigned i = last_group_first; i < groups * group_size; ++i) {
+            if (i == last_group_first + 1U)
+                continue;
+            const auto result = decoder.receive(
+                source_packet(100U + i, i, EncryptionKey::none, payload));
+            REQUIRE(result);
+            if constexpr (requires { result.has_reconstructed_packet; })
+                reconstructed =
+                    reconstructed || result.has_reconstructed_packet;
+            else
+                reconstructed =
+                    reconstructed || !result.reconstructed_packets.empty();
+        }
+        REQUIRE(reconstructed);
+        REQUIRE(validations > 0U);
+    };
+    const auto row = row_configuration(3, "onreq");
+    RowFecEncoder row_encoder(row, SequenceNumber {100}, 4);
+    RowFecDecoder row_decoder(row, SequenceNumber {100}, 64, 4);
+    exercise(row_encoder, row_decoder, 3U, 200U);
+    const auto column = column_configuration(3, 2, "even", "onreq");
+    ColumnFecEncoder column_encoder(column, SequenceNumber {100}, 4);
+    ColumnFecDecoder column_decoder(column, SequenceNumber {100}, 64, 4);
+    exercise(column_encoder, column_decoder, 6U, 200U);
+    const auto matrix = matrix_configuration(3, 2, "even", "onreq");
+    MatrixFecEncoder matrix_encoder(matrix, SequenceNumber {100}, 4);
+    MatrixFecDecoder matrix_decoder(matrix, SequenceNumber {100}, 64, 4);
+    exercise(matrix_encoder, matrix_decoder, 6U, 200U);
+}
