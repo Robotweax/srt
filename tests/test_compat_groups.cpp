@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -3639,6 +3640,49 @@ TEST(compat_group_receive_obeys_nonblocking_and_timeout_contract)
 
         REQUIRE_EQ(srt_close(group), 0);
     }
+}
+
+TEST(compat_group_receive_timeout_runs_from_the_call_for_a_second_reader)
+{
+    using namespace std::chrono_literals;
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BROADCAST);
+    const SRTSOCKET member = srt_create_socket();
+    REQUIRE(group != SRT_INVALID_SOCK);
+    REQUIRE(member != SRT_INVALID_SOCK);
+    const auto group_record = GroupRegistry::instance().find(group);
+    REQUIRE(group_record != nullptr);
+    std::uint32_t initial_sequence = 0;
+    {
+        std::lock_guard lock(group_record->mutex);
+        initial_sequence = group_record->initial_sequence;
+    }
+    (void)attach_group_runtime(group, member, initial_sequence);
+    constexpr std::int32_t timeout_milliseconds = 1'000;
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_RCVTIMEO, &timeout_milliseconds,
+                   static_cast<int>(sizeof(timeout_milliseconds))),
+        0);
+
+    // The first reader holds the group's receive turn for its whole wait.
+    const auto read = [group] {
+        std::array<char, 1'500> received {};
+        const auto started = ConnectionRuntime::Clock::now();
+        const int result = srt_recvmsg(
+            group, received.data(), static_cast<int>(received.size()));
+        const int error = srt_getlasterror(nullptr);
+        return std::tuple {
+            result, error, ConnectionRuntime::Clock::now() - started};
+    };
+    auto first = std::async(std::launch::async, read);
+    std::this_thread::sleep_for(500ms);
+    const auto [result, error, elapsed] = read();
+    REQUIRE_EQ(result, SRT_ERROR);
+    REQUIRE_EQ(error, SRT_ETIMEOUT);
+    // One second from its own call; 1.5 s if the wait for the turn did not
+    // count. The margin leaves room for a loaded sanitizer runner.
+    REQUIRE(elapsed >= 900ms);
+    REQUIRE(elapsed < 1'300ms);
+    REQUIRE_EQ(std::get<0>(first.get()), SRT_ERROR);
+    REQUIRE_EQ(srt_close(group), 0);
 }
 
 TEST(compat_group_receive_drains_a_terminal_member_after_tsbpd)
