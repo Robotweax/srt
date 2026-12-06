@@ -42,6 +42,19 @@ constexpr std::size_t maximum_send_batch = 64;
 constexpr std::size_t maximum_connection_polls = 64;
 constexpr std::uint64_t maximum_transient_send_retry_microseconds = 5'000'000U;
 
+// The stack refused this datagram for its size, so a retry cannot succeed.
+// libsrt 1.5.7 loses such a datagram and keeps the connection; the loss is
+// then repaired or dropped like any other.
+[[nodiscard]] bool refused_for_size(const UdpIoResult& sent) noexcept
+{
+#if defined(_WIN32)
+    constexpr int oversize_error = WSAEMSGSIZE;
+#else
+    constexpr int oversize_error = EMSGSIZE;
+#endif
+    return sent.error == Error::io_error && sent.system_error == oversize_error;
+}
+
 [[nodiscard]] bool has_valid_runtime_key_material_payload(
     std::uint16_t subtype, std::span<const std::byte> payload) noexcept
 {
@@ -3192,24 +3205,30 @@ UdpIoResult ConnectionRuntime::send_budgeted_datagram(DatagramChannel& channel,
     std::span<const std::byte> bytes, const DatagramCompletion& completion,
     bool& budget_wait) noexcept
 {
+    const auto send = [&]() noexcept {
+        auto sent = channel.send_datagram(bytes, peer_);
+        if (refused_for_size(sent))
+            sent = {.bytes_transferred = bytes.size()};
+        return sent;
+    };
     if (completion.unicast_repeat_state) {
         UdpIoResult sent {.error = Error::would_block};
         budget_wait = !completion.unicast_repeat_state->submit_unicast_repeat(
             bytes.size(), DispatchTransmitState::unicast_repeat_clock(), [&] {
-                sent = channel.send_datagram(bytes, peer_);
+                sent = send();
                 return sent && sent.bytes_transferred == bytes.size();
             });
         return sent;
     }
     if (!completion.group_binding || !completion.group_binding->unicast_budget_)
-        return channel.send_datagram(bytes, peer_);
+        return send();
     auto permit =
         completion.group_binding->unicast_budget_->acquire(bytes.size());
     if (!permit) {
         budget_wait = true;
         return {.error = Error::would_block};
     }
-    const auto sent = channel.send_datagram(bytes, peer_);
+    const auto sent = send();
     permit.finish(
         sent && sent.bytes_transferred != 0U, completion.data.retransmitted);
     return sent;
@@ -3653,9 +3672,12 @@ bool ConnectionRuntime::flush_send_stage() noexcept
         const std::size_t attempts = accepted + (accepted < count ? 1U : 0U);
         *poll_send_budget_ -= std::min(*poll_send_budget_, attempts);
     }
-    // Exactly the accepted prefix completes, in submission order.
+    // Exactly the accepted prefix completes, in submission order. A datagram
+    // refused for its size counts as lost on the path and completes with it.
+    const bool refused = accepted < count && refused_for_size(rejection);
+    const std::size_t completed = accepted + (refused ? 1U : 0U);
     completing_staged_datagram_ = true;
-    for (std::size_t index = 0; index < accepted; ++index) {
+    for (std::size_t index = 0; index < completed; ++index) {
         const auto& entry = stage.entries[index];
         if (!complete_datagram(datagram(index), entry.completion, entry.now)) {
             completing_staged_datagram_ = false;
@@ -3664,25 +3686,28 @@ bool ConnectionRuntime::flush_send_stage() noexcept
         }
     }
     completing_staged_datagram_ = false;
-    if (accepted == count) {
+    if (completed == count) {
         release();
         return true;
     }
     // UDP did not take the rest, so its pacing has not happened either.
-    pacer_ = stage.entries[accepted].pacer_before;
+    pacer_ = stage.entries[completed].pacer_before;
     if (rejection) {
         // A short submission stays terminal.
         release();
         break_locked(0);
         return false;
     }
-    if (!defer_send_error(rejection, stage.entries[count - 1U].now)) {
+    if (refused) {
+        // Nothing failed for the rest; offer it again at the next flush.
+        next_datagram_retry_microseconds_ = 0;
+    } else if (!defer_send_error(rejection, stage.entries[count - 1U].now)) {
         release();
         return false;
     }
     // The existing retry FIFO is empty whenever DATA is staged. It keeps the
     // unaccepted rest in order and completes each datagram when UDP takes it.
-    for (std::size_t index = accepted; index < count; ++index) {
+    for (std::size_t index = completed; index < count; ++index) {
         auto pending = std::unique_ptr<PendingDatagram> {
             new (std::nothrow) PendingDatagram {}};
         if (pending == nullptr
@@ -4990,6 +5015,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
 #endif
     if (!processed) {
         if (processed.error == Error::unrecoverable_peer_drop) {
+            // Tell the peer once, so it does not wait for its idle timeout.
+            notify_idle_expiry_locked(now);
             break_locked(0);
         }
         return false;
@@ -6785,7 +6812,8 @@ void ConnectionRuntime::notify_idle_expiry_locked(std::uint64_t now) noexcept
         return;
     }
     // Null outside a poll: disconnect_peer() sends from the caller's thread.
-    if (poll_send_budget_ != nullptr)
+    // This notice bypasses the budget; an exhausted one must stay at zero.
+    if (poll_send_budget_ != nullptr && *poll_send_budget_ != 0U)
         --*poll_send_budget_;
     std::span<const std::byte> bytes =
         std::span {datagram}.first(encoded.bytes_written);

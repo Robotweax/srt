@@ -847,9 +847,21 @@ def enable_interop_profiles(change_set: ChangeSet, path: str) -> None:
     change_set.enable_all_interop()
 
 
+# Interop scripts that the Windows BCrypt job runs. Their names select the
+# reference profiles only, so the job is named here. A test checks that every
+# interop script a workflow job runs selects that job.
+BCRYPT_INTEROP_SCRIPTS = frozenset({
+    "interop/run_aead_interop.py",
+    "interop/run_encrypted_file_interop.py",
+    "interop/run_encrypted_interop.py",
+})
+
+
 def enable_python_interop(change_set: ChangeSet, path: str) -> None:
     change_set.code = True
     change_set.python = True
+    if path in BCRYPT_INTEROP_SCRIPTS:
+        change_set.bcrypt = True
     enable_interop_profiles(change_set, path)
 
 
