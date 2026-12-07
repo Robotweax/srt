@@ -9015,6 +9015,60 @@ TEST(compat_runtime_encrypted_sender_polls_at_zero_idle_deadline)
     REQUIRE(runtime.terminal());
 }
 
+TEST(compat_runtime_delayed_ingress_preserves_serialized_packet_time)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const auto peer = IpEndpoint::loopback(10005);
+    const auto origin =
+        ConnectionRuntime::Clock::now() - std::chrono::seconds {10};
+    const auto exercise = [&](SocketOptions options) {
+        ConnectionRuntime runtime {{.channel = channel,
+            .peer = peer,
+            .peer_socket_id = 42,
+            .initial_sequence = SequenceNumber {100},
+            .options = options,
+            .origin = origin,
+            .handshake_arrival_microseconds = 10'000'000}};
+        const std::array payload {std::byte {'d'}};
+        PacketView data;
+        data.kind = PacketKind::data;
+        data.data.boundary = MessageBoundary::solo;
+        data.data.sequence = SequenceNumber {100};
+        data.data.message_number = 1;
+        data.payload = payload;
+        runtime.process_packet(data, peer);
+        const auto first = runtime.response_health().last_response_microseconds;
+        // A second receive path captured this ACK before the DATA but
+        // reached the runtime lock after it. ACKs also dispatch controller feedback.
+        std::array<std::byte, 4> acknowledgement {};
+        REQUIRE(encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::lite,
+                .next_sequence = SequenceNumber {100}},
+            acknowledgement));
+        runtime.process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload = acknowledgement},
+            peer, origin + std::chrono::seconds {1});
+        REQUIRE(!runtime.broken());
+        REQUIRE(runtime.response_health().last_response_microseconds >= first);
+        (void)runtime.poll();
+        REQUIRE(!runtime.terminal());
+    };
+    exercise(SocketOptions {});
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
+    CongestionController selected {};
+    if (parse_congestion_controller("rwx-fixed-v1", selected)) {
+        SocketOptions options;
+        REQUIRE_EQ(
+            options.set_congestion_controller("rwx-fixed-v1"), Error::none);
+        exercise(options);
+    }
+#endif
+}
+
 TEST(compat_runtime_peer_idle_timeout_uses_last_valid_packet)
 {
     const auto channel = std::make_shared<DatagramChannel>();
