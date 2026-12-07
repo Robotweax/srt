@@ -436,6 +436,7 @@ TEST(acp1_file_stream_transfer_and_authenticated_remote_close)
     for (auto socket : {listener, caller}) {
         set(socket, SRTO_TRANSTYPE, SRTT_FILE);
         set(socket, SRTO_MESSAGEAPI, 0);
+        set(socket, SRTO_MSS, socket == caller ? 1360 : 1500);
         set(socket, SRTO_CRYPTOMODE, 2);
         set(socket, SRTO_ROBOTWEAX_SESSIONAUTH, 1);
         set(socket, SRTO_ROBOTWEAX_ACP1_REQUIRED, 1);

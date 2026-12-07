@@ -368,9 +368,12 @@ TEST(connected_listener_replies_to_repeated_conclusion)
     conclusion.packet.syn_cookie = induction_response.values[0].packet.syn_cookie;
     conclusion.has_handshake_extension = true;
     conclusion.extension_type = HandshakeExtensionType::handshake_request;
+    conclusion.packet.maximum_transmission_unit = 1360;
     conclusion.extension_parameters.receiver_tsbpd_delay_milliseconds = 350;
     conclusion.extension_parameters.sender_tsbpd_delay_milliseconds = 275;
     const auto first_response = listener.receive(conclusion);
+    REQUIRE_EQ(
+        first_response.values[0].packet.maximum_transmission_unit, 1360U);
     REQUIRE_EQ(first_response.values[1].kind, HandshakeActionKind::connected);
     REQUIRE_EQ(first_response.values[0].extension_parameters
             .receiver_tsbpd_delay_milliseconds,
@@ -379,7 +382,10 @@ TEST(connected_listener_replies_to_repeated_conclusion)
             .sender_tsbpd_delay_milliseconds,
         350U);
 
+    conclusion.packet.maximum_transmission_unit = 1500;
     const auto repeated_response = listener.receive(conclusion);
+    REQUIRE_EQ(
+        repeated_response.values[0].packet.maximum_transmission_unit, 1360U);
     REQUIRE_EQ(repeated_response.values[0].kind, HandshakeActionKind::send);
     REQUIRE_EQ(repeated_response.values[0].extension_type,
         HandshakeExtensionType::handshake_response);
