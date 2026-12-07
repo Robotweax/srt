@@ -657,6 +657,8 @@ public:
     bool scratch_key_erased = false;
     bool partial_datagram_erased = false;
     const std::byte* scratch_key = nullptr;
+    std::span<const std::byte> staged_plaintext_to_erase;
+    std::size_t staged_plaintext_erasures = 0;
     Error random_bytes(std::span<std::byte> output) noexcept override
     {
         return delegate.random_bytes(output);
@@ -705,6 +707,8 @@ public:
     }
     void secure_erase(std::span<std::byte> bytes) noexcept override
     {
+        const bool staged_plaintext = !staged_plaintext_to_erase.empty()
+            && std::ranges::equal(bytes, staged_plaintext_to_erase);
         delegate.secure_erase(bytes);
         const bool zero =
             std::all_of(bytes.begin(), bytes.end(), [](std::byte b) {
@@ -714,12 +718,37 @@ public:
             scratch_key_erased = zero;
         if (bytes.size() == Encoder::maximum_datagram_size)
             partial_datagram_erased = zero;
+        if (staged_plaintext && zero)
+            ++staged_plaintext_erasures;
     }
 
 private:
     CryptoProvider& delegate = default_crypto_provider();
 };
 } // namespace
+
+TEST(compat_group_encoder_wipes_unencrypted_staging_on_commit_and_close)
+{
+    FailingProvider provider;
+    provider.staged_plaintext_to_erase = message;
+    auto encoder = Encoder::create(configuration(), provider);
+    REQUIRE(encoder);
+
+    const auto committed = encoder->prepare(header(), message);
+    REQUIRE(committed);
+    REQUIRE_EQ(encoder->prepare(header(), message).packet, committed.packet);
+    REQUIRE_EQ(provider.staged_plaintext_erasures, 0U);
+    REQUIRE(encoder->commit(committed.packet));
+    REQUIRE_EQ(provider.staged_plaintext_erasures, 1U);
+    REQUIRE(std::ranges::equal(committed.packet->wire_payload(), message));
+
+    const auto pending = encoder->prepare(header(initial.next()), message);
+    REQUIRE(pending);
+    REQUIRE_EQ(provider.staged_plaintext_erasures, 1U);
+    encoder->close();
+    REQUIRE_EQ(provider.staged_plaintext_erasures, 2U);
+    REQUIRE(std::ranges::equal(pending.packet->wire_payload(), message));
+}
 
 TEST(
     compat_group_encoder_crypto_failure_erases_partial_output_and_forbids_nonce_replacement)

@@ -295,7 +295,7 @@ bool GroupPacketEncoder::commit(
             || next_position_ == std::numeric_limits<std::uint64_t>::max())
             return false;
         retired = std::move(pending_);
-        if (configuration_.key_schedule && pending_plaintext_size_ != 0U) {
+        if (pending_plaintext_size_ != 0U) {
             provider_.secure_erase(
                 std::span {pending_plaintext_}.first(pending_plaintext_size_));
         }
