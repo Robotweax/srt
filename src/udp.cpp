@@ -1,3 +1,7 @@
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
+
 #include "robotweax/srt/udp.hpp"
 #include "udp_buffer_policy.hpp"
 #include "udp_receive_batch.hpp"
@@ -720,8 +724,30 @@ Error UdpSocket::set_dont_fragment(bool enabled) noexcept
         IPV6_MTU_DISCOVER, &value, static_cast<SocketLength>(sizeof(value)));
     last_system_error_ = result == 0 ? 0 : last_socket_error();
     return result == 0 ? Error::none : Error::io_error;
-#elif defined(_WIN32) && defined(IPV6_DONTFRAG)
+#elif defined(_WIN32) && defined(IPV6_DONTFRAG) && defined(IP_DONTFRAGMENT)
+    const auto only = ipv6_only();
+    if (!only) {
+        last_system_error_ = only.system_error;
+        return only.error;
+    }
     const DWORD value = enabled ? 1UL : 0UL;
+    if (only.value == 0) {
+        // Winsock applies IPV6_DONTFRAG only to native IPv6 headers; dual-stack
+        // IPv4-mapped sends require IP_DONTFRAGMENT unless the socket is
+        // already bound to a specific non-wildcard native IPv6 address.
+        const auto bound = local_endpoint();
+        const bool pure_bound_ipv6 = bound && bound.endpoint.is_ipv6()
+            && !bound.endpoint.is_wildcard()
+            && !bound.endpoint.is_ipv4_mapped_ipv6();
+        if (!pure_bound_ipv6
+            && ::setsockopt(to_native(native_), IPPROTO_IP, IP_DONTFRAGMENT,
+                   reinterpret_cast<const char*>(&value),
+                   static_cast<int>(sizeof(value)))
+                != 0) {
+            last_system_error_ = last_socket_error();
+            return Error::io_error;
+        }
+    }
     const int result = ::setsockopt(to_native(native_), IPPROTO_IPV6,
         IPV6_DONTFRAG, reinterpret_cast<const char*>(&value),
         static_cast<int>(sizeof(value)));
@@ -819,10 +845,28 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
 #endif
         ;
     return {.value = mapped ? 1 : 0};
-#elif defined(_WIN32) && defined(IPV6_DONTFRAG)
+#elif defined(_WIN32) && defined(IPV6_DONTFRAG) && defined(IP_DONTFRAGMENT)
     DWORD value = 0;
     SocketLength size = static_cast<SocketLength>(sizeof(value));
     if (::getsockopt(to_native(native_), IPPROTO_IPV6, IPV6_DONTFRAG,
+            reinterpret_cast<char*>(&value), &size)
+        != 0) {
+        return {.error = Error::io_error, .system_error = last_socket_error()};
+    }
+    if (value == 0UL) {
+        return {.value = 0};
+    }
+    const auto only = ipv6_only();
+    if (!only || only.value != 0) {
+        return only;
+    }
+    const auto bound = local_endpoint();
+    if (bound && bound.endpoint.is_ipv6() && !bound.endpoint.is_wildcard()
+        && !bound.endpoint.is_ipv4_mapped_ipv6()) {
+        return {.value = 1};
+    }
+    size = static_cast<SocketLength>(sizeof(value));
+    if (::getsockopt(to_native(native_), IPPROTO_IP, IP_DONTFRAGMENT,
             reinterpret_cast<char*>(&value), &size)
         != 0) {
         return {.error = Error::io_error, .system_error = last_socket_error()};
@@ -1614,6 +1658,15 @@ bool UdpSocket::is_transient_receive_error(int system_error) noexcept
 bool UdpSocket::is_transient_send_error(int system_error) noexcept
 {
     return is_transient_send_system_error(system_error);
+}
+
+bool UdpSocket::is_datagram_too_large_error(int system_error) noexcept
+{
+#if defined(_WIN32)
+    return system_error == WSAEMSGSIZE;
+#else
+    return system_error == EMSGSIZE;
+#endif
 }
 
 } // namespace robotweax::srt

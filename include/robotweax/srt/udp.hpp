@@ -320,6 +320,9 @@ public:
     /** True when a failed send can be retried without replacing the socket. */
     [[nodiscard]] static bool is_transient_send_error(
         int system_error) noexcept;
+    /** True when the stack refused a datagram because it exceeds path/link MTU. */
+    [[nodiscard]] static bool is_datagram_too_large_error(
+        int system_error) noexcept;
 
 private:
     struct UnopenedTag {

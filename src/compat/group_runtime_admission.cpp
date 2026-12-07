@@ -525,6 +525,10 @@ GroupRuntimeAdmission::Application GroupRuntimeAdmission::try_apply(
         || runtime->peer_closed_ || runtime->broken_)
         return Application::stale;
     if (retire) {
+        if (UdpSocket::is_datagram_too_large_error(outcome.system_error)) {
+            runtime->record_oversize_send_drop(
+                outcome.datagram_size, outcome.system_error);
+        }
         if (!runtime->session_.expire_unsubmitted_group_original(
                 ticket.original, runtime->now_microseconds()))
             return Application::duplicate_or_retired;

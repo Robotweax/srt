@@ -1,3 +1,7 @@
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
+
 #include "test.hpp"
 #include "crypto_test_helpers.hpp"
 
@@ -10391,7 +10395,7 @@ TEST(compat_runtime_pmtu_snapshot_keeps_concurrent_refusal_details_consistent)
     REQUIRE_EQ(stats.last_refused_bytes, packet_header_size + payload.size());
 }
 
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 namespace {
 
 struct Ipv6DontFragmentFixture {
@@ -10417,6 +10421,9 @@ struct Ipv6DontFragmentFixture {
                        static_cast<int>(sizeof(df))),
             0);
         sockaddr_in6 address {};
+#if defined(__APPLE__)
+        address.sin6_len = sizeof(address);
+#endif
         address.sin6_family = AF_INET6;
         REQUIRE_EQ(srt_bind(socket, reinterpret_cast<const sockaddr*>(&address),
                        static_cast<int>(sizeof(address))),
@@ -10457,6 +10464,32 @@ TEST(compat_runtime_dontfrag_enforces_native_windows_ipv6_policy)
     REQUIRE_EQ(enabled, 1UL);
     REQUIRE_EQ(fixture.dontfrag_active(), 1U);
 }
+
+TEST(compat_runtime_dontfrag_enforces_both_windows_dual_stack_policies)
+{
+    Ipv6DontFragmentFixture fixture;
+    const auto channel = fixture.bind(0);
+    const auto native = static_cast<SOCKET>(channel->socket.native_handle());
+    DWORD enabled = 0;
+    int size = sizeof(enabled);
+    REQUIRE_EQ(::getsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG,
+                   reinterpret_cast<char*>(&enabled), &size),
+        0);
+    REQUIRE_EQ(enabled, 1UL);
+    enabled = 0;
+    size = sizeof(enabled);
+    REQUIRE_EQ(::getsockopt(native, IPPROTO_IP, IP_DONTFRAGMENT,
+                   reinterpret_cast<char*>(&enabled), &size),
+        0);
+    REQUIRE_EQ(enabled, 1UL);
+    REQUIRE_EQ(fixture.dontfrag_active(), 1U);
+
+    enabled = 0UL;
+    REQUIRE_EQ(::setsockopt(native, IPPROTO_IP, IP_DONTFRAGMENT,
+                   reinterpret_cast<const char*>(&enabled), sizeof(enabled)),
+        0);
+    REQUIRE_EQ(fixture.dontfrag_active(), 0U);
+}
 #elif defined(__linux__)
 TEST(compat_runtime_dontfrag_enforces_both_linux_dual_stack_policies)
 {
@@ -10482,7 +10515,130 @@ TEST(compat_runtime_dontfrag_enforces_both_linux_dual_stack_policies)
         0);
     REQUIRE_EQ(fixture.dontfrag_active(), 0U);
 }
+#elif defined(__APPLE__)
+TEST(compat_runtime_dontfrag_enforces_native_apple_ipv6_and_dual_stack_policy)
+{
+    for (const std::int32_t ipv6_only : {1, 0}) {
+        Ipv6DontFragmentFixture fixture;
+        const auto channel = fixture.bind(ipv6_only);
+        const auto native = static_cast<int>(channel->socket.native_handle());
+        int value = 0;
+        socklen_t size = sizeof(value);
+        REQUIRE_EQ(
+            ::getsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG, &value, &size),
+            0);
+        REQUIRE(value != 0);
+        REQUIRE_EQ(fixture.dontfrag_active(), 1U);
+
+        value = 0;
+        REQUIRE_EQ(::setsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG, &value,
+                       sizeof(value)),
+            0);
+        REQUIRE_EQ(fixture.dontfrag_active(), 0U);
+    }
+}
 #endif
+
+TEST(
+    compat_runtime_bind_acquire_preserves_native_dontfrag_and_independent_multicast_df)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    UdpSocket raw {IpAddressFamily::ipv4};
+    REQUIRE(raw.valid());
+    REQUIRE_EQ(raw.set_reuse_address(true), Error::none);
+    REQUIRE_EQ(raw.set_dont_fragment(true), Error::none);
+    REQUIRE_EQ(raw.bind(IpEndpoint {.address = {127, 0, 0, 1}, .port = 0}),
+        Error::none);
+    const auto bound = raw.local_endpoint();
+    REQUIRE(bound);
+
+    const SRTSOCKET acquired = srt_create_socket();
+    REQUIRE(acquired != SRT_INVALID_SOCK);
+    const auto native_fd = static_cast<UDPSOCKET>(raw.release_native());
+    REQUIRE_EQ(srt_bind_acquire(acquired, native_fd), 0);
+
+    std::int32_t df = 0;
+    int df_size = static_cast<int>(sizeof(df));
+    REQUIRE_EQ(
+        srt_getsockflag(acquired, SRTO_ROBOTWEAX_DONTFRAG, &df, &df_size), 0);
+    REQUIRE_EQ(df, 1);
+
+    sockaddr_in share_addr {};
+#if defined(__APPLE__)
+    share_addr.sin_len = sizeof(share_addr);
+#endif
+    share_addr.sin_family = AF_INET;
+    share_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    share_addr.sin_port = htons(bound.endpoint.port);
+
+    // Sharing with default DONTFRAG=0 must fail with SRT_EBINDCONFLICT.
+    const SRTSOCKET mismatch = srt_create_socket();
+    REQUIRE(mismatch != SRT_INVALID_SOCK);
+    REQUIRE_EQ(
+        srt_bind(mismatch, reinterpret_cast<const sockaddr*>(&share_addr),
+            static_cast<int>(sizeof(share_addr))),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EBINDCONFLICT);
+    REQUIRE_EQ(srt_close(mismatch), 0);
+
+    // Independent multicast transmitter socket must also apply DONTFRAG=1.
+    const SRTSOCKET mcast_listener = srt_create_socket();
+    REQUIRE(mcast_listener != SRT_INVALID_SOCK);
+    const std::int32_t one = 1;
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_DONTFRAG, &one,
+                   static_cast<int>(sizeof(one))),
+        0);
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_MCAST_INDEPENDENT,
+                   &one, static_cast<int>(sizeof(one))),
+        0);
+    sockaddr_in group_addr {};
+#if defined(__APPLE__)
+    group_addr.sin_len = sizeof(group_addr);
+#endif
+    group_addr.sin_family = AF_INET;
+    group_addr.sin_addr.s_addr = htonl(0xefff850bU); // 239.255.133.11
+    group_addr.sin_port = htons(6010);
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_MCAST_GROUP,
+                   &group_addr, static_cast<int>(sizeof(group_addr))),
+        0);
+    sockaddr_in source_addr {};
+#if defined(__APPLE__)
+    source_addr.sin_len = sizeof(source_addr);
+#endif
+    source_addr.sin_family = AF_INET;
+    source_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    source_addr.sin_port = 0;
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_MCAST_SOURCE,
+                   &source_addr, static_cast<int>(sizeof(source_addr))),
+        0);
+    REQUIRE_EQ(srt_bind(mcast_listener,
+                   reinterpret_cast<const sockaddr*>(&source_addr),
+                   static_cast<int>(sizeof(source_addr))),
+        0);
+    REQUIRE_EQ(srt_listen(mcast_listener, 2), 0);
+
+    const auto record = SocketRegistry::instance().find(mcast_listener);
+    REQUIRE(record);
+    {
+        std::lock_guard lock(record->mutex);
+        REQUIRE(record->multicast_transmit_channel);
+        const auto tx_df =
+            record->multicast_transmit_channel->socket.dont_fragment();
+        REQUIRE(tx_df);
+        REQUIRE_EQ(tx_df.value, 1);
+    }
+
+    ROBOTWEAX_SRT_PMTU_STATS_V1 stats {};
+    int stats_size = static_cast<int>(sizeof(stats));
+    REQUIRE_EQ(srt_getsockflag(mcast_listener, SRTO_ROBOTWEAX_PMTU_STATS,
+                   &stats, &stats_size),
+        0);
+    REQUIRE_EQ(stats.dontfrag_active, 1U);
+
+    REQUIRE_EQ(srt_close(mcast_listener), 0);
+    REQUIRE_EQ(srt_close(acquired), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
 
 TEST(compat_runtime_dontfrag_and_pmtu_stats_options)
 {

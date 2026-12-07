@@ -574,6 +574,15 @@ private:
         (void)channel->socket.release_native();
         return SRT_ERROR;
     }
+    if (!socket.public_options.ip_dont_fragment) {
+        const UdpIntegerOptionResult actual = channel->socket.dont_fragment();
+        if (actual) {
+            socket.public_options.ip_dont_fragment = actual.value != 0;
+        } else if (actual.error != Error::unsupported) {
+            (void)channel->socket.release_native();
+            return fail(SRT_ESOCKFAIL, actual.system_error);
+        }
+    }
     if (socket.public_options.bound_device_size != 0U) {
         const std::string_view device{
             socket.public_options.bound_device.data(),
