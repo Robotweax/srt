@@ -209,9 +209,14 @@ IPv6/MSS 1280. FEC reserves its recovery header before the tag is subtracted.
 
 Transmit and receive directions own separate even/odd key pairs. The initiator
 creates the initial key; the responder installs and acknowledges it during the
-HSv5 exchange. Before sending DATA, each Robotweax endpoint then generates an
+HSv5 exchange. Before sending DATA, each Robotweax endpoint generates an
 independent transmit key and confirms it using the existing runtime
-KMREQ/KMRSP exchange. The request has the shape of an ordinary refresh: it
+KMREQ/KMRSP exchange. Unless `SRTO_SENDER=1` is configured (or session
+authentication / a shared multicast transmit schedule is active), a
+receive-only endpoint defers transmitting that initial directional KMREQ until
+its first outbound DATA send, so unidirectional encrypted reception from
+single-key-state peers never triggers an unsolicited key flip. The request has
+the shape of an ordinary refresh: it
 names the selector the handshake key does not use (normally odd) and keeps the
 handshake salt. The shared handshake material is retained only for
 receiving from a legacy peer; it is not used as a bidirectional DATA key.
