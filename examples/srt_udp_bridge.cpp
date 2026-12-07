@@ -28,8 +28,12 @@
 namespace {
 
 volatile std::sig_atomic_t stopping = 0;
-constexpr int max_payload =
+constexpr int default_ts_payload =
     1316; // Seven 188-byte MPEG-TS packets; no RTP header.
+constexpr int default_rtp_payload =
+    1328; // Seven 188-byte MPEG-TS packets + 12-byte RFC 2250 RTP header.
+constexpr int max_live_payload =
+    1456; // IPv4 Live ceiling at MSS=1500 (no AES-GCM tag / FEC header).
 
 void stop(int)
 {
@@ -154,6 +158,9 @@ struct Configuration {
     bool listener = false;
     bool rendezvous = false;
     bool arq_first = false;
+    bool rtp_payload = false;
+    bool dont_fragment = false;
+    int payload_size = default_ts_payload;
     std::string udp_host = "127.0.0.1";
     std::string srt_host;
     std::string srt_bind_host;
@@ -214,10 +221,18 @@ void usage()
            "VAR\n"
         << srt_demo::arq_first_help
         << "  --packet-filter CONFIG  Request/configure a FEC filter\n"
-        << "Payload: raw MPEG-TS, 1..7 aligned 188-byte packets per UDP "
-           "datagram.\n"
+        << "  --payload-format FMT ts|rtp (default ts; rtp enables RFC 2250 "
+           "PT=33)\n"
+        << "  --payload-size N     Explicit SRTO_PAYLOADSIZE (default 1316 ts / "
+           "1328 rtp;\n"
+        << "                       use 1140 for 6-TS RTP MTU-safe profile)\n"
+        << "  --dont-fragment      Opt-in SRTO_ROBOTWEAX_DONTFRAG=1 (DF "
+           "enforced)\n"
+        << "Payload: raw MPEG-TS (1..7 aligned 188-byte packets) by default, or\n"
+        << "one complete RFC 2250 §2 RTP/MPEG-TS datagram per SRT Message with\n"
+        << "--payload-format rtp.\n"
         << "Start the UDP source after CONNECTED. Ctrl+C stops the bridge.\n"
-        << "No RTP, transcoding, or hard-real-time "
+        << "No transcoding, repacketization, or hard-real-time "
            "guarantee.\n";
 }
 
@@ -246,10 +261,15 @@ void usage()
     c.sender = std::string_view {argv[1]} == "send";
     c.listener = !c.sender;
     bool ttl_explicit = false;
+    bool payload_size_explicit = false;
     for (int i = 2; i < argc; ++i) {
         const std::string_view option {argv[i]};
         if (option == "--arq-first") {
             c.arq_first = true;
+            continue;
+        }
+        if (option == "--dont-fragment") {
+            c.dont_fragment = true;
             continue;
         }
         if (++i == argc) {
@@ -313,9 +333,33 @@ void usage()
             c.stream_id = value;
         } else if (option == "--packet-filter") {
             c.packet_filter = value;
+        } else if (option == "--payload-format") {
+            if (value == "ts") {
+                c.rtp_payload = false;
+            } else if (value == "rtp") {
+                c.rtp_payload = true;
+            } else {
+                throw std::runtime_error(
+                    "--payload-format must be ts or rtp");
+            }
+        } else if (option == "--payload-size") {
+            c.payload_size = integer(value, 12, max_live_payload);
+            payload_size_explicit = true;
         } else {
             throw std::runtime_error("unknown option: " + std::string {option});
         }
+    }
+    if (!payload_size_explicit) {
+        c.payload_size =
+            c.rtp_payload ? default_rtp_payload : default_ts_payload;
+    } else if (!c.rtp_payload
+        && (c.payload_size < 188 || c.payload_size > default_ts_payload
+            || c.payload_size % 188 != 0)) {
+        throw std::runtime_error(
+            "--payload-size in ts mode must be 188..1316, multiple of 188");
+    } else if (c.rtp_payload && c.payload_size < 12 + 188) {
+        throw std::runtime_error(
+            "--payload-size in rtp mode must be 200..1456");
     }
     if (c.udp_port == 0 || c.srt_port == 0) {
         throw std::runtime_error("--udp-port and --srt-port are required");
@@ -387,7 +431,15 @@ void configure(SRTSOCKET socket, const Configuration& c)
     option(socket, SRTO_SENDER, c.sender);
     option(socket, SRTO_TSBPDMODE, true);
     option(socket, SRTO_LATENCY, c.latency_ms);
-    option(socket, SRTO_PAYLOADSIZE, max_payload);
+    // Set SRTO_PAYLOADSIZE explicitly AFTER SRTO_TRANSTYPE (which resets to 1316).
+    option(socket, SRTO_PAYLOADSIZE, static_cast<std::int32_t>(c.payload_size));
+    if (c.rtp_payload) {
+        option(socket, SRTO_ROBOTWEAX_NPD_POLICY,
+            static_cast<std::int32_t>(ROBOTWEAX_SRT_EXTENSION_OFF));
+    }
+    if (c.dont_fragment) {
+        option(socket, SRTO_ROBOTWEAX_DONTFRAG, std::int32_t {1});
+    }
     option(socket, SRTO_CONNTIMEO, c.connect_timeout_ms);
     option(socket, SRTO_PEERIDLETIMEO, c.peer_idle_timeout_ms);
     option(socket, SRTO_SNDTIMEO, 1000);
@@ -447,16 +499,74 @@ void configure(SRTSOCKET socket, const Configuration& c)
     return SRT_INVALID_SOCK;
 }
 
-void validate_ts(const char* bytes, int size)
+void validate_payload(const char* bytes, int size, const Configuration& c)
 {
-    if (size <= 0 || size > max_payload || size % 188 != 0) {
-        throw std::runtime_error(
-            "invalid MPEG-TS datagram: need 188..1316 bytes, multiple of 188");
+    if (!c.rtp_payload) {
+        if (size <= 0 || size > c.payload_size || size % 188 != 0) {
+            throw std::runtime_error(
+                "invalid MPEG-TS datagram: need 188.."
+                + std::to_string(c.payload_size)
+                + " bytes, multiple of 188");
+        }
+        for (int offset = 0; offset < size; offset += 188) {
+            if (static_cast<unsigned char>(bytes[offset]) != 0x47U) {
+                throw std::runtime_error(
+                    "invalid MPEG-TS sync byte (use --payload-format rtp for "
+                    "RFC 2250 RTP)");
+            }
+        }
+        return;
     }
-    for (int offset = 0; offset < size; offset += 188) {
+    if (size < 12 + 188 || size > c.payload_size) {
+        throw std::runtime_error(
+            "invalid RTP/MPEG-TS datagram: need 200.."
+            + std::to_string(c.payload_size) + " bytes");
+    }
+    const auto b0 = static_cast<unsigned char>(bytes[0]);
+    const auto b1 = static_cast<unsigned char>(bytes[1]);
+    if (((b0 >> 6U) & 0x03U) != 2U) {
+        throw std::runtime_error("invalid RTP version (expected 2)");
+    }
+    if ((b1 & 0x7FU) != 33U) {
+        throw std::runtime_error(
+            "invalid RTP payload type (expected RFC 2250 PT=33)");
+    }
+    int header = 12 + static_cast<int>(b0 & 0x0FU) * 4;
+    if (header > size) {
+        throw std::runtime_error("truncated RTP CSRC list");
+    }
+    if (((b0 >> 4U) & 0x01U) != 0U) {
+        if (header + 4 > size) {
+            throw std::runtime_error("truncated RTP header extension");
+        }
+        const int ext_words =
+            (static_cast<int>(static_cast<unsigned char>(bytes[header + 2]))
+                << 8)
+            | static_cast<int>(static_cast<unsigned char>(bytes[header + 3]));
+        header += 4 + ext_words * 4;
+        if (header > size) {
+            throw std::runtime_error("truncated RTP extension body");
+        }
+    }
+    int pad = 0;
+    if (((b0 >> 5U) & 0x01U) != 0U) {
+        if (header >= size) {
+            throw std::runtime_error("truncated RTP padding byte");
+        }
+        pad = static_cast<int>(static_cast<unsigned char>(bytes[size - 1]));
+        if (pad <= 0 || header + pad > size) {
+            throw std::runtime_error("invalid RTP padding length");
+        }
+    }
+    const int ts_bytes = size - header - pad;
+    if (ts_bytes <= 0 || ts_bytes % 188 != 0) {
+        throw std::runtime_error(
+            "invalid RTP/MPEG-TS payload: need N*188 aligned bytes");
+    }
+    for (int offset = header; offset < header + ts_bytes; offset += 188) {
         if (static_cast<unsigned char>(bytes[offset]) != 0x47U) {
             throw std::runtime_error(
-                "invalid MPEG-TS sync byte (RTP is not supported)");
+                "invalid MPEG-TS sync byte inside RTP payload");
         }
     }
 }
@@ -623,6 +733,17 @@ void relay(SRTSOCKET srt, const Configuration& c, ConnectionHistory& history,
                           << " snd_latency_ms=" << stats.msSndTsbPdDelay
                           << " rcv_latency_ms=" << stats.msRcvTsbPdDelay;
             }
+            if (c.dont_fragment) {
+                ROBOTWEAX_SRT_PMTU_STATS_V1 pmtu {};
+                int pmtu_size = static_cast<int>(sizeof(pmtu));
+                if (srt_getsockflag(
+                        srt, SRTO_ROBOTWEAX_PMTU_STATS, &pmtu, &pmtu_size)
+                    == 0) {
+                    std::cout << " dontfrag_active=" << pmtu.dontfrag_active
+                              << " oversize_send_drops="
+                              << pmtu.oversize_send_drops;
+                }
+            }
             std::cout << std::endl;
             last_report = now;
             previous_bytes = bytes;
@@ -642,7 +763,7 @@ void relay(SRTSOCKET srt, const Configuration& c, ConnectionHistory& history,
                 }
                 udp_error("UDP receive");
             }
-            validate_ts(buffer.data(), count);
+            validate_payload(buffer.data(), count, c);
             const int sent = srt_sendmsg(srt, buffer.data(), count, -1, 1);
             if (sent == SRT_ERROR) {
                 transport_error("SRT send (backpressure or connection failure; "
@@ -661,7 +782,7 @@ void relay(SRTSOCKET srt, const Configuration& c, ConnectionHistory& history,
                 }
                 transport_error("SRT receive");
             }
-            validate_ts(buffer.data(), count);
+            validate_payload(buffer.data(), count, c);
             const int sent = static_cast<int>(sendto(udp, buffer.data(), count,
                 0, reinterpret_cast<const sockaddr*>(&destination),
                 sizeof(destination)));
