@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
@@ -11356,26 +11357,38 @@ TEST(compat_channel_fairness_releases_route_lock_before_udp_submission)
     auto replacement = fixture.add(3, 1, false);
     struct Mutation {
         FairnessFixture* fixture;
-        std::shared_ptr<ConnectionRuntime> replacement;
-        bool changed = false;
-        bool registered = false;
-    } mutation {&fixture, replacement};
+        std::binary_semaphore send_started {0};
+        std::binary_semaphore routes_changed {0};
+        bool hook_called = false;
+        bool completed_in_send = false;
+    } mutation {&fixture};
+    bool registered = false;
+    std::thread mutator([&] {
+        mutation.send_started.acquire();
+        fixture.channel->unregister_connection(2);
+        registered = fixture.channel->register_connection(3, replacement);
+        mutation.routes_changed.release();
+    });
     fixture.channel->set_send_hook_for_testing(
         [](std::span<const std::byte> bytes, IpEndpoint peer,
             void* context) noexcept {
             auto& state = *static_cast<Mutation*>(context);
-            if (!state.changed) {
-                state.changed = true;
-                state.fixture->channel->unregister_connection(2);
-                state.registered = state.fixture->channel->register_connection(
-                    3, state.replacement);
+            if (!state.hook_called) {
+                state.hook_called = true;
+                state.send_started.release();
+                state.completed_in_send = state.routes_changed.try_acquire_for(
+                    std::chrono::seconds {2});
             }
             return FairnessFixture::send(bytes, peer, state.fixture);
         },
         &mutation);
     (void)fixture.poll();
+    if (!mutation.hook_called)
+        mutation.send_started.release();
+    mutator.join();
+    REQUIRE(mutation.completed_in_send);
     (void)fixture.poll();
-    REQUIRE(mutation.registered);
+    REQUIRE(registered);
     REQUIRE_EQ(fixture.attempted_ids, (std::vector<std::uint32_t> {1, 3}));
 }
 
