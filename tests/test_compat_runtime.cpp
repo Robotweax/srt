@@ -10033,9 +10033,123 @@ TEST(compat_runtime_datagram_refused_for_its_size_is_lost_not_fatal)
     REQUIRE(take_datagrams(fixture.output.accepted).empty());
     REQUIRE_EQ(
         fixture.runtime->statistics(false, true).total.sent_unique.packets, 3U);
+    const auto pmtu = fixture.runtime->pmtu_statistics();
+    REQUIRE_EQ(pmtu.abi_version, ROBOTWEAX_SRT_PMTU_STATS_VERSION);
+    REQUIRE_EQ(pmtu.oversize_send_drops, 3U);
+    REQUIRE_EQ(pmtu.last_refused_bytes,
+        static_cast<std::uint32_t>(fixture.output.attempts.back().size()));
+    REQUIRE_EQ(pmtu.last_system_error,
+        static_cast<std::uint32_t>(oversize_send_error));
     (void)fixture.runtime->poll();
     REQUIRE(!fixture.runtime->broken());
     REQUIRE_EQ(fixture.output.attempts.size(), 3U);
+    REQUIRE_EQ(fixture.runtime->pmtu_statistics().oversize_send_drops, 3U);
+}
+
+TEST(compat_runtime_dontfrag_and_pmtu_stats_options)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    const SRTSOCKET sock = srt_create_socket();
+    REQUIRE(sock != SRT_INVALID_SOCK);
+
+    std::int32_t df = -1;
+    int df_size = static_cast<int>(sizeof(df));
+    REQUIRE_EQ(
+        srt_getsockflag(sock, SRTO_ROBOTWEAX_DONTFRAG, &df, &df_size), 0);
+    REQUIRE_EQ(df, 0);
+
+    // Reject out-of-range values.
+    std::int32_t bad = 2;
+    REQUIRE_EQ(srt_setsockflag(sock, SRTO_ROBOTWEAX_DONTFRAG, &bad,
+                   static_cast<int>(sizeof(bad))),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+
+    bad = -1;
+    REQUIRE_EQ(srt_setsockflag(sock, SRTO_ROBOTWEAX_DONTFRAG, &bad,
+                   static_cast<int>(sizeof(bad))),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+
+    // Enable pre-bind and read back.
+    df = 1;
+    REQUIRE_EQ(srt_setsockflag(sock, SRTO_ROBOTWEAX_DONTFRAG, &df,
+                   static_cast<int>(sizeof(df))),
+        0);
+    df = 0;
+    df_size = static_cast<int>(sizeof(df));
+    REQUIRE_EQ(
+        srt_getsockflag(sock, SRTO_ROBOTWEAX_DONTFRAG, &df, &df_size), 0);
+    REQUIRE_EQ(df, 1);
+
+    // Read-only PMTU stats snapshot before bind.
+    ROBOTWEAX_SRT_PMTU_STATS_V1 stats {};
+    int stats_size = static_cast<int>(sizeof(stats));
+    REQUIRE_EQ(
+        srt_getsockflag(sock, SRTO_ROBOTWEAX_PMTU_STATS, &stats, &stats_size),
+        0);
+    REQUIRE_EQ(stats_size, static_cast<int>(sizeof(stats)));
+    REQUIRE_EQ(stats.abi_version, ROBOTWEAX_SRT_PMTU_STATS_VERSION);
+    REQUIRE_EQ(stats.dontfrag_active, 0U);
+    REQUIRE_EQ(stats.oversize_send_drops, 0U);
+    REQUIRE_EQ(stats.last_refused_bytes, 0U);
+    REQUIRE_EQ(stats.last_system_error, 0U);
+
+    // Setting PMTU stats must fail as unsupported (read-only).
+    REQUIRE_EQ(srt_setsockflag(sock, SRTO_ROBOTWEAX_PMTU_STATS, &stats,
+                   static_cast<int>(sizeof(stats))),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+
+    // Bind IPv4 loopback: on Linux/macOS/Windows with DF support, active == 1;
+    // setting DONTFRAG post-bind must fail.
+    sockaddr_in addr {};
+#if defined(__APPLE__)
+    addr.sin_len = sizeof(addr);
+#endif
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    const int bind_rc = srt_bind(
+        sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+#if defined(__linux__) || defined(IP_DONTFRAG) || defined(_WIN32)
+    REQUIRE_EQ(bind_rc, 0);
+    df = 0;
+    df_size = static_cast<int>(sizeof(df));
+    REQUIRE_EQ(
+        srt_getsockflag(sock, SRTO_ROBOTWEAX_DONTFRAG, &df, &df_size), 0);
+    REQUIRE_EQ(df, 1);
+    stats = {};
+    stats_size = static_cast<int>(sizeof(stats));
+    REQUIRE_EQ(
+        srt_getsockflag(sock, SRTO_ROBOTWEAX_PMTU_STATS, &stats, &stats_size),
+        0);
+    REQUIRE_EQ(stats.dontfrag_active, 1U);
+    std::int32_t zero = 0;
+    REQUIRE_EQ(srt_setsockflag(sock, SRTO_ROBOTWEAX_DONTFRAG, &zero,
+                   static_cast<int>(sizeof(zero))),
+        SRT_ERROR);
+#else
+    (void)bind_rc;
+#endif
+
+    // Rejected on group handles.
+    const SRTSOCKET grp = srt_create_group(SRT_GTYPE_BROADCAST);
+    REQUIRE(grp != SRT_INVALID_SOCK);
+    df = 1;
+    REQUIRE_EQ(srt_setsockflag(grp, SRTO_ROBOTWEAX_DONTFRAG, &df,
+                   static_cast<int>(sizeof(df))),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+    stats_size = static_cast<int>(sizeof(stats));
+    REQUIRE_EQ(
+        srt_getsockflag(grp, SRTO_ROBOTWEAX_PMTU_STATS, &stats, &stats_size),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+
+    REQUIRE_EQ(srt_close(grp), 0);
+    REQUIRE_EQ(srt_close(sock), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
 }
 
 TEST(compat_runtime_transient_send_errors_retry_original_data_once)

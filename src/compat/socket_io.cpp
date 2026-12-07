@@ -48,6 +48,15 @@ namespace {
     if (tos_result != Error::none) {
         return fail(SRT_ESOCKFAIL, socket.last_system_error());
     }
+    if (options.ip_dont_fragment) {
+        const Error df_result = socket.set_dont_fragment(true);
+        if (df_result == Error::unsupported) {
+            return fail(SRT_EINVOP);
+        }
+        if (df_result != Error::none) {
+            return fail(SRT_ESOCKFAIL, socket.last_system_error());
+        }
+    }
     // Multicast dispatch transmits from this same socket, so its multicast
     // hop limit, outgoing interface and loopback are configured here. The
     // options are harmless on sockets that never send to a group address.
@@ -173,6 +182,7 @@ struct BindingEntry {
     std::int32_t udp_receive_buffer_bytes = 0;
     std::int32_t ip_time_to_live = 64;
     std::int32_t ip_type_of_service = 0xB8;
+    bool ip_dont_fragment = false;
     std::array<char, maximum_network_device_name_size> bound_device{};
     std::uint8_t bound_device_size = 0;
     bool reusable = false;
@@ -247,6 +257,8 @@ public:
                         == entry.ip_time_to_live
                     && socket.public_options.ip_type_of_service
                         == entry.ip_type_of_service
+                    && socket.public_options.ip_dont_fragment
+                        == entry.ip_dont_fragment
                     && socket.public_options.bound_device_size
                         == entry.bound_device_size
                     && socket.public_options.bound_device
@@ -474,6 +486,7 @@ private:
                     socket.public_options.udp_receive_buffer_bytes,
                 .ip_time_to_live = socket.public_options.ip_time_to_live,
                 .ip_type_of_service = socket.public_options.ip_type_of_service,
+                .ip_dont_fragment = socket.public_options.ip_dont_fragment,
                 .bound_device = socket.public_options.bound_device,
                 .bound_device_size = socket.public_options.bound_device_size,
                 .reusable = socket.public_options.reuse_address,

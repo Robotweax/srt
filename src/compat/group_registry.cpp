@@ -897,7 +897,9 @@ int GroupRegistry::get_io_option(
         return SRT_ERROR;
     }
     if (option == SRTO_ROBOTWEAX_NPD_POLICY
-        || option == SRTO_ROBOTWEAX_NPD_STATS) {
+        || option == SRTO_ROBOTWEAX_NPD_STATS
+        || option == SRTO_ROBOTWEAX_DONTFRAG
+        || option == SRTO_ROBOTWEAX_PMTU_STATS) {
         set_last_error(SRT_EINVOP);
         return SRT_ERROR;
     }
@@ -1125,6 +1127,8 @@ int GroupRegistry::set_io_option(SRTSOCKET group, SRT_SOCKOPT option,
     }
     if (option == SRTO_ROBOTWEAX_NPD_STATS
         || option == SRTO_ROBOTWEAX_NPD_POLICY
+        || option == SRTO_ROBOTWEAX_DONTFRAG
+        || option == SRTO_ROBOTWEAX_PMTU_STATS
         || option == SRTO_ROBOTWEAX_ACP1_ACTIVE
         || option == SRTO_ROBOTWEAX_PATHID
         || option == SRTO_ROBOTWEAX_PEER_IDENTITY
