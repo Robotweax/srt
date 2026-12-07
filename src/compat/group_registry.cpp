@@ -2307,7 +2307,8 @@ void GroupRegistry::update_member(
 void GroupRegistry::retain_member_receive(SRTSOCKET group,
     std::uint64_t group_generation, SRTSOCKET socket,
     std::uint64_t member_generation,
-    const std::shared_ptr<ConnectionRuntime>& runtime) noexcept
+    const std::shared_ptr<ConnectionRuntime>& runtime,
+    std::size_t maximum_payload_size) noexcept
 {
     if (runtime == nullptr) {
         return;
@@ -2327,6 +2328,7 @@ void GroupRegistry::retain_member_receive(SRTSOCKET group,
     }
     // No membership metadata lock across runtime inspection or payload copy.
     auto batch = runtime->copy_group_receive_prefix();
+    batch.maximum_payload_size = maximum_payload_size;
     if (batch.copies.error == Error::none && batch.copies.messages.empty()) {
         return;
     }

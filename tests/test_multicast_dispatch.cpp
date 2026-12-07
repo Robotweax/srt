@@ -638,7 +638,7 @@ void report_unexpected_message(SRTSOCKET receiver, int index, int first,
 
 void expect_messages(SRTSOCKET receiver, int first, int count)
 {
-    std::array<char, 256> buffer {};
+    std::array<char, SRT_LIVE_MAX_PLSIZE> buffer {};
     SRT_MSGCTRL control = srt_msgctrl_default;
     for (int index = first; index < first + count; ++index) {
         const std::string expected = message(index);
@@ -6451,7 +6451,7 @@ TEST(
         const auto read = [&](int first, unsigned n) {
             for (int index = first; index < first + static_cast<int>(n);
                 ++index) {
-                std::array<char, 256> bytes {};
+                std::array<char, SRT_LIVE_MAX_PLSIZE> bytes {};
                 const auto expected = message(index);
                 const int received =
                     srt_recvmsg(f.receiver, bytes.data(), bytes.size());

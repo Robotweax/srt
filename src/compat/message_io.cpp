@@ -242,17 +242,12 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
 {
     auto members = group_members(group, snapshot_version);
     std::shared_ptr<GroupReceiveRetention> retained;
-    std::int32_t retained_payload_size = 0;
     {
         std::lock_guard lock(group->mutex);
         retained = group->retained_receive;
-        retained_payload_size =
-            group->member_public_options.maximum_payload_size;
     }
     if (retained != nullptr) {
-        members.push_back({.retained = std::move(retained),
-            .maximum_payload_size = retained_payload_size,
-            .terminal = true});
+        members.push_back({.retained = std::move(retained), .terminal = true});
     }
     return members;
 }
@@ -1942,15 +1937,17 @@ int receive_group_message_implementation(
                     continue;
             }
 #endif
-            const auto short_buffer = selected->maximum_payload_size > 0
-                    && length < selected->maximum_payload_size
-                ? ShortMessageBuffer::retain_message
-                : ShortMessageBuffer::truncate_message;
+            // LiveCC validates against the selected member's payload limit
+            // even when the queued message would fit the caller's buffer.
+            if (selected->retained == nullptr
+                && length < selected->maximum_payload_size) {
+                return fail(SRT_EINVALMSGAPI);
+            }
             const auto result = selected->retained != nullptr
                 ? selected->retained->receive_message(
-                      bytes, SequenceNumber {expected}, short_buffer)
+                      bytes, SequenceNumber {expected})
                 : selected->runtime->receive_message(
-                      bytes, false, -1, short_buffer);
+                      bytes, false, -1, ShortMessageBuffer::truncate_message);
             if (result.status == MessageIoStatus::success) {
                 {
                     std::lock_guard lock(group->mutex);
@@ -2038,7 +2035,7 @@ int receive_group_message_implementation(
                 return static_cast<int>(result.bytes);
             }
             if (result.status == MessageIoStatus::buffer_too_small) {
-                return fail(SRT_ELARGEMSG);
+                return fail(SRT_EINVALMSGAPI);
             }
         }
         {

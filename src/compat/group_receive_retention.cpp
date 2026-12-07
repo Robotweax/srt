@@ -241,8 +241,7 @@ RuntimeReceiveSnapshot GroupReceiveRetention::snapshot(
 }
 
 MessageIoResult GroupReceiveRetention::receive_message(
-    std::span<std::byte> destination, SequenceNumber expected,
-    ShortMessageBuffer short_buffer) noexcept
+    std::span<std::byte> destination, SequenceNumber expected) noexcept
 {
     std::lock_guard lock(mutex_);
     expire_locked();
@@ -261,8 +260,7 @@ MessageIoResult GroupReceiveRetention::receive_message(
             if (now(batch) < due) {
                 return {.status = MessageIoStatus::would_block};
             }
-            if (destination.size() < message.payload.size()
-                && short_buffer == ShortMessageBuffer::retain_message) {
+            if (destination.size() < batch.maximum_payload_size) {
                 return {.status = MessageIoStatus::buffer_too_small};
             }
             const std::size_t copied =
