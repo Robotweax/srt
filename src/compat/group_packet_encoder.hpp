@@ -149,7 +149,6 @@ private:
     CryptoPayloadBudget budget_;
     Snapshot state_;
     std::uint64_t next_position_ = 0;
-    std::size_t next_packet_slot_ = 0;
     // Cached reusable packet buffers; a slot with use_count() == 1 is idle and
     // can be recycled without reallocating the Packet or shared_ptr control block.
     std::array<std::shared_ptr<Packet>, maximum_packets> packets_;

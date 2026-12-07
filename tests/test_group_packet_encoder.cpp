@@ -218,6 +218,35 @@ TEST(compat_group_encoder_plaintext_preserves_fragment_identity_and_wraps)
     REQUIRE_EQ(encoder->snapshot().committed_packets, 5U);
 }
 
+TEST(compat_group_encoder_reuses_idle_packet_slots_before_growing)
+{
+    auto config = configuration();
+    config.packet_capacity = 4;
+    auto encoder = Encoder::create(config);
+    REQUIRE(encoder);
+
+    const auto pinned = encoder->prepare(header(), message);
+    REQUIRE_EQ(pinned.status, Status::prepared);
+    REQUIRE(encoder->commit(pinned.packet));
+    const std::vector<std::byte> pinned_bytes(
+        pinned.packet->bytes().begin(), pinned.packet->bytes().end());
+
+    const Encoder::Packet* reusable = nullptr;
+    for (std::uint32_t index = 1; index < 12; ++index) {
+        const auto sequence = initial.advanced(index);
+        const auto prepared = encoder->prepare(header(sequence), message);
+        REQUIRE_EQ(prepared.status, Status::prepared);
+        REQUIRE(prepared.packet != pinned.packet);
+        if (index == 1)
+            reusable = prepared.packet.get();
+        REQUIRE_EQ(prepared.packet.get(), reusable);
+        REQUIRE_EQ(prepared.packet->header().sequence, sequence);
+        REQUIRE(encoder->commit(prepared.packet));
+    }
+
+    REQUIRE(std::ranges::equal(pinned.packet->bytes(), pinned_bytes));
+}
+
 TEST(compat_group_encoder_retries_are_one_immutable_preparation_until_commit)
 {
     auto encoder =
