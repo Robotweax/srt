@@ -32,6 +32,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#endif
+
 using namespace robotweax::srt;
 using namespace robotweax::srt::compat;
 
@@ -11939,6 +11943,70 @@ struct QueuedReceiveSlice {
 };
 
 } // namespace
+
+#if defined(_WIN32)
+TEST(compat_channel_windows_receive_errors_preserve_shared_udp_routes)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const auto peer_a = Ipv4Endpoint::loopback(9000);
+    const auto peer_b = Ipv4Endpoint::loopback(9001);
+    auto config = ConnectionRuntime::Configuration {
+        .channel = channel,
+        .peer = peer_a,
+        .local_socket_id = 41,
+        .peer_socket_id = 51,
+        .initial_sequence = SequenceNumber {100},
+        .origin = ConnectionRuntime::Clock::now(),
+    };
+    const auto first = std::make_shared<ConnectionRuntime>(config);
+    config.peer = peer_b;
+    config.local_socket_id = 42;
+    config.peer_socket_id = 52;
+    const auto second = std::make_shared<ConnectionRuntime>(config);
+    REQUIRE(channel->register_connection(41, first));
+    REQUIRE(channel->register_connection(42, second));
+
+    const std::array errors {WSAECONNRESET, WSAENETRESET, WSAEINTR, WSAENOBUFS,
+        WSAECONNREFUSED, WSAETIMEDOUT, WSAEHOSTUNREACH, WSAENETUNREACH,
+        WSAENETDOWN};
+    const std::array payload {std::byte {'x'}};
+    std::array<std::byte, 64> wire {};
+    const auto packet =
+        encode_packet({.kind = PacketKind::data,
+                          .data = {.sequence = SequenceNumber {100},
+                              .message_number = 1,
+                              .boundary = MessageBoundary::solo,
+                              .destination_socket_id = 42},
+                          .payload = payload},
+            wire);
+    REQUIRE(packet);
+    std::size_t next = 0;
+    auto receive = [&](std::span<std::byte> slot) noexcept -> UdpIoResult {
+        if (next < errors.size()) {
+            return {.error = Error::io_error, .system_error = errors[next++]};
+        }
+        if (next++ == errors.size()) {
+            std::copy_n(wire.begin(), packet.bytes_written, slot.begin());
+            return {.bytes_transferred = packet.bytes_written, .peer = peer_b};
+        }
+        return {.error = Error::would_block, .system_error = WSAEWOULDBLOCK};
+    };
+    (void)channel->run_once_for_testing(receive);
+    REQUIRE(!first->broken());
+    REQUIRE(!second->broken());
+    REQUIRE_EQ(
+        second->statistics(false, false).total.received_unique.packets, 1U);
+
+    auto invalid_socket = [](std::span<std::byte>) noexcept -> UdpIoResult {
+        return {.error = Error::io_error, .system_error = WSAENOTSOCK};
+    };
+    (void)channel->run_once_for_testing(invalid_socket);
+    REQUIRE(first->broken());
+    REQUIRE(second->broken());
+}
+#endif
 
 TEST(compat_channel_same_pass_nak_rechecks_one_packet_gap)
 {
