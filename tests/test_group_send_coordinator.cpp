@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <future>
 #include <limits>
+#include <semaphore>
 #include <thread>
 
 using namespace robotweax::srt;
@@ -83,6 +84,48 @@ using Actor = GroupSendCoordinator;
 using Status = Actor::Status;
 using Admission = GroupRuntimeAdmission;
 using Clock = Actor::Clock;
+
+// Model contention from a different thread while the test inspects the
+// coordinator in its usual lock order.
+class HeldAdmission {
+public:
+    HeldAdmission(
+        Admission::Binding binding, DataHeader header, std::size_t size)
+        : holder_([this, binding = std::move(binding), header, size] {
+            auto guard = Admission::try_reserve(binding, header, size);
+            status_ = guard.status();
+            acquired_.release();
+            released_.acquire();
+        })
+    {
+        acquired_.acquire();
+    }
+
+    ~HeldAdmission()
+    {
+        release();
+    }
+
+    [[nodiscard]] Admission::Status status() const noexcept
+    {
+        return status_;
+    }
+
+    void release()
+    {
+        if (holder_.joinable()) {
+            released_.release();
+            holder_.join();
+        }
+    }
+
+private:
+    std::binary_semaphore acquired_ {0};
+    std::binary_semaphore released_ {0};
+    Admission::Status status_ = Admission::Status::invalid;
+    std::thread holder_;
+};
+
 constexpr std::uint32_t group_id = group_handle_mask | 107U;
 constexpr std::uint64_t generation = 71;
 constexpr SequenceNumber initial {1'000};
@@ -304,10 +347,10 @@ struct Receiver {
                 peer);
         }
     }
-    Admission::Guard hold(Fixture& f)
+    HeldAdmission hold(Fixture& f)
     {
         const auto state = f.actor->snapshot();
-        return Admission::try_reserve(
+        return HeldAdmission(
             GroupSendCoordinatorTestAccess::binding(*f.actor, id),
             {.sequence = state.next_sequence,
                 .message_number = state.next_message,
