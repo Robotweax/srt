@@ -59,6 +59,23 @@ class CiChangeClassifierTests(unittest.TestCase):
                     self.assertTrue(result.cpp)
         self.assertFalse(ci_changes.classify(["src/file.cpp"]).shared)
 
+    def test_group_send_and_readiness_select_thread_sanitizer(self) -> None:
+        for path in (
+            "src/compat/group_api.cpp",
+            "src/compat/group_io_snapshot_buffer.hpp",
+            "src/compat/group_multicast_emitter.cpp",
+            "src/compat/group_packet_encoder.cpp",
+            "src/compat/group_send_coordinator.cpp",
+            "src/compat/message_io.cpp",
+            "src/compat/readiness.cpp",
+            "tests/test_compat_groups.cpp",
+            "tests/test_group_packet_encoder.cpp",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue((INTEROP_DIRECTORY.parent / path).is_file())
+                self.assertTrue(ci_changes.classify([path]).thread_sanitizer)
+        self.assertFalse(ci_changes.classify(["src/file.cpp"]).thread_sanitizer)
+
     def mbedtls_platforms(self, result: ci_changes.ChangeSet) -> list[str]:
         output = dict(line.split("=", 1) for line in result.output_lines())
         return json.loads(output["mbedtls_platforms"])

@@ -1417,7 +1417,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.thread_sanitizer == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1452,6 +1452,7 @@ jobs:
           robotweax_srt_connection_affinity_model_tests
           robotweax_srt_extension_contract_tests
           robotweax_srt_filter_contract_tests
+          robotweax_srt_tests
       - name: Run lifecycle stress suite
         env:
           TSAN_OPTIONS: halt_on_error=1
@@ -1464,6 +1465,21 @@ jobs:
           && ./build/robotweax_srt_connection_affinity_model_tests
           && ./build/experimental/transport_extensions/robotweax_srt_extension_contract_tests
           && ./build/experimental/packet_filters/robotweax_srt_filter_contract_tests
+      - name: Run group send and readiness stress cases
+        shell: bash
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          ./build/robotweax_srt_tests --include compat_group_coordinator_
+          ./build/robotweax_srt_tests --include compat_group_encoder_
+          ./build/robotweax_srt_tests --include compat_group_budget_concurrent_transitions_
+          ./build/robotweax_srt_tests --include compat_group_close_unblocks_a_send_
+          ./build/robotweax_srt_tests --include compat_group_epoll_
+          ./build/robotweax_srt_tests --include compat_group_member_identity_updates_
+          ./build/robotweax_srt_tests --include compat_epoll_racing_source_bind_sees_publication_or_wake
+          ./build/robotweax_srt_tests --include compat_readiness_signal_wakes_all_registered_waiters
+          ./build/robotweax_srt_tests --include compat_channel_fairness_releases_route_lock_before_udp_submission
+          ./build/robotweax_srt_tests --include compat_channel_receive_slice_invalidates_cache_when_route_changes
 
   fuzz_smoke:
     name: Fuzz smoke

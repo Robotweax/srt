@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace robotweax::srt;
@@ -216,6 +218,42 @@ TEST(compat_group_encoder_plaintext_preserves_fragment_identity_and_wraps)
     }
     REQUIRE_EQ(encoder->snapshot().next_sequence, initial.advanced(5));
     REQUIRE_EQ(encoder->snapshot().committed_packets, 5U);
+}
+
+TEST(compat_group_encoder_keeps_concurrently_read_packet_immutable)
+{
+    auto config = configuration();
+    config.packet_capacity = 2;
+    auto encoder = Encoder::create(config);
+    REQUIRE(encoder);
+    auto pinned = encoder->prepare(header(), message);
+    REQUIRE(pinned);
+    REQUIRE(encoder->commit(pinned.packet));
+    const std::vector<std::byte> expected(
+        pinned.packet->bytes().begin(), pinned.packet->bytes().end());
+
+    constexpr std::uint32_t rounds = 32;
+    std::barrier phase {2};
+    bool intact = true;
+    std::thread reader(
+        [packet = std::move(pinned.packet), &phase, &intact, &expected] {
+            for (std::uint32_t index = 0; index < rounds; ++index) {
+                phase.arrive_and_wait();
+                intact &= std::ranges::equal(packet->bytes(), expected);
+                phase.arrive_and_wait();
+            }
+        });
+    bool all_committed = true;
+    for (std::uint32_t index = 1; index <= rounds; ++index) {
+        phase.arrive_and_wait();
+        const auto next =
+            encoder->prepare(header(initial.advanced(index)), message);
+        all_committed &= next && encoder->commit(next.packet);
+        phase.arrive_and_wait();
+    }
+    reader.join();
+    REQUIRE(all_committed);
+    REQUIRE(intact);
 }
 
 TEST(compat_group_encoder_reuses_idle_packet_slots_before_growing)

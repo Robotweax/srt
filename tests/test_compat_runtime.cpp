@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cerrno>
 #include <condition_variable>
@@ -12185,6 +12186,60 @@ TEST(compat_channel_same_pass_nak_rechecks_one_packet_gap)
             REQUIRE_EQ(payload[0], static_cast<std::byte>(index));
         }
     }
+}
+
+TEST(compat_channel_receive_slice_invalidates_cache_when_route_changes)
+{
+    FairnessFixture fixture;
+    const auto original = fixture.add(1);
+    const auto replacement = fixture.add(1, 0, false);
+    const Ipv4Endpoint peer {.address = {192, 0, 2, 94}, .port = 15'094};
+    constexpr std::array payloads {std::byte {1}, std::byte {2}};
+    std::array<std::array<std::byte, packet_header_size + 1>, 2> datagrams {};
+    for (std::size_t index = 0; index < datagrams.size(); ++index) {
+        REQUIRE(encode_packet(
+            {.kind = PacketKind::data,
+                .data = {.sequence = SequenceNumber {700},
+                    .message_number = 1,
+                    .boundary = MessageBoundary::solo,
+                    .destination_socket_id = 1},
+                .payload = std::span {payloads}.subspan(index, 1)},
+            datagrams[index]));
+    }
+
+    std::barrier phase {2};
+    bool registered = false;
+    std::thread mutator([&] {
+        phase.arrive_and_wait();
+        fixture.channel->unregister_connection(1);
+        registered = fixture.channel->register_connection(1, replacement);
+        phase.arrive_and_wait();
+    });
+    std::size_t next = 0;
+    auto receive = [&](std::span<std::byte> slot) noexcept -> UdpIoResult {
+        if (next == datagrams.size())
+            return {.error = Error::would_block};
+        if (next == 1U) {
+            // Replace the route after the first packet populated the cache
+            // and before the next packet is dispatched within the same slice.
+            phase.arrive_and_wait();
+            phase.arrive_and_wait();
+        }
+        const auto& datagram = datagrams[next++];
+        std::ranges::copy(datagram, slot.begin());
+        return {.bytes_transferred = datagram.size(), .peer = peer};
+    };
+    (void)fixture.channel->run_once_for_testing(receive);
+    mutator.join();
+
+    REQUIRE(registered);
+    std::array<std::byte, 1> received {};
+    REQUIRE_EQ(original->receive_message(received, false, -1).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(received.front(), payloads.front());
+    REQUIRE_EQ(replacement->receive_message(received, false, -1).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(received.front(), payloads.back());
 }
 
 TEST(compat_channel_receive_slice_drained_burst_preserves_the_poll_wait)
