@@ -1152,6 +1152,7 @@ private:
     [[nodiscard]] MessageIoResult try_receive_message_locked(
         std::span<std::byte> destination, std::uint64_t now, bool& wake_channel,
         bool& became_not_ready, ShortMessageBuffer short_buffer) noexcept;
+    [[nodiscard]] bool writable_locked() const noexcept;
     [[nodiscard]] RuntimePollResult poll_locked() noexcept;
     [[nodiscard]] std::uint64_t now_microseconds() const noexcept;
     [[nodiscard]] std::uint64_t peer_idle_expiry_microseconds() const noexcept;
@@ -1352,6 +1353,9 @@ private:
     [[nodiscard]] bool note_ag1_authenticated_position_locked(
         SequenceNumber sequence) noexcept;
     void note_ag1_terminal_locked(bool by_peer_shutdown) noexcept;
+    [[nodiscard]] bool ag1_enforces_send_limit() const noexcept;
+    [[nodiscard]] bool note_ag1_sender_position_locked(
+        SequenceNumber sequence, std::uint64_t now) noexcept;
     void begin_ag1_send_end_locked(std::uint64_t now) noexcept;
     void begin_ag1_receive_end_locked(std::uint64_t now) noexcept;
     // True while a receiving member keeps the old timer rule (mutants only).
