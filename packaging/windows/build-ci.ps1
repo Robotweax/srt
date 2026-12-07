@@ -6,6 +6,15 @@ function Run([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program failed: $LASTEXITCODE" }
 }
+$Machine = @{Win32='14C'; x64='8664'; Arm64='AA64'}[$Platform]
+if (!$Machine) { throw 'Invalid SDK platform' }
+function Assert-Machine([string]$Executable) {
+    $Headers = & dumpbin /nologo /headers $Executable
+    if ($LASTEXITCODE -ne 0 -or ($Headers -join "`n") -notmatch "(?im)^\s*$Machine\s+machine\b") {
+        throw "Unexpected PE machine for $Platform consumer: $Executable"
+    }
+    Write-Host "Verified $Platform (PE machine $Machine): $Executable"
+}
 $Root = (Get-Location).Path
 if ($CryptoBackend -eq 'openssl') {
 $Target = @{Win32='VC-WIN32';x64='VC-WIN64A';Arm64='VC-WIN64-CLANGASM-ARM'}[$Platform]
@@ -52,14 +61,24 @@ Run cl @('/nologo','/std:c11',$Runtime,"/I$Sdk/include",'/c',"$Root/tests/packag
 $Libraries = @('robotweax-srt.lib','ws2_32.lib','bcrypt.lib')
 if ($CryptoBackend -eq 'openssl') { $Libraries += @('libcrypto.lib','crypt32.lib','advapi32.lib','user32.lib') }
 Run link (@('/nologo','consumer.obj',"/LIBPATH:$Sdk/lib/$Configuration-$Platform",'/OUT:consumer.exe') + $Libraries)
+Assert-Machine "$Root/consumer.exe"
 if ($Platform -ne 'Arm64') { Run "$Root/consumer.exe" @() }
 
 # Exercise the shipped props rather than duplicating its linker settings.
 $Project = "$PSScriptRoot/consumer/consumer.vcxproj"
 $Properties = @("/p:Configuration=$Configuration", "/p:Platform=$Platform", "/p:ROBOTWEAX_SRT=$Sdk")
 Run msbuild (@($Project,'/nologo','/t:Rebuild') + $Properties)
+$PropsConsumer = "$PSScriptRoot/consumer/out/$Configuration-$Platform/sdk-consumer.exe"
+Assert-Machine $PropsConsumer
 if ($Platform -ne 'Arm64') {
-    Run "$PSScriptRoot/consumer/out/$Configuration-$Platform/sdk-consumer.exe" @()
+    Run $PropsConsumer @()
+} else {
+    # Keep the linked probes before the intentional incompatible CRT rebuild.
+    $Probes = "$Root/output/sdk-consumers-$Configuration-$Platform"
+    New-Item -ItemType Directory -Path $Probes | Out-Null
+    Copy-Item "$Root/consumer.exe" $Probes
+    Copy-Item $PropsConsumer $Probes
+    Copy-Item "$Sdk/lib/$Configuration-$Platform/build.json" $Probes
 }
 $WrongRuntime = if ($Configuration -eq 'Debug') { 'MultiThreadedDebug' } else { 'MultiThreaded' }
 $FailureOutput = & msbuild $Project /nologo /t:Rebuild @Properties "/p:SdkTestRuntime=$WrongRuntime" 2>&1
