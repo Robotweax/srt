@@ -37,6 +37,30 @@ class WindowsSdkTests(unittest.TestCase):
         script = (ROOT / 'packaging/windows/build-ci.ps1').read_text()
         self.assertIn("Run cl @('/nologo','/std:c11'", script)
 
+    def test_sdk_consumers_verify_machine_and_run_on_the_target(self):
+        script = (ROOT / 'packaging/windows/build-ci.ps1').read_text()
+        self.assertIn("@{Win32='14C'; x64='8664'; Arm64='AA64'}[$Platform]", script)
+        self.assertIn('Assert-Machine "$Root/consumer.exe"', script)
+        self.assertIn('Assert-Machine $PropsConsumer', script)
+        self.assertIn('Run "$Root/consumer.exe" @()', script)
+        self.assertIn('Run $PropsConsumer @()', script)
+        self.assertLess(script.index('Copy-Item $PropsConsumer'), script.index('$WrongRuntime ='))
+
+        workflow = (ROOT / '.github/workflows/windows-sdk.yml').read_text()
+        build = workflow.split('\n  build:\n', 1)[1].split('\n  arm64-runtime:\n', 1)[0]
+        runtime = workflow.split('\n  arm64-runtime:\n', 1)[1].split('\n  installer:\n', 1)[0]
+        artifact = 'sdk-runtime-${{ matrix.backend }}-${{ matrix.configuration }}-Arm64'
+        self.assertIn("if: matrix.platform == 'Arm64'", build)
+        self.assertIn(f'name: {artifact}', build)
+        self.assertIn(f'name: {artifact}', runtime)
+        self.assertIn('needs: build', runtime)
+        self.assertIn('runs-on: windows-11-arm', runtime)
+        self.assertIn("$env:RUNNER_ARCH -ne 'ARM64'", runtime)
+        self.assertIn('backend: [openssl, bcrypt]', runtime)
+        self.assertIn('configuration: [Debug, Release]', runtime)
+        self.assertIn("@('consumer.exe', 'sdk-consumer.exe')", runtime)
+        self.assertIn('if ($LASTEXITCODE -ne 0)', runtime)
+
     def test_msvc_crypto_configurations_are_explicit(self):
         script = (ROOT / 'packaging/windows/build-sdk.ps1').read_text()
         for config in ('DEBUG', 'RELEASE'):

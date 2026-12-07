@@ -42,8 +42,9 @@ The `Windows SDK installers` workflow builds six variants per backend and upload
 short-lived candidate artifacts. OpenSSL uses a pinned 3.6.3 dependency; BCrypt
 skips that dependency entirely. Package regression tests reject mixed or
 incorrectly labelled backend inventories.
-It links a public C consumer for every target and runs it for Win32/x64; ARM64
-execution is not verified by the x64 runner. OpenSSL assembly is enabled using
+It verifies the PE machine of the linked public C consumers. Win32 and x64
+consumers run on the x64 runner, and ARM64 consumers run on a native ARM64
+runner. OpenSSL assembly is enabled using
 NASM for Win32/x64 and the `VC-WIN64-CLANGASM-ARM` target (MSVC C compiler,
 clang-cl assembler) for ARM64. Missing assemblers or disabled assembly fail the
 build; assembler versions and OpenSSL configuration are recorded in CI logs.
@@ -177,8 +178,8 @@ BCrypt packages instead link the Windows `bcrypt.lib` system import library.
 
 The SDK workflow also builds the public C consumer through
 `consumer/consumer.vcxproj`, importing the staged `srt.props` for all six
-combinations. It executes Win32/x64 consumers and deliberately checks that a
-static-CRT profile is rejected. ARM64 remains compile/link-only on this runner.
+combinations. It runs both the direct and MSBuild consumers for each architecture
+and deliberately checks that a static-CRT profile is rejected.
 
 The installers do not set or change the legacy `ROBOTWEAX_SRT` variable.
 Existing projects may explicitly set that variable to the selected SDK root.
