@@ -187,6 +187,37 @@ bool NativeService::activate() noexcept
     }
     return wake();
 }
+NativeService::ProtocolAccess::ProtocolAccess(
+    NativeService& service, Mode mode) noexcept
+{
+    auto& state = service.protocol_state_;
+    for (;;) {
+        unsigned expected = 0;
+        if (state.compare_exchange_strong(expected, protocol_owned,
+                std::memory_order_acquire, std::memory_order_relaxed)) {
+            owner_ = &service;
+            return;
+        }
+        if (mode == Mode::try_once || (expected & cleanup_requested) != 0U)
+            return;
+        state.wait(protocol_owned, std::memory_order_relaxed);
+    }
+}
+
+NativeService::ProtocolAccess::~ProtocolAccess()
+{
+    if (!owner_)
+        return;
+    auto& state = owner_->protocol_state_;
+    unsigned expected = protocol_owned;
+    // A close racing an unlock must either see idle or leave a request on
+    // the owner. The compare-exchange makes these outcomes exclusive.
+    if (!state.compare_exchange_strong(
+            expected, 0, std::memory_order_acq_rel, std::memory_order_acquire))
+        owner_->cleanup();
+    state.notify_all();
+}
+
 void NativeService::cleanup() noexcept
 {
     if (session_)
@@ -209,15 +240,13 @@ void NativeService::close(Failure reason) noexcept
         state_.queued = 0;
         state_.events = 0;
     }
-    // Never wait for a credential callback. The active worker observes cancel
-    // before publication and erases its keys on exit.
-    if (ProtocolScope::owns(this))
-        return;
-    std::unique_lock protocol(protocol_mutex_, std::try_to_lock);
-    if (protocol.owns_lock()) {
-        ProtocolScope scope(this);
+    // Never wait for a credential callback. If one owns the protocol,
+    // its guard cleans up on exit, including a reentrant close.
+    const auto previous =
+        protocol_state_.fetch_or(cleanup_requested, std::memory_order_acq_rel);
+    if (previous == 0U)
         cleanup();
-    }
+    protocol_state_.notify_all();
 }
 bool NativeService::enqueue(const PacketView& p, std::uint64_t arrival) noexcept
 {
@@ -581,48 +610,32 @@ void NativeService::pump_for_testing() noexcept
 }
 bool NativeService::bridge_work(CoordinatorBridge& bridge) noexcept
 {
-    if (ProtocolScope::owns(this))
-        return false;
-    std::unique_lock protocol(protocol_mutex_, std::try_to_lock);
-    if (!protocol.owns_lock())
+    ProtocolAccess protocol(*this);
+    if (!protocol)
         return false;
     ProtocolScope scope(this);
-    if (configuration_.caller || !session_ || !live()) {
-        if (closed())
-            cleanup();
+    if (configuration_.caller || !session_ || !live())
         return false;
-    }
     bridge.work();
-    if (closed())
-        cleanup();
     return true;
 }
 bool NativeService::receiver_work(ReceiverBridge& receiver) noexcept
 {
-    if (ProtocolScope::owns(this))
-        return false;
-    std::unique_lock protocol(protocol_mutex_, std::try_to_lock);
-    if (!protocol.owns_lock())
+    ProtocolAccess protocol(*this);
+    if (!protocol)
         return false;
     ProtocolScope scope(this);
-    if (!configuration_.caller || !session_ || !live()) {
-        if (closed())
-            cleanup();
+    if (!configuration_.caller || !session_ || !live())
         return false;
-    }
     receiver.work();
-    if (closed())
-        cleanup();
     return true;
 }
 void NativeService::pump() noexcept
 {
-    std::lock_guard protocol(protocol_mutex_);
-    ProtocolScope scope(this);
-    if (closed()) {
-        cleanup();
+    ProtocolAccess protocol(*this, ProtocolAccess::Mode::wait);
+    if (!protocol || closed())
         return;
-    }
+    ProtocolScope scope(this);
     if (!started_) {
         bool active = false;
         {
@@ -662,10 +675,8 @@ void NativeService::pump() noexcept
     }
     if (!closed())
         handle(exchange_.tick(now()));
-    if (closed()) {
-        cleanup();
+    if (closed())
         return;
-    }
     if (!manual_) {
         const auto deadline = exchange_.next_deadline();
         if (deadline != UINT64_MAX) {
@@ -691,8 +702,6 @@ void NativeService::pump() noexcept
         if (more)
             (void)wake();
     }
-    if (closed())
-        cleanup();
 }
 
 std::shared_ptr<NativeService> attach_native_control(
