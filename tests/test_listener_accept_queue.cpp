@@ -1,4 +1,5 @@
 #include "compat/listener_accept_queue.hpp"
+#include "compat/readiness.hpp"
 #include "test.hpp"
 
 #include <atomic>
@@ -240,4 +241,23 @@ TEST(listener_accept_queue_concurrent_reservations_and_close_stay_bounded)
     REQUIRE_EQ(count, 2U);
     REQUIRE_EQ(queue.snapshot().reserved, 0U);
     REQUIRE(!queue.reserve());
+}
+
+TEST(listener_accept_queue_records_empty_transition_before_refill)
+{
+    ListenerAcceptQueue queue {2};
+    ReadinessSource readiness;
+    std::atomic_size_t size {0};
+    ListenerAcceptedConnection accepted;
+    REQUIRE_EQ(queue.publish(queue.reserve(), {.handle = 1}, &size),
+        ListenerAcceptPublishStatus::published);
+    REQUIRE_EQ(queue.publish(queue.reserve(), {.handle = 2}, &size),
+        ListenerAcceptPublishStatus::published);
+    REQUIRE(queue.pop(false, accepted, &size, &readiness));
+    REQUIRE_EQ(readiness.low_epochs().in, 0U);
+    REQUIRE(queue.pop(false, accepted, &size, &readiness));
+    REQUIRE_EQ(queue.publish(queue.reserve(), {.handle = 3}, &size),
+        ListenerAcceptPublishStatus::published);
+    REQUIRE_EQ(size.load(), 1U);
+    REQUIRE_EQ(readiness.low_epochs().in, 1U);
 }

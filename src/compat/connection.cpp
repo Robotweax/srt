@@ -7127,14 +7127,12 @@ SRTSOCKET ListenerRuntime::pop(bool blocking, IpEndpoint& peer) noexcept
     ListenerAcceptedConnection connection;
     const auto listener = listener_.lock();
     if (!accepts_.pop(blocking, connection,
-            listener != nullptr ? &listener->pending_accepts : nullptr)) {
+            listener != nullptr ? &listener->pending_accepts : nullptr,
+            listener != nullptr ? listener->readiness_source.get() : nullptr)) {
         return SRT_INVALID_SOCK;
     }
     peer = connection.peer;
     if (listener != nullptr) {
-        if (listener->pending_accepts.load(std::memory_order_acquire) == 0U) {
-            listener->readiness_source->note_not_ready(SRT_EPOLL_IN);
-        }
         ReadinessSignal::notify(*listener->readiness_source);
     } else {
         ReadinessSignal::notify();

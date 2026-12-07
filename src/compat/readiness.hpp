@@ -37,6 +37,8 @@ public:
     [[nodiscard]] LowEpochs low_epochs() const noexcept;
     [[nodiscard]] bool has_observers() const noexcept
     {
+        // The group uses this hint after publishing its consumption cursor.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         return observed_.load(std::memory_order_acquire);
     }
 

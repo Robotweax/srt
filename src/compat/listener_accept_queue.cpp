@@ -1,5 +1,6 @@
 #include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/listener_accept_queue.hpp"
+#include "compat/readiness.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -126,8 +127,8 @@ ListenerAcceptPublishStatus ListenerAcceptQueue::publish(
 }
 
 bool ListenerAcceptQueue::pop(bool blocking,
-    ListenerAcceptedConnection& connection,
-    std::atomic_size_t* observed_size) noexcept
+    ListenerAcceptedConnection& connection, std::atomic_size_t* observed_size,
+    ReadinessSource* readiness) noexcept
 {
     std::unique_lock lock(state_->mutex);
     if (blocking) {
@@ -141,6 +142,9 @@ bool ListenerAcceptQueue::pop(bool blocking,
     state_->head = (state_->head + 1U) % state_->entries.size();
     --state_->size;
     state_->publish_size(observed_size);
+    // Publish the low epoch while a competing refill still needs this lock.
+    if (state_->size == 0U && readiness != nullptr)
+        readiness->note_not_ready(SRT_EPOLL_IN);
     lock.unlock();
     state_->changed.notify_all();
     return true;

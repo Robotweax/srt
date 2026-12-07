@@ -89,6 +89,7 @@ void ReadinessObserver::change_wildcards(int delta) noexcept
             wildcard_next_->wildcard_previous_ = this;
         hub.wildcards = this;
         hub.has_wildcards.store(true, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     } else if (delta < 0 && --wildcards_ == 0U) {
         if (wildcard_previous_ != nullptr)
             wildcard_previous_->wildcard_next_ = wildcard_next_;
@@ -222,6 +223,8 @@ bool ReadinessWatch::bind(std::shared_ptr<ReadinessSource> source) noexcept
             source_next_->source_previous_ = this;
         source_->first_ = this;
         source_->observed_.store(true, std::memory_order_release);
+        // Pair with notify before the subscriber rechecks the ready level.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     return true;
 }
@@ -366,6 +369,10 @@ void ReadinessSignal::invalidate_watches(ReadinessSource& source) noexcept
 void ReadinessSignal::notify(
     ReadinessSource& source, ReadinessSource* secondary) noexcept
 {
+    // The ready level and registration flags may use different locks.
+    // Pair with registration so a notifier that misses the watch cannot
+    // also have its preceding level change missed by the final state query.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     invalidate_watches(source);
     if (secondary != nullptr) {
         invalidate_watches(*secondary);
