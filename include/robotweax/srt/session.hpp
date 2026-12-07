@@ -359,6 +359,14 @@ public:
         note_data_packet_sent(now, false);
         return true;
     }
+    bool expire_unsubmitted_group_original(
+        SendBuffer::GroupOriginalSubmission original,
+        std::uint64_t now_microseconds) noexcept
+    {
+        return send_buffer_.expire_unsubmitted_group_original(
+            original, now_microseconds);
+    }
+
     bool note_group_original_submitted(
         SendBuffer::GroupOriginalSubmission submission,
         std::uint64_t now_microseconds) noexcept

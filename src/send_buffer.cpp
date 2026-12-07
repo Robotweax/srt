@@ -717,6 +717,32 @@ bool SendBuffer::note_group_original_submitted(
     return false;
 }
 
+bool SendBuffer::expire_unsubmitted_group_original(
+    GroupOriginalSubmission token, std::uint64_t now) noexcept
+{
+    auto* slot = find(token.sequence);
+    if (slot == nullptr || !slot->external_original || slot->submitted
+        || !slot->multicast_pending || slot->unicast_pending
+        || slot->unicast_selected
+        || sequence_position_of(*slot) != token.sequence_position) {
+        return false;
+    }
+    // Use the ordinary TTL retirement path so the sender emits a DROPREQ
+    // and retains a drop marker for later loss reports.
+    auto& expiration = slot->metadata.live.expiration_microseconds;
+    const auto deadline = std::max<std::uint64_t>(1U, now);
+    if (expiration == 0U) {
+        expiration = deadline;
+        ++expiring_packet_count_;
+    } else {
+        expiration = std::min(expiration, deadline);
+    }
+    earliest_expiration_microseconds_ = expiring_packet_count_ == 1U
+        ? expiration
+        : std::min(earliest_expiration_microseconds_, expiration);
+    return true;
+}
+
 void SendBuffer::record_group_submission(
     Slot& slot, std::uint64_t now_microseconds) noexcept
 {

@@ -793,34 +793,26 @@ TEST(compat_group_coordinator_closed_member_cannot_cancel_accepted_multicast)
     b.ack(initial.next());
     REQUIRE_EQ(b.buffered(), 0U);
 }
-TEST(compat_group_coordinator_failed_or_expired_source_never_authorizes_history)
+TEST(compat_group_coordinator_terminal_source_failure_never_authorizes_history)
 {
-    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+    for (const bool partial : {false, true}) {
         Fixture f;
         Receiver a(f);
-        const auto deadline = f.now + 1ms;
-        REQUIRE_EQ(f.send(deadline), Status::accepted);
-        if (scenario == 0)
-            f.now = deadline;
-        if (scenario == 1)
-            f.output.error = Error::io_error;
-        if (scenario == 2)
+        REQUIRE_EQ(f.send(), Status::accepted);
+        if (partial)
             f.output.partial = true;
-        if (scenario == 3)
-            f.output.error = Error::would_block;
-        for (unsigned i = 0; i < 9; ++i) {
-            f.pump();
-            f.now += 1ms;
-            a.now += 1'000;
-        }
+        else
+            f.output.error = Error::io_error;
+        f.pump();
         a.ack(initial.next());
         REQUIRE_EQ(a.buffered(), 1U);
         REQUIRE_EQ(f.actor->snapshot().applied_completions, 0U);
         REQUIRE_EQ(f.actor->snapshot().inflight_frames, 0U);
         REQUIRE_EQ(reason(f, a.id), Actor::Detachment::source_not_submitted);
-        REQUIRE_EQ(f.actor->snapshot().failed, scenario == 1 || scenario == 2);
+        REQUIRE(f.actor->snapshot().failed);
     }
 }
+
 TEST(
     compat_group_coordinator_empty_timeline_wraps_and_late_join_uses_current_cursor)
 {
@@ -1325,25 +1317,87 @@ TEST(
     }
 }
 
-TEST(compat_group_coordinator_retry_exhaustion_never_becomes_submission)
+TEST(compat_group_coordinator_recovers_after_more_than_eight_blocked_sends)
 {
     Fixture f;
-    f.actor->close();
-    f.config.source.maximum_attempts = 2;
-    f.recreate();
-    Receiver a(f);
-    f.output.error = Error::would_block;
-    REQUIRE_EQ(f.send(f.now + 1s), Status::accepted);
+    Receiver a(f), b(f);
+    f.output.data_failures = 12;
+    REQUIRE_EQ(f.send(f.now + 50ms), Status::accepted);
+    for (unsigned attempt = 0; attempt < 12; ++attempt) {
+        f.pump();
+        REQUIRE_EQ(f.actor->snapshot().inflight_frames, 1U);
+        REQUIRE_EQ(f.actor->snapshot().detached_members, 0U);
+        f.now += 1ms;
+        a.now += 1'000;
+        b.now += 1'000;
+    }
     f.pump();
-    f.now += 1ms;
-    a.now += 1'000;
-    f.pump();
-    REQUIRE_EQ(f.output.size(), 2U);
-    REQUIRE_EQ(f.actor->snapshot().inflight_frames, 0U);
-    REQUIRE_EQ(f.actor->snapshot().applied_completions, 0U);
-    REQUIRE_EQ(reason(f, a.id), Actor::Detachment::source_not_submitted);
+    REQUIRE_EQ(f.output.size(), 13U);
+    REQUIRE_EQ(f.actor->snapshot().applied_completions, 2U);
     a.ack(initial.next());
-    REQUIRE_EQ(a.buffered(), 1U);
+    b.ack(initial.next());
+    REQUIRE_EQ(a.buffered(), 0U);
+    REQUIRE_EQ(b.buffered(), 0U);
+}
+
+TEST(compat_group_coordinator_retires_expired_or_retry_exhausted_originals)
+{
+    for (const bool retry_exhausted : {false, true}) {
+        Fixture f;
+        f.actor->close();
+        f.config.source.maximum_attempts = 2;
+        f.recreate();
+        Receiver a(f), b(f);
+        f.output.error = Error::would_block;
+        REQUIRE_EQ(
+            f.send(f.now + (retry_exhausted ? 1s : 1ms)), Status::accepted);
+        f.pump();
+        f.now += 1ms;
+        a.now += 1'000;
+        b.now += 1'000;
+        f.pump();
+        REQUIRE_EQ(f.output.size(), retry_exhausted ? 2U : 1U);
+        REQUIRE_EQ(f.actor->snapshot().inflight_frames, 0U);
+        REQUIRE_EQ(f.actor->snapshot().applied_completions, 0U);
+        REQUIRE_EQ(f.actor->snapshot().active_members, 2U);
+        REQUIRE_EQ(f.actor->snapshot().detached_members, 0U);
+
+        for (auto* member : {&a, &b}) {
+            member->ack(initial.next());
+            REQUIRE_EQ(member->buffered(), 1U);
+            member->nak({{initial, initial}});
+            ++member->now;
+            (void)member->runtime->poll();
+            unsigned drops = 0;
+            for (const auto& wire : member->output.packets) {
+                const auto decoded = decode_packet(wire);
+                REQUIRE(decoded);
+                REQUIRE_EQ(decoded.packet.kind, PacketKind::control);
+                if (decoded.packet.control.type == ControlType::drop_request) {
+                    const auto drop = decode_drop_request(decoded.packet);
+                    REQUIRE(drop);
+                    REQUIRE_EQ(drop.request.sequences.first, initial);
+                    REQUIRE_EQ(drop.request.sequences.last, initial);
+                    ++drops;
+                }
+            }
+            REQUIRE_EQ(drops, 1U);
+            member->ack(initial.next());
+            REQUIRE_EQ(member->buffered(), 0U);
+        }
+
+        f.output.error = Error::none;
+        f.now += 1ms;
+        a.now += 1'000;
+        b.now += 1'000;
+        REQUIRE_EQ(f.send(), Status::accepted);
+        f.pump();
+        REQUIRE_EQ(f.actor->snapshot().applied_completions, 2U);
+        a.ack(initial.advanced(2));
+        b.ack(initial.advanced(2));
+        REQUIRE_EQ(a.buffered(), 0U);
+        REQUIRE_EQ(b.buffered(), 0U);
+    }
 }
 
 TEST(
