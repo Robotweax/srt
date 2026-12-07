@@ -128,6 +128,28 @@ TEST(connect_callback_executor_saturated_workers_do_not_queue_dependencies)
     REQUIRE_EQ(executor.snapshot().completed, 10U);
 }
 
+TEST(
+    connect_callback_executor_delivers_a_deferred_break_after_worker_saturation)
+{
+    ConnectCallbackExecutor executor(1);
+    auto active = std::make_shared<Gate>();
+    auto terminal = std::make_shared<Gate>();
+    REQUIRE(executor.submit({block, active, 0}));
+    const bool active_started = entered(active);
+    executor.prepare_deferred();
+    std::list<ConnectCallbackExecutor::Task> task {
+        {block, terminal, SRT_ECONNLOST}};
+    executor.submit_deferred(task);
+    release(active);
+    const bool delivered = entered(terminal);
+    release(terminal);
+    REQUIRE(active_started);
+    REQUIRE(delivered);
+    REQUIRE(task.empty());
+    REQUIRE(settled(executor, 2));
+    REQUIRE_EQ(terminal->delivered_error, SRT_ECONNLOST);
+}
+
 TEST(connect_callback_executor_bounded_retention_and_external_stop)
 {
     ConnectCallbackExecutor executor(8);

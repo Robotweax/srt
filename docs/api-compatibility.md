@@ -367,8 +367,8 @@ negotiation policy failure. Until that completion deadline, the socket remains
 published before epoll notification and the completion callback. A rejection
 received after 10 ms completes immediately. Success, local validation/resource
 errors, cancellation, ordinary handshake timeout, blocking caller setup, and
-Rendezvous retain their existing timing. Close cancels deferred completion and
-preserves the callback-before-external-close-return contract.
+Rendezvous retain their existing timing. Local close cancels pending setup silently. An external close waits for
+a callback that has already started.
 
 This default compatibility pacing follows black-box observations of Haivision
 SRT 1.5.7 at revision `899348d8318eb9a3c5a5b6ec43c4a1114288773a`, where a

@@ -444,6 +444,7 @@ void shutdown_record(
     std::shared_ptr<HandshakeInbox> listener_inbox;
     std::shared_ptr<ListenerRuntime> listener_runtime;
     std::shared_ptr<ConnectHandshakeOperation> connect_handshake_operation;
+    std::shared_ptr<ConnectionBreakCallback> break_callback;
     std::thread connect_worker;
     std::uint32_t protocol_socket_id = 0;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
@@ -523,6 +524,7 @@ void shutdown_record(
             std::move(record->connect_handshake_operation);
         default_crypto_provider().secure_erase(
             record->listener_cookie_secret);
+        break_callback = std::move(record->break_callback);
         connect_worker = std::move(record->connect_worker);
         record->pending_accepts.store(0U, std::memory_order_release);
     }
@@ -539,6 +541,8 @@ void shutdown_record(
     if (startup)
         startup->close();
 #endif
+    if (break_callback)
+        break_callback->cancel_and_wait();
     publish_group_state(record, broken_connection);
     // A closed socket is no longer a member, even while its runtime lingers.
     // Publish failure first so UPDATE remains observable for surviving paths.

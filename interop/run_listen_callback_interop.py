@@ -34,7 +34,6 @@ class Scenario:
     listener: Path
     stream_id: str
     seed: int
-    require_connect_callback: bool
 
 
 @dataclass(frozen=True)
@@ -53,7 +52,6 @@ def scenario_matrix(robotweax: Path, reference: Path) -> list[Scenario]:
             listener=robotweax,
             stream_id="#!::r=callback/robotweax,m=request",
             seed=70_001,
-            require_connect_callback=False,
         ),
         Scenario(
             name="listen-callback-haivision-listener",
@@ -61,7 +59,6 @@ def scenario_matrix(robotweax: Path, reference: Path) -> list[Scenario]:
             listener=reference,
             stream_id="#!::r=callback/haivision,m=request",
             seed=70_002,
-            require_connect_callback=True,
         ),
     ]
 
@@ -129,8 +126,7 @@ def peer_command(
             )
         else:
             command.append("--connect-callback")
-            if scenario.require_connect_callback:
-                command.append("--require-connect-callback")
+            command.append("--expect-peer-close-callback")
             command.extend(
                 [
                     "--passphrase-env",
@@ -175,18 +171,12 @@ def connect_callback_was_valid(output: str) -> bool:
     return event is not None and all(
         (
             event.get("valid") is True,
-            event.get("error_code") == 0,
+            event.get("error_code") == 2001,
             event.get("peer_family") in (2, 10),
             event.get("token") == -1,
-            event.get("socket_state") == 5,
-            event.get("peer_name_available") is True,
+            event.get("socket_state") == 6,
         )
     )
-
-
-def connect_callback_meets_policy(output: str, *, required: bool) -> bool:
-    """Keep Robotweax strict without inheriting a v1.5.5 callback defect."""
-    return not required or connect_callback_was_valid(output)
 
 
 def wait_for_ready(
@@ -331,10 +321,7 @@ def run_phase(
                         listener_stderr,
                     )
                 )
-            if not reject and not connect_callback_meets_policy(
-                caller.stdout,
-                required=scenario.require_connect_callback,
-            ):
+            if not reject and not connect_callback_was_valid(caller.stdout):
                 raise RuntimeError(
                     render_failure(
                         scenario,

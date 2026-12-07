@@ -79,6 +79,7 @@ struct SocketRecord {
     std::shared_ptr<HandshakeInbox> listener_inbox;
     std::shared_ptr<ListenerRuntime> listener_runtime;
     std::shared_ptr<ConnectHandshakeOperation> connect_handshake_operation;
+    std::shared_ptr<ConnectionBreakCallback> break_callback;
     std::thread connect_worker;
     IpEndpoint local_endpoint{};
     IpEndpoint peer_endpoint{};
