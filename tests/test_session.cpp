@@ -8582,6 +8582,52 @@ TEST(session_keepalives_keep_the_idle_epoch_without_the_drift_tracer)
     REQUIRE(receiver.pop_message_at(output, 1'000'000U + idle));
 }
 
+TEST(session_ack_traffic_keeps_tsbpd_on_the_current_epoch)
+{
+    constexpr std::uint64_t base = 5'000'000'000ULL;
+    constexpr std::uint32_t initial = 3'000'000'000U;
+    constexpr std::uint64_t idle = 2'200'000'000ULL;
+    for (const bool trace : {false, true}) {
+        ReliabilitySession receiver {
+            {.local_initial_sequence = SequenceNumber {1},
+                .peer_initial_sequence = SequenceNumber {10},
+                .send_capacity_packets = 8,
+                .receive_capacity_packets = 8}};
+        receiver.configure_live(
+            {.receive_tsbpd = true, .receive_delay_milliseconds = 120}, base,
+            PacketTimestamp {initial});
+        SocketOptions options;
+        REQUIRE_EQ(options.set(SocketOption::drift_tracer, trace), Error::none);
+        REQUIRE_EQ(receiver.apply_dynamic_options(options), Error::none);
+        std::array<std::byte, 64> wire {};
+        const auto ack = encode_and_decode(
+            {.kind = ReliabilityActionKind::acknowledgement,
+                .acknowledgement = {.kind = AcknowledgementKind::lite,
+                    .next_sequence = SequenceNumber {1}}},
+            wire);
+        // ACKs carry no usable source-clock sample. Only their local arrival
+        // time should maintain the epoch through this DATA-free half-wrap.
+        for (std::uint64_t elapsed = 1'000'000; elapsed < idle;
+            elapsed += 1'000'000)
+            REQUIRE(receiver.receive(ack, base + elapsed));
+        REQUIRE_EQ(receiver.drift_correction_count(), 0U);
+        const std::array payload {std::byte {'d'}};
+        PacketView data;
+        data.kind = PacketKind::data;
+        data.data.sequence = SequenceNumber {10};
+        data.data.boundary = MessageBoundary::solo;
+        data.data.message_number = 1;
+        data.data.timestamp =
+            PacketTimestamp {static_cast<std::uint32_t>(initial + idle)};
+        data.payload = payload;
+        REQUIRE(receiver.receive(data, base + idle));
+        const auto due = base + idle + 120'000;
+        std::array<std::byte, 1> output {};
+        REQUIRE(!receiver.pop_message_at(output, due - 1));
+        REQUIRE(receiver.pop_message_at(output, due));
+    }
+}
+
 TEST(reliability_actions_lazy_storage_copies_and_assigns_cleanly)
 {
     ReliabilityActions empty;
