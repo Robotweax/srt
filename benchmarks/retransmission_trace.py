@@ -51,7 +51,7 @@ HOOKS = {
          '        RWX_TRACE("ack_state", this, decoded.acknowledgement.next_sequence.value(),\n'
          '            send_buffer_.packets_in_flight(), acknowledgement_progress > 0, now_microseconds);\n'
          "        // Ordinary Live blind recovery (for peers without periodic NAKs)\n"),
-        ("        return result;\n    }\n    case ControlType::negative_acknowledgement: {\n",
+        ("        break;\n    }\n    case ControlType::negative_acknowledgement: {\n",
          '        RWX_TRACE("ack", this, decoded.acknowledgement.next_sequence.value(),\n'
          '            static_cast<std::uint64_t>(decoded.acknowledgement.kind),\n'
          '            rtt_.smoothed_microseconds(), rtt_.variation_microseconds());\n'
@@ -59,7 +59,7 @@ HOOKS = {
          '            decoded.acknowledgement.round_trip_time_microseconds,\n'
          '            decoded.acknowledgement.round_trip_time_variance_microseconds,\n'
          '            decoded.acknowledgement.available_receive_buffer_packets);\n'
-         "        return result;\n    }\n    case ControlType::negative_acknowledgement: {\n"),
+         "        break;\n    }\n    case ControlType::negative_acknowledgement: {\n"),
         ("        std::size_t packets = 0, bytes = 0;\n",
          '        RWX_TRACE("nak", this, begin.value(), end.value(),\n'
          '            send_buffer_.first_sequence().value(), now_microseconds);\n'
@@ -123,6 +123,8 @@ LEGACY_SESSION_ANCHORS = {
         "        // Repeated ACKs can update the receive window while a lost flight\n",
     "    // FileCC preserves a pending NAK selection; otherwise its timeout\n":
         "    // A periodic NAK can select only a gap exposed by later DATA. It cannot\n",
+    "        break;\n    }\n    case ControlType::negative_acknowledgement: {\n":
+        "        return result;\n    }\n    case ControlType::negative_acknowledgement: {\n",
 }
 
 
