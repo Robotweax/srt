@@ -814,9 +814,9 @@ GroupSendCoordinator::Status GroupSendCoordinator::send(
         }
         auto packet = encoder_->prepare(header, bytes);
         if (!packet) {
-            if (packet.status == GroupPacketEncoder::Status::full
-                || packet.status
-                    == GroupPacketEncoder::Status::allocation_failure)
+            if (packet.status == GroupPacketEncoder::Status::allocation_failure)
+                return Status::allocation_failure;
+            if (packet.status == GroupPacketEncoder::Status::full)
                 return Status::full;
             fail();
             return Status::failed;

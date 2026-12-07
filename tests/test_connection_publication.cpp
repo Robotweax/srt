@@ -1,6 +1,7 @@
 #include "test.hpp"
 #include "compat/connection.hpp"
 #include "compat/group_registry.hpp"
+#include "compat/group_send_coordinator.hpp"
 #include "compat/message_io.hpp"
 #include "compat/runtime_scheduler_service.hpp"
 #include "compat/runtime_work_executor_service.hpp"
@@ -488,6 +489,53 @@ TEST(
     connection_listener_releases_accept_reservation_after_runtime_allocation_failure)
 {
     listener_recovers_after_allocation_failure(false);
+}
+
+TEST(coordinated_group_send_reports_encoder_allocation_failure_and_can_retry)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    const auto origin = GroupSendCoordinator::Clock::now();
+    const SequenceNumber first {71};
+    auto group = std::make_shared<GroupRecord>();
+    group->handle = group_handle_mask | 101;
+    group->category = GroupCategory::dispatch;
+    group->dispatch = std::make_unique<DispatchGroupState>();
+    group->dispatch->sender = true;
+    group->timestamp_origin = origin;
+    group->opened = true;
+    group->send_timeout_milliseconds = 100;
+    const auto coordinator = GroupSendCoordinator::create_for_testing(
+        {.source = {.channel = channel,
+             .destination = {.address = {239, 255, 1, 1}, .port = 6000},
+             .group_id = static_cast<std::uint32_t>(group->handle),
+             .generation = 1,
+             .initial_sequence = first,
+             .capacity = 2,
+             .wire_bytes_per_second = 1'000'000},
+            .timestamp_origin = origin});
+    REQUIRE(coordinator);
+    group->dispatch->coordinator = coordinator;
+    auto runtime = std::make_shared<ConnectionRuntime>(
+        ConnectionRuntime::Configuration {.channel = channel,
+            .peer = IpEndpoint::loopback(6001),
+            .peer_socket_id = 1,
+            .initial_sequence = first,
+            .origin = origin});
+    REQUIRE(coordinator->add_member(runtime));
+
+    for (const bool blocking : {false, true}) {
+        group->send_synchronous = blocking;
+        test::fail_allocation_minimum = sizeof(GroupPacketEncoder::Packet);
+        const auto result = send_group_message(group, "x", 1, nullptr);
+        const auto error = srt_getlasterror(nullptr);
+        REQUIRE_EQ(test::fail_allocation_minimum.exchange(0), 0U);
+        REQUIRE_EQ(result, SRT_ERROR);
+        REQUIRE_EQ(error, SRT_ENOBUF);
+        REQUIRE_EQ(coordinator->snapshot().next_sequence, first);
+        REQUIRE(coordinator->snapshot().writable);
+    }
+    REQUIRE_EQ(send_group_message(group, "x", 1, nullptr), 1);
+    REQUIRE_EQ(coordinator->snapshot().next_sequence, first.next());
 }
 
 TEST(backup_recheck_survives_allocation_failure_without_terminating)
