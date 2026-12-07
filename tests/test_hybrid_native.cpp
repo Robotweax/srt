@@ -2845,4 +2845,77 @@ TEST(hybrid_rejoin_grant_expiry_and_reentrant_loss_cannot_extend_lifetime)
     REQUIRE(!f.receiver->data_progress());
     REQUIRE_EQ(f.provider->calls, 2U);
 }
+
+TEST(hybrid_native_attach_normalizes_ipv4_mapped_ipv6_peer_endpoint)
+{
+    IpEndpoint mapped = IpEndpoint::ipv6_any(9000);
+    mapped.address[10] = 0xffU;
+    mapped.address[11] = 0xffU;
+    mapped.address[12] = 192U;
+    mapped.address[13] = 0U;
+    mapped.address[14] = 2U;
+    mapped.address[15] = 1U;
+    REQUIRE(mapped.is_ipv4_mapped_ipv6());
+
+    auto channel = std::make_shared<compat::DatagramChannel>();
+    channel->set_send_hook_for_testing(
+        [](std::span<const std::byte> bytes, IpEndpoint,
+            void*) noexcept -> UdpIoResult {
+            return {.bytes_transferred = bytes.size()};
+        },
+        nullptr);
+    auto runtime = std::make_shared<compat::ConnectionRuntime>(
+        compat::ConnectionRuntime::Configuration {
+            .channel = channel,
+            .peer = mapped,
+            .local_socket_id = 107,
+            .peer_socket_id = 108,
+        });
+    REQUIRE(runtime->publish_hybrid_conclusions(conclusions(), true));
+
+    struct Capture {
+        IpEndpoint observed_peer {};
+        bool resolved = false;
+    } capture;
+    auto owner = std::shared_ptr<void>(&capture, [](void*) noexcept { });
+    h::NativeOptions opts;
+    opts.owner = owner;
+    opts.policy.kind = h::CapabilityKind::offer;
+    opts.policy.supported = h::startup_fallback | h::policy_query;
+    opts.policy.required = h::startup_fallback | h::policy_query;
+    opts.credential_id[0] = std::byte {0x42};
+    opts.retry_interval_us = 10'000;
+    opts.timeout_us = 100'000;
+    opts.maximum_sends_per_stage = 3;
+    opts.resolve = [](void* p, const h::CredentialRequest& req,
+                       h::Authorization& a,
+                       std::span<std::byte, 32> secret) noexcept {
+        auto& st = *static_cast<Capture*>(p);
+        st.observed_peer = req.established_peer;
+        st.resolved = true;
+        a = {.credential_id = req.credential_id,
+            .caller_group = req.caller_group,
+            .listener_group = req.listener_group,
+            .stream_id = req.stream_id,
+            .generation = 1,
+            .expires_at_us = UINT64_MAX};
+        std::fill(secret.begin(), secret.end(), std::byte {0x11});
+        return true;
+    };
+    opts.revalidate = [](void*, const h::CredentialRequest&,
+                          const h::Authorization& exp,
+                          h::Authorization& a) noexcept {
+        a = exp;
+        return true;
+    };
+    opts.enroll = [](void*, const h::Context&, const h::Authorization&,
+                      std::uint64_t) noexcept {
+        return true;
+    };
+
+    auto attached = h::attach_native_control(runtime, std::move(opts));
+    REQUIRE(attached != nullptr);
+    REQUIRE(!attached->closed());
+    attached->close();
+}
 #endif

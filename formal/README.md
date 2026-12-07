@@ -37,10 +37,12 @@ profiles, together with negative regression mutants that check non-vacuity.
    - Models `PEERAUTH` (`"RWSRT-PEERAUTH-1"`) and `AG1` (`"RWSRT-AG1-PEERAUTH-1"`)
      executing concurrently over one network under identical pinned P-256 ECDSA
      identities (`Alice`, `Bob`, `Listener`) and one shared passphrase.
-   - Proves confidentiality of directional `SEK` media payloads, mutual
-     injective agreement on full 3-flight transcripts and AG1 group bindings,
-     deferred listener passphrase confirmation via initial `0x7f03`/`0x7f04`
-     `KMREQ`/`KMRSP`, cross-profile domain separation (`CRYPTO-11`), and
+   - Proves active-attacker confidentiality of directional `SEK` media payloads
+     (two-phase `phase 1` key/passphrase compromise is modeled separately in
+     `peer_authentication_pfs.pv`), caller-to-listener injective agreement on
+     full 3-flight transcripts, AG1 group bindings, and listener `SEK` via
+     deferred listener passphrase confirmation (`0x7f03`/`0x7f04`
+     `KMREQ`/`KMRSP`), cross-profile domain separation (`CRYPTO-11`), and
      same-principal `verified_key_id` enforcement on AG1 `JOIN` (`CRYPTO-03`).
 4. **`peer_authentication_pfs.pv`** (`4` two-phase forward-secrecy queries):
    - Models sessions established in `phase 0` followed by total compromise in
@@ -49,10 +51,11 @@ profiles, together with negative regression mutants that check non-vacuity.
    - Proves `not attacker_p1(...)` for both caller-to-listener and
      listener-to-caller `AES-GCM` media in `PEERAUTH` and `AG1`.
 5. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
-   - Declares `weaksecret weak_passphrase.` and proves that an active network
-     adversary without a pinned ECDSA private key obtains **zero** offline
-     dictionary / passphrase-guessing oracle from `M1`, `M2`, or rejected `M3`
-     attempts in either `PEERAUTH` or `AG1`.
+   - Declares `weaksecret weak_passphrase.` and proves in a single-session
+     execution per profile that an active network adversary without a pinned
+     ECDSA private key obtains **zero** offline dictionary / passphrase-guessing
+     oracle from `M1`, `M2`, or rejected `M3` attempts in either `PEERAUTH` or
+     `AG1`.
 
 ## Non-Vacuity Regression Mutants
 
@@ -88,7 +91,11 @@ take either role against any nonzero cookie different from its own, which
 allows more behaviour than the cookie comparison in the code. It also leaves
 out the bounded allowance for ignored `CONCLUSION` packets and retries, so it
 makes no claim about availability; the documented way an on-path observer can
-force a setup failure is not a property these queries express.
+force a setup failure is not a property these queries express. Similarly, to
+stay within ProVerif's tractable `weaksecret` observational-equivalence
+fragment, `peer_authentication_weaksecret.pv` models one session per profile
+(`PEERAUTH` and `AG1`) without `!` replication and coalesces the caller's
+back-to-back `(M3, KMREQ_C)` flight into one output after `M2` verification.
 
 Symbolic verification idealizes P-256 group operations, ECDSA, `SHA-256`,
 `HMAC-SHA256`, `PBKDF2`, AES key wrap, and `AES-GCM` under the Dolev-Yao model.

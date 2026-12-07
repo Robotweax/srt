@@ -2044,8 +2044,9 @@ Error CryptoSession::encrypt(
         if (ciphertext.size() < plaintext.size()) {
             return Error::buffer_too_small;
         }
-        std::copy(plaintext.begin(), plaintext.end(),
-            ciphertext.begin());
+        if (plaintext.data() != ciphertext.data()) {
+            std::copy(plaintext.begin(), plaintext.end(), ciphertext.begin());
+        }
         key = EncryptionKey::none;
         return Error::none;
     }
@@ -2549,8 +2550,9 @@ Error CryptoSession::decrypt(
         if (plaintext.size() < ciphertext.size()) {
             return Error::buffer_too_small;
         }
-        std::copy(ciphertext.begin(), ciphertext.end(),
-            plaintext.begin());
+        if (ciphertext.data() != plaintext.data()) {
+            std::copy(ciphertext.begin(), ciphertext.end(), plaintext.begin());
+        }
         return Error::none;
     }
     if (effective_mode_ == CryptoMode::aes_gcm) {

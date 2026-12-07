@@ -67,7 +67,7 @@ TEST(
     hybrid_setup_provisioning_requires_explicit_policy_callbacks_and_bounded_configuration)
 {
     ProvisionFixture f;
-    for (unsigned i = 0; i < 15; ++i) {
+    for (unsigned i = 0; i < 16; ++i) {
         auto c = f.options();
         switch (i) {
         case 0:
@@ -116,6 +116,12 @@ TEST(
             break;
         case 14:
             c.receiver.retry_interval_us = 999;
+            break;
+        case 15:
+            // Startup poll cadence must stay strictly below detector sample gap.
+            c.receiver.detection = h::DetectionConfiguration {};
+            c.poll_interval_us = 50'000;
+            c.receiver.detection->sample_gap_us = 50'000;
             break;
         }
         auto id = f.group();
