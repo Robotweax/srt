@@ -5368,11 +5368,15 @@ bool ConnectionRuntime::process_reliability_packet_locked(
 
     if (packet.kind == PacketKind::data) {
         if (wire_received) {
+            // FEC filter control packets (msgno=0) are accounted as filter
+            // extra packets; peers that set R=1 on parity packets must not
+            // inflate retransmitted media statistics.
             statistics_.note_data_received(npd_enabled_
                     ? packet.payload.size()
                     : clear_packet.payload.size(),
                 processed.receiver_packet_accepted_unique,
-                packet.data.retransmitted);
+                packet.data.retransmitted
+                    && !processed.receiver_filter_control_packet);
         }
         if (context.filter_supplied) {
             statistics_.note_receiver_filter_supply(npd_enabled_
@@ -6300,9 +6304,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                 || (!crypto_->authenticated_data_enabled()
                     && !options_.session_authentication()))
                 last_peer_activity_microseconds_ = now;
-            statistics_.note_data_received(
-                packet.payload.size(), false,
-                packet.data.retransmitted);
+            // FEC filter control packets (msgno=0) are accounted as filter
+            // extra packets; peers that set R=1 on parity packets must not
+            // inflate retransmitted media statistics.
+            statistics_.note_data_received(packet.payload.size(), false, false);
             statistics_.note_receiver_filter_extra();
             if (filtered.reconstructed_packets.empty()) {
                 statistics_.update_send_duration(
