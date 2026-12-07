@@ -452,7 +452,7 @@ void exercise_gcm_fec_geometry(std::string_view filter,
     last_parity.back() ^= std::byte {1};
     const auto replay = decode_packet(last_parity);
     REQUIRE(replay);
-    receiver_now += 6'000;
+    receiver_now += 5'110'001;
     receiver.process_packet(replay.packet, sender_endpoint);
     (void)receiver.poll();
     REQUIRE(receiver.broken());
@@ -2639,7 +2639,7 @@ TEST(compat_runtime_gcm_sensor_fec_and_repeated_retirement_survive_faults)
 
 TEST(compat_runtime_sensor_retirement_wait_respects_peer_timeout)
 {
-    for (const std::uint32_t timeout_ms : {5U, 5000U}) {
+    for (const std::uint32_t timeout_ms : {5U, 6000U}) {
         const auto channel = std::make_shared<DatagramChannel>();
         CapturedDatagrams output;
         channel->set_send_hook_for_testing(capture_datagram, &output);
@@ -2659,16 +2659,18 @@ TEST(compat_runtime_sensor_retirement_wait_respects_peer_timeout)
             .now_function = injected_now,
             .now_context = &now,
         }};
+        // Put the pending retirement just ahead of the response deadline.
+        now = 5'108'000;
         const std::array payload {std::byte {'s'}};
         REQUIRE_EQ(sender.queue_message(payload, 0, true, false, -1, 1).status,
             MessageIoStatus::success);
         // Expire before sending: only a retained sequence marker remains.
-        now = 2'001U;
+        now = 5'109'001U;
         const auto waiting = sender.poll();
         REQUIRE(waiting.receive_wait_safe);
         REQUIRE(!waiting.immediate_work);
         REQUIRE_EQ(waiting.next_work_delay,
-            std::chrono::microseconds {timeout_ms == 5 ? 3'000 : 10'000});
+            std::chrono::microseconds {timeout_ms == 5 ? 1'000 : 10'000});
         auto packets = take_datagrams(output);
         REQUIRE_EQ(packets.size(), 1U);
         REQUIRE_EQ(decode_packet(packets.front()).packet.control.type,
@@ -4804,7 +4806,7 @@ TEST(compat_runtime_gcm_row_fec_authenticates_reconstructed_wire_payload)
         receiver.statistics(false, true).total.receiver_filter_supply, 1U);
     // Replaying structurally valid but unauthenticated parity cannot keep the
     // connection alive, even when the group has no missing source anymore.
-    receiver_now += 6'000;
+    receiver_now += 5'110'001;
     receiver.process_packet(corrupted_packet.packet, sender_endpoint);
     (void)receiver.poll();
     REQUIRE(receiver.broken());
@@ -7085,7 +7087,7 @@ TEST(compat_runtime_bounds_key_errors_without_crypto_or_peer_liveness)
     REQUIRE(!receiver.broken());
     REQUIRE(take_datagrams(output).empty());
 
-    now = 5'001;
+    now = 5'110'001;
     (void)receiver.poll();
     REQUIRE(receiver.broken());
 }
@@ -7251,7 +7253,7 @@ TEST(compat_runtime_drops_undecryptable_data_on_a_secured_enforced_session)
     plaintext.data.message_number = 4;
     receiver.process_packet(plaintext, peer);
     REQUIRE(!receiver.broken());
-    now += 1'001;
+    now += 5'106'001;
     (void)receiver.poll();
     REQUIRE(receiver.broken());
 }
@@ -8110,7 +8112,7 @@ TEST(compat_runtime_idle_expiry_notifies_peer_before_terminal_close)
         const std::array payload {std::byte {'x'}};
         // Reverse traffic is blackholed. Forward DATA keeps the remote member
         // alive, including when the path returns at the local idle deadline.
-        caller_now = listener_now = 5'000'000;
+        caller_now = listener_now = 5'110'000;
         REQUIRE_EQ(caller.queue_message(payload, 0, false, false, -1).status,
             MessageIoStatus::success);
         (void)caller.poll();
@@ -8118,7 +8120,7 @@ TEST(compat_runtime_idle_expiry_notifies_peer_before_terminal_close)
         deliver(caller_output, listener, caller_endpoint);
         REQUIRE(!listener.broken());
         (void)take_datagrams(listener_output);
-        caller_now = listener_now = 5'000'001;
+        caller_now = listener_now = 5'110'001;
         (void)caller.poll();
         REQUIRE(caller.broken());
         REQUIRE(!caller.writable());
@@ -8142,7 +8144,7 @@ TEST(compat_runtime_idle_expiry_notifies_peer_before_terminal_close)
             // UDP does not guarantee delivery. A lost notice leaves the peer
             // waiting for its own receive deadline; it cannot revive the caller.
             REQUIRE(!listener.peer_closed());
-            listener_now += 5'000'001;
+            listener_now += 5'110'001;
             (void)listener.poll();
             REQUIRE(listener.broken());
             const auto remote_terminal = take_datagrams(listener_output);
@@ -9010,7 +9012,7 @@ TEST(compat_runtime_encrypted_sender_polls_at_zero_idle_deadline)
         .now_context = &now}};
     (void)runtime.poll();
     REQUIRE(!runtime.terminal());
-    ++now;
+    now += 5'110'001;
     (void)runtime.poll();
     REQUIRE(runtime.terminal());
 }
@@ -9069,6 +9071,69 @@ TEST(compat_runtime_delayed_ingress_preserves_serialized_packet_time)
 #endif
 }
 
+TEST(compat_runtime_short_peer_idle_timeouts_use_response_expiration)
+{
+    for (const auto timeout_ms : {0U, 1U, 100U}) {
+        const auto channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams output;
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+        const auto peer = IpEndpoint::loopback(9000);
+        std::uint64_t now = 0;
+        ConnectionRuntime runtime {{.channel = channel,
+            .peer = peer,
+            .initial_sequence = SequenceNumber {100},
+            .peer_idle_timeout_milliseconds = timeout_ms,
+            .now_function = injected_now,
+            .now_context = &now}};
+
+        // Keep an application-idle connection alive past the expiration floor.
+        const std::array<std::byte, 4> padding {};
+        for (unsigned tick = 0; tick < 6; ++tick) {
+            now += 1'000'000;
+            (void)runtime.poll();
+            REQUIRE(!runtime.broken());
+            runtime.process_packet(
+                {.kind = PacketKind::control,
+                    .control = {.type = ControlType::keepalive},
+                    .payload = padding},
+                peer);
+        }
+
+        // A small ACK supplies the peer RTT sample and refreshes the deadline.
+        std::array<std::byte, 64> storage {};
+        const auto ack = [&](std::uint32_t rtt) {
+            const auto encoded = encode_acknowledgement_payload(
+                {.kind = AcknowledgementKind::small,
+                    .next_sequence = SequenceNumber {100},
+                    .round_trip_time_microseconds = rtt,
+                    .round_trip_time_variance_microseconds = 10'000,
+                    .available_receive_buffer_packets = 32},
+                storage);
+            REQUIRE(encoded);
+            runtime.process_packet(
+                {.kind = PacketKind::control,
+                    .control = {.type = ControlType::acknowledgement},
+                    .payload =
+                        std::span {storage}.first(encoded.bytes_written)},
+                peer);
+        };
+        ack(1'000);
+        now += 5'100'000;
+        (void)runtime.poll();
+        REQUIRE(!runtime.broken());
+
+        ack(400'000);
+        constexpr std::uint64_t high_rtt_expiry =
+            17U * (400'000U + 4U * 10'000U) + 10'000U;
+        now += high_rtt_expiry;
+        (void)runtime.poll();
+        REQUIRE(!runtime.broken());
+        ++now;
+        (void)runtime.poll();
+        REQUIRE(runtime.broken());
+    }
+}
+
 TEST(compat_runtime_peer_idle_timeout_uses_last_valid_packet)
 {
     const auto channel = std::make_shared<DatagramChannel>();
@@ -9099,10 +9164,10 @@ TEST(compat_runtime_peer_idle_timeout_uses_last_valid_packet)
     keepalive.payload = keepalive_padding;
     runtime.process_packet(keepalive, peer);
 
-    now = 9'000;
+    now = 5'114'000;
     (void)runtime.poll();
     REQUIRE(!runtime.broken());
-    now = 9'001;
+    now = 5'114'001;
     (void)runtime.poll();
     REQUIRE(runtime.broken());
     REQUIRE(!runtime.writable());
@@ -9137,7 +9202,7 @@ TEST(compat_runtime_default_build_gives_hybrid_control_subtypes_no_effect)
     REQUIRE_EQ(encoded_inner.bytes_written, inner_size);
 
     // True when one control packet, received at 4 ms, keeps a runtime with a
-    // 5 ms peer idle timeout alive past the 5 ms mark.
+    // short peer idle timeout alive past the original response deadline.
     const auto refreshes_peer_activity = [](ControlType type,
                                              std::uint16_t subtype,
                                              std::span<const std::byte> body) {
@@ -9167,7 +9232,7 @@ TEST(compat_runtime_default_build_gives_hybrid_control_subtypes_no_effect)
         control.control.destination_socket_id = 1;
         control.payload = body;
         runtime.process_packet(control, peer);
-        now = 5'001;
+        now = 5'110'001;
         (void)runtime.poll();
         return !runtime.broken();
     };
@@ -9235,7 +9300,7 @@ TEST(compat_runtime_rejects_malformed_peer_error_without_refreshing_idle_time)
 
     REQUIRE_EQ(runtime.queue_stream(bytes, false, -1).status,
         MessageIoStatus::would_block);
-    now = 5'001;
+    now = 5'110'001;
     (void)runtime.poll();
     REQUIRE(runtime.broken());
     REQUIRE(!runtime.writable());
@@ -9401,7 +9466,7 @@ void exercise_established_peer_endpoint(bool original_peer_resumes)
             }
             REQUIRE_EQ(receiver->response_health().last_response_microseconds,
                 last_original_activity);
-            const auto deadline = last_original_activity + 50'000;
+            const auto deadline = last_original_activity + 5'110'000;
             now = deadline - 1;
             control.control.type = ControlType::keepalive;
             receiver->process_packet(control, candidate);
@@ -9484,7 +9549,7 @@ TEST(compat_runtime_rejects_malformed_controls_without_refreshing_liveness)
     REQUIRE(!runtime.broken());
     REQUIRE_EQ(runtime.response_health().last_response_microseconds, 0U);
 
-    now = 5'001;
+    now = 5'110'001;
     (void)runtime.poll();
     REQUIRE(runtime.broken());
 }
@@ -9770,7 +9835,7 @@ TEST(compat_runtime_rejects_malformed_key_controls_without_state_or_liveness)
         REQUIRE(!runtime.broken());
     }
 
-    now = 5'001;
+    now = 5'110'001;
     (void)runtime.poll();
     REQUIRE(runtime.broken());
 }
@@ -10020,7 +10085,7 @@ TEST(compat_runtime_idle_expiry_discards_data_and_never_retries_shutdown)
                 fixture.output.failure = Error::io_error;
                 fixture.output.system_error = permanent_send_error;
             }
-            fixture.now += 5'000'001;
+            fixture.now += 5'110'001;
             std::size_t budget = 3;
             (void)fixture.runtime->poll(budget);
             REQUIRE(fixture.runtime->broken());
@@ -10035,7 +10100,7 @@ TEST(compat_runtime_idle_expiry_discards_data_and_never_retries_shutdown)
             const auto accepted = take_datagrams(fixture.output.accepted);
             REQUIRE_EQ(accepted.size(), outcome == 0 ? 1U : 0U);
             fixture.output.blocked = false;
-            fixture.now += 5'000'001;
+            fixture.now += 5'110'001;
             (void)fixture.runtime->poll();
             fixture.runtime->close();
             fixture.runtime->close();
@@ -10074,7 +10139,7 @@ TEST(compat_runtime_idle_expiry_preserves_other_shared_channel_members)
         .control = {.type = ControlType::keepalive},
         .payload = padding};
     healthy.process_packet(keepalive, peer);
-    now = 5'000'001;
+    now = 5'110'001;
     std::size_t budget = 1;
     (void)expired.poll(budget);
     REQUIRE_EQ(budget, 0U);
@@ -11289,10 +11354,11 @@ TEST(compat_runtime_fairness_budget_covers_queued_controls_without_backoff)
 }
 
 namespace {
-template <class Predicate> void await_idle_readiness(Predicate predicate)
+template <class Predicate>
+void await_idle_readiness(Predicate predicate,
+    std::chrono::seconds timeout = std::chrono::seconds {2})
 {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds {2};
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (!predicate() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds {1});
     }
@@ -11495,9 +11561,11 @@ TEST(compat_idle_readiness_protocol_timer_expires_without_inbound_traffic)
         return fixture.scheduler->snapshot().timers == 1U;
     });
     REQUIRE(!runtime->broken());
-    await_idle_readiness([&] {
-        return runtime->broken();
-    });
+    await_idle_readiness(
+        [&] {
+            return runtime->broken();
+        },
+        std::chrono::seconds {8});
     REQUIRE_EQ(fixture.watcher->snapshot().notifications, 0U);
 }
 
@@ -11665,9 +11733,9 @@ TEST(compat_runtime_idle_liveness_survives_one_lost_keepalive_with_delay)
         }
         REQUIRE(dropped);
         REQUIRE(pending.size() <= 2U);
-        // Total silence still expires at the configured boundary, not later.
+        // Total silence expires at the response-expiration boundary.
         REQUIRE_EQ(last_a, last_b);
-        now = last_a + 2'000'000;
+        now = last_a + 5'110'000;
         (void)a.poll();
         (void)b.poll();
         REQUIRE(!a.broken());
@@ -11707,7 +11775,7 @@ TEST(compat_idle_readiness_runtime_deadlines_preserve_keepalive_and_timeout)
     REQUIRE_EQ(packets.size(), 1U);
     REQUIRE_EQ(decode_packet(packets.front()).packet.control.type,
         ControlType::keepalive);
-    now = 1'500'000;
+    now = 5'110'000;
     REQUIRE_EQ(runtime.poll().next_work_delay, std::chrono::microseconds {1});
     REQUIRE(!runtime.broken());
     ++now;
@@ -13718,7 +13786,7 @@ TEST(compat_runtime_oversized_data_does_not_ack_or_refresh_peer_liveness)
         REQUIRE(!runtime.broken());
         REQUIRE(take_datagrams(output).empty());
     }
-    now = 1'006'000;
+    now = 6'111'000;
     (void)runtime.poll();
     REQUIRE(runtime.broken());
 }
@@ -14791,7 +14859,7 @@ TEST(acp1_runtime_replay_and_bare_controls_cannot_extend_idle_timeout)
     fixture.now += 4000;
     fixture.deliver(keepalive); // replayed valid control is not liveness
     fixture.deliver(fixture.wire(ControlType::keepalive, {}, 0, false));
-    fixture.now += 2000;
+    fixture.now += 5'106'001;
     (void)fixture.runtime->poll();
     REQUIRE(fixture.runtime->broken());
     const auto output = take_datagrams(fixture.output);
@@ -15085,6 +15153,7 @@ TEST(session_auth_ctr_fec_parity_does_not_extend_idle_timeout)
                 .payload = std::span {sealed_parity}.first(written)},
             peer);
     }
+    now = 6'110'001;
     (void)runtime.poll();
     REQUIRE(runtime.broken());
 }
@@ -15351,7 +15420,7 @@ TEST(compat_multicast_ingress_rejected_keepalive_does_not_extend_liveness)
     packet.payload = payload;
     fixture.now = 4000;
     fixture.deliver(fixture.multicast, packet);
-    fixture.now = 6000;
+    fixture.now = 5'110'001;
     (void)fixture.runtime->poll();
     REQUIRE(fixture.runtime->broken());
 }
@@ -15732,7 +15801,7 @@ TEST(compat_multicast_binding_stale_snapshot_cannot_extend_liveness)
         binding_view(multicast_binding_packet(payload)),
         IpEndpoint::loopback(9000), {}, PacketIngress::multicast_data, old);
     require_no_binding_data(*fixture.runtime);
-    fixture.now = 6000;
+    fixture.now = 5'110'001;
     (void)fixture.runtime->poll();
     REQUIRE(fixture.runtime->broken());
 }
@@ -16172,11 +16241,11 @@ TEST(npd_malformed_data_does_not_refresh_fec_liveness)
                 REQUIRE_EQ(runtime.response_health().last_response_microseconds,
                     4500U);
             }
-            now = 5001;
+            now = 5'110'001;
             (void)runtime.poll();
             REQUIRE_EQ(runtime.broken(), !valid_retry);
             if (valid_retry) {
-                now = 9501;
+                now = 5'114'501;
                 (void)runtime.poll();
                 REQUIRE(runtime.broken());
             }

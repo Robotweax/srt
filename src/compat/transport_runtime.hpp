@@ -1154,6 +1154,8 @@ private:
         bool& became_not_ready, ShortMessageBuffer short_buffer) noexcept;
     [[nodiscard]] RuntimePollResult poll_locked() noexcept;
     [[nodiscard]] std::uint64_t now_microseconds() const noexcept;
+    [[nodiscard]] std::uint64_t peer_idle_expiry_microseconds() const noexcept;
+    [[nodiscard]] std::uint64_t peer_idle_budget_microseconds() const noexcept;
     [[nodiscard]] PacketTimestamp packet_timestamp(
         std::int64_t source_time_microseconds,
         std::uint64_t now_microseconds) const noexcept;
