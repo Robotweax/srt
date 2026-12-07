@@ -8716,6 +8716,15 @@ TEST(compat_runtime_ack_of_only_tombstones_publishes_send_capacity)
         .origin = ConnectionRuntime::Clock::now(),
         .now_function = injected_now,
         .now_context = &now}};
+    const auto assert_available_slots = [&](int slots) {
+        for (const bool instantaneous : {false, true}) {
+            SRT_TRACEBSTATS stats {};
+            populate_trace_statistics(
+                runtime.statistics(false, instantaneous), stats);
+            REQUIRE_EQ(stats.byteAvailSndBuf, slots * stats.byteMSS);
+        }
+    };
+    assert_available_slots(4);
     const std::array<std::byte, 1> payload {};
     for (int i = 0; i < 4; ++i)
         REQUIRE_EQ(runtime.queue_message(payload, 0, true, false, -1, 1).status,
@@ -8724,6 +8733,8 @@ TEST(compat_runtime_ack_of_only_tombstones_publishes_send_capacity)
     for (int i = 0; i < 4; ++i)
         (void)runtime.poll();
     REQUIRE(!runtime.writable());
+    REQUIRE_EQ(runtime.buffer_packet_counts().unacknowledged_send, 0U);
+    assert_available_slots(0);
     ReadinessObserver observer;
     ReadinessWatch watch {observer, 42, false};
     REQUIRE(watch.bind(runtime.readiness_source()));
@@ -8741,6 +8752,7 @@ TEST(compat_runtime_ack_of_only_tombstones_publishes_send_capacity)
             .payload = std::span {bytes}.first(encoded.bytes_written)},
         peer);
     REQUIRE(runtime.writable());
+    assert_available_slots(4);
     REQUIRE(observer.generation() != before);
 }
 

@@ -7964,8 +7964,8 @@ RuntimeStatisticsSnapshot ConnectionRuntime::statistics(
             saturated_add(send_buffer.buffered_payload_bytes(),
                 saturated_multiply(sender_packets, packet_header_bytes)),
         .sender_buffer_milliseconds = send_buffer.buffered_span_milliseconds(),
-        .sender_buffer_available_bytes = saturated_multiply(
-            send_buffer.capacity() - sender_packets, maximum_segment),
+        .sender_buffer_available_bytes =
+            saturated_multiply(send_buffer.available(), maximum_segment),
         .sender_tsbpd_delay_milliseconds =
             live_options.peer_receive_delay_milliseconds,
         .receiver_buffer_packets = receiver_packets,
@@ -7979,12 +7979,6 @@ RuntimeStatisticsSnapshot ConnectionRuntime::statistics(
     };
     if (!instantaneous) {
         statistics_.apply_average_buffers(values);
-        values.sender_buffer_available_bytes =
-            saturated_multiply(
-                send_buffer.capacity()
-                    - std::min(send_buffer.capacity(),
-                        values.sender_buffer_packets),
-                maximum_segment);
     }
     return statistics_.snapshot(
         now, values, clear_interval);
