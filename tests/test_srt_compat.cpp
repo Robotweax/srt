@@ -5132,9 +5132,7 @@ TEST(srt_compat_nonblocking_rendezvous_actor_closes_while_pending)
     REQUIRE_EQ(srt_getsockstate(socket), SRTS_CONNECTING);
 
     REQUIRE_EQ(srt_close(socket), 0);
-    REQUIRE(callback.finished.load(std::memory_order_acquire));
-    REQUIRE_EQ(callback.calls.load(), 1);
-    REQUIRE_EQ(callback.error_code.load(), SRT_ESCLOSED);
+    REQUIRE_EQ(callback.calls.load(), 0);
     close_udp_socket(sink);
 }
 

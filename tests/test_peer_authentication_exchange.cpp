@@ -1,5 +1,5 @@
-#include "connect_state_wait.hpp"
 // SPDX-License-Identifier: MIT
+#include "connect_state_wait.hpp"
 #include "test.hpp"
 #include "listener_runtime_test_access.hpp"
 #include "peer_authentication.hpp"
