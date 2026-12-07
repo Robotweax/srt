@@ -181,8 +181,14 @@ TEST(socket_options_generate_directional_hsv5_capabilities)
     REQUIRE_EQ(options.set(SocketOption::receiver_latency_milliseconds, 450),
         Error::none);
     const auto handshake = options.handshake_parameters();
+    // Live sockets with SRTO_TSBPDMODE=0 disable receive-side TSBPD while
+    // keeping TSBPDSND so Live peers can apply their own playout delay.
+    REQUIRE(
+        (handshake.flags
+            & static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_send))
+        != 0U);
     REQUIRE_EQ(handshake.flags
-            & static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_send),
+            & static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_receive),
         0U);
     REQUIRE_EQ(handshake.flags
             & static_cast<std::uint32_t>(HandshakeExtensionFlag::periodic_nak),
@@ -194,6 +200,42 @@ TEST(socket_options_generate_directional_hsv5_capabilities)
         & static_cast<std::uint32_t>(
             HandshakeExtensionFlag::packet_filter)) != 0U);
     REQUIRE_EQ(handshake.receiver_tsbpd_delay_milliseconds, 450U);
+
+    // A Live peer with TSBPD enabled still negotiates its own receive delay
+    // when receiving from a Live socket with SRTO_TSBPDMODE=0.
+    SocketOptions player;
+    REQUIRE_EQ(player.set(SocketOption::receiver_latency_milliseconds, 200),
+        Error::none);
+    const auto player_handshake = player.handshake_parameters();
+    const auto player_live =
+        negotiate_live_options(player_handshake, handshake);
+    REQUIRE(player_live.receive_tsbpd);
+    REQUIRE_EQ(player_live.receive_delay_milliseconds, 200U);
+    REQUIRE(!player_live.send_tsbpd);
+    const auto server_live =
+        negotiate_live_options(handshake, player_handshake);
+    REQUIRE(!server_live.receive_tsbpd);
+    REQUIRE_EQ(server_live.receive_delay_milliseconds, 0U);
+    REQUIRE(server_live.send_tsbpd);
+    REQUIRE_EQ(server_live.peer_receive_delay_milliseconds, 200U);
+
+    // Two Live peers with SRTO_TSBPDMODE=0 disable TSBPD in both directions.
+    const auto both_off = negotiate_live_options(handshake, handshake);
+    REQUIRE(!both_off.send_tsbpd);
+    REQUIRE(!both_off.receive_tsbpd);
+
+    // File mode clears both TSBPDSND and TSBPDRCV.
+    SocketOptions file_options;
+    REQUIRE_EQ(file_options.set(SocketOption::transmission_type,
+                   static_cast<std::int64_t>(TransmissionType::file)),
+        Error::none);
+    const auto file_handshake = file_options.handshake_parameters();
+    REQUIRE_EQ(file_handshake.flags
+            & static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_send),
+        0U);
+    REQUIRE_EQ(file_handshake.flags
+            & static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_receive),
+        0U);
 }
 
 TEST(socket_options_bound_refresh_rates_below_the_nonce_period)

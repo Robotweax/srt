@@ -757,6 +757,13 @@ HandshakeExtensionParameters SocketOptions::handshake_parameters() const noexcep
     if (tsbpd_mode_) {
         result.flags |= static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_send)
             | static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_receive);
+    } else if (transmission_type_ == TransmissionType::live
+        && !packet_filter_configuration_.sensor_profile()) {
+        // Disabling SRTO_TSBPDMODE on a Live socket disables local receive-side
+        // TSBPD while keeping TSBPDSND advertised so Live peers with TSBPD
+        // enabled can still apply their own receiver playout delay.
+        result.flags |=
+            static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_send);
     }
     if (too_late_packet_drop_) {
         result.flags |= static_cast<std::uint32_t>(HandshakeExtensionFlag::too_late_packet_drop);
