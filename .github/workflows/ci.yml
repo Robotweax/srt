@@ -2880,12 +2880,12 @@ jobs:
           cmake --build mbedtls-static --parallel 4 \
             --target robotweax_srt_tests robotweax_srt_mbedtls_provider_failures \
             robotweax_srt_crypto_provider_exit_tests robotweax_srt_c_api_test \
-            robotweax_srt_compatible_header_test
+            robotweax_srt_compatible_header_test robotweax_srt_fork_tests
           ./mbedtls-static/robotweax_srt_tests provider
           ./mbedtls-static/robotweax_srt_tests crypto
           ./mbedtls-static/robotweax_srt_tests session_authentication
           ctest --test-dir mbedtls-static --no-tests=error --output-on-failure --parallel 2 \
-            -R "^robotweax_srt_(mbedtls_provider_failures|crypto_provider_exit|rotation_.*|gcm_profile_tests|sensor_gcm_aes(128|192|256)_tests|key_length_tests|delayed_key_response_tests|session_auth_admission_tests|kmreq_long_horizon_tests|acp1_tests|acp1_group_rendezvous_tests|standby_rtt_(ctr|gcm|session_auth)_group_tests|abi_baseline_tests|package_consumer.*|c_api_test|compatible_header_test)$"
+            -R "^robotweax_srt_(mbedtls_provider_failures|crypto_provider_exit|fork_tests|rotation_.*|gcm_profile_tests|sensor_gcm_aes(128|192|256)_tests|key_length_tests|delayed_key_response_tests|session_auth_admission_tests|kmreq_long_horizon_tests|acp1_tests|acp1_group_rendezvous_tests|standby_rtt_(ctr|gcm|session_auth)_group_tests|abi_baseline_tests|package_consumer.*|c_api_test|compatible_header_test)$"
           cmake --install mbedtls-static --prefix "$PWD/mbedtls-stage"
       - name: Shared backend and installed consumers without OpenSSL discovery
         shell: bash
