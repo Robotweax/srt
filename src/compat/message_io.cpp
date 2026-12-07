@@ -958,6 +958,7 @@ int receive_message(
     std::int32_t maximum_payload_size = 0;
     bool message_api = true;
     bool tsbpd_mode = true;
+    bool live_message_mode = true;
     {
         std::lock_guard lock(socket->mutex);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -985,12 +986,17 @@ int receive_message(
         maximum_payload_size = socket->public_options.maximum_payload_size;
         message_api = socket->public_options.message_api;
         tsbpd_mode = socket->public_options.tsbpd_mode;
+        live_message_mode = message_api
+            && (tsbpd_mode
+                || (socket->public_options.transmission_type == SRTT_LIVE
+                    && socket->native_options.congestion_controller()
+                        == CongestionController::live));
     }
-    // Haivision's Live Message API validates the application buffer against
-    // the configured maximum payload before inspecting the receive queue.
+    // Haivision's LiveCC validates the application buffer against the
+    // configured maximum payload before inspecting the receive queue.
     // Reject without consuming the due message so a correctly sized retry
     // can still drain it, including after peer shutdown.
-    if (message_api && tsbpd_mode && length < maximum_payload_size) {
+    if (live_message_mode && length < maximum_payload_size) {
         return fail(SRT_EINVALMSGAPI);
     }
 
@@ -1931,10 +1937,17 @@ int receive_group_message_implementation(
                     continue;
             }
 #endif
+            // LiveCC validates against the selected member's payload limit
+            // even when the queued message would fit the caller's buffer.
+            if (selected->retained == nullptr
+                && length < selected->maximum_payload_size) {
+                return fail(SRT_EINVALMSGAPI);
+            }
             const auto result = selected->retained != nullptr
                 ? selected->retained->receive_message(
                       bytes, SequenceNumber {expected})
-                : selected->runtime->receive_message(bytes, false, -1);
+                : selected->runtime->receive_message(
+                      bytes, false, -1, ShortMessageBuffer::truncate_message);
             if (result.status == MessageIoStatus::success) {
                 {
                     std::lock_guard lock(group->mutex);
@@ -2022,7 +2035,7 @@ int receive_group_message_implementation(
                 return static_cast<int>(result.bytes);
             }
             if (result.status == MessageIoStatus::buffer_too_small) {
-                return fail(SRT_ELARGEMSG);
+                return fail(SRT_EINVALMSGAPI);
             }
         }
         {
