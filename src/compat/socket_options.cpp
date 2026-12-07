@@ -107,7 +107,7 @@ template <typename Value>
         || option == SRTO_MSS || option == SRTO_REUSEADDR
         || option == SRTO_IPV6ONLY || option == SRTO_IPTTL
         || option == SRTO_IPTOS || option == SRTO_BINDTODEVICE
-        || option == SRTO_TRANSTYPE
+        || option == SRTO_ROBOTWEAX_DONTFRAG || option == SRTO_TRANSTYPE
         || option == SRTO_ROBOTWEAX_MCAST_INDEPENDENT
         || option == SRTO_ROBOTWEAX_MCAST_SOURCE
         || option == SRTO_ROBOTWEAX_MCAST_COORDINATED;
@@ -435,6 +435,42 @@ int get_socket_option(
                   .deleted_units = 0,
                   .restored_units = 0,
                   .malformed_payloads = 0};
+        return write_value(value, value_size, snapshot);
+    }
+    case SRTO_ROBOTWEAX_DONTFRAG: {
+        if (socket.channel == nullptr || socket.state == SRTS_INIT) {
+            return write_value(value, value_size,
+                static_cast<std::int32_t>(options.ip_dont_fragment ? 1 : 0));
+        }
+        const UdpIntegerOptionResult actual =
+            socket.channel->socket.dont_fragment();
+        if (actual.error == Error::unsupported && !options.ip_dont_fragment) {
+            return write_value(value, value_size, std::int32_t {0});
+        }
+        if (!actual) {
+            set_last_error(
+                actual.error == Error::unsupported ? SRT_EINVOP : SRT_ESOCKFAIL,
+                actual.system_error);
+            return SRT_ERROR;
+        }
+        return write_value(value, value_size, actual.value);
+    }
+    case SRTO_ROBOTWEAX_PMTU_STATS: {
+        ROBOTWEAX_SRT_PMTU_STATS_V1 snapshot = socket.runtime
+            ? socket.runtime->pmtu_statistics()
+            : ROBOTWEAX_SRT_PMTU_STATS_V1 {
+                  .abi_version = ROBOTWEAX_SRT_PMTU_STATS_VERSION,
+                  .dontfrag_active = 0,
+                  .oversize_send_drops = 0,
+                  .last_refused_bytes = 0,
+                  .last_system_error = 0};
+        if (socket.channel != nullptr && socket.state != SRTS_INIT) {
+            const UdpIntegerOptionResult actual =
+                socket.channel->socket.dont_fragment();
+            if (actual && actual.value != 0) {
+                snapshot.dontfrag_active = 1U;
+            }
+        }
         return write_value(value, value_size, snapshot);
     }
     case SRTO_ROBOTWEAX_PEER_IDENTITY: {
@@ -945,6 +981,15 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             options.ip_type_of_service = parsed;
             options.ip_type_of_service_explicit = true;
         }
+        return 0;
+    }
+    case SRTO_ROBOTWEAX_DONTFRAG: {
+        std::int32_t parsed = 0;
+        if (!read_value(value, value_size, parsed)
+            || (parsed != 0 && parsed != 1)) {
+            return invalid_parameter();
+        }
+        options.ip_dont_fragment = parsed != 0;
         return 0;
     }
     case SRTO_BINDTODEVICE: {
@@ -1868,6 +1913,7 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
     case SRTO_GROUPTYPE:
     case SRTO_ROBOTWEAX_PEER_HANDSHAKE:
     case SRTO_ROBOTWEAX_NPD_STATS:
+    case SRTO_ROBOTWEAX_PMTU_STATS:
     case SRTO_ROBOTWEAX_PEER_IDENTITY:
     case SRTO_KMSTATE:
     case SRTO_SNDKMSTATE:

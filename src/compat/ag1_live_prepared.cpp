@@ -516,8 +516,20 @@ void PreparedWatch::stop() noexcept
 void PreparedWatch::close() noexcept
 {
     stop();
-    if (expiry_worker_.joinable())
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    if (close_hook_for_testing_)
+        close_hook_for_testing_(close_hook_context_, ClosePhase::before_lock);
+#endif
+    // Keep the worker join and descriptor retirement under one close owner.
+    std::lock_guard close_lock(close_mutex_);
+    if (expiry_worker_.joinable()) {
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (close_hook_for_testing_)
+            close_hook_for_testing_(
+                close_hook_context_, ClosePhase::before_join);
+#endif
         expiry_worker_.join();
+    }
     // No producer may still hold the write end when it is closed.
     ended_write_fd_.store(-1);
     while (ended_writers_.load() != 0)

@@ -504,13 +504,19 @@ private:
         mutex_;
     std::unordered_map<SRTSOCKET, std::shared_ptr<GroupRecord>> groups_;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    friend struct Ag1MemberRemovalTestAccess;
+    inline static thread_local void (*before_join_cancel_for_testing_)(
+        void*) noexcept = nullptr;
+    inline static thread_local void* before_join_cancel_context_ = nullptr;
+#endif
     // Private binding and lifetime stay separate from ordinary Group lookup.
     struct LiveGroup {
         SRTSOCKET listener = SRT_INVALID_SOCK;
         std::shared_ptr<GroupRecord> receive;
         ag1::PreparedMember::Snapshot binding {};
         bool closing = false;
-        bool retiring_incumbent = false;
+        std::optional<std::uint8_t> retiring_incumbent_slot {};
         bool was_published = false;
     };
     std::unordered_map<SRTSOCKET, LiveGroup> live_groups_;

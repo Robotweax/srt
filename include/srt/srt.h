@@ -315,6 +315,16 @@ typedef enum SRT_SOCKOPT {
     SRTO_ROBOTWEAX_NPD_POLICY = 0x0100001b,
     /* Read-only cumulative ROBOTWEAX_SRT_NPD_STATS_V1; no clear-on-read. */
     SRTO_ROBOTWEAX_NPD_STATS = 0x0100001c,
+    /** PRE_BIND int32_t, 0 (default, OS default fragmentation behavior) or 1
+     * (force Don't-Fragment on the native UDP socket: IP_PMTUDISC_DO /
+     * IPV6_PMTUDISC_DO on Linux; IP_DONTFRAG / IPV6_DONTFRAG on BSD/macOS;
+     * IP_DONTFRAGMENT / IPV6_DONTFRAG on Windows). Returns SRT_EINVOP if
+     * unsupported on the platform or address family. Groups are unsupported. */
+    SRTO_ROBOTWEAX_DONTFRAG = 0x01000024,
+    /** Read-only cumulative ROBOTWEAX_SRT_PMTU_STATS_V1 snapshot; no
+     * clear-on-read. Reports whether Don't-Fragment is active on the bound
+     * UDP socket and counts datagrams refused with EMSGSIZE (WSAEMSGSIZE). */
+    SRTO_ROBOTWEAX_PMTU_STATS = 0x01000025,
 #ifdef ENABLE_AEAD_API_PREVIEW
     SRTO_CRYPTOMODE = 62,
 #endif
@@ -353,6 +363,24 @@ typedef struct ROBOTWEAX_SRT_NpdStatsV1_ {
     uint64_t restored_units;
     uint64_t malformed_payloads;
 } ROBOTWEAX_SRT_NPD_STATS_V1;
+
+#define ROBOTWEAX_SRT_PMTU_STATS_VERSION 1u
+
+/* Read-only cumulative path-MTU / oversize-send snapshot. abi_version=1;
+ * dontfrag_active is 1 when forced Don't-Fragment is active on the bound UDP
+ * socket and 0 otherwise. oversize_send_drops counts UDP datagrams refused by
+ * the stack with EMSGSIZE (WSAEMSGSIZE) and treated as sent-and-lost without
+ * breaking the connection. last_refused_bytes and last_system_error record the
+ * most recent refused datagram size (UDP payload bytes) and OS error code
+ * (0 when none). No clear-on-read.
+ */
+typedef struct ROBOTWEAX_SRT_PmtuStatsV1_ {
+    uint32_t abi_version;
+    uint32_t dontfrag_active;
+    uint64_t oversize_send_drops;
+    uint32_t last_refused_bytes;
+    uint32_t last_system_error;
+} ROBOTWEAX_SRT_PMTU_STATS_V1;
 
 /** Copied by srt_getsockflag/SRTO_ROBOTWEAX_PEER_HANDSHAKE; no initialization
  * required. Supply at least sizeof(V1); success writes exactly sizeof(V1).
@@ -1070,11 +1098,12 @@ SRT_API int srt_listen_callback(
     void* opaque);
 
 /**
- * @brief Outgoing connection-completion callback.
+ * @brief Outgoing connection failure callback.
  *
  * The callback runs on a connection worker, possibly concurrently with the
  * registering thread. `peer_address` is borrowed only for the invocation.
- * `error_code` is `SRT_SUCCESS` on success; `token` identifies a group
+ * Asynchronous setup failures and later connection loss supply an error code.
+ * Use epoll or socket state to observe successful connection. `token` identifies a group
  * endpoint or is `-1` for an ordinary socket. Return promptly and do not throw
  * through the C ABI.
  */
@@ -1092,7 +1121,8 @@ typedef void srt_connect_callback_fn(
  * @param opaque Application context passed unchanged to `callback`.
  * @return 0 on success, or `SRT_ERROR` on failure.
  * @warning Keep the callback and `opaque` alive until cleared, the socket or
- * group is closed, or all member connection attempts that captured it finish.
+ * group is closed. Members retain the registration captured at connect until
+ * those members close.
  */
 SRT_API int srt_connect_callback(
     SRTSOCKET caller,

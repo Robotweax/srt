@@ -659,6 +659,129 @@ TEST(receive_loss_list_removes_ranges_across_multiple_epochs)
     }
 }
 
+TEST(receive_loss_list_compacts_removal_and_split_in_different_cycles)
+{
+    ReceiveLossList losses {4};
+    const auto range = [](std::uint32_t first, std::uint32_t last) {
+        return SequenceRange {SequenceNumber {first}, SequenceNumber {last}};
+    };
+    REQUIRE(losses.add(range(4, 6), 0));
+    REQUIRE(losses.add(range(800'000'000, 800'000'000), 2));
+    REQUIRE(losses.add(range(1'600'000'000, 1'600'000'000), 0));
+    REQUIRE(losses.add(range(0, 20), 0));
+    losses.mark_periodic_reports();
+    REQUIRE(losses.remove_range(range(2, 8)));
+    REQUIRE_EQ(losses.size(), 4U);
+    REQUIRE(losses.has_fresh());
+
+    std::array<SequenceRange, 8> reports {};
+    REQUIRE_EQ(losses.take_pending_reports(reports), 3U);
+    REQUIRE_EQ(reports[0].first, SequenceNumber {1'600'000'000});
+    REQUIRE_EQ(reports[1].first, SequenceNumber {0});
+    REQUIRE_EQ(reports[1].last, SequenceNumber {1});
+    REQUIRE_EQ(reports[2].first, SequenceNumber {9});
+    REQUIRE_EQ(reports[2].last, SequenceNumber {20});
+    REQUIRE(!losses.has_pending_report());
+
+    losses.age_fresh();
+    REQUIRE(losses.has_fresh());
+    REQUIRE(!losses.has_pending_report());
+    losses.mark_periodic_reports();
+    REQUIRE(losses.remove_range(range(9, 20)));
+    REQUIRE(losses.remove_range(range(1'600'000'000, 1'600'000'000)));
+    REQUIRE(losses.remove_range(range(0, 1)));
+    REQUIRE(!losses.has_pending_report());
+    REQUIRE(losses.remove_range(range(800'000'000, 800'000'000)));
+    REQUIRE(losses.empty());
+    REQUIRE(!losses.has_fresh());
+
+    REQUIRE(losses.add(range(30, 30), 1));
+    losses.age_fresh();
+    REQUIRE(!losses.has_pending_report());
+    losses.age_fresh();
+    REQUIRE_EQ(losses.take_pending_reports(reports), 1U);
+    REQUIRE_EQ(reports[0].first, SequenceNumber {30});
+    REQUIRE(!losses.has_pending_report());
+    REQUIRE(!losses.has_fresh());
+}
+
+TEST(receive_loss_list_splits_each_cycle_and_checks_capacity_transactionally)
+{
+    ReceiveLossList losses {4};
+    const auto range = [](std::uint32_t first, std::uint32_t last) {
+        return SequenceRange {SequenceNumber {first}, SequenceNumber {last}};
+    };
+    REQUIRE(losses.add(range(0, 50), 0));
+    REQUIRE(losses.add(range(800'000'000, 800'000'000), 0));
+    REQUIRE(losses.add(range(1'600'000'000, 1'600'000'000), 0));
+    REQUIRE(losses.add(range(0, 50), 1));
+    REQUIRE(losses.remove_range(range(10, 10)));
+    REQUIRE_EQ(losses.size(), 6U);
+    REQUIRE(losses.remove_range(range(20, 20)));
+    REQUIRE_EQ(losses.size(), 8U);
+    REQUIRE(!losses.remove_range(range(30, 30)));
+    REQUIRE_EQ(losses.size(), 8U);
+
+    std::array<SequenceRange, 8> reports {};
+    REQUIRE_EQ(losses.take_pending_reports(reports), 5U);
+    REQUIRE(!losses.has_pending_report());
+    losses.age_fresh();
+    REQUIRE(losses.has_fresh());
+    REQUIRE(!losses.has_pending_report());
+    losses.age_fresh();
+    REQUIRE(!losses.has_fresh());
+    REQUIRE_EQ(losses.take_pending_reports(std::span {reports}.subspan(5)), 3U);
+    const std::array expected {range(0, 9), range(11, 19), range(21, 50),
+        range(800'000'000, 800'000'000), range(1'600'000'000, 1'600'000'000),
+        range(0, 9), range(11, 19), range(21, 50)};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        REQUIRE_EQ(reports[i].first, expected[i].first);
+        REQUIRE_EQ(reports[i].last, expected[i].last);
+    }
+    REQUIRE(!losses.has_pending_report());
+}
+
+TEST(receive_loss_list_lookup_rearm_and_prefix_across_a_full_cycle)
+{
+    ReceiveLossList losses {4};
+    const SequenceNumber first {4}, middle {800'000'000}, late {1'600'000'000},
+        revisited {0}, tail {20};
+    REQUIRE(losses.add({first, first}, 2));
+    REQUIRE(losses.add({middle, middle}, 0));
+    REQUIRE(losses.add({late, late}, 0));
+    REQUIRE(losses.add({revisited, tail}, 0));
+    REQUIRE(losses.contains(first));
+    REQUIRE(losses.contains(revisited));
+    REQUIRE(losses.contains(middle));
+    REQUIRE(losses.contains(late));
+    REQUIRE(!losses.contains(SequenceNumber {21}));
+
+    const auto removed = losses.remove(first);
+    REQUIRE(removed.removed);
+    REQUIRE_EQ(removed.remaining_ttl, 2U);
+    REQUIRE(!losses.has_fresh());
+    REQUIRE(losses.contains(first)); // The second cycle still has this number.
+    REQUIRE(losses.remove(late).removed);
+    std::array<SequenceRange, 4> reports {};
+    REQUIRE_EQ(losses.take_pending_reports(reports, 100), 2U);
+
+    losses.rearm_report({revisited, first});
+    REQUIRE_EQ(losses.take_pending_reports(reports, 101), 1U);
+    REQUIRE_EQ(reports[0].first, revisited);
+    REQUIRE_EQ(reports[0].last, tail);
+    REQUIRE(!losses.has_pending_report());
+
+    REQUIRE(losses.contains(middle));
+    losses.remove_through(middle);
+    REQUIRE_EQ(losses.size(), 1U);
+    REQUIRE(losses.contains(revisited));
+    losses.remove_through(first);
+    REQUIRE(!losses.contains(first));
+    REQUIRE(losses.contains(first.next()));
+    losses.remove_through(tail);
+    REQUIRE(losses.empty());
+}
+
 TEST(receive_loss_list_sorted_batch_rejects_full_space_wraparound_overlap)
 {
     ReceiveLossList losses {8};

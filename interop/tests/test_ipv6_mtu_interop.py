@@ -62,21 +62,7 @@ class Ipv6MtuInteropUnitTests(unittest.TestCase):
             "#!::r=test,m=request",
         )
         self.assertIn("--connect-callback", command)
-        self.assertNotIn("--require-connect-callback", command)
-
-        strict_command = run_ipv6_mtu_interop.peer_command(
-            Path("/peer"),
-            "caller",
-            9_999,
-            Path("/payload"),
-            options,
-            1_400,
-            "#!::r=test,m=request",
-            43,
-            0x88,
-            require_connect_callback=True,
-        )
-        self.assertIn("--require-connect-callback", strict_command)
+        self.assertIn("--expect-peer-close-callback", command)
 
     def test_listener_command_expects_the_caller_stream_id(self) -> None:
         command = run_ipv6_mtu_interop.peer_command(
@@ -101,11 +87,11 @@ class Ipv6MtuInteropUnitTests(unittest.TestCase):
             )
         )
 
-    def test_connect_callback_requires_ipv6_success_contract(self) -> None:
+    def test_connect_callback_requires_ipv6_disconnect_contract(self) -> None:
         event = (
             '{"event":"connect_callback","valid":true,'
-            f'"error_code":0,"peer_family":{int(socket.AF_INET6)},"token":-1,'
-            '"socket_state":5,"peer_name_available":true}'
+            f'"error_code":2001,"peer_family":{int(socket.AF_INET6)},"token":-1,'
+            '"socket_state":6,"peer_name_available":true}'
         )
         self.assertTrue(
             run_ipv6_mtu_interop.connect_callback_was_valid(event)
@@ -113,24 +99,6 @@ class Ipv6MtuInteropUnitTests(unittest.TestCase):
         self.assertFalse(
             run_ipv6_mtu_interop.connect_callback_was_valid(
                 event.replace(f'"peer_family":{int(socket.AF_INET6)}', '"peer_family":2')
-            )
-        )
-
-    def test_reference_callback_is_diagnostic_but_robotweax_is_strict(
-        self,
-    ) -> None:
-        delayed_reference = (
-            '{"event":"connect_callback_observation",'
-            '"completed":false}'
-        )
-        self.assertTrue(
-            run_ipv6_mtu_interop.connect_callback_meets_policy(
-                delayed_reference, required=False
-            )
-        )
-        self.assertFalse(
-            run_ipv6_mtu_interop.connect_callback_meets_policy(
-                delayed_reference, required=True
             )
         )
 

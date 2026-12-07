@@ -97,6 +97,46 @@ jobs:
           path: output/sdk-${{ matrix.configuration }}-${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.platform == 'Arm64'
+        with:
+          name: sdk-runtime-${{ matrix.backend }}-${{ matrix.configuration }}-Arm64
+          path: output/sdk-consumers-${{ matrix.configuration }}-Arm64/
+          if-no-files-found: error
+          retention-days: 7
+  arm64-runtime:
+    name: Native ARM64 SDK consumers (${{ matrix.backend }}, ${{ matrix.configuration }})
+    needs: build
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [openssl, bcrypt]
+        configuration: [Debug, Release]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sdk-runtime-${{ matrix.backend }}-${{ matrix.configuration }}-Arm64
+          path: probes
+      - name: Run both staged SDK consumers on native ARM64
+        shell: pwsh
+        env:
+          SDK_CONFIGURATION: ${{ matrix.configuration }}
+          SDK_CRYPTO_BACKEND: ${{ matrix.backend }}
+        run: |
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Native ARM64 runner required' }
+          $build = Get-Content -Raw probes/build.json | ConvertFrom-Json
+          if ($build.source -ne $env:GITHUB_SHA -or $build.platform -ne 'Arm64' -or
+              $build.configuration -ne $env:SDK_CONFIGURATION -or
+              $build.crypto_backend -ne $env:SDK_CRYPTO_BACKEND) {
+            throw 'Unexpected SDK probe provenance'
+          }
+          foreach ($exe in @('consumer.exe', 'sdk-consumer.exe')) {
+            & (Join-Path $PWD "probes/$exe")
+            if ($LASTEXITCODE -ne 0) { throw "$exe failed: $LASTEXITCODE" }
+            Write-Host "Passed $exe on native ARM64 ($env:SDK_CRYPTO_BACKEND, $env:SDK_CONFIGURATION, $($build.source))"
+          }
   installer:
     needs: build
     runs-on: windows-latest

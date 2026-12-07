@@ -219,6 +219,8 @@ public:
     [[nodiscard]] UdpIntegerOptionResult ip_time_to_live() const noexcept;
     [[nodiscard]] Error set_ip_type_of_service(std::int32_t value) noexcept;
     [[nodiscard]] UdpIntegerOptionResult ip_type_of_service() const noexcept;
+    [[nodiscard]] Error set_dont_fragment(bool enabled) noexcept;
+    [[nodiscard]] UdpIntegerOptionResult dont_fragment() const noexcept;
     [[nodiscard]] static constexpr bool bind_to_device_supported() noexcept
     {
 #if defined(__linux__)

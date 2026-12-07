@@ -486,11 +486,7 @@ TEST(connect_debug_forced_isn_preserves_callback_and_epoll_completion)
         1);
     REQUIRE_EQ(ready[0].fd, caller);
     REQUIRE_EQ(ready[0].events, SRT_EPOLL_OUT);
-    REQUIRE(wait_for_callback(observation));
-    REQUIRE_EQ(observation.calls.load(), 1);
-    REQUIRE_EQ(observation.error.load(), SRT_SUCCESS);
-    REQUIRE_EQ(observation.peer_family.load(), AF_INET);
-    REQUIRE_EQ(observation.token.load(), -1);
+    REQUIRE_EQ(observation.calls.load(), 0);
     REQUIRE_EQ(socket_initial_sequence(caller),
         forced_initial_sequence);
 

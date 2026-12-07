@@ -846,6 +846,13 @@ the full datagram. Control and KM traffic continue while DATA waits for credit.
 The aggregate limit bounds egress; it does not guarantee repair deadlines or a
 fair bandwidth share for each receiver.
 
+The source retries transient UDP send failures at 1 ms intervals, with up to
+32 total attempts per original and an earlier stop at the message deadline.
+If the deadline or retry limit is reached, multicast-only members retire that
+sequence through their unicast DROPREQ path and stay enrolled for later
+originals. The dropped packet never enters repair history. Members with a
+committed unicast original continue on that path.
+
 A member whose repair history is full is detached from future group admission.
 Runtime/KM busy gets a 50 ms retry grace and at least eight admission attempts
 before detachment, so a sender whose retries are slow, for example at the

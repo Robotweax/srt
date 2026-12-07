@@ -423,7 +423,10 @@ def run_failure_policy(demo: Path) -> None:
                 receiver.close()
                 peers.remove(receiver)
             if scenario != "late-listener":
-                assert sender.process.wait(timeout=5) == 1, scenario
+                # Abrupt termination can leave peer loss to the SRT response
+                # expiration guard (about 5.1 s at loopback RTT).
+                timeout = 10 if scenario == "reconnect-off" else 5
+                assert sender.process.wait(timeout=timeout) == 1, scenario
                 sender.reader.join(timeout=2)
                 assert not any(line.startswith("RECONNECTING") for line in sender.lines), sender.lines
             if scenario == "wrong-passphrase":
@@ -435,12 +438,91 @@ def run_failure_policy(demo: Path) -> None:
             close_peers(peers)
 
 
+def run_rtp_bridge(demo: Path, ts_pkts: int, payload_size: int,
+                   dont_fragment: bool = False,
+                   invalid: bytes | None = None) -> None:
+    environment = os.environ.copy()
+    peers: list[Peer] = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source, \
+            ExitStack() as reservations:
+        sink.bind(("127.0.0.1", 0))
+        sink.settimeout(5)
+        output_port = int(sink.getsockname()[1])
+        input_reservation = reserve_port(reservations)
+        srt_reservation = reserve_port(reservations)
+        input_port = input_reservation.getsockname()[1]
+        srt_port = srt_reservation.getsockname()[1]
+        common = ["--srt-host", "127.0.0.1", "--srt-port", str(srt_port),
+                  "--latency-ms", "40", "--stats-interval-ms", "200",
+                  "--input-idle-ms", "400",
+                  "--payload-format", "rtp",
+                  "--payload-size", str(payload_size)]
+        sender_cmd = [str(demo), "send", "--udp-port", str(input_port),
+                      "--srt-mode", "caller", *common]
+        if dont_fragment:
+            sender_cmd.append("--dont-fragment")
+        receiver_cmd = [str(demo), "receive", "--udp-port", str(output_port),
+                        "--srt-mode", "listener", *common]
+        try:
+            input_reservation.close()
+            sender = Peer(sender_cmd, environment)
+            peers.append(sender)
+            sender.wait_for("INPUT RESERVED")
+            sender.wait_for("CONNECTING")
+            srt_reservation.close()
+            receiver = Peer(receiver_cmd, environment)
+            peers.append(receiver)
+            sender.wait_for("CONNECTED")
+            receiver.wait_for("CONNECTED")
+            if invalid is not None:
+                source.sendto(invalid, ("127.0.0.1", input_port))
+                if sender.process.wait(timeout=5) != 1:
+                    raise AssertionError("invalid RTP payload was not rejected")
+                sender.reader.join(timeout=2)
+                if "invalid" not in "".join(sender.lines).lower():
+                    raise AssertionError(f"wrong rejection: {sender.lines}")
+                return
+            for seq in range(65530, 65546):
+                hdr = bytes([
+                    0x80, 33,
+                    (seq >> 8) & 0xFF, seq & 0xFF,
+                    0, 0, (seq >> 8) & 0xFF, seq & 0xFF,
+                    0x52, 0x54, 0x57, 0x01,
+                ])
+                pkt = hdr + (b"\x47" + bytes([seq & 0xFF]) * 187) * ts_pkts
+                assert len(pkt) == 12 + ts_pkts * 188
+                source.sendto(pkt, ("127.0.0.1", input_port))
+                actual = sink.recv(65536)
+                if actual != pkt:
+                    raise AssertionError(f"RTP datagram mismatch at seq={seq}")
+            if dont_fragment:
+                status = sender.wait_for("STATUS", contains="dontfrag_active=")
+                assert "dontfrag_active=1" in status.split(), status
+                assert "oversize_send_drops=0" in status.split(), status
+        finally:
+            close_peers(peers)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--demo", type=Path, required=True)
     parser.add_argument("--arq-first-only", action="store_true")
+    parser.add_argument("--rtp-only", action="store_true")
     args = parser.parse_args()
     demo = args.demo.resolve()
+    if args.rtp_only:
+        run_rtp_bridge(demo, ts_pkts=7, payload_size=1328, dont_fragment=True)
+        run_rtp_bridge(demo, ts_pkts=6, payload_size=1140, dont_fragment=False)
+        for bad in (
+            b"\x40\x21" + b"\x00" * 10 + b"\x47" + b"\x00" * 187,  # V=1
+            b"\x80\x60" + b"\x00" * 10 + b"\x47" + b"\x00" * 187,  # PT=96
+            b"\x80\x21" + b"\x00" * 10 + b"\x00" * 188,            # bad sync
+            b"\x80\x21" + b"\x00" * 10 + (b"\x47" + b"\x00" * 187) * 7,  # >1140
+        ):
+            run_rtp_bridge(demo, ts_pkts=6, payload_size=1140, invalid=bad)
+        print("PASS RTP bridge: 1328 B (7 TS + DF), 1140 B (6 TS), invalid RTP rejection")
+        return
     if args.arq_first_only:
         for reverse, encrypted in ((False, False), (True, False), (False, True)):
             run_bridge(demo, reverse=reverse, encrypted=encrypted, arq_first=True)
@@ -464,7 +546,11 @@ def main() -> None:
                   ["--udp-interface", "127.0.0.1"],
                   ["--udp-host", "239.1.2.3", "--udp-ttl", "2"],
                   ["--reconnect", "maybe"],
-                  ["--stats-interval-ms", "0"]):
+                  ["--stats-interval-ms", "0"],
+                  ["--payload-format", "bogus"],
+                  ["--payload-size", "1328"],
+                  ["--payload-format", "rtp", "--payload-size", "199"],
+                  ["--payload-format", "rtp", "--payload-size", "1457"]):
         environment = os.environ.copy()
         environment.pop("ROBOTWEAX_UNSET_TEST_SECRET", None)
         rejected = subprocess.run(
@@ -490,7 +576,16 @@ def main() -> None:
     for restart_sender in (False, True):
         run_bridge(demo, rendezvous=True, restart_sender=restart_sender)
     run_failure_policy(demo)
-    print("PASS UDP->SRT->UDP: exact datagrams, all SRT roles, AES-CTR, multicast, stats, reconnect, invalid payload rejection")
+    run_rtp_bridge(demo, ts_pkts=7, payload_size=1328, dont_fragment=True)
+    run_rtp_bridge(demo, ts_pkts=6, payload_size=1140, dont_fragment=False)
+    for bad_rtp in (
+        b"\x40\x21" + b"\x00" * 10 + b"\x47" + b"\x00" * 187,
+        b"\x80\x60" + b"\x00" * 10 + b"\x47" + b"\x00" * 187,
+        b"\x80\x21" + b"\x00" * 10 + b"\x00" * 188,
+        b"\x80\x21" + b"\x00" * 10 + (b"\x47" + b"\x00" * 187) * 7,
+    ):
+        run_rtp_bridge(demo, ts_pkts=6, payload_size=1140, invalid=bad_rtp)
+    print("PASS UDP->SRT->UDP: exact datagrams, RTP (1140/1328 B + DF), all SRT roles, AES-CTR, multicast, stats, reconnect, invalid payload rejection")
 
 
 if __name__ == "__main__":

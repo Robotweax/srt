@@ -638,7 +638,7 @@ class GroupInteropUnitTests(unittest.TestCase):
         self.assertFalse(
             run_group_interop.has_valid_group_callback(
                 baseline.replace(
-                    '"callback_calls":2', '"callback_calls":1'
+                    '"callback_calls":2', '"callback_calls":3'
                 ),
                 [4001, 4002],
             )

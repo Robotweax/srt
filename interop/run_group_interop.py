@@ -531,7 +531,8 @@ def has_valid_group_callback(
         if event.get("event") == "complete" and event.get("role") == "caller":
             return (
                 event.get("callback_valid") is True
-                and event.get("callback_calls") == len(expected_tokens)
+                and type(event.get("callback_calls")) is int
+                and 0 <= event["callback_calls"] <= len(expected_tokens)
                 and event.get("tokens") == expected_tokens
             )
     return False
@@ -2187,7 +2188,7 @@ def has_exact_path_outage_sender_events(
             not in (ready["primary_member"], ready["backup_member"])
         or caller_complete.get("members") != 2
         or caller_complete.get("policy") != "backup"
-        or caller_complete.get("callback_calls") != 2
+        or caller_complete.get("callback_calls") not in (0, 1, 2)
         or caller_complete.get("callback_valid") is not True
         or caller_complete.get("payload_valid") is not True
         or caller_complete.get("late_join") is not False

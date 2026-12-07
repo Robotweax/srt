@@ -42,11 +42,20 @@ namespace {
     const Error tos_result =
         socket.set_ip_type_of_service(options.ip_type_of_service);
     if (tos_result == Error::unsupported) {
-        return options.ip_type_of_service_explicit
-            ? fail(SRT_EINVOP) : 0;
-    }
-    if (tos_result != Error::none) {
+        if (options.ip_type_of_service_explicit) {
+            return fail(SRT_EINVOP);
+        }
+    } else if (tos_result != Error::none) {
         return fail(SRT_ESOCKFAIL, socket.last_system_error());
+    }
+    if (options.ip_dont_fragment) {
+        const Error df_result = socket.set_dont_fragment(true);
+        if (df_result == Error::unsupported) {
+            return fail(SRT_EINVOP);
+        }
+        if (df_result != Error::none) {
+            return fail(SRT_ESOCKFAIL, socket.last_system_error());
+        }
     }
     // Multicast dispatch transmits from this same socket, so its multicast
     // hop limit, outgoing interface and loopback are configured here. The
@@ -173,6 +182,7 @@ struct BindingEntry {
     std::int32_t udp_receive_buffer_bytes = 0;
     std::int32_t ip_time_to_live = 64;
     std::int32_t ip_type_of_service = 0xB8;
+    bool ip_dont_fragment = false;
     std::array<char, maximum_network_device_name_size> bound_device{};
     std::uint8_t bound_device_size = 0;
     bool reusable = false;
@@ -231,22 +241,19 @@ public:
                 if (entry.acquired_reuseport) {
                     return fail(SRT_EBINDCONFLICT);
                 }
-                if (identical_binding(requested,
-                        effective_ipv6_only,
-                        entry.endpoint,
-                        entry.ipv6_only)
-                    && socket.public_options.reuse_address
-                    && entry.reusable
-                    && socket.public_options
-                            .udp_send_buffer_bytes
+                if (identical_binding(requested, effective_ipv6_only,
+                        entry.endpoint, entry.ipv6_only)
+                    && socket.public_options.reuse_address && entry.reusable
+                    && socket.public_options.udp_send_buffer_bytes
                         == entry.udp_send_buffer_bytes
-                    && socket.public_options
-                            .udp_receive_buffer_bytes
+                    && socket.public_options.udp_receive_buffer_bytes
                         == entry.udp_receive_buffer_bytes
                     && socket.public_options.ip_time_to_live
                         == entry.ip_time_to_live
                     && socket.public_options.ip_type_of_service
                         == entry.ip_type_of_service
+                    && socket.public_options.ip_dont_fragment
+                        == entry.ip_dont_fragment
                     && socket.public_options.bound_device_size
                         == entry.bound_device_size
                     && socket.public_options.bound_device
@@ -419,6 +426,19 @@ private:
                 SRT_ESOCKFAIL,
                 channel.socket.last_system_error());
         }
+        if (requested.is_ipv6()) {
+            if (socket.public_options.ipv6_only != -1
+                && channel.socket.set_ipv6_only(
+                       socket.public_options.ipv6_only != 0)
+                    != Error::none) {
+                return fail(SRT_ESOCKFAIL, channel.socket.last_system_error());
+            }
+            const UdpIntegerOptionResult actual = channel.socket.ipv6_only();
+            if (!actual) {
+                return fail(SRT_ESOCKFAIL, actual.system_error);
+            }
+            effective_ipv6_only = actual.value;
+        }
         if (apply_native_network_options(
                 socket.public_options, channel.socket)
             == SRT_ERROR) {
@@ -439,22 +459,6 @@ private:
             }
         }
 
-        if (requested.is_ipv6()) {
-            if (socket.public_options.ipv6_only != -1
-                && channel.socket.set_ipv6_only(
-                       socket.public_options.ipv6_only != 0)
-                    != Error::none) {
-                return fail(SRT_ESOCKFAIL,
-                    channel.socket.last_system_error());
-            }
-            const UdpIntegerOptionResult actual =
-                channel.socket.ipv6_only();
-            if (!actual) {
-                return fail(
-                    SRT_ESOCKFAIL, actual.system_error);
-            }
-            effective_ipv6_only = actual.value;
-        }
         return 0;
     }
 
@@ -474,6 +478,7 @@ private:
                     socket.public_options.udp_receive_buffer_bytes,
                 .ip_time_to_live = socket.public_options.ip_time_to_live,
                 .ip_type_of_service = socket.public_options.ip_type_of_service,
+                .ip_dont_fragment = socket.public_options.ip_dont_fragment,
                 .bound_device = socket.public_options.bound_device,
                 .bound_device_size = socket.public_options.bound_device_size,
                 .reusable = socket.public_options.reuse_address,

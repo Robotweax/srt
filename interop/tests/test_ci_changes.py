@@ -17,6 +17,65 @@ import ci_changes  # noqa: E402
 
 
 class CiChangeClassifierTests(unittest.TestCase):
+    def test_fuzz_target_dependencies_select_fuzz_smoke(self) -> None:
+        for stem in (
+            "src/compat/hybrid/hybrid_control",
+            "src/compat/hybrid/hybrid_exchange",
+            "src/compat/hybrid/hybrid_native",
+            "src/connection_group",
+            "src/implementation_identity",
+            "src/standby_rtt",
+        ):
+            header = stem if "/compat/" in stem else stem.replace(
+                "src/", "include/robotweax/srt/", 1
+            )
+            for path in (stem + ".cpp", header + ".hpp"):
+                with self.subTest(path=path):
+                    self.assertTrue((INTEROP_DIRECTORY.parent / path).is_file())
+                    self.assertTrue(ci_changes.classify([path]).fuzz)
+        self.assertFalse(ci_changes.classify(["src/file.cpp"]).fuzz)
+
+    def test_shared_library_inputs_select_abi_job(self) -> None:
+        for path in (
+            "src/c_api.cpp",
+            "tests/global_lifecycle_probe.cpp",
+            "tests/late_cleanup_main.cpp",
+            "tests/late_cleanup_probe.cpp",
+            "tests/shared_library_lifecycle_probe.cpp",
+            "tests/test_c_api.c",
+            "tests/test_srt_header.c",
+            "tests/verify_shared_library_exports.py",
+            "tests/windows_dll_exit_probe.cpp",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue((INTEROP_DIRECTORY.parent / path).is_file())
+                result = ci_changes.classify([path])
+                self.assertTrue(result.shared)
+                self.assertTrue(result.code)
+                self.assertFalse(result.full)
+                if path.endswith(".py"):
+                    self.assertTrue(result.python)
+                else:
+                    self.assertTrue(result.cpp)
+        self.assertFalse(ci_changes.classify(["src/file.cpp"]).shared)
+
+    def test_group_send_and_readiness_select_thread_sanitizer(self) -> None:
+        for path in (
+            "src/compat/group_api.cpp",
+            "src/compat/group_io_snapshot_buffer.hpp",
+            "src/compat/group_multicast_emitter.cpp",
+            "src/compat/group_packet_encoder.cpp",
+            "src/compat/group_send_coordinator.cpp",
+            "src/compat/message_io.cpp",
+            "src/compat/readiness.cpp",
+            "tests/test_compat_groups.cpp",
+            "tests/test_group_packet_encoder.cpp",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue((INTEROP_DIRECTORY.parent / path).is_file())
+                self.assertTrue(ci_changes.classify([path]).thread_sanitizer)
+        self.assertFalse(ci_changes.classify(["src/file.cpp"]).thread_sanitizer)
+
     def mbedtls_platforms(self, result: ci_changes.ChangeSet) -> list[str]:
         output = dict(line.split("=", 1) for line in result.output_lines())
         return json.loads(output["mbedtls_platforms"])

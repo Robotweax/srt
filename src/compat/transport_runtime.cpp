@@ -1,5 +1,6 @@
 #include "compat/group_receive_retention.hpp"
 #include "compat/transport_runtime.hpp"
+#include "compat/connect_callback_executor.hpp"
 #include "compat/group_runtime_admission.hpp"
 #include "null_packet_deletion.hpp"
 #include "compat/submillisecond_pacing_platform.hpp"
@@ -2217,7 +2218,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     // cadence for budgets of four seconds or longer, and cap idle heartbeat
     // traffic at 100 controls/s for unusually small configured timeouts.
     session_.configure_keepalive_interval(std::clamp<std::uint64_t>(
-        peer_idle_timeout_microseconds_ / 4U, 10'000U, 1'000'000U));
+        peer_idle_budget_microseconds() / 4U, 10'000U, 1'000'000U));
     const std::size_t receive_capacity =
         effective_receive_capacity(configuration);
     session_.configure_efficient_retransmission(
@@ -2239,8 +2240,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
                     ? static_cast<std::uint64_t>(maximum_bandwidth.value)
                     : 0U,
                 .rate_control_interval_microseconds = 10'000,
-                .start_microseconds =
-                    elapsed_microseconds(configuration.origin),
+                .start_microseconds = now_microseconds(),
             },
             configuration.negotiated_options.retransmit_flag);
     } else {
@@ -2617,17 +2617,9 @@ MessageIoResult ConnectionRuntime::try_queue_message_locked(
     }
     if (live_ag1_ && !live_ag1_->member && !peer_closed_ && !broken_
         && !message.empty()) {
-        bool enforce = true;
-#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-        if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
-                == ag1_r6::KeyLifetimeMutant::sender_ignores_limit
-            || ag1_r6::key_lifetime_test_sender_overrun.load(
-                std::memory_order_acquire))
-            enforce = false;
-#endif
         const std::size_t max_payload =
             session_.send_buffer().maximum_payload_size();
-        if (enforce && max_payload != 0U) {
+        if (ag1_enforces_send_limit() && max_payload != 0U) {
             const auto limits = ag1::key_lifetime_limits();
             const std::size_t packet_count =
                 (message.size() + max_payload - 1U) / max_payload;
@@ -3401,8 +3393,10 @@ UdpIoResult ConnectionRuntime::send_budgeted_datagram(DatagramChannel& channel,
 {
     const auto send = [&]() noexcept {
         auto sent = channel.send_datagram(bytes, peer_);
-        if (refused_for_size(sent))
+        if (refused_for_size(sent)) {
+            record_oversize_send_drop(bytes.size(), sent.system_error);
             sent = {.bytes_transferred = bytes.size()};
+        }
         return sent;
     };
     if (completion.unicast_repeat_state) {
@@ -3536,7 +3530,7 @@ std::optional<std::chrono::microseconds> ConnectionRuntime::quiet_receive_wait(
     const auto remaining = (std::numeric_limits<std::uint64_t>::max)()
         - last_peer_activity_microseconds_;
     bound(last_peer_activity_microseconds_
-        + std::min(remaining, peer_idle_timeout_microseconds_ + 1U));
+        + std::min(remaining, peer_idle_expiry_microseconds() + 1U));
     if (const auto deadline = session_.next_sender_retirement_deadline()) {
         bound(*deadline);
     }
@@ -3575,7 +3569,7 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
     const auto remaining = std::numeric_limits<std::uint64_t>::max()
         - last_peer_activity_microseconds_;
     bound(last_peer_activity_microseconds_
-        + std::min(remaining, peer_idle_timeout_microseconds_ + 1U));
+        + std::min(remaining, peer_idle_expiry_microseconds() + 1U));
     if (const auto deadline = session_.next_sender_retirement_deadline())
         bound(*deadline);
     if (const auto deadline = session_.next_receive_delivery_time()) {
@@ -3870,6 +3864,10 @@ bool ConnectionRuntime::flush_send_stage() noexcept
     // Exactly the accepted prefix completes, in submission order. A datagram
     // refused for its size counts as lost on the path and completes with it.
     const bool refused = accepted < count && refused_for_size(rejection);
+    if (refused) {
+        record_oversize_send_drop(
+            datagram(accepted).size(), rejection.system_error);
+    }
     const std::size_t completed = accepted + (refused ? 1U : 0U);
     completing_staged_datagram_ = true;
     for (std::size_t index = 0; index < completed; ++index) {
@@ -4068,7 +4066,7 @@ bool ConnectionRuntime::defer_send_error(
         // A route can recover without replacing the UDP socket. Keep its
         // datagram in the FIFO, but do not retry a persistent failure forever
         // while inbound traffic continues to refresh the peer idle timer.
-        const auto retry_window = std::min(peer_idle_timeout_microseconds_,
+        const auto retry_window = std::min(peer_idle_budget_microseconds(),
             maximum_transient_send_retry_microseconds);
         if (now >= *transient_send_failure_since_
             && now - *transient_send_failure_since_ >= retry_window) {
@@ -4232,6 +4230,13 @@ bool ConnectionRuntime::send_actions(
 {
     for (std::size_t index = 0; index < actions.size; ++index) {
         const auto& action = actions.values[index];
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        // Sender drops consume sequence positions even if the DATA was
+        // never selected. In particular a drop can retire the final position.
+        if (action.sender_drop_reason != SenderDropReason::none)
+            (void)note_ag1_sender_position_locked(
+                action.drop.sequences.last, now);
+#endif
         switch (action.sender_drop_reason) {
         case SenderDropReason::message_ttl:
             statistics_.note_sender_message_ttl_drop(
@@ -5012,7 +5017,7 @@ bool ConnectionRuntime::service_key_rotation(
         // retries beyond half the locally configured peer-idle horizon. Large
         // legitimate RTT profiles can raise that horizon without changing keys.
         const auto retry_ceiling = std::max<std::uint64_t>(
-            10'000U, peer_idle_timeout_microseconds_ / 2U);
+            10'000U, peer_idle_budget_microseconds() / 2U);
         cached_key_retry_interval_ = rtt_has_sample
             ? std::min(retry_ceiling,
                   std::max<std::uint64_t>(10'000U, 3ULL * rtt_smoothed / 2ULL))
@@ -5020,7 +5025,7 @@ bool ConnectionRuntime::service_key_rotation(
         // Cover two lost attempts, a successful round trip and scheduling/RTT
         // variation. A bounded observed peak also counts TTL/group sequence gaps.
         const std::uint64_t horizon =
-            std::min<std::uint64_t>(peer_idle_timeout_microseconds_,
+            std::min<std::uint64_t>(peer_idle_budget_microseconds(),
                 (rtt_has_sample ? rtt_smoothed : 100'000U)
                     + 2U * cached_key_retry_interval_ + 4ULL * rtt_variation
                     + 10'000U);
@@ -5466,6 +5471,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
 #endif
         peer_closed_ = true;
         broken_ = true;
+        if (break_callback_)
+            std::exchange(break_callback_, {})->notify();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         if (hybrid_service_)
             hybrid_service_->close(hybrid::NativeService::Failure::lifetime);
@@ -6544,7 +6551,7 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
             return pending_send_poll_result(now);
         }
         const std::uint64_t interval = std::clamp<std::uint64_t>(
-            peer_idle_timeout_microseconds_ / 4U, 10'000U, 1'000'000U);
+            peer_idle_budget_microseconds() / 4U, 10'000U, 1'000'000U);
         if (ag1_precommit_next_keepalive_us_ == 0U) {
             ag1_precommit_next_keepalive_us_ = now + interval;
         }
@@ -6579,11 +6586,11 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
 #endif
     if (now > last_peer_activity_microseconds_
         && now - last_peer_activity_microseconds_
-            > peer_idle_timeout_microseconds_) {
+            > peer_idle_expiry_microseconds()) {
         notify_idle_expiry_locked(now);
         idle_retirement_deadline_ = Clock::now()
             + std::chrono::microseconds {std::min<std::uint64_t>(
-                peer_idle_timeout_microseconds_, 30'000'000U)};
+                peer_idle_budget_microseconds(), 30'000'000U)};
         break_locked(0);
         return {};
     }
@@ -6792,29 +6799,10 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         if (crypto_ != nullptr && crypto_->enabled() && !retransmission) {
             candidate = session_.send_buffer().peek_new_packet();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-            if (live_ag1_ && !live_ag1_->member && candidate.has_value()) {
-                const auto limits = ag1::key_lifetime_limits();
-                const auto position = ag1::key_lifetime_position(
-                    candidate->header.sequence.value(), ag1_send_base_);
-                bool enforce = true;
-#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-                if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
-                        == ag1_r6::KeyLifetimeMutant::sender_ignores_limit
-                    || ag1_r6::key_lifetime_test_sender_overrun.load(
-                        std::memory_order_acquire))
-                    enforce = false;
-#endif
-                if (enforce && position >= limits.positions)
-                    begin_ag1_send_end_locked(packet_time);
-                if (enforce && position > limits.positions)
-                    break; // Nothing beyond the limit is ever sent.
-                if (position > ag1_sent_position_) {
-                    ag1_sent_position_ = position;
-                    if (live_ag1_->end)
-                        live_ag1_->end->position.store(
-                            position, std::memory_order_release);
-                }
-            }
+            if (candidate
+                && !note_ag1_sender_position_locked(
+                    candidate->header.sequence, packet_time))
+                break;
 #endif
             if (candidate.has_value() && !candidate->canonical_group) {
                 observe_key_sequence_position(
@@ -7012,7 +7000,7 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         }
         const auto maximum = (std::numeric_limits<std::uint64_t>::max)();
         const auto timeout = last_peer_activity_microseconds_
-            + std::min(peer_idle_timeout_microseconds_ + 1U,
+            + std::min(peer_idle_expiry_microseconds() + 1U,
                 maximum - last_peer_activity_microseconds_);
         auto deadline =
             std::min(timeout, session_.next_control_deadline(current));
@@ -7258,6 +7246,40 @@ void ConnectionRuntime::note_ag1_terminal_locked(bool by_peer_shutdown) noexcept
         ag1_end_pending_.store(true, std::memory_order_release);
 }
 
+bool ConnectionRuntime::ag1_enforces_send_limit() const noexcept
+{
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    return ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+        != ag1_r6::KeyLifetimeMutant::sender_ignores_limit
+        && !ag1_r6::key_lifetime_test_sender_overrun.load(
+            std::memory_order_acquire);
+#else
+    return true;
+#endif
+}
+
+bool ConnectionRuntime::note_ag1_sender_position_locked(
+    SequenceNumber sequence, std::uint64_t now) noexcept
+{
+    if (!live_ag1_ || live_ag1_->member)
+        return true;
+    const auto position =
+        ag1::key_lifetime_position(sequence.value(), ag1_send_base_);
+    const auto limit = ag1::key_lifetime_limits().positions;
+    if (ag1_enforces_send_limit()) {
+        if (position >= limit)
+            begin_ag1_send_end_locked(now);
+        if (position > limit)
+            return false;
+    }
+    if (position > ag1_sent_position_) {
+        ag1_sent_position_ = position;
+        if (live_ag1_->end)
+            live_ag1_->end->position.store(position, std::memory_order_release);
+    }
+    return true;
+}
+
 void ConnectionRuntime::begin_ag1_send_end_locked(std::uint64_t now) noexcept
 {
     if (ag1_send_ended_)
@@ -7437,6 +7459,8 @@ void ConnectionRuntime::break_locked(int system_error) noexcept
     statistics_.update_send_duration(now, false);
     terminate_standby_rtt();
     broken_ = true;
+    if (break_callback_)
+        std::exchange(break_callback_, {})->notify();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (hybrid_service_)
         hybrid_service_->close(hybrid::NativeService::Failure::lifetime);
@@ -7470,6 +7494,16 @@ void ConnectionRuntime::notify_channel_receive_release() noexcept
     }
 }
 
+void ConnectionRuntime::arm_break_callback(
+    std::shared_ptr<ConnectionBreakCallback> callback) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (broken_)
+        callback->notify();
+    else
+        break_callback_ = std::move(callback);
+}
+
 void ConnectionRuntime::mark_broken(int system_error) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -7494,6 +7528,9 @@ void ConnectionRuntime::disconnect_peer() noexcept
 bool ConnectionRuntime::report_peer_error(
     std::int32_t error_code) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    Ag1EndFlush ag1_end_flush {*this};
+#endif
     std::unique_lock lock(mutex_);
     if (locally_closed_ || peer_closed_ || broken_) {
         return false;
@@ -7710,6 +7747,23 @@ ConnectionRuntime::idle_retirement_deadline() const noexcept
     return idle_retirement_deadline_;
 }
 
+void ConnectionRuntime::record_oversize_send_drop(
+    std::size_t bytes, int system_error) noexcept
+{
+    std::lock_guard lock(pmtu_mutex_);
+    ++pmtu_stats_.oversize_send_drops;
+    pmtu_stats_.last_refused_bytes =
+        static_cast<std::uint32_t>(std::min<std::size_t>(bytes, UINT32_MAX));
+    pmtu_stats_.last_system_error =
+        system_error > 0 ? static_cast<std::uint32_t>(system_error) : 0U;
+}
+
+ROBOTWEAX_SRT_PMTU_STATS_V1 ConnectionRuntime::pmtu_statistics() const noexcept
+{
+    std::lock_guard lock(pmtu_mutex_);
+    return pmtu_stats_;
+}
+
 ROBOTWEAX_SRT_NPD_STATS_V1 ConnectionRuntime::npd_statistics() const noexcept
 {
     std::lock_guard lock(mutex_);
@@ -7799,8 +7853,7 @@ SocketReadinessSnapshot ConnectionRuntime::readiness_snapshot(
     } else {
         readiness.read_wakeup = wakeup;
     }
-    if (!locally_closed_ && !peer_closed_ && !broken_ && !group_send_state_
-        && (peer_error_pending_ || session_.send_buffer().available() != 0U)) {
+    if (writable_locked()) {
         readiness.events |= SRT_EPOLL_OUT;
     }
     return readiness;
@@ -7808,11 +7861,16 @@ SocketReadinessSnapshot ConnectionRuntime::readiness_snapshot(
 
 bool ConnectionRuntime::writable() const noexcept
 {
+    std::lock_guard lock(mutex_);
+    return writable_locked();
+}
+
+bool ConnectionRuntime::writable_locked() const noexcept
+{
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_ && live_ag1_->member)
+    if (live_ag1_ && (live_ag1_->member || ag1_send_ended_))
         return false;
 #endif
-    std::lock_guard lock(mutex_);
     return !locally_closed_ && !peer_closed_ && !broken_ && !group_send_state_
         && (peer_error_pending_ || session_.send_buffer().available() != 0U);
 }
@@ -7949,8 +8007,8 @@ RuntimeStatisticsSnapshot ConnectionRuntime::statistics(
             saturated_add(send_buffer.buffered_payload_bytes(),
                 saturated_multiply(sender_packets, packet_header_bytes)),
         .sender_buffer_milliseconds = send_buffer.buffered_span_milliseconds(),
-        .sender_buffer_available_bytes = saturated_multiply(
-            send_buffer.capacity() - sender_packets, maximum_segment),
+        .sender_buffer_available_bytes =
+            saturated_multiply(send_buffer.available(), maximum_segment),
         .sender_tsbpd_delay_milliseconds =
             live_options.peer_receive_delay_milliseconds,
         .receiver_buffer_packets = receiver_packets,
@@ -7964,12 +8022,6 @@ RuntimeStatisticsSnapshot ConnectionRuntime::statistics(
     };
     if (!instantaneous) {
         statistics_.apply_average_buffers(values);
-        values.sender_buffer_available_bytes =
-            saturated_multiply(
-                send_buffer.capacity()
-                    - std::min(send_buffer.capacity(),
-                        values.sender_buffer_packets),
-                maximum_segment);
     }
     return statistics_.snapshot(
         now, values, clear_interval);
@@ -7998,6 +8050,27 @@ ROBOTWEAX_SRT_RTTDATA_V1 ConnectionRuntime::rtt_data() const noexcept
         result.peer_estimate_age_microseconds = now >= *time ? now - *time : 0U;
     }
     return result;
+}
+
+std::uint64_t ConnectionRuntime::peer_idle_expiry_microseconds() const noexcept
+{
+    // libsrt 1.5.7 checks for peer silence after the 17th response
+    // expiration. Each deadline is relative to the last peer response.
+    constexpr std::uint64_t expiration_count = 17;
+    constexpr std::uint64_t minimum_interval = 300'000;
+    const auto& rtt = session_.rtt();
+    const std::uint64_t interval =
+        rtt.smoothed_microseconds() + 4ULL * rtt.variation_microseconds();
+    return std::max(
+        {peer_idle_timeout_microseconds_, expiration_count * minimum_interval,
+            expiration_count * interval + 10'000U});
+}
+
+std::uint64_t ConnectionRuntime::peer_idle_budget_microseconds() const noexcept
+{
+    return peer_idle_timeout_microseconds_ != 0U
+        ? peer_idle_timeout_microseconds_
+        : peer_idle_expiry_microseconds();
 }
 
 RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
@@ -8146,7 +8219,7 @@ void ConnectionRuntime::service_standby_rtt(std::uint64_t now) noexcept
         return;
     const auto maximum = UINT64_MAX;
     const auto idle_deadline = last_peer_activity_microseconds_
-        + std::min(peer_idle_timeout_microseconds_,
+        + std::min(peer_idle_expiry_microseconds(),
             maximum - last_peer_activity_microseconds_);
     const auto request = state.measurement.prepare_request(
         now, idle_deadline, state.lease.generation, eligible);
@@ -8182,7 +8255,7 @@ void ConnectionRuntime::receive_standby_rtt(
     if (pending_datagram_size_ != 0
         || (now >= last_peer_activity_microseconds_
             && now - last_peer_activity_microseconds_
-                >= peer_idle_timeout_microseconds_))
+                >= peer_idle_expiry_microseconds()))
         return;
     // Validate correlation/direction and the per-member bound before charging
     // the process echo budget. Budget contention drops this attempt honestly.

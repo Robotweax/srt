@@ -106,12 +106,31 @@ AEAD_CONTRACT_FILES = {
 API_CONTRACT_FILES = {
     "compat/srt-1.5.7-api.json",
 }
+SHARED_LIBRARY_INPUTS = {
+    "src/c_api.cpp",
+    "tests/global_lifecycle_probe.cpp",
+    "tests/late_cleanup_main.cpp",
+    "tests/late_cleanup_probe.cpp",
+    "tests/shared_library_lifecycle_probe.cpp",
+    "tests/test_c_api.c",
+    "tests/test_srt_header.c",
+    "tests/verify_shared_library_exports.py",
+    "tests/windows_dll_exit_probe.cpp",
+}
 THREAD_TOKENS = {
+    "compat_groups",
     "connection",
     "dispatcher",
     "epoll",
+    "group_api",
+    "group_io_snapshot",
+    "group_multicast_emitter",
+    "group_packet_encoder",
+    "group_send_coordinator",
     "lifecycle",
     "listener",
+    "message_io",
+    "readiness",
     "registry",
     "runtime",
     "socket",
@@ -122,16 +141,22 @@ FUZZ_TOKENS = {
     "acp1",
     "ag1",
     "codec",
+    "connection_group",
     "crypto",
     "extension",
     "fec",
     "handshake",
+    "hybrid_control",
+    "hybrid_exchange",
+    "hybrid_native",
+    "implementation_identity",
     "key_material",
     "npd",
     "packet",
     "peer_authentication",
     "peerauth",
     "session_authentication",
+    "standby_rtt",
 }
 CRYPTO_TOKENS = (
     "crypto",
@@ -1035,6 +1060,14 @@ def classify(
             change_set.enable_broad_validation(include_formal=include_formal)
             if path == "cmake/FindMbedTLS.cmake":
                 change_set.mbedtls_macos = True
+            continue
+        if path in SHARED_LIBRARY_INPUTS:
+            change_set.shared = True
+            if path.endswith(".py"):
+                change_set.code = True
+                change_set.python = True
+            else:
+                enable_cpp(change_set, path)
             continue
         if path.startswith("tests/ffmpeg/"):
             change_set.code = True

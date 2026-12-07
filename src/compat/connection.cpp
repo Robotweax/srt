@@ -1226,6 +1226,8 @@ void publish_connected_state(
             return;
         }
         socket.state = state;
+        if (state == SRTS_CONNECTED && socket.runtime && socket.break_callback)
+            socket.runtime->arm_break_callback(socket.break_callback);
         socket.connect_error = SRT_SUCCESS;
         socket.connect_system_error = 0;
         socket.rejection_reason = SRT_REJ_UNKNOWN;
@@ -1270,45 +1272,54 @@ bool finish_connect(SocketRecord& socket, SRT_SOCKSTATUS state, IpEndpoint peer,
     return false;
 }
 
-void invoke_connect_callback(
-    const std::shared_ptr<SocketRecord>& socket,
-    IpEndpoint peer,
-    int error_code) noexcept
+struct ConnectCallbackArguments {
+    srt_connect_callback_fn* callback;
+    void* opaque;
+    SRTSOCKET handle;
+    int token;
+    IpEndpoint peer;
+
+    void invoke(int error_code) const noexcept
+    {
+        sockaddr_storage peer_address {};
+        int peer_address_size = socket_address_size(peer.family);
+        const sockaddr* callback_peer = nullptr;
+        if (write_ip_endpoint(peer, reinterpret_cast<sockaddr*>(&peer_address),
+                &peer_address_size)
+            == 0) {
+            callback_peer = reinterpret_cast<const sockaddr*>(&peer_address);
+        }
+
+        try {
+            RuntimeCallbackScope callback_scope;
+            callback(opaque, handle, error_code, callback_peer, token);
+        } catch (...) {
+            // A user callback must never terminate the connection worker or
+            // escape across the public C ABI boundary.
+        }
+    }
+};
+
+ConnectCallbackArguments callback_arguments(
+    const SocketRecord& socket, IpEndpoint peer) noexcept
 {
-    srt_connect_callback_fn* callback = nullptr;
-    void* opaque = nullptr;
-    SRTSOCKET handle = SRT_INVALID_SOCK;
-    int token = -1;
+    return {socket.connect_callback, socket.connect_callback_opaque,
+        static_cast<SRTSOCKET>(socket.protocol_socket_id),
+        socket.connect_callback_token, peer};
+}
+
+void invoke_connect_callback(const std::shared_ptr<SocketRecord>& socket,
+    IpEndpoint peer, int error_code) noexcept
+{
+    if (error_code == SRT_SUCCESS || error_code == SRT_ESCLOSED)
+        return;
+    ConnectCallbackArguments args;
     {
         std::lock_guard lock(socket->mutex);
-        callback = socket->connect_callback;
-        opaque = socket->connect_callback_opaque;
-        handle = static_cast<SRTSOCKET>(
-            socket->protocol_socket_id);
-        token = socket->connect_callback_token;
+        args = callback_arguments(*socket, peer);
     }
-    if (callback == nullptr) {
-        return;
-    }
-
-    sockaddr_storage peer_address{};
-    int peer_address_size = socket_address_size(peer.family);
-    const sockaddr* callback_peer = nullptr;
-    if (write_ip_endpoint(peer,
-            reinterpret_cast<sockaddr*>(&peer_address),
-            &peer_address_size)
-        == 0) {
-        callback_peer = reinterpret_cast<const sockaddr*>(
-            &peer_address);
-    }
-
-    try {
-        RuntimeCallbackScope callback_scope;
-        callback(opaque, handle, error_code, callback_peer, token);
-    } catch (...) {
-        // A user callback must never terminate the connection worker or
-        // escape across the public C ABI boundary.
-    }
+    if (args.callback)
+        args.invoke(error_code);
 }
 
 // Replace an unusable KMREQ with the four-byte state the reference
@@ -1344,6 +1355,17 @@ void set_key_material_state_response(
     std::optional<ConnectionRuntime::Configuration> configuration;
     try {
         std::lock_guard lock(socket.mutex);
+        if (socket.connect_callback) {
+            auto args = std::make_shared<ConnectCallbackArguments>(
+                callback_arguments(socket, socket.peer_endpoint));
+            socket.break_callback = std::make_shared<ConnectionBreakCallback>(
+                ConnectCallbackExecutor::Task {
+                    [](void* context, int error) noexcept {
+                        static_cast<ConnectCallbackArguments*>(context)->invoke(
+                            error);
+                    },
+                    std::move(args), SRT_ECONNLOST});
+        }
         SocketOptions runtime_options = socket.native_options;
         runtime_options.constrain_to_address_family(
             socket.peer_endpoint.wire_family());
@@ -2780,7 +2802,8 @@ public:
         // start() is called under the socket mutex, before scheduler admission.
         // Reserve an actual worker now: accepted callbacks must never queue or
         // fall back to running application code on a protocol shard.
-        if (socket_->connect_callback != nullptr) {
+        if (socket_->connect_callback != nullptr
+            && !socket_->public_options.receive_synchronous) {
             const auto executor = acquire_connect_callback_executor();
             if (executor == nullptr
                 || !executor->submit({
@@ -3581,7 +3604,8 @@ private:
             std::lock_guard lock(state_mutex_);
             callback_thread_ = std::this_thread::get_id();
         }
-        invoke_connect_callback(socket_, callback_peer_, error_code);
+        if (callback_reserved_)
+            invoke_connect_callback(socket_, callback_peer_, error_code);
         {
             std::lock_guard lock(socket_->mutex);
             if (socket_->connect_worker.joinable()
@@ -5100,7 +5124,8 @@ private:
             std::lock_guard lock(state_mutex_);
             callback_thread_ = std::this_thread::get_id();
         }
-        invoke_connect_callback(socket_, callback_peer_, error_code);
+        if (callback_reserved_)
+            invoke_connect_callback(socket_, callback_peer_, error_code);
         {
             std::lock_guard lock(socket_->mutex);
             if (socket_->connect_worker.joinable()

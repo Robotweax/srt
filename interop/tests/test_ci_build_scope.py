@@ -26,6 +26,17 @@ def preparation_script() -> str:
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"),
                      "reference preparation runs in POSIX bash")
 class CiBuildScopeTests(unittest.TestCase):
+    def test_mbedtls_backend_builds_and_runs_the_fork_probe(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  mbedtls_backend:\n", 1)[1]
+        step = body.split("- name: Static backend and provider contracts without OpenSSL discovery", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertIn("--target robotweax_srt_tests", step)
+        self.assertIn("robotweax_srt_fork_tests\n", step)
+        selection = re.search(r'-R "([^"]+)"', step)
+        self.assertIsNotNone(selection)
+        self.assertTrue(re.fullmatch(selection.group(1), "robotweax_srt_fork_tests"))
+
     def test_experimental_provider_sources_compile_with_their_own_backend(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         for job, provider in (("mbedtls_backend", "mbedtls"), ("windows_bcrypt", "bcrypt")):
@@ -51,6 +62,30 @@ class CiBuildScopeTests(unittest.TestCase):
             body,
         )
         self.assertIn("TSAN_OPTIONS: halt_on_error=1", body)
+
+    def test_group_send_and_readiness_run_in_thread_sanitizer_job(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  thread_sanitizer:\n", 1)[1]
+        body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
+        build = body.split("- name: Build lifecycle stress suite", 1)[1]
+        build = build.split("      - name:", 1)[0]
+        self.assertIn("\n          robotweax_srt_tests\n", build)
+        step = body.split("- name: Run group send and readiness stress cases", 1)[1]
+        self.assertIn("TSAN_OPTIONS: halt_on_error=1", step)
+        for selection in (
+            "compat_group_coordinator_",
+            "compat_group_encoder_",
+            "compat_group_budget_concurrent_transitions_",
+            "compat_group_close_unblocks_a_send_",
+            "compat_group_epoll_",
+            "compat_group_member_identity_updates_",
+            "compat_epoll_racing_source_bind_sees_publication_or_wake",
+            "compat_readiness_signal_wakes_all_registered_waiters",
+            "compat_channel_fairness_releases_route_lock_before_udp_submission",
+            "compat_channel_receive_slice_invalidates_cache_when_route_changes",
+        ):
+            with self.subTest(selection=selection):
+                self.assertIn(f"./build/robotweax_srt_tests --include {selection}\n", step)
 
     def test_extension_fuzzers_are_built_and_run_in_required_fuzz_job(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

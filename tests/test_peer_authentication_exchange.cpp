@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "connect_state_wait.hpp"
 #include "test.hpp"
 #include "listener_runtime_test_access.hpp"
 #include "peer_authentication.hpp"
@@ -3557,11 +3558,9 @@ TEST(peer_auth_public_sockets_blocking_and_async_bidirectional_data)
             0);
         sockets.listen();
         REQUIRE_EQ(sockets.connect(), 0);
-        REQUIRE(future.wait_for(std::chrono::seconds {3})
-            == std::future_status::ready);
-        const auto result = future.get();
-        REQUIRE_EQ(result.error, SRT_SUCCESS);
-        REQUIRE(result.authenticated);
+        REQUIRE(wait_for_connected_state(sockets.caller));
+        REQUIRE(future.wait_for(std::chrono::seconds {0})
+            == std::future_status::timeout);
         const bool blocking_receive = true;
         REQUIRE_EQ(srt_setsockflag(sockets.caller, SRTO_RCVSYN,
                        &blocking_receive, sizeof(blocking_receive)),
@@ -3648,11 +3647,16 @@ TEST(peer_auth_public_caller_rejection_never_publishes_authenticated_peer)
             REQUIRE_EQ(sockets.connect(), nonblocking ? 0 : SRT_ERROR);
             if (!nonblocking)
                 REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
-            REQUIRE(future.wait_for(std::chrono::seconds {3})
-                == std::future_status::ready);
-            const auto result = future.get();
-            REQUIRE_EQ(result.error, SRT_ESECFAIL);
-            REQUIRE(!result.authenticated);
+            if (nonblocking) {
+                REQUIRE(future.wait_for(std::chrono::seconds {3})
+                    == std::future_status::ready);
+                const auto result = future.get();
+                REQUIRE_EQ(result.error, SRT_ESECFAIL);
+                REQUIRE(!result.authenticated);
+            } else {
+                REQUIRE(future.wait_for(std::chrono::seconds {0})
+                    == std::future_status::timeout);
+            }
             REQUIRE_EQ(srt_accept(sockets.listener, nullptr, nullptr),
                 SRT_INVALID_SOCK);
             REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
@@ -3692,11 +3696,16 @@ TEST(peer_auth_public_caller_reports_listener_application_rejection)
         REQUIRE_EQ(sockets.connect(), nonblocking ? 0 : SRT_ERROR);
         if (!nonblocking)
             REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ECONNREJ);
-        REQUIRE(future.wait_for(std::chrono::seconds {3})
-            == std::future_status::ready);
-        const auto result = future.get();
-        REQUIRE_EQ(result.error, SRT_ECONNREJ);
-        REQUIRE(!result.authenticated);
+        if (nonblocking) {
+            REQUIRE(future.wait_for(std::chrono::seconds {3})
+                == std::future_status::ready);
+            const auto result = future.get();
+            REQUIRE_EQ(result.error, SRT_ECONNREJ);
+            REQUIRE(!result.authenticated);
+        } else {
+            REQUIRE(future.wait_for(std::chrono::seconds {0})
+                == std::future_status::timeout);
+        }
         REQUIRE_EQ(
             srt_getrejectreason(sockets.caller), SRT_REJC_PREDEFINED + 403);
     }
@@ -3729,11 +3738,14 @@ TEST(peer_auth_public_caller_timeout_and_close_cancel_pending_setup)
         REQUIRE(blackhole.wait_readable(1000).ready);
         if (cancel)
             REQUIRE_EQ(srt_close(sockets.caller), 0);
-        REQUIRE(future.wait_for(std::chrono::seconds {3})
-            == std::future_status::ready);
-        const auto result = future.get();
-        REQUIRE_EQ(result.error, cancel ? SRT_ESCLOSED : SRT_ENOSERVER);
-        REQUIRE(!result.authenticated);
+        if (cancel) {
+            REQUIRE(future.wait_for(std::chrono::seconds {0})
+                == std::future_status::timeout);
+        } else {
+            REQUIRE(future.wait_for(std::chrono::seconds {3})
+                == std::future_status::ready);
+            REQUIRE_EQ(future.get().error, SRT_ENOSERVER);
+        }
     }
 }
 
@@ -3965,11 +3977,10 @@ TEST(peer_auth_public_caller_gates_publication_without_shifting_receive_clock)
             std::this_thread::sleep_for(std::chrono::milliseconds {700});
             release = true;
         }
-        REQUIRE(future.wait_for(std::chrono::seconds {3})
-            == std::future_status::ready);
-        const auto result = future.get();
-        REQUIRE_EQ(result.error, cancel ? SRT_ESCLOSED : SRT_SUCCESS);
-        REQUIRE_EQ(result.authenticated, !cancel);
+        if (!cancel)
+            REQUIRE(wait_for_connected_state(sockets.caller));
+        REQUIRE(future.wait_for(std::chrono::seconds {0})
+            == std::future_status::timeout);
         REQUIRE(!io_failed);
         if (!cancel) {
             const bool synchronous = true;
@@ -4405,13 +4416,15 @@ TEST(peer_auth_public_queued_setup_obeys_deadline_and_close)
         REQUIRE(result.wait_for(std::chrono::milliseconds {150})
             == std::future_status::timeout);
         gate->release();
-        REQUIRE(result.wait_for(std::chrono::seconds {2})
-            == std::future_status::ready);
-        const auto observed = result.get();
-        REQUIRE_EQ(observed.error, cancel ? SRT_ESCLOSED : SRT_ENOSERVER);
-        REQUIRE(!observed.authenticated);
-        if (cancel)
+        if (cancel) {
             REQUIRE_EQ(closing.get(), 0);
+            REQUIRE(result.wait_for(std::chrono::seconds {0})
+                == std::future_status::timeout);
+        } else {
+            REQUIRE(result.wait_for(std::chrono::seconds {2})
+                == std::future_status::ready);
+            REQUIRE_EQ(result.get().error, SRT_ENOSERVER);
+        }
         // No induction was sent after queue expiry or cancellation.
         REQUIRE(!sink.wait_readable(20).ready);
         {
@@ -9786,11 +9799,15 @@ TEST(
     REQUIRE_EQ(srt_sendmsg2(socket, "x", 1, nullptr), SRT_ERROR);
 
     held.allow.store(true);
-    REQUIRE(completed.wait_for(std::chrono::seconds(1))
-        == std::future_status::ready);
-    const auto result = completed.get();
-    REQUIRE_EQ(result.error, SRT_SUCCESS);
-    REQUIRE(result.authenticated);
+    REQUIRE(wait_for_connected_state(socket));
+    REQUIRE(completed.wait_for(std::chrono::seconds {0})
+        == std::future_status::timeout);
+    std::array<std::byte, 64> identity {};
+    int identity_size = identity.size();
+    REQUIRE_EQ(srt_getsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_PEER,
+                   identity.data(), &identity_size),
+        0);
+    REQUIRE_EQ(identity, public_key(2));
     robotweax_srt_private_ag1_prepared_v1* member = nullptr;
     robotweax_srt_private_ag1_snapshot_v1 snapshot {};
     REQUIRE_EQ(robotweax_srt_private_ag1_take_prepared_v1(

@@ -201,7 +201,7 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
     const auto group = std::ranges::find_if(live_groups_, matches_channel);
     if (snapshot.operation == 2) {
         if (group == live_groups_.end() || group->second.closing
-            || group->second.retiring_incumbent
+            || group->second.retiring_incumbent_slot
             || !std::ranges::equal(
                 group->second.binding.incarnation, snapshot.incarnation)
             || !std::ranges::equal(group->second.binding.verified_key_id,
@@ -353,6 +353,8 @@ std::optional<GroupRegistry::LiveGroupView> GroupRegistry::live_group_view(
 void GroupRegistry::remove_live_member(
     const ag1::PreparedMember::Snapshot& snapshot) noexcept
 {
+    if (snapshot.slot > 1)
+        return;
     std::unique_lock lock(mutex_);
     auto found = live_groups_.find(snapshot.listener_group_socket);
     if (found == live_groups_.end())
@@ -360,7 +362,7 @@ void GroupRegistry::remove_live_member(
     const auto receive = found->second.receive;
     std::unique_lock group_lock(receive->mutex);
     auto& slots = receive->live_ag1_slots;
-    const auto& retiring = slots[snapshot.slot].member;
+    const auto retiring = slots[snapshot.slot].member;
     if (!retiring || receive->generation != snapshot.group_generation
         || retiring->reservation().member_generation
             != snapshot.member_generation)
@@ -370,30 +372,40 @@ void GroupRegistry::remove_live_member(
     if (retiring->published_generation() != 0 && sibling
         && sibling->published_generation() == 0) {
         // Keep the incumbent visible until the joining handle is resolved.
-        found->second.retiring_incumbent = true;
+        found->second.retiring_incumbent_slot = snapshot.slot;
         joining = sibling;
         group_lock.unlock();
         lock.unlock();
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+        if (before_join_cancel_for_testing_)
+            before_join_cancel_for_testing_(before_join_cancel_context_);
+#endif
         (void)joining->cancel();
         lock.lock();
         found = live_groups_.find(snapshot.listener_group_socket);
-        if (found == live_groups_.end())
-            return;
-        group_lock.lock();
+        if (found != live_groups_.end() && found->second.receive == receive)
+            group_lock.lock();
     }
-    const bool was_published = retiring->published_generation() != 0;
-    found->second.was_published |= was_published;
-    slots[snapshot.slot] = {};
-    if (joining)
-        found->second.retiring_incumbent = false;
-    if (!slots[0].member && !slots[1].member) {
-        receive->closed = true;
-        // A private unpublished handle must leave no observable tombstone.
-        if (found->second.was_published)
-            closed_handles_.remember(receive->handle);
-        live_groups_.erase(found);
+
+    bool was_published = false;
+    // Another removal may have advanced this slot while we cancelled its
+    // sibling. Only commit the removal for the original group and owner.
+    if (group_lock.owns_lock() && slots[snapshot.slot].member == retiring) {
+        was_published = retiring->published_generation() != 0;
+        found->second.was_published |= was_published;
+        slots[snapshot.slot] = {};
+        if (found->second.retiring_incumbent_slot == snapshot.slot)
+            found->second.retiring_incumbent_slot.reset();
+        if (!slots[0].member && !slots[1].member) {
+            receive->closed = true;
+            // A private unpublished handle must leave no observable tombstone.
+            if (found->second.was_published)
+                closed_handles_.remember(receive->handle);
+            live_groups_.erase(found);
+        }
     }
-    group_lock.unlock();
+    if (group_lock.owns_lock())
+        group_lock.unlock();
     lock.unlock();
     if (was_published)
         ReadinessSignal::notify(*receive->readiness_source);
@@ -897,7 +909,9 @@ int GroupRegistry::get_io_option(
         return SRT_ERROR;
     }
     if (option == SRTO_ROBOTWEAX_NPD_POLICY
-        || option == SRTO_ROBOTWEAX_NPD_STATS) {
+        || option == SRTO_ROBOTWEAX_NPD_STATS
+        || option == SRTO_ROBOTWEAX_DONTFRAG
+        || option == SRTO_ROBOTWEAX_PMTU_STATS) {
         set_last_error(SRT_EINVOP);
         return SRT_ERROR;
     }
@@ -1125,6 +1139,8 @@ int GroupRegistry::set_io_option(SRTSOCKET group, SRT_SOCKOPT option,
     }
     if (option == SRTO_ROBOTWEAX_NPD_STATS
         || option == SRTO_ROBOTWEAX_NPD_POLICY
+        || option == SRTO_ROBOTWEAX_DONTFRAG
+        || option == SRTO_ROBOTWEAX_PMTU_STATS
         || option == SRTO_ROBOTWEAX_ACP1_ACTIVE
         || option == SRTO_ROBOTWEAX_PATHID
         || option == SRTO_ROBOTWEAX_PEER_IDENTITY

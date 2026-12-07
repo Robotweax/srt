@@ -387,7 +387,7 @@ TEST(
     wrong.sequence = initial.next();
     REQUIRE_EQ(Admission::try_apply(ticket, wrong), Application::stale);
     wrong = report;
-    wrong.disposition = GroupMulticastEmitter::Disposition::expired;
+    wrong.disposition = GroupMulticastEmitter::Disposition::failed;
     REQUIRE_EQ(Admission::try_apply(ticket, wrong), Application::not_submitted);
     wrong = report;
     wrong.completed_at = f.origin - 1ns;

@@ -166,23 +166,6 @@ void observe_group_connect(
     callbacks.events.push_back(event);
 }
 
-bool wait_for_group_callbacks(
-    GroupConnectCallbacks& callbacks, std::size_t expected)
-{
-    const auto deadline = std::chrono::steady_clock::now()
-        + std::chrono::seconds{2};
-    while (std::chrono::steady_clock::now() < deadline) {
-        {
-            std::lock_guard lock(callbacks.mutex);
-            if (callbacks.events.size() >= expected) {
-                return true;
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds{5});
-    }
-    return false;
-}
-
 bool wait_for_listener_callbacks(
     ListenerMetadataObservation& observation, std::size_t expected)
 {
@@ -200,29 +183,19 @@ bool wait_for_listener_callbacks(
     return false;
 }
 
-bool callbacks_match(
-    GroupConnectCallbacks& callbacks,
-    const SRT_SOCKGROUPCONFIG* endpoints,
-    std::size_t endpoint_count)
+bool callbacks_match(const std::vector<ConnectEvent>& events,
+    const SRT_SOCKGROUPCONFIG* endpoints, std::size_t endpoint_count)
 {
-    std::lock_guard lock(callbacks.mutex);
-    if (callbacks.events.size() != endpoint_count) {
-        return false;
-    }
-    for (std::size_t index = 0; index < endpoint_count; ++index) {
-        const auto& endpoint = endpoints[index];
-        const auto matching = std::count_if(
-            callbacks.events.begin(), callbacks.events.end(),
-            [&endpoint](const ConnectEvent& event) {
-                return event.socket == endpoint.id
-                    && event.error_code == SRT_SUCCESS
-                    && event.peer_family == AF_INET
-                    && event.token == endpoint.token
-                    && event.socket_state == SRTS_CONNECTED;
-            });
-        if (matching != 1) {
+    for (auto it = events.begin(); it != events.end(); ++it) {
+        const auto matches = [&](const SRT_SOCKGROUPCONFIG& endpoint) {
+            return it->socket == endpoint.id && it->token == endpoint.token;
+        };
+        if (it->error_code != SRT_ECONNLOST || it->peer_family != AF_INET
+            || std::none_of(endpoints, endpoints + endpoint_count, matches)
+            || std::any_of(events.begin(), it, [&](const ConnectEvent& prior) {
+                   return prior.socket == it->socket;
+               }))
             return false;
-        }
     }
     return true;
 }
@@ -2012,11 +1985,6 @@ int run_caller(const sockaddr_storage& address, int address_size,
             return 5;
         }
     }
-    const bool callback_complete =
-        wait_for_group_callbacks(callbacks, final_callback_count);
-    const bool callback_valid = callback_complete
-        && callbacks_match(
-            callbacks, endpoints.data(), final_callback_count);
     if (!peer_error && !path_outage
         && (group_type == SRT_GTYPE_BROADCAST
             || group_type == SRT_GTYPE_BACKUP)) {
@@ -2032,10 +2000,13 @@ int run_caller(const sockaddr_storage& address, int address_size,
             return 5;
         }
     }
+    bool callback_valid = false;
     std::size_t callback_calls = 0;
     {
         std::lock_guard lock(callbacks.mutex);
         callback_calls = callbacks.events.size();
+        callback_valid = callbacks_match(
+            callbacks.events, endpoints.data(), final_callback_count);
     }
     std::cout << "{\"event\":\"complete\",\"role\":\"caller\","
               << "\"group\":" << group.value

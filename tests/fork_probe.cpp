@@ -5,6 +5,12 @@
 #include "compat/socket_registry.hpp"
 #include "compat/socket_readiness.hpp"
 
+#ifdef ROBOTWEAX_SRT_TEST_MBEDTLS_FORK_RNG
+#include "robotweax/srt/crypto_provider.hpp"
+#include <algorithm>
+#include <array>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -45,8 +51,42 @@ using namespace std::chrono_literals;
     }
 }
 
+#ifdef ROBOTWEAX_SRT_TEST_MBEDTLS_FORK_RNG
+[[nodiscard]] bool rng_available()
+{
+    std::array<std::byte, 32> bytes {};
+    return robotweax::srt::default_crypto_provider().random_bytes(bytes)
+        == robotweax::srt::Error::none
+        && std::ranges::any_of(bytes, [](std::byte value) {
+               return value != std::byte {};
+           });
+}
+
+[[noreturn]] void verify_inherited_rng_is_rejected(
+    robotweax::srt::CryptoProvider& provider)
+{
+    std::array<std::byte, 32> bytes;
+    bytes.fill(std::byte {0xA5});
+    if (provider.random_bytes(bytes)
+        != robotweax::srt::Error::cryptographic_failure) {
+        _exit(33);
+    }
+    if (!std::ranges::all_of(bytes, [](std::byte value) {
+            return value == std::byte {};
+        })) {
+        _exit(34);
+    }
+    _exit(0);
+}
+#endif
+
 [[noreturn]] void verify_fresh_child_runtime()
 {
+#ifdef ROBOTWEAX_SRT_TEST_MBEDTLS_FORK_RNG
+    if (!rng_available()) {
+        _exit(31);
+    }
+#endif
     if (srt_startup() != 0) {
         _exit(10);
     }
@@ -180,6 +220,30 @@ int main()
             fresh_result);
         return 2;
     }
+
+#ifdef ROBOTWEAX_SRT_TEST_MBEDTLS_FORK_RNG
+    // Test the provider before C API runtime ownership can reject the child.
+    auto& provider = robotweax::srt::default_crypto_provider();
+    if (!rng_available()) {
+        std::fprintf(stderr, "parent RNG seeding failed\n");
+        return 32;
+    }
+    const pid_t rng_child = fork();
+    if (rng_child < 0) {
+        std::fprintf(stderr, "fork after RNG seeding failed\n");
+        return 35;
+    }
+    if (rng_child == 0) {
+        verify_inherited_rng_is_rejected(provider);
+    }
+    const int rng_result = wait_for_child(rng_child, 5s);
+    if (rng_result != 0 || !rng_available()) {
+        std::fprintf(stderr,
+            "Mbed TLS fork RNG check failed with child status %d\n",
+            rng_result);
+        return 36;
+    }
+#endif
 
     if (srt_startup() != 0) {
         std::fprintf(stderr, "parent startup failed\n");
