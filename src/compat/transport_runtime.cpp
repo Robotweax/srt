@@ -6125,6 +6125,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                         return;
                     }
                     last_peer_activity_microseconds_ = now;
+                    session_.observe_idle_control_arrival(now);
                     notify_readiness();
                     return;
                 }
@@ -6150,6 +6151,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             last_key_material_send_microseconds_.reset();
         }
         last_peer_activity_microseconds_ = now;
+        session_.observe_idle_control_arrival(now);
         notify_readiness();
         return;
     }
@@ -6298,8 +6300,12 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             // must pass payload validation before it can refresh activity.
             if (crypto_ == nullptr
                 || (!crypto_->authenticated_data_enabled()
-                    && !options_.session_authentication()))
+                    && !options_.session_authentication())) {
                 last_peer_activity_microseconds_ = now;
+                session_.observe_idle_control_arrival(now);
+            } else if (options_.session_authentication()) {
+                session_.observe_idle_control_arrival(now);
+            }
             statistics_.note_data_received(
                 packet.payload.size(), false,
                 packet.data.retransmitted);
@@ -6467,6 +6473,7 @@ bool ConnectionRuntime::process_handshake(
         now, session_.send_buffer().size() != 0U);
     if (!options_.experimental_acp1())
         last_peer_activity_microseconds_ = now;
+    session_.observe_idle_control_arrival(now);
     const auto channel = channel_.lock();
     if (channel == nullptr) {
         break_locked(0);

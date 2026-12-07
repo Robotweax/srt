@@ -597,6 +597,7 @@ public:
     void enable_tsbpd(std::uint64_t handshake_arrival_microseconds,
         PacketTimestamp handshake_timestamp,
         std::uint32_t delay_microseconds) noexcept;
+    void observe_idle_control_arrival(std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] ReceivedMessageResult pop_message_at(
         std::span<std::byte> destination, std::uint64_t now_microseconds,
         ShortMessageBuffer short_buffer =
@@ -920,7 +921,7 @@ private:
     void append_pending_loss_report(ReliabilityActions& actions,
         bool action_slot_available, std::uint64_t now_microseconds) noexcept;
     void append_pending_drop_requests(ReliabilityActions& actions) noexcept;
-    void compact_file_retired_prefix() noexcept;
+    void compact_file_retired_prefix(bool force_live = false) noexcept;
     void compact_sensor_retired_prefix() noexcept;
     void prune_peer_window_sequence() noexcept;
     void update_loss_timer(

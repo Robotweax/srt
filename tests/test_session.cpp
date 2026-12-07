@@ -8714,3 +8714,104 @@ TEST(reliability_actions_lazy_storage_copies_and_assigns_cleanly)
     REQUIRE_EQ(single_copy.size, 0U);
     REQUIRE_EQ(single_copy.loss_range_storage_size, 0U);
 }
+
+TEST(session_standard_live_compacts_tombstone_full_ring_and_acks_immediate_drop)
+{
+    const SequenceNumber initial {400};
+    ReliabilitySession sender {{.local_initial_sequence = initial,
+        .peer_initial_sequence = SequenceNumber {1},
+        .peer_socket_id = 55,
+        .send_capacity_packets = 4,
+        .receive_capacity_packets = 16,
+        .maximum_payload_size = 4}};
+    ReliabilitySession receiver {{.local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = initial,
+        .peer_socket_id = 44,
+        .send_capacity_packets = 16,
+        .receive_capacity_packets = 16,
+        .maximum_payload_size = 4}};
+    sender.configure_live({.receive_tsbpd = false,
+                              .too_late_packet_drop = false,
+                              .sender_too_late_packet_drop = false,
+                              .receive_delay_milliseconds = 20},
+        0, PacketTimestamp {0});
+    receiver.configure_live({.receive_tsbpd = false,
+                                .too_late_packet_drop = false,
+                                .sender_too_late_packet_drop = false,
+                                .receive_delay_milliseconds = 20},
+        0, PacketTimestamp {0});
+
+    const std::array<std::byte, 2> msg {std::byte {0x11}, std::byte {0x22}};
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        REQUIRE_EQ(sender.queue_message(
+                       msg, PacketTimestamp {10U + i}, true, 10U, 50U),
+            Error::none);
+    }
+    REQUIRE_EQ(sender.send_buffer().available(), 0U);
+    REQUIRE_EQ(*sender.next_sender_retirement_deadline(), 51U);
+
+    // Expiring all four never-transmitted messages must compact the tombstone
+    // prefix so standard SRTT_LIVE does not deadlock at available() == 0.
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        REQUIRE_EQ(sender.drop_expired_sender_message(51U).size, 1U);
+    }
+    REQUIRE_EQ(sender.send_buffer().available(), 4U);
+
+    // Enqueue and deliver fresh DATA past the compacted prefix; receiver NAKs
+    // the missing prefix, receives the retained DROPREQ, and schedules an ACK.
+    REQUIRE_EQ(sender.queue_message(msg, PacketTimestamp {99U}, true, 60U),
+        Error::none);
+    const auto fresh = sender.next_data_packet(60U);
+    REQUIRE(fresh.has_value());
+    REQUIRE_EQ(fresh->header.sequence, initial.advanced(4));
+
+    // Clear initial periodic ACK dirtiness before gap + immediate DROPREQ.
+    (void)receiver.poll_timers(10'000U);
+    const auto gap = receiver.receive(view_of(*fresh), 10'100U);
+    REQUIRE(gap);
+    REQUIRE_EQ(gap.actions.size, 1U);
+    REQUIRE_EQ(gap.actions.values[0].kind, ReliabilityActionKind::loss_report);
+
+    std::array<std::byte, 64> wire {};
+    const auto nak_reply =
+        sender.receive(encode_and_decode(gap.actions.values[0], wire), 10'200U);
+    REQUIRE(nak_reply);
+    REQUIRE_EQ(nak_reply.actions.size, 1U);
+    REQUIRE_EQ(
+        nak_reply.actions.values[0].kind, ReliabilityActionKind::drop_request);
+    REQUIRE_EQ(nak_reply.actions.values[0].drop.sequences.first, initial);
+    REQUIRE_EQ(
+        nak_reply.actions.values[0].drop.sequences.last, initial.advanced(3));
+
+    // Consume periodic ACK before applying the immediate DROPREQ so only
+    // apply_peer_drop_range advancing next_ack_sequence can dirty the ACK timer.
+    (void)receiver.poll_timers(20'200U);
+    REQUIRE(receiver.receive(
+        encode_and_decode(nak_reply.actions.values[0], wire), 20'300U));
+    const auto ack_actions = receiver.poll_timers(30'300U);
+    REQUIRE(ack_actions.size > 0U);
+    REQUIRE_EQ(
+        ack_actions.values[0].kind, ReliabilityActionKind::acknowledgement);
+    REQUIRE_EQ(ack_actions.values[0].acknowledgement.next_sequence,
+        initial.advanced(5));
+
+    // Also verify observe_idle_control_arrival advances TSBPD wrap epoch across
+    // multi-wrap idle periods sustained by runtime-intercepted controls.
+    ReliabilitySession tsbpd_rx {{.local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {1},
+        .peer_socket_id = 10}};
+    tsbpd_rx.configure_live({.receive_tsbpd = true,
+                                .too_late_packet_drop = true,
+                                .receive_delay_milliseconds = 120},
+        1'000U, PacketTimestamp {1'000U});
+    constexpr std::uint64_t quarter_wrap = (std::uint64_t {1} << 30);
+    std::uint64_t clock_now = 1'000U;
+    for (int step = 0; step < 6; ++step) {
+        clock_now += quarter_wrap;
+        tsbpd_rx.observe_idle_control_arrival(clock_now);
+    }
+    const auto unwrapped_delivery = tsbpd_rx.message_delivery_time(
+        PacketTimestamp {static_cast<std::uint32_t>(clock_now)});
+    REQUIRE(unwrapped_delivery.has_value());
+    REQUIRE(*unwrapped_delivery >= clock_now);
+}

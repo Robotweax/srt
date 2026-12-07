@@ -226,6 +226,8 @@ public:
     // the local monotonic position prevents aliases after 31-bit rollover.
     [[nodiscard]] std::optional<GroupOriginalSubmission>
     group_original_submission(SequenceNumber sequence) const noexcept;
+    [[nodiscard]] std::optional<GroupOriginalSubmission>
+    first_recoverable_group_original() const noexcept;
     // Separate from ordinary member completions. Each delivery path reports
     // its own wire submission once: the group's multicast report for a
     // multicast-eligible original, and this member's unicast completion for
@@ -358,6 +360,7 @@ private:
         bool unicast_pending : 1 = false;
         bool unicast_selected : 1 = false;
         bool multicast_pending : 1 = false; // Multicast report still expected.
+        bool group_abandoned : 1 = false;
         bool retransmission_queued : 1 = false;
         bool has_retransmission_send_time : 1 = false;
     };

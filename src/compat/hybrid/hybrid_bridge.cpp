@@ -404,7 +404,7 @@ bool CoordinatorBridge::transact(Entry* entry, bool wake_actor) noexcept
         outcome = Outcome::denied;
     else if (!query && e.request.revision != found->state.revision)
         outcome = Outcome::stale;
-    else if (!query && prefix.status != R::Status::ready)
+    else if (!query && !ready && prefix.status != R::Status::ready)
         outcome = Outcome::history_unavailable;
     else if (!query && !ready
         && (e.request.next_position < floor

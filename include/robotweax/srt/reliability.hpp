@@ -119,6 +119,7 @@ public:
 private:
     struct Entry {
         SequenceRange range{};
+        std::uint64_t position = 0;
         std::uint32_t ttl = 0;
         bool fresh = false;
         bool initial_report_pending = false;
@@ -128,6 +129,7 @@ private:
     };
 
     void erase(std::size_t index) noexcept;
+    void refresh_single_epoch() noexcept;
     // Capacity and disjointness have already been checked.
     void insert_disjoint(
         SequenceRange range, std::uint32_t initial_ttl) noexcept;

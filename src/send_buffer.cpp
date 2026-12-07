@@ -133,6 +133,7 @@ Error SendBuffer::enqueue_message(
         slot.unicast_pending = false;
         slot.unicast_selected = false;
         slot.multicast_pending = false;
+        slot.group_abandoned = false;
         slot.has_retransmission_send_time = false;
         slot.metadata.live.last_retransmission_send_microseconds = 0;
         slot.retransmission_queued = false;
@@ -328,6 +329,7 @@ void SendBuffer::discard_slot(
     slot.external_original = false;
     slot.unicast_pending = slot.unicast_selected = false;
     slot.multicast_pending = false;
+    slot.group_abandoned = retain_drop_marker && slot.group_abandoned;
     slot.retransmission_queued = false;
     slot.has_retransmission_send_time = false;
     if (retain_drop_marker) {
@@ -703,11 +705,26 @@ SendBuffer::group_original_submission(SequenceNumber sequence) const noexcept
     return GroupOriginalSubmission {sequence, sequence_position_at(index)};
 }
 
+std::optional<SendBuffer::GroupOriginalSubmission>
+SendBuffer::first_recoverable_group_original() const noexcept
+{
+    for (std::size_t offset = first_occupied_offset(); offset < sequence_span_;
+        ++offset) {
+        const auto& slot = slots_[wrap(head_, offset)];
+        if (slot.occupied && slot.external_original && !slot.group_abandoned) {
+            return GroupOriginalSubmission {
+                first_sequence_.advanced(static_cast<std::uint32_t>(offset)),
+                sequence_position_at(offset)};
+        }
+    }
+    return std::nullopt;
+}
+
 bool SendBuffer::note_group_original_submitted(
     GroupOriginalSubmission submission, std::uint64_t now_microseconds) noexcept
 {
     if (auto* slot = find(submission.sequence); slot != nullptr
-        && slot->external_original
+        && slot->external_original && !slot->group_abandoned
         && sequence_position_of(*slot) == submission.sequence_position
         && slot->multicast_pending) {
         slot->multicast_pending = false;
@@ -722,11 +739,12 @@ bool SendBuffer::expire_unsubmitted_group_original(
 {
     auto* slot = find(token.sequence);
     if (slot == nullptr || !slot->external_original || slot->submitted
-        || !slot->multicast_pending || slot->unicast_pending
-        || slot->unicast_selected
+        || !slot->multicast_pending || slot->group_abandoned
+        || slot->unicast_pending || slot->unicast_selected
         || sequence_position_of(*slot) != token.sequence_position) {
         return false;
     }
+    slot->group_abandoned = true;
     // Use the ordinary TTL retirement path so the sender emits a DROPREQ
     // and retains a drop marker for later loss reports.
     auto& expiration = slot->metadata.live.expiration_microseconds;
@@ -812,6 +830,8 @@ SendBuffer::GroupRecovery SendBuffer::group_recovery(
     GroupRecovery result;
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
         const auto& slot = slots_[wrap(head_, offset)];
+        if (slot.group_abandoned && (slot.occupied || slot.dropped))
+            continue;
         if (!slot.occupied || !slot.external_original)
             return {.error = Error::invalid_state};
         const auto expiration = slot.metadata.live.expiration_microseconds;
@@ -838,7 +858,8 @@ SendBuffer::GroupRecovery SendBuffer::recover_group_prefix(
         return result;
     for (std::size_t offset = 0; offset < sequence_span_; ++offset) {
         auto& slot = slots_[wrap(head_, offset)];
-        if (slot.unicast_pending || slot.unicast_selected)
+        if (!slot.occupied || slot.group_abandoned || slot.unicast_pending
+            || slot.unicast_selected)
             continue;
         if (slot.submitted) {
             const auto queued = queue_retransmission(slot.header.sequence);
