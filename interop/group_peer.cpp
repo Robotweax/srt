@@ -271,10 +271,20 @@ bool parse_srt_version(const char* text, std::int32_t& version)
     int base = 10;
     if (text[0] == '0') {
         switch (text[1]) {
-            case 'x': case 'X': base = 16; break;
-            case 'o': case 'O': base = 8; break;
-            case 'b': case 'B': base = 2; break;
-            default: break;
+        case 'x':
+        case 'X':
+            base = 16;
+            break;
+        case 'o':
+        case 'O':
+            base = 8;
+            break;
+        case 'b':
+        case 'B':
+            base = 2;
+            break;
+        default:
+            break;
         }
         if (base != 10) {
             text += 2;
@@ -283,7 +293,8 @@ bool parse_srt_version(const char* text, std::int32_t& version)
     std::uint32_t value = 0;
     const char* end = text + std::strlen(text);
     const auto parsed = std::from_chars(text, end, value, base);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || value > 0x00FF'FFFFU) {
+    if (parsed.ec != std::errc {} || parsed.ptr != end
+        || value > 0x00FF'FFFFU) {
         return false;
     }
     version = static_cast<std::int32_t>(value);
