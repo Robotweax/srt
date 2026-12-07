@@ -1454,6 +1454,8 @@ int send_group_message_implementation(
                 GroupRegistry::refresh_coordinated_members(group);
                 return fail(SRT_ECONNLOST);
             }
+            if (result == Status::allocation_failure)
+                return fail(SRT_ENOBUF);
             if (result == Status::closed)
                 return fail(SRT_ESCLOSED);
             if (result == Status::failed)

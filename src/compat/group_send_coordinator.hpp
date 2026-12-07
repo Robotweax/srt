@@ -67,6 +67,7 @@ public:
         // although its session is still established. Nothing is consumed or
         // emitted; the message is not sent.
         receivers_lost,
+        allocation_failure,
         full,
         busy,
         expired,
