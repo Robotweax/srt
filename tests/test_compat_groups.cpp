@@ -5217,6 +5217,154 @@ TEST(compat_backup_group_replays_across_sequence_rollover)
     REQUIRE_EQ(srt_close(group), 0);
 }
 
+TEST(compat_backup_group_cold_replacement_replays_unacknowledged_history)
+{
+    TestClock clock;
+    clock.channel = std::make_shared<robotweax::srt::compat::DatagramChannel>();
+    CapturedGroupDatagrams captured;
+    clock.channel->set_send_hook_for_testing(capture_group_datagram, &captured);
+
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BACKUP);
+    const SRTSOCKET first = srt_create_socket();
+    const auto group_record = GroupRegistry::instance().find(group);
+    REQUIRE(group_record != nullptr);
+    constexpr std::uint32_t initial_sequence = 1'000U;
+    {
+        std::lock_guard lock(group_record->mutex);
+        group_record->initial_sequence = initial_sequence;
+        group_record->next_send_sequence = initial_sequence;
+        group_record->replay_acknowledged_sequence = initial_sequence;
+        group_record->next_receive_sequence = initial_sequence;
+    }
+    const auto first_runtime =
+        attach_group_runtime(group, first, initial_sequence, 20, &clock);
+
+    // Send 4 messages; acknowledge only the first 2 so sequences 1002 and 1003
+    // remain unacknowledged in replay_history when the sole link fails.
+    for (int index = 0; index < 4; ++index) {
+        const std::array payload {
+            static_cast<char>('A' + index), 'p', 'k', 't'};
+        REQUIRE_EQ(
+            srt_send(group, payload.data(), static_cast<int>(payload.size())),
+            static_cast<int>(payload.size()));
+    }
+    deliver_lite_ack(first_runtime, SequenceNumber {initial_sequence + 2U});
+    // Send a 5th message so advance_backup_replay_acknowledgement advances the
+    // group ACK floor to 1002 while 1002..1004 remain unacknowledged.
+    constexpr char fifth[] = "Epkt";
+    REQUIRE_EQ(srt_send(group, fifth, static_cast<int>(sizeof(fifth) - 1U)), 4);
+
+    // Sole link breaks before acknowledging 1002..1004.
+    first_runtime->close();
+    (void)take_group_datagrams(captured);
+
+    // A cold replacement joining after link failure must receive the oldest
+    // replayable unacknowledged sequence (1002), not next_send_sequence (1005).
+    GroupRegistry::ConnectDescription description;
+    REQUIRE(GroupRegistry::instance().describe_connect(group, description));
+    REQUIRE_EQ(description.initial_sequence, initial_sequence + 2U);
+
+    const SRTSOCKET replacement = srt_create_socket();
+    const auto replacement_runtime = attach_group_runtime(
+        group, replacement, description.initial_sequence, 20, &clock);
+
+    constexpr char resumed[] = "Fpkt";
+    SRT_MSGCTRL control = srt_msgctrl_default;
+    REQUIRE_EQ(srt_sendmsg2(group, resumed,
+                   static_cast<int>(sizeof(resumed) - 1U), &control),
+        4);
+    REQUIRE_EQ(
+        control.pktseq, static_cast<std::int32_t>(initial_sequence + 5U));
+    // Replacement must hold all 4 packets: replayed 1002..1004 + fresh 1005.
+    REQUIRE_EQ(replacement_runtime->sender_buffer_status().packets, 4U);
+    REQUIRE_EQ(replacement_runtime->response_health().next_send_sequence,
+        SequenceNumber {initial_sequence + 6U});
+
+    // Once all packets are acknowledged, a subsequent join starts at
+    // next_send_sequence (1006).
+    deliver_lite_ack(
+        replacement_runtime, SequenceNumber {initial_sequence + 6U});
+    constexpr char post_ack[] = "Gpkt";
+    REQUIRE_EQ(
+        srt_send(group, post_ack, static_cast<int>(sizeof(post_ack) - 1U)), 4);
+    deliver_lite_ack(
+        replacement_runtime, SequenceNumber {initial_sequence + 7U});
+    // Trigger ACK floor advancement on next send, then acknowledge it.
+    constexpr char final_msg[] = "Hpkt";
+    REQUIRE_EQ(
+        srt_send(group, final_msg, static_cast<int>(sizeof(final_msg) - 1U)),
+        4);
+    GroupRegistry::ConnectDescription after_partial_ack;
+    REQUIRE(
+        GroupRegistry::instance().describe_connect(group, after_partial_ack));
+    REQUIRE_EQ(after_partial_ack.initial_sequence, initial_sequence + 7U);
+
+    REQUIRE_EQ(srt_close(group), 0);
+}
+
+TEST(
+    compat_backup_group_describe_connect_tracks_replay_eviction_and_broadcast_stays_current)
+{
+    TestClock clock;
+    clock.channel = std::make_shared<robotweax::srt::compat::DatagramChannel>();
+    clock.channel->set_send_hook_for_testing(accept_test_datagram, nullptr);
+
+    // Bounded replay buffer overflow: describe_connect must return the earliest
+    // surviving replay sequence (never an evicted sequence that begin_at cannot
+    // replay).
+    const SRTSOCKET backup_group = srt_create_group(SRT_GTYPE_BACKUP);
+    const SRTSOCKET backup_member = srt_create_socket();
+    const auto backup_record = GroupRegistry::instance().find(backup_group);
+    REQUIRE(backup_record != nullptr);
+    constexpr std::uint32_t start = 2'000U;
+    {
+        std::lock_guard send_lock(backup_record->send_mutex);
+        std::lock_guard lock(backup_record->mutex);
+        backup_record->initial_sequence = start;
+        backup_record->next_send_sequence = start;
+        backup_record->replay_acknowledged_sequence = start;
+        backup_record->next_receive_sequence = start;
+        backup_record->replay_history =
+            robotweax::srt::compat::GroupReplayBuffer(1'024U, 2U);
+    }
+    (void)attach_group_runtime(backup_group, backup_member, start, 10, &clock);
+    for (int index = 0; index < 4; ++index) {
+        const std::array payload {static_cast<char>('0' + index), 'x'};
+        REQUIRE_EQ(srt_send(backup_group, payload.data(),
+                       static_cast<int>(payload.size())),
+            2);
+    }
+    GroupRegistry::ConnectDescription backup_desc;
+    REQUIRE(
+        GroupRegistry::instance().describe_connect(backup_group, backup_desc));
+    // Only the 2 most recent messages (2002, 2003) remain in the 2-entry cap.
+    REQUIRE_EQ(backup_desc.initial_sequence, start + 2U);
+    REQUIRE_EQ(srt_close(backup_group), 0);
+
+    // Broadcast has no replay buffer and must continue joining at
+    // next_send_sequence.
+    const SRTSOCKET broadcast_group = srt_create_group(SRT_GTYPE_BROADCAST);
+    const SRTSOCKET broadcast_member = srt_create_socket();
+    const auto broadcast_record =
+        GroupRegistry::instance().find(broadcast_group);
+    REQUIRE(broadcast_record != nullptr);
+    {
+        std::lock_guard lock(broadcast_record->mutex);
+        broadcast_record->initial_sequence = start;
+        broadcast_record->next_send_sequence = start;
+        broadcast_record->next_receive_sequence = start;
+    }
+    (void)attach_group_runtime(
+        broadcast_group, broadcast_member, start, 10, &clock);
+    constexpr char msg[] = "bc";
+    REQUIRE_EQ(srt_send(broadcast_group, msg, 2), 2);
+    GroupRegistry::ConnectDescription broadcast_desc;
+    REQUIRE(GroupRegistry::instance().describe_connect(
+        broadcast_group, broadcast_desc));
+    REQUIRE_EQ(broadcast_desc.initial_sequence, start + 1U);
+    REQUIRE_EQ(srt_close(broadcast_group), 0);
+}
+
 TEST(compat_backup_group_ack_qualifies_a_silent_active_replacement)
 {
     TestClock clock;

@@ -854,8 +854,24 @@ bool GroupRegistry::describe_connect(
     output.type = record->type;
     output.generation = record->generation;
     // A member added after payload transmission must join at the group's
-    // current logical sequence, not replay the creation-time ISN.
-    output.initial_sequence = record->next_send_sequence;
+    // current logical sequence, not replay the creation-time ISN. For Backup
+    // groups with buffered unacknowledged replay history, join at the oldest
+    // replayable unacknowledged sequence so a cold replacement can recover
+    // in-flight packets still within the latency window.
+    if (record->type == SRT_GTYPE_BACKUP
+        && record->replay_first_sequence.has_value()) {
+        const SequenceNumber first {*record->replay_first_sequence};
+        const SequenceNumber acknowledged {
+            record->replay_acknowledged_sequence};
+        const SequenceNumber next {record->next_send_sequence};
+        const SequenceNumber replay_start =
+            first.distance_from(acknowledged) >= 0 ? first : acknowledged;
+        output.initial_sequence = next.distance_from(replay_start) > 0
+            ? replay_start.value()
+            : record->next_send_sequence;
+    } else {
+        output.initial_sequence = record->next_send_sequence;
+    }
     output.connect_callback = record->connect_callback;
     output.connect_callback_opaque = record->connect_callback_opaque;
     output.block_until_connected =
@@ -2613,6 +2629,7 @@ void GroupRegistry::close(SRTSOCKET group) noexcept
         std::lock_guard send_lock(record->send_mutex);
         std::lock_guard lock(record->mutex);
         record->replay_history.release_storage();
+        record->replay_first_sequence.reset();
     }
     {
         std::lock_guard lock(mutex_);
@@ -2667,6 +2684,7 @@ void GroupRegistry::clear() noexcept
         std::lock_guard send_lock(record.send_mutex);
         std::lock_guard lock(record.mutex);
         record.replay_history.release_storage();
+        record.replay_first_sequence.reset();
     }
     {
         std::lock_guard lock(mutex_);

@@ -440,9 +440,13 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
     acknowledged = acknowledged.advanced(
         static_cast<std::uint32_t>(common_progress));
     group->replay_history.acknowledge_before(acknowledged);
+    const auto replay_first = group->replay_history.first_sequence();
     {
         std::lock_guard lock(group->mutex);
         group->replay_acknowledged_sequence = acknowledged.value();
+        group->replay_first_sequence = replay_first
+            ? std::optional<std::uint32_t> {replay_first->value()}
+            : std::nullopt;
     }
 }
 
@@ -1629,6 +1633,10 @@ int send_group_message_implementation(
                     if (group->next_send_message == 0U) {
                         group->next_send_message = 1U;
                     }
+                    if (group_type == SRT_GTYPE_BACKUP
+                        && !group->replay_first_sequence.has_value()) {
+                        group->replay_first_sequence = first_sequence;
+                    }
                     committed = true;
                 }
             }
@@ -1651,6 +1659,12 @@ int send_group_message_implementation(
                     // closed if this missing range is still required.
                     group->replay_history.clear();
                 }
+                const auto replay_first =
+                    group->replay_history.first_sequence();
+                std::lock_guard lock(group->mutex);
+                group->replay_first_sequence = replay_first
+                    ? std::optional<std::uint32_t> {replay_first->value()}
+                    : std::nullopt;
             }
             for (const auto& failure : failed_members) {
                 const bool failed_probe =

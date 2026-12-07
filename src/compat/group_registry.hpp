@@ -219,8 +219,11 @@ struct GroupRecord {
     std::uint32_t next_send_message = 1;
     // Replay history is accessed only while `send_mutex` is held. The ACK
     // point is the oldest group sequence that may still be needed by a
-    // replacement member.
+    // replacement member; `replay_first_sequence` mirrors
+    // `replay_history.first_sequence()` under `mutex` so `describe_connect()`
+    // can choose a replayable Backup ISN without acquiring `send_mutex`.
     std::uint32_t replay_acknowledged_sequence = 0;
+    std::optional<std::uint32_t> replay_first_sequence;
     GroupReplayBuffer replay_history;
     // Receive-only ownership detached from explicitly closed members.
     std::shared_ptr<GroupReceiveRetention> retained_receive;
