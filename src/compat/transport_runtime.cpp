@@ -3991,6 +3991,8 @@ bool ConnectionRuntime::complete_datagram(std::span<const std::byte> bytes,
 #endif
         statistics_.note_data_sent(
             completion.payload_size, completion.data.retransmitted);
+        sent_data_packet_ = true;
+        last_data_sent_steady_ = Clock::now();
         diagnostics::trace_udp_submit(now, completion.data.sequence.value(),
             completion.data.retransmitted, completion.payload_size,
             session_.send_buffer().size(),
@@ -7900,6 +7902,76 @@ bool ConnectionRuntime::wait_for_send_drain(
     }
     return session_.send_buffer().size() == 0U && pending_datagram_size_ == 0U
         && !group_budget_pending_;
+}
+
+std::optional<ConnectionRuntime::Clock::time_point>
+ConnectionRuntime::live_linger_tsbpd_deadline_locked() const noexcept
+{
+    if (!sent_data_packet_ || locally_closed_ || peer_closed_ || broken_) {
+        return std::nullopt;
+    }
+    const auto& live = session_.live_options();
+    if (!live.send_tsbpd || live.peer_receive_delay_milliseconds == 0U) {
+        return std::nullopt;
+    }
+    return last_data_sent_steady_
+        + std::chrono::milliseconds {live.peer_receive_delay_milliseconds};
+}
+
+bool ConnectionRuntime::linger_drain_ready(Clock::time_point now) const noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (locally_closed_ || peer_closed_ || broken_) {
+        return true;
+    }
+    if (session_.send_buffer().size() != 0U || pending_datagram_size_ != 0U
+        || group_budget_pending_) {
+        return false;
+    }
+    const auto tsbpd_deadline = live_linger_tsbpd_deadline_locked();
+    return !tsbpd_deadline.has_value() || now >= *tsbpd_deadline;
+}
+
+bool ConnectionRuntime::wait_for_linger_drain(
+    std::chrono::milliseconds timeout) noexcept
+{
+    std::unique_lock lock(mutex_);
+    const auto overall_deadline = Clock::now() + timeout;
+    const auto buffer_drained_or_terminal = [this] {
+        return (session_.send_buffer().size() == 0U
+                   && pending_datagram_size_ == 0U && !group_budget_pending_)
+            || locally_closed_ || peer_closed_ || broken_;
+    };
+    if (!buffer_drained_or_terminal() && timeout.count() > 0) {
+        (void)send_ready_.wait_until(
+            lock, overall_deadline, buffer_drained_or_terminal);
+    }
+    if (locally_closed_ || peer_closed_ || broken_) {
+        return true;
+    }
+    if (session_.send_buffer().size() != 0U || pending_datagram_size_ != 0U
+        || group_budget_pending_) {
+        return false;
+    }
+    // Live senders with explicit SRTO_LINGER wait for the negotiated peer
+    // TSBPD window after the final DATA packet was transmitted before emitting
+    // UMSG_SHUTDOWN so peers that discard buffered TSBPD packets on shutdown
+    // can deliver the tail of a finite stream.
+    const auto tsbpd_deadline = live_linger_tsbpd_deadline_locked();
+    if (!tsbpd_deadline.has_value()) {
+        return true;
+    }
+    if (Clock::now() < *tsbpd_deadline) {
+        if (timeout.count() <= 0) {
+            return false;
+        }
+        const auto wait_deadline = std::min(overall_deadline, *tsbpd_deadline);
+        (void)send_ready_.wait_until(lock, wait_deadline, [this] {
+            return locally_closed_ || peer_closed_ || broken_;
+        });
+    }
+    return locally_closed_ || peer_closed_ || broken_
+        || Clock::now() >= *tsbpd_deadline;
 }
 
 CryptoState ConnectionRuntime::sender_crypto_state() const noexcept

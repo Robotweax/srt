@@ -10874,6 +10874,109 @@ TEST(compat_runtime_backpressure_controls_preserve_fifo_and_drain)
     REQUIRE(!fixture.runtime->broken());
 }
 
+TEST(compat_runtime_live_linger_waits_for_peer_tsbpd_window_after_final_ack)
+{
+    const auto make_runtime = [&](bool send_tsbpd, std::uint16_t peer_delay_ms,
+                                  std::shared_ptr<DatagramChannel>& channel,
+                                  CapturedDatagrams& output,
+                                  std::uint64_t& now) {
+        channel = std::make_shared<DatagramChannel>();
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+        SocketOptions options;
+        NegotiatedLiveOptions negotiated {};
+        negotiated.send_tsbpd = send_tsbpd;
+        negotiated.receive_tsbpd = send_tsbpd;
+        negotiated.peer_receive_delay_milliseconds = peer_delay_ms;
+        negotiated.receive_delay_milliseconds = peer_delay_ms;
+        return std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = channel,
+                .peer = {{192, 0, 2, 91}, 14'901},
+                .peer_socket_id = 911U,
+                .initial_sequence = SequenceNumber {700},
+                .flow_window_packets = 256,
+                .options = options,
+                .negotiated_options = negotiated,
+                .origin = ConnectionRuntime::Clock::now(),
+                .now_function = injected_now,
+                .now_context = &now,
+            });
+    };
+
+    const auto acknowledge = [](ConnectionRuntime& runtime,
+                                 SequenceNumber next_seq) {
+        std::array<std::byte, 4> payload {};
+        REQUIRE(encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::lite, .next_sequence = next_seq},
+            payload));
+        runtime.process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload = payload},
+            Ipv4Endpoint {{192, 0, 2, 91}, 14'901});
+    };
+
+    // Live TSBPD sender: ready before sending, waits for peer_receive_delay
+    // after final DATA is transmitted and ACKed, and releases early on peer
+    // shutdown.
+    std::shared_ptr<DatagramChannel> live_channel;
+    CapturedDatagrams live_output;
+    std::uint64_t live_now = 100'000;
+    const auto live =
+        make_runtime(true, 150U, live_channel, live_output, live_now);
+    const auto before_send = ConnectionRuntime::Clock::now();
+    REQUIRE(live->linger_drain_ready(before_send));
+
+    const auto has_data = [](CapturedDatagrams& captured) {
+        for (const auto& bytes : take_datagrams(captured)) {
+            const auto decoded = decode_packet(bytes);
+            if (decoded && decoded.packet.kind == PacketKind::data) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const std::array<std::byte, 4> payload {
+        std::byte {'t'}, std::byte {'a'}, std::byte {'i'}, std::byte {'l'}};
+    REQUIRE_EQ(live->queue_message(payload, 0, true, false, -1).status,
+        MessageIoStatus::success);
+    (void)live->poll();
+    REQUIRE(has_data(live_output));
+    REQUIRE(!live->wait_for_send_drain(std::chrono::milliseconds {0}));
+    acknowledge(*live, SequenceNumber {701});
+    const auto after_ack = ConnectionRuntime::Clock::now();
+
+    REQUIRE(live->wait_for_send_drain(std::chrono::milliseconds {0}));
+    REQUIRE(!live->linger_drain_ready(after_ack));
+    REQUIRE(
+        !live->linger_drain_ready(after_ack + std::chrono::milliseconds {100}));
+    REQUIRE(
+        live->linger_drain_ready(after_ack + std::chrono::milliseconds {200}));
+
+    // Peer shutdown cancels the TSBPD linger grace window immediately.
+    const std::array<std::byte, 4> shutdown_payload {};
+    live->process_packet({.kind = PacketKind::control,
+                             .control = {.type = ControlType::shutdown},
+                             .payload = shutdown_payload},
+        Ipv4Endpoint {{192, 0, 2, 91}, 14'901});
+    REQUIRE(live->linger_drain_ready(after_ack));
+
+    // Non-TSBPD sender: ready immediately once the send buffer is ACKed.
+    std::shared_ptr<DatagramChannel> plain_channel;
+    CapturedDatagrams plain_output;
+    std::uint64_t plain_now = 100'000;
+    const auto plain =
+        make_runtime(false, 0U, plain_channel, plain_output, plain_now);
+    REQUIRE_EQ(plain->queue_message(payload, 0, true, false, -1).status,
+        MessageIoStatus::success);
+    (void)plain->poll();
+    REQUIRE(has_data(plain_output));
+    acknowledge(*plain, SequenceNumber {701});
+    REQUIRE(plain->wait_for_send_drain(std::chrono::milliseconds {0}));
+    REQUIRE(plain->linger_drain_ready(ConnectionRuntime::Clock::now()));
+}
+
 TEST(compat_runtime_backpressure_close_cancels_and_permanent_errors_still_break)
 {
     BackpressureFixture fixture;
