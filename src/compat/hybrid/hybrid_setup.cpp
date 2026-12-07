@@ -345,11 +345,11 @@ void StartupSession::drive() noexcept
             if (!source) {
                 std::optional<Authorization> grant;
                 {
-                    std::unique_lock protocol(
-                        native_->protocol_mutex_, std::try_to_lock);
-                    if (protocol.owns_lock())
+                    NativeService::ProtocolAccess protocol(*native_);
+                    if (protocol && !native_->closed()) {
                         if (const auto* g = native_->exchange_.authorization())
                             grant = *g;
+                    }
                 }
                 if (grant) {
                     std::shared_ptr<AuthorizationLease> lease;

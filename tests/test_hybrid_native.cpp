@@ -114,6 +114,10 @@ TEST(hybrid_native_unconfigured_carrier_cannot_refresh_ordinary_peer_liveness)
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
 namespace robotweax::srt::compat {
 struct HybridAutomaticTestAccess {
+    static auto lock_protocol(hybrid::NativeService& service)
+    {
+        return hybrid::NativeService::ProtocolAccess(service);
+    }
     static std::shared_ptr<DatagramChannel> membership_channel(
         hybrid::MembershipRecovery& m)
     {
@@ -688,6 +692,53 @@ TEST(
     second->close();
     scheduler->stop();
 }
+TEST(hybrid_native_close_releases_scheduler_slot_when_protocol_owner_exits)
+{
+    Pair p;
+    auto scheduler = std::make_shared<compat::RuntimeScheduler>(
+        compat::RuntimeScheduler::Configuration {.shard_count = 1,
+            .queue_capacity_per_shard = 1,
+            .timer_capacity_per_shard = 1,
+            .service_capacity_per_shard = 1});
+    REQUIRE(scheduler->start());
+    auto config = p.config(false);
+    config.clock = nullptr;
+    config.clock_context = nullptr;
+    const auto service = h::NativeService::create(config, scheduler);
+    REQUIRE(service);
+    REQUIRE_EQ(scheduler->snapshot().services_reserved, 1U);
+
+    std::future<void> closer;
+    bool closed_while_owned = false;
+    bool reserved_while_owned = false;
+    {
+        // Model the startup grant reader. It holds the protocol briefly
+        // without running the pump or arranging a subsequent callback.
+        auto owner = compat::HybridAutomaticTestAccess::lock_protocol(*service);
+        REQUIRE(owner);
+        closer = std::async(std::launch::async, [&] {
+            service->close();
+        });
+        closed_while_owned = closer.wait_for(std::chrono::seconds {5})
+            == std::future_status::ready;
+        reserved_while_owned = scheduler->snapshot().services_reserved == 1U;
+    }
+    closer.get();
+    REQUIRE(closed_while_owned);
+    REQUIRE(reserved_while_owned);
+    REQUIRE(service->closed());
+    REQUIRE_EQ(scheduler->snapshot().services_reserved, 0U);
+    REQUIRE(!compat::HybridAutomaticTestAccess::lock_protocol(*service));
+
+    const auto replacement = h::NativeService::create(config, scheduler);
+    REQUIRE(replacement);
+    service->close();
+    REQUIRE_EQ(scheduler->snapshot().services_reserved, 1U);
+    replacement->close();
+    REQUIRE_EQ(scheduler->snapshot().services_reserved, 0U);
+    scheduler->stop();
+}
+
 namespace {
 struct ReceiverFixture {
     Pair p;
