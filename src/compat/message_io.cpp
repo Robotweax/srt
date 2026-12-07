@@ -1088,10 +1088,9 @@ int receive_message(
     auto bytes = std::as_writable_bytes(std::span{
         buffer, static_cast<std::size_t>(length)});
     const auto result = message_api
-        ? runtime->receive_message(bytes, blocking,
-              timeout_milliseconds)
-        : runtime->receive_stream(bytes, blocking,
-              timeout_milliseconds);
+        ? runtime->receive_message(bytes, blocking, timeout_milliseconds,
+              ShortMessageBuffer::truncate_message)
+        : runtime->receive_stream(bytes, blocking, timeout_milliseconds);
     return map_receive_result(result, control);
 }
 
