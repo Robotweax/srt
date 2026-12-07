@@ -84,7 +84,12 @@ void suppress_connection_reset_reports(NativeSocket socket) noexcept
 
 [[nodiscard]] bool is_transient_receive_system_error(int error) noexcept
 {
-    return error == WSAECONNRESET || error == WSAENETRESET || error == WSAEINTR;
+    // Route and provider resource failures can clear while the same
+    // unconnected socket continues serving other peers.
+    return error == WSAEINTR || error == WSAENOBUFS || error == WSAECONNRESET
+        || error == WSAENETRESET || error == WSAECONNREFUSED
+        || error == WSAETIMEDOUT || error == WSAEHOSTUNREACH
+        || error == WSAENETUNREACH || error == WSAENETDOWN;
 }
 
 [[nodiscard]] bool is_transient_send_system_error(int error) noexcept
