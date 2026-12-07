@@ -177,6 +177,11 @@ transitions remain observable when fill/drain or replacement/failure completes
 between two epoll waits. Group `IN` continues to follow its logical receive
 prefix rather than individual member queues.
 
+Use socket state or epoll writability to observe successful connection.
+A registered connect callback reports asynchronous setup failures and later
+connection loss for blocking or nonblocking connections. Closing a pending
+connection locally cancels setup silently.
+
 Connection callbacks run asynchronously and must return quickly. Do not block
 them on application work. Listener callbacks may inspect the provisional
 socket and set allowed connection-stage options before admission.

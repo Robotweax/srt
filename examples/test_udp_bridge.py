@@ -423,7 +423,10 @@ def run_failure_policy(demo: Path) -> None:
                 receiver.close()
                 peers.remove(receiver)
             if scenario != "late-listener":
-                assert sender.process.wait(timeout=5) == 1, scenario
+                # Abrupt termination can leave peer loss to the SRT response
+                # expiration guard (about 5.1 s at loopback RTT).
+                timeout = 10 if scenario == "reconnect-off" else 5
+                assert sender.process.wait(timeout=timeout) == 1, scenario
                 sender.reader.join(timeout=2)
                 assert not any(line.startswith("RECONNECTING") for line in sender.lines), sender.lines
             if scenario == "wrong-passphrase":

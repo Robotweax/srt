@@ -5,11 +5,33 @@
 #include <future>
 #include <iostream>
 #include <poll.h>
+#include <semaphore>
 #include <thread>
 
 using namespace std::chrono_literals;
 using robotweax::srt::compat::ag1::PreparedMember;
 using robotweax::srt::compat::ag1::PreparedWatch;
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+namespace robotweax::srt::compat::ag1 {
+struct PreparedWatchTestAccess {
+    using Phase = PreparedWatch::ClosePhase;
+
+    static void observe_close(PreparedWatch& watch,
+        void (*hook)(void*, Phase) noexcept, void* context)
+    {
+        watch.close_hook_for_testing_ = hook;
+        watch.close_hook_context_ = context;
+    }
+
+    static bool close_is_owned(PreparedWatch& watch)
+    {
+        std::unique_lock lock(watch.close_mutex_, std::try_to_lock);
+        return !lock.owns_lock();
+    }
+};
+}
+#endif
 
 namespace {
 auto prepared(std::uint64_t id, PreparedMember::Clock::time_point deadline)
@@ -212,6 +234,70 @@ TEST(ag1_live_watch_close_racing_take_invalidates_pending)
     REQUIRE_EQ(attempt->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
     REQUIRE_EQ(attempt->published_generation(), 0U);
 }
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_live_watch_concurrent_close_serializes_worker_join_and_pipe_close)
+{
+    using robotweax::srt::compat::ag1::PreparedWatchTestAccess;
+    auto watch = PreparedWatch::open(true);
+    REQUIRE(watch);
+    const int fd = watch->poll_fd();
+    REQUIRE(fd >= 0);
+    const auto attempt = prepared(7, PreparedMember::Clock::now() + 30s);
+    REQUIRE_EQ(watch->enqueue(attempt), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+
+    struct JoinGate {
+        std::binary_semaphore entered {0};
+        std::binary_semaphore competing_close {0};
+        std::binary_semaphore resume {0};
+        std::atomic<unsigned> closes {0};
+        unsigned joins = 0;
+    } gate;
+    PreparedWatchTestAccess::observe_close(
+        *watch,
+        [](void* context, PreparedWatchTestAccess::Phase phase) noexcept {
+            auto& gate = *static_cast<JoinGate*>(context);
+            if (phase == PreparedWatchTestAccess::Phase::before_lock) {
+                if (++gate.closes == 2U)
+                    gate.competing_close.release();
+                return;
+            }
+            ++gate.joins;
+            gate.entered.release();
+            gate.resume.acquire();
+        },
+        &gate);
+
+    auto first = std::async(std::launch::async, [&] {
+        watch->close();
+    });
+    const bool at_join = gate.entered.try_acquire_for(5s);
+    std::promise<bool> exclusion;
+    auto observed = exclusion.get_future();
+    auto second = std::async(std::launch::async, [&] {
+        const bool owned = PreparedWatchTestAccess::close_is_owned(*watch);
+        exclusion.set_value(owned);
+        if (owned)
+            watch->close();
+    });
+    const bool close_is_owned = observed.get();
+    const bool second_entered =
+        close_is_owned && gate.competing_close.try_acquire_for(5s);
+    const int fd_during_join = watch->poll_fd();
+    gate.resume.release();
+    first.get();
+    second.get();
+    PreparedWatchTestAccess::observe_close(*watch, nullptr, nullptr);
+
+    REQUIRE(at_join);
+    REQUIRE(close_is_owned);
+    REQUIRE(second_entered);
+    REQUIRE_EQ(fd_during_join, fd);
+    REQUIRE_EQ(gate.joins, 1U);
+    REQUIRE_EQ(watch->poll_fd(), -1);
+    REQUIRE_EQ(attempt->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_CLOSED);
+}
+#endif
 
 TEST(ag1_live_prepared_commit_racing_watch_stop)
 {

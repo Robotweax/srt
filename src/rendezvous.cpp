@@ -564,6 +564,12 @@ bool RendezvousHandshakeMachine::ignores_setup_message(
     if (state_ == RendezvousState::idle || state_ == RendezvousState::failed
         || state_ == RendezvousState::rejected)
         return true;
+    // Authenticated AGREEMENT is a proof flight, never a new negotiation.
+    if (configuration_.require_session_authentication
+        && packet.request == HandshakeRequest::agreement
+        && (message.has_handshake_extension
+            || message.has_key_material_extension))
+        return true;
     if (peer_cookie_ != 0U
         && (packet.syn_cookie != peer_cookie_
             || packet.socket_id != peer_socket_id_
@@ -805,7 +811,10 @@ HandshakeActions RendezvousHandshakeMachine::receive(
     }
 
     role_ = resolved_role;
-    remember_peer(message);
+    if (!configuration_.require_session_authentication
+        || incoming.request != HandshakeRequest::agreement) {
+        remember_peer(message);
+    }
     retry_count_ = 0;
 
     switch (state_) {

@@ -6,6 +6,11 @@ The recipes build [v0.3.7](https://github.com/Robotweax/srt/releases/tag/v0.3.7)
 from tagged commit `9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`. The
 [source manifest](source-0.3.7.json) records the archive checksums.
 
+Tagged packaging runs use the active recipes on the default branch. The active
+source manifest must name the release tag and pin its product commit before
+package builds start. Merge the recipe and manifest update before pushing the
+product tag so the tag can trigger qualification of that archived commit.
+
 ## Historical 0.3.0 publication
 
 The 0.3.0 recipes selected immutable product commit `607d0034b7977f1e5003c98c42cc934bbdf9d431`, not the

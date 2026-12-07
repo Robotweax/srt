@@ -1,3 +1,4 @@
+#include "connect_state_wait.hpp"
 #include "compat/connect_callback_executor.hpp"
 #include "srt/srt.h"
 #include "test.hpp"
@@ -28,7 +29,7 @@ void parent_callback(
     auto& state = *static_cast<CallbackClose*>(opaque);
     const auto child = srt_create_socket();
     const bool asynchronous = false;
-    if (error != 0 || child == SRT_INVALID_SOCK
+    if (error != SRT_ECONNLOST || child == SRT_INVALID_SOCK
         || srt_setsockflag(
                child, SRTO_RCVSYN, &asynchronous, sizeof(asynchronous))
             != 0
@@ -38,11 +39,10 @@ void parent_callback(
             != 0) {
         state.error = 1;
     }
-    // Closing a pending child must deliver its cancellation callback on
-    // another worker before returning, even though this callback is active.
+    // A locally cancelled child has no failure callback.
     if (child != SRT_INVALID_SOCK && srt_close(child) != 0)
         state.error = 2;
-    if (state.child_callbacks.load() != 1)
+    if (state.child_callbacks.load() != 0)
         state.error = 3;
     if (srt_close(self) != 0)
         state.error = 4;
@@ -85,6 +85,10 @@ TEST(connect_callback_lifecycle_cross_socket_close_and_self_close)
                    reinterpret_cast<const sockaddr*>(&observation.peer),
                    sizeof(observation.peer)),
         0);
+    REQUIRE(wait_for_connected_state(caller));
+    const auto peer = srt_accept(listener, nullptr, nullptr);
+    REQUIRE(peer != SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_close(peer), 0);
     REQUIRE(wait_finished(observation.finished));
     REQUIRE_EQ(observation.error.load(), 0);
     REQUIRE_EQ(srt_getsockstate(caller), SRTS_CLOSED);
@@ -108,7 +112,7 @@ void observe_churn(
     void* opaque, SRTSOCKET socket, int error, const sockaddr*, int)
 {
     auto& observation = *static_cast<ChurnCallback*>(opaque);
-    if (error != 0 || srt_getsockstate(socket) != SRTS_CONNECTED)
+    if (error != SRT_ECONNLOST || srt_getsockstate(socket) != SRTS_BROKEN)
         observation.valid = false;
     ++observation.calls;
 }
@@ -143,21 +147,22 @@ TEST(connect_callback_lifecycle_reuses_worker_across_new_sockets)
         REQUIRE_EQ(srt_connect(caller, reinterpret_cast<const sockaddr*>(&peer),
                        sizeof(peer)),
             0);
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds {5};
-        while (executor->snapshot().completed != i + 1
-            && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::yield();
-        REQUIRE_EQ(executor->snapshot().completed, i + 1);
-        REQUIRE_EQ(observation.calls.load(), i + 1);
-        REQUIRE(observation.valid.load());
+        REQUIRE(wait_for_connected_state(caller));
         const auto accepted = srt_accept(listener, nullptr, nullptr);
         REQUIRE(accepted != SRT_INVALID_SOCK);
-        REQUIRE_EQ(srt_close(caller), 0);
+        REQUIRE_EQ(observation.calls.load(), i);
         REQUIRE_EQ(srt_close(accepted), 0);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (observation.calls.load() == i
+            && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        REQUIRE_EQ(observation.calls.load(), i + 1);
+        REQUIRE(observation.valid.load());
+        REQUIRE_EQ(srt_close(caller), 0);
     }
-    REQUIRE_EQ(executor->snapshot().created, 1U);
-    REQUIRE_EQ(executor->snapshot().reused, 31U);
+    REQUIRE(executor->snapshot().created <= 2U);
+    REQUIRE(executor->snapshot().reused >= 31U);
     REQUIRE_EQ(srt_close(listener), 0);
     REQUIRE_EQ(srt_cleanup(), 0);
     REQUIRE(executor->snapshot().stopping);

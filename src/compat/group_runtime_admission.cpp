@@ -504,6 +504,11 @@ GroupRuntimeAdmission::Application GroupRuntimeAdmission::try_apply(
     const GroupMulticastEmitter::Outcome& outcome) noexcept
 {
     const auto& binding = ticket.binding;
+    using Disposition = GroupMulticastEmitter::Disposition;
+    const bool retire = outcome.disposition == Disposition::expired
+        || outcome.disposition == Disposition::retry_exhausted;
+    if (!retire && outcome.disposition != Disposition::submitted)
+        return Application::not_submitted;
     if (ticket.delivery == GroupOriginalDelivery::unicast)
         return Application::not_submitted;
     if (!binding || outcome.group_id != binding->group_id_
@@ -519,8 +524,14 @@ GroupRuntimeAdmission::Application GroupRuntimeAdmission::try_apply(
     if (!active_locked(*runtime, binding) || runtime->locally_closed_
         || runtime->peer_closed_ || runtime->broken_)
         return Application::stale;
-    if (outcome.disposition != GroupMulticastEmitter::Disposition::submitted)
-        return Application::not_submitted;
+    if (retire) {
+        if (!runtime->session_.expire_unsubmitted_group_original(
+                ticket.original, runtime->now_microseconds()))
+            return Application::duplicate_or_retired;
+        lock.unlock();
+        notify_work(binding);
+        return Application::expiring_unsubmitted;
+    }
     const auto when =
         relative_microseconds(outcome.completed_at, runtime->origin_);
     if (!when || *when > runtime->now_microseconds())

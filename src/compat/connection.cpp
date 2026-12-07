@@ -1226,6 +1226,8 @@ void publish_connected_state(
             return;
         }
         socket.state = state;
+        if (state == SRTS_CONNECTED && socket.runtime && socket.break_callback)
+            socket.runtime->arm_break_callback(socket.break_callback);
         socket.connect_error = SRT_SUCCESS;
         socket.connect_system_error = 0;
         socket.rejection_reason = SRT_REJ_UNKNOWN;
@@ -1270,45 +1272,54 @@ bool finish_connect(SocketRecord& socket, SRT_SOCKSTATUS state, IpEndpoint peer,
     return false;
 }
 
-void invoke_connect_callback(
-    const std::shared_ptr<SocketRecord>& socket,
-    IpEndpoint peer,
-    int error_code) noexcept
+struct ConnectCallbackArguments {
+    srt_connect_callback_fn* callback;
+    void* opaque;
+    SRTSOCKET handle;
+    int token;
+    IpEndpoint peer;
+
+    void invoke(int error_code) const noexcept
+    {
+        sockaddr_storage peer_address {};
+        int peer_address_size = socket_address_size(peer.family);
+        const sockaddr* callback_peer = nullptr;
+        if (write_ip_endpoint(peer, reinterpret_cast<sockaddr*>(&peer_address),
+                &peer_address_size)
+            == 0) {
+            callback_peer = reinterpret_cast<const sockaddr*>(&peer_address);
+        }
+
+        try {
+            RuntimeCallbackScope callback_scope;
+            callback(opaque, handle, error_code, callback_peer, token);
+        } catch (...) {
+            // A user callback must never terminate the connection worker or
+            // escape across the public C ABI boundary.
+        }
+    }
+};
+
+ConnectCallbackArguments callback_arguments(
+    const SocketRecord& socket, IpEndpoint peer) noexcept
 {
-    srt_connect_callback_fn* callback = nullptr;
-    void* opaque = nullptr;
-    SRTSOCKET handle = SRT_INVALID_SOCK;
-    int token = -1;
+    return {socket.connect_callback, socket.connect_callback_opaque,
+        static_cast<SRTSOCKET>(socket.protocol_socket_id),
+        socket.connect_callback_token, peer};
+}
+
+void invoke_connect_callback(const std::shared_ptr<SocketRecord>& socket,
+    IpEndpoint peer, int error_code) noexcept
+{
+    if (error_code == SRT_SUCCESS || error_code == SRT_ESCLOSED)
+        return;
+    ConnectCallbackArguments args;
     {
         std::lock_guard lock(socket->mutex);
-        callback = socket->connect_callback;
-        opaque = socket->connect_callback_opaque;
-        handle = static_cast<SRTSOCKET>(
-            socket->protocol_socket_id);
-        token = socket->connect_callback_token;
+        args = callback_arguments(*socket, peer);
     }
-    if (callback == nullptr) {
-        return;
-    }
-
-    sockaddr_storage peer_address{};
-    int peer_address_size = socket_address_size(peer.family);
-    const sockaddr* callback_peer = nullptr;
-    if (write_ip_endpoint(peer,
-            reinterpret_cast<sockaddr*>(&peer_address),
-            &peer_address_size)
-        == 0) {
-        callback_peer = reinterpret_cast<const sockaddr*>(
-            &peer_address);
-    }
-
-    try {
-        RuntimeCallbackScope callback_scope;
-        callback(opaque, handle, error_code, callback_peer, token);
-    } catch (...) {
-        // A user callback must never terminate the connection worker or
-        // escape across the public C ABI boundary.
-    }
+    if (args.callback)
+        args.invoke(error_code);
 }
 
 // Replace an unusable KMREQ with the four-byte state the reference
@@ -1344,6 +1355,17 @@ void set_key_material_state_response(
     std::optional<ConnectionRuntime::Configuration> configuration;
     try {
         std::lock_guard lock(socket.mutex);
+        if (socket.connect_callback) {
+            auto args = std::make_shared<ConnectCallbackArguments>(
+                callback_arguments(socket, socket.peer_endpoint));
+            socket.break_callback = std::make_shared<ConnectionBreakCallback>(
+                ConnectCallbackExecutor::Task {
+                    [](void* context, int error) noexcept {
+                        static_cast<ConnectCallbackArguments*>(context)->invoke(
+                            error);
+                    },
+                    std::move(args), SRT_ECONNLOST});
+        }
         SocketOptions runtime_options = socket.native_options;
         runtime_options.constrain_to_address_family(
             socket.peer_endpoint.wire_family());
@@ -2780,7 +2802,8 @@ public:
         // start() is called under the socket mutex, before scheduler admission.
         // Reserve an actual worker now: accepted callbacks must never queue or
         // fall back to running application code on a protocol shard.
-        if (socket_->connect_callback != nullptr) {
+        if (socket_->connect_callback != nullptr
+            && !socket_->public_options.receive_synchronous) {
             const auto executor = acquire_connect_callback_executor();
             if (executor == nullptr
                 || !executor->submit({
@@ -3581,7 +3604,8 @@ private:
             std::lock_guard lock(state_mutex_);
             callback_thread_ = std::this_thread::get_id();
         }
-        invoke_connect_callback(socket_, callback_peer_, error_code);
+        if (callback_reserved_)
+            invoke_connect_callback(socket_, callback_peer_, error_code);
         {
             std::lock_guard lock(socket_->mutex);
             if (socket_->connect_worker.joinable()
@@ -3988,10 +4012,14 @@ public:
                 return std::nullopt;
             }
         }
-        peer_maximum_segment_size_ =
-            decoded.message.packet.maximum_transmission_unit;
-        peer_handshake_timestamp_ = decoded.control.timestamp;
-        peer_socket_id_ = decoded.message.packet.socket_id;
+        if (!setup_.options.experimental_acp1()
+            || decoded.message.packet.request != HandshakeRequest::agreement) {
+            peer_maximum_segment_size_ =
+                decoded.message.packet.maximum_transmission_unit;
+            peer_handshake_timestamp_ = decoded.control.timestamp;
+            peer_handshake_arrival_ = microseconds_since(origin_);
+            peer_socket_id_ = decoded.message.packet.socket_id;
+        }
         if (event_role == RendezvousRole::responder && handshake_request) {
             const bool valid_key_material_request =
                 decoded.message.has_key_material_extension
@@ -4584,9 +4612,11 @@ private:
             replay_response_.kind == HandshakeActionKind::send
             ? &replay_response_
             : nullptr;
-        if (attach_runtime(*socket_, setup_.channel, origin_,
-                microseconds_since(origin_), handshake_timestamp, replay,
-                machine_.peer_cookie(), inbox_, {},
+        const auto now = microseconds_since(origin_);
+        handshake_timestamp = PacketTimestamp {handshake_timestamp.value()
+            + static_cast<std::uint32_t>(now - peer_handshake_arrival_)};
+        if (attach_runtime(*socket_, setup_.channel, origin_, now,
+                handshake_timestamp, replay, machine_.peer_cookie(), inbox_, {},
                 machine_.standby_rtt_identity(),
                 machine_.role() == RendezvousRole::initiator,
                 setup_.options.experimental_acp1()
@@ -4639,6 +4669,7 @@ private:
     Acp1Transcript authentication_transcript_ {};
     HandshakeAction replay_response_;
     PacketTimestamp peer_handshake_timestamp_ {};
+    std::uint64_t peer_handshake_arrival_ = 0;
 };
 
 [[nodiscard]] int run_rendezvous_handshake(
@@ -5093,7 +5124,8 @@ private:
             std::lock_guard lock(state_mutex_);
             callback_thread_ = std::this_thread::get_id();
         }
-        invoke_connect_callback(socket_, callback_peer_, error_code);
+        if (callback_reserved_)
+            invoke_connect_callback(socket_, callback_peer_, error_code);
         {
             std::lock_guard lock(socket_->mutex);
             if (socket_->connect_worker.joinable()
@@ -6522,7 +6554,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             listener_transcript = acp1_transcript_with_local_responder(
                 caller_transcript,
                 admission.initial.message.packet.initial_sequence,
-                static_cast<std::uint32_t>(public_options.maximum_segment_size),
+                std::min(static_cast<std::uint32_t>(
+                             public_options.maximum_segment_size),
+                    conclusion.packet.maximum_transmission_unit),
                 advertised_flow_window(native_options, public_options),
                 wire_enc, admission.validated_cookie,
                 native_options.handshake_parameters(),
@@ -7120,14 +7154,12 @@ SRTSOCKET ListenerRuntime::pop(bool blocking, IpEndpoint& peer) noexcept
     ListenerAcceptedConnection connection;
     const auto listener = listener_.lock();
     if (!accepts_.pop(blocking, connection,
-            listener != nullptr ? &listener->pending_accepts : nullptr)) {
+            listener != nullptr ? &listener->pending_accepts : nullptr,
+            listener != nullptr ? listener->readiness_source.get() : nullptr)) {
         return SRT_INVALID_SOCK;
     }
     peer = connection.peer;
     if (listener != nullptr) {
-        if (listener->pending_accepts.load(std::memory_order_acquire) == 0U) {
-            listener->readiness_source->note_not_ready(SRT_EPOLL_IN);
-        }
         ReadinessSignal::notify(*listener->readiness_source);
     } else {
         ReadinessSignal::notify();
@@ -7635,9 +7667,14 @@ bool ListenerRuntime::process_setup_result(
                 replay_response = &result.setup.hsv5_actions.values[index];
             }
         }
+        const auto now = microseconds_since(context->origin);
+        // The admission origin and the saved CONCLUSION are the same clock sample.
+        const auto timestamp = result.used_admitted_conclusion
+            ? PacketTimestamp {result.peer_control.timestamp.value()
+                  + static_cast<std::uint32_t>(now)}
+            : result.peer_control.timestamp;
         if (attach_runtime(*context->accepted, context->channel,
-                context->origin, microseconds_since(context->origin),
-                result.peer_control.timestamp, replay_response, 0U,
+                context->origin, now, timestamp, replay_response, 0U,
                 context->setup_inbox, admitted_group,
                 result.runtime.standby_rtt_identity, false)
             == SRT_ERROR) {

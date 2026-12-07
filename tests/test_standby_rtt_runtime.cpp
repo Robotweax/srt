@@ -238,7 +238,7 @@ TEST(compat_runtime_standby_control_only_echoes_cannot_extend_idle_or_authority)
     const auto after = f.runtime->rtt_data();
     REQUIRE_EQ(std::memcmp(&standard, &after, sizeof(after)), 0);
     REQUIRE_EQ(f.group->send_authority_revision, 0U);
-    f.now = 5'000'001;
+    f.now = 5'110'001;
     (void)f.runtime->poll();
     REQUIRE(f.runtime->broken());
     REQUIRE((f.runtime->standby_rtt_data().flags
@@ -270,10 +270,10 @@ TEST(compat_runtime_standby_loss_idle_deadline_and_terminal_history)
     f.deliver(f.request());
     REQUIRE_EQ(f.sent.size(), 2U);
     Fixture boundary;
-    boundary.now = 4'999'500;
+    boundary.now = 5'109'500;
     (void)boundary.runtime->poll();
     REQUIRE_EQ(boundary.sent.size(), 1U);
-    boundary.now = 5'000'000;
+    boundary.now = 5'110'000;
     boundary.deliver(boundary.echo());
     REQUIRE_EQ(boundary.runtime->standby_rtt_data().samples, 0U);
 }
@@ -900,7 +900,7 @@ TEST(
     (void)f.runtime->poll();
     REQUIRE_EQ(f.sent.size(), 1U);
     Fixture expired;
-    expired.now = 5'000'000;
+    expired.now = 5'110'000;
     expired.deliver(expired.request());
     REQUIRE(expired.sent.empty());
 }

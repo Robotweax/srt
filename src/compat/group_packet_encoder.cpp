@@ -192,17 +192,12 @@ GroupPacketEncoder::Result GroupPacketEncoder::prepare(
         return {.status = Status::prepared, .packet = pending_};
     }
     const std::size_t capacity = configuration_.packet_capacity;
-    std::size_t slot = capacity;
-    for (std::size_t probe = 0; probe < capacity; ++probe) {
-        const std::size_t candidate = next_packet_slot_ + probe >= capacity
-            ? next_packet_slot_ + probe - capacity
-            : next_packet_slot_ + probe;
-        if (!packets_[candidate] || packets_[candidate].use_count() == 1) {
-            slot = candidate;
-            next_packet_slot_ =
-                candidate + 1U == capacity ? 0U : candidate + 1U;
-            break;
-        }
+    // Slots are allocated as a dense prefix. The first idle slot wins,
+    // and reaching the first empty slot means every allocated slot is pinned.
+    std::size_t slot = 0;
+    while (
+        slot < capacity && packets_[slot] && packets_[slot].use_count() != 1) {
+        ++slot;
     }
     if (slot == capacity)
         return {.status = Status::full};
@@ -300,7 +295,7 @@ bool GroupPacketEncoder::commit(
             || next_position_ == std::numeric_limits<std::uint64_t>::max())
             return false;
         retired = std::move(pending_);
-        if (configuration_.key_schedule && pending_plaintext_size_ != 0U) {
+        if (pending_plaintext_size_ != 0U) {
             provider_.secure_erase(
                 std::span {pending_plaintext_}.first(pending_plaintext_size_));
         }

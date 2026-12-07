@@ -337,8 +337,8 @@ means that the socket stays on the default path. It is not an error.
   remain usable once a request queue exists. *Assumption needed:* if they are
   not, sends from other threads are routed through the request queue under the
   send mutex.
-- **Platform scope.** Qualification is limited to Windows x64. The Windows
-  ARM64 SDK is build- and link-only.
+- **Platform scope.** RIO qualification is limited to Windows x64. The Windows
+  SDK workflow separately runs the ARM64 public C consumers on a native runner.
 
 ## Selection and failure behavior
 

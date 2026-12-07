@@ -1368,6 +1368,8 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
     # Lifecycle tests intentionally manipulate process-wide startup and
     # cleanup state. Keep them in a separate process so their reference-count
     # assertions cannot be affected by other compatibility tests.
+    set_property(SOURCE src/compat/socket_registry.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS ROBOTWEAX_SRT_REGISTRY_TEST_HOOKS)
     add_executable(robotweax_srt_lifecycle_tests
         tests/test_main.cpp
         tests/test_lifecycle.cpp)
@@ -1590,6 +1592,10 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_features(
             robotweax_srt_fork_tests PRIVATE cxx_std_20)
+        if(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "mbedtls")
+            target_compile_definitions(robotweax_srt_fork_tests PRIVATE
+                ROBOTWEAX_SRT_TEST_MBEDTLS_FORK_RNG)
+        endif()
         add_test(
             NAME robotweax_srt_fork_tests
             COMMAND robotweax_srt_fork_tests)

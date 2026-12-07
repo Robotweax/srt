@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,15 @@ def scenario_matrix(robotweax: Path, reference: Path) -> list[Scenario]:
             seed=60_002,
             stream_id="#!::r=live/haivision-ipv6,m=request",
         ),
+        Scenario(
+            name="ipv6-mss-haivision-smaller-caller",
+            caller=reference,
+            listener=robotweax,
+            seed=60_003,
+            stream_id="#!::r=live/haivision-small-mss,m=request",
+            caller_mss=1_360,
+            listener_mss=1_500,
+        ),
     ]
 
 
@@ -89,8 +99,6 @@ def peer_command(
     stream_id: str,
     ipttl: int,
     iptos: int,
-    *,
-    require_connect_callback: bool = False,
 ) -> list[str]:
     path_option = "--output" if role == "listener" else "--input"
     command = [
@@ -123,8 +131,7 @@ def peer_command(
     ]
     if role == "caller":
         command.append("--connect-callback")
-        if require_connect_callback:
-            command.append("--require-connect-callback")
+        command.append("--expect-peer-close-callback")
     return command
 
 
@@ -153,19 +160,13 @@ def connect_callback_was_valid(output: str) -> bool:
         return all(
             (
                 event.get("valid") is True,
-                event.get("error_code") == 0,
-                event.get("peer_family") == 10,
+                event.get("error_code") == 2001,
+                event.get("peer_family") == socket.AF_INET6,
                 event.get("token") == -1,
-                event.get("socket_state") == 5,
-                event.get("peer_name_available") is True,
+                event.get("socket_state") == 6,
             )
         )
     return False
-
-
-def connect_callback_meets_policy(output: str, *, required: bool) -> bool:
-    """Keep Robotweax strict without inheriting a v1.5.5 callback defect."""
-    return not required or connect_callback_was_valid(output)
 
 
 def render_failure(
@@ -393,7 +394,6 @@ def run_scenario(
                     scenario.stream_id,
                     scenario.caller_ipttl,
                     scenario.caller_iptos,
-                    require_connect_callback=scenario.caller == robotweax,
                 ),
                 capture_output=True,
                 text=True,
@@ -431,9 +431,7 @@ def run_scenario(
                         listener_stderr,
                     )
                 )
-            if not connect_callback_meets_policy(
-                caller.stdout, required=scenario.caller == robotweax
-            ):
+            if not connect_callback_was_valid(caller.stdout):
                 raise RuntimeError(
                     render_failure(
                         scenario,

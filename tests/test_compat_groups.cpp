@@ -1,5 +1,6 @@
 #include "compat/group_receive_retention.hpp"
 #include "test.hpp"
+#include "compat/group_io_snapshot_buffer.hpp"
 
 #include "compat/group_config.hpp"
 #include "compat/group_replay_buffer.hpp"
@@ -345,6 +346,41 @@ sockaddr_in6 ipv6_address(std::uint16_t port)
 }
 
 } // namespace
+
+TEST(compat_group_snapshot_reserve_moves_live_entries_out_of_inline_storage)
+{
+    robotweax::srt::compat::GroupIoSnapshotBuffer<std::shared_ptr<int>> buffer;
+    auto value = std::make_shared<int>(17);
+    const std::weak_ptr<int> observed = value;
+    buffer.push_back(std::move(value));
+    buffer.reserve(buffer.inline_capacity + 1U);
+    REQUIRE(!observed.expired());
+    buffer.truncate(0);
+    REQUIRE(buffer.empty());
+    REQUIRE(observed.expired());
+}
+
+TEST(
+    compat_group_snapshot_preserves_order_through_late_reserve_and_deferred_spill)
+{
+    using Buffer = robotweax::srt::compat::GroupIoSnapshotBuffer<int>;
+    for (const bool deferred : {false, true}) {
+        Buffer buffer;
+        buffer.reserve_deferred(Buffer::inline_capacity * 2U);
+        for (int value = 0; value < 20; ++value) {
+            if (!deferred && value == 3)
+                buffer.reserve(Buffer::inline_capacity + 1U);
+            buffer.push_back(value);
+        }
+        buffer.truncate(17);
+        buffer.reserve(Buffer::inline_capacity * 3U);
+        buffer.push_back(17);
+        const auto& snapshot = buffer;
+        REQUIRE_EQ(snapshot.size(), 18U);
+        for (std::size_t index = 0; index < snapshot.size(); ++index)
+            REQUIRE_EQ(snapshot.view()[index], static_cast<int>(index));
+    }
+}
 
 TEST(compat_group_registry_allocates_distinct_masked_tombstoned_handles)
 {

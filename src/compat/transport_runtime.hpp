@@ -45,6 +45,7 @@ class MemberFilterRuntime;
 
 namespace robotweax::srt::compat {
 
+class ConnectionBreakCallback;
 class ConnectionRuntime;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 class Ag1ChannelLease;
@@ -869,9 +870,10 @@ public:
         bool blocking,
         std::int32_t timeout_milliseconds) noexcept;
     [[nodiscard]] MessageIoResult receive_message(
-        std::span<std::byte> destination,
-        bool blocking,
-        std::int32_t timeout_milliseconds) noexcept;
+        std::span<std::byte> destination, bool blocking,
+        std::int32_t timeout_milliseconds,
+        ShortMessageBuffer short_buffer =
+            ShortMessageBuffer::retain_message) noexcept;
     [[nodiscard]] std::optional<SequenceNumber>
     next_readable_message_sequence() noexcept;
     [[nodiscard]] bool discard_received_before(
@@ -907,6 +909,8 @@ public:
     [[nodiscard]] RuntimePollResult poll(std::size_t& remaining_send_attempts,
         DatagramChannel* active_channel = nullptr) noexcept;
     void apply_options(const SocketOptions& options) noexcept;
+    void arm_break_callback(
+        std::shared_ptr<ConnectionBreakCallback> callback) noexcept;
     void mark_broken(int system_error) noexcept;
     // Break an established connection from this side and tell the peer once
     // with SHUTDOWN, as the idle expiry does: no retry, no queued DATA. The
@@ -1148,9 +1152,12 @@ private:
     [[nodiscard]] std::size_t live_input_framing_per_packet() const noexcept;
     [[nodiscard]] MessageIoResult try_receive_message_locked(
         std::span<std::byte> destination, std::uint64_t now, bool& wake_channel,
-        bool& became_not_ready) noexcept;
+        bool& became_not_ready, ShortMessageBuffer short_buffer) noexcept;
+    [[nodiscard]] bool writable_locked() const noexcept;
     [[nodiscard]] RuntimePollResult poll_locked() noexcept;
     [[nodiscard]] std::uint64_t now_microseconds() const noexcept;
+    [[nodiscard]] std::uint64_t peer_idle_expiry_microseconds() const noexcept;
+    [[nodiscard]] std::uint64_t peer_idle_budget_microseconds() const noexcept;
     [[nodiscard]] PacketTimestamp packet_timestamp(
         std::int64_t source_time_microseconds,
         std::uint64_t now_microseconds) const noexcept;
@@ -1352,6 +1359,9 @@ private:
     [[nodiscard]] bool note_ag1_authenticated_position_locked(
         SequenceNumber sequence) noexcept;
     void note_ag1_terminal_locked(bool by_peer_shutdown) noexcept;
+    [[nodiscard]] bool ag1_enforces_send_limit() const noexcept;
+    [[nodiscard]] bool note_ag1_sender_position_locked(
+        SequenceNumber sequence, std::uint64_t now) noexcept;
     void begin_ag1_send_end_locked(std::uint64_t now) noexcept;
     void begin_ag1_receive_end_locked(std::uint64_t now) noexcept;
     // True while a receiving member keeps the old timer rule (mutants only).
@@ -1443,6 +1453,7 @@ private:
     RetiredGroupMemberStatistics retired_group_statistics_;
     bool peer_closed_ = false;
     bool peer_error_pending_ = false;
+    std::shared_ptr<ConnectionBreakCallback> break_callback_;
     bool broken_ = false;
     std::optional<Clock::time_point> idle_retirement_deadline_;
     bool last_readable_state_ = false;

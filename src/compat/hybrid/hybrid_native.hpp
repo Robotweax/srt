@@ -147,6 +147,23 @@ private:
     [[nodiscard]] Admission send_impl(const Message&, std::uint64_t,
         std::optional<std::uint64_t>, bool bridge,
         std::uint64_t route_epoch = 0) noexcept;
+    class ProtocolAccess {
+    public:
+        enum class Mode { try_once, wait };
+        explicit ProtocolAccess(NativeService&, Mode = Mode::try_once) noexcept;
+        ~ProtocolAccess();
+        ProtocolAccess(const ProtocolAccess&) = delete;
+        ProtocolAccess& operator=(const ProtocolAccess&) = delete;
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+            return owner_ != nullptr;
+        }
+
+    private:
+        NativeService* owner_ = nullptr;
+    };
+    static constexpr unsigned protocol_owned = 1U;
+    static constexpr unsigned cleanup_requested = 2U;
     struct Work {
         std::weak_ptr<NativeService> owner;
     };
@@ -178,7 +195,9 @@ private:
     RuntimeScheduler::ServiceToken service_;
     std::shared_ptr<Work> work_;
     mutable std::mutex queue_mutex_;
-    std::mutex protocol_mutex_;
+    // A close request prevents new owners. It either claims idle protocol
+    // state for cleanup or transfers that duty to the current owner.
+    std::atomic<unsigned> protocol_state_ {0};
     std::array<Job, capacity> jobs_ {};
     std::array<Event, event_capacity> events_ {};
     std::size_t head_ = 0, size_ = 0, event_head_ = 0, event_size_ = 0;

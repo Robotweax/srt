@@ -51,7 +51,7 @@ public:
         std::size_t maximum_transmission_unit = 1500;
         // Includes IP/UDP overhead. No catch-up burst credit after a late wake.
         std::uint64_t wire_bytes_per_second = 0;
-        std::uint32_t maximum_attempts = 8;
+        std::uint32_t maximum_attempts = 32;
         Clock::duration retry_delay = std::chrono::milliseconds {1};
         std::uint64_t affinity = 0;
         // Borrowed injectable monotonic clock, called under the emitter mutex.

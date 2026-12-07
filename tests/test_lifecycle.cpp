@@ -8,6 +8,7 @@
 #include "compat/runtime_scheduler_service.hpp"
 #include "compat/runtime_work_executor_service.hpp"
 #include "compat/socket_registry.hpp"
+#include "compat/socket_registry_test_hooks.hpp"
 #include "compat/group_registry.hpp"
 #include "compat/random_identity.hpp"
 #include "compat/transport_runtime.hpp"
@@ -677,6 +678,53 @@ TEST(lifecycle_cleanup_releases_an_epoll_waiter)
     REQUIRE_EQ(srt_getsockstate(socket), SRTS_NONEXIST);
     REQUIRE_EQ(srt_epoll_release(poll), SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPOLLID);
+}
+
+TEST(lifecycle_delayed_close_cannot_restore_history_after_cleanup)
+{
+    namespace hooks = robotweax::srt::compat::registry_test;
+    REQUIRE_EQ(srt_startup(), 0);
+    const auto old_socket = srt_create_socket();
+    REQUIRE(old_socket != SRT_INVALID_SOCK);
+
+    hooks::Pause drain;
+    hooks::Pause history;
+    int cleanup_result = SRT_ERROR;
+    int close_result = SRT_ERROR;
+    std::thread cleanup([&] {
+        hooks::before_shard_drain = &drain;
+        cleanup_result = srt_cleanup();
+    });
+    const bool cleanup_entered = drain.entered.try_acquire_for(5s);
+    std::thread closer([&] {
+        hooks::before_history_write = &history;
+        close_result = srt_close(old_socket);
+    });
+    const bool close_sampled_epoch = history.entered.try_acquire_for(5s);
+    drain.resume.release();
+    cleanup.join();
+
+    // Publish a close in the new generation before the old close resumes.
+    const auto startup_result = srt_startup();
+    const auto replacement = srt_create_socket();
+    const auto replacement_close = srt_close(replacement);
+    history.resume.release();
+    closer.join();
+    const auto old_state = srt_getsockstate(old_socket);
+    const auto replacement_state = srt_getsockstate(replacement);
+    const auto final_cleanup = srt_cleanup();
+
+    REQUIRE(cleanup_entered);
+    REQUIRE(close_sampled_epoch);
+    REQUIRE_EQ(cleanup_result, 0);
+    REQUIRE_EQ(close_result, 0);
+    REQUIRE_EQ(startup_result, 0);
+    REQUIRE(replacement != SRT_INVALID_SOCK);
+    REQUIRE(replacement != old_socket);
+    REQUIRE_EQ(replacement_close, 0);
+    REQUIRE_EQ(old_state, SRTS_NONEXIST);
+    REQUIRE_EQ(replacement_state, SRTS_CLOSED);
+    REQUIRE_EQ(final_cleanup, 0);
 }
 
 TEST(lifecycle_concurrent_close_and_cleanup_is_idempotent)

@@ -67,7 +67,7 @@ need complete credentials and cannot be downgraded by a callback.
 
 The production caller now uses the same bounded work executor for public-key
 and password work. Blocking and nonblocking connects share the authenticated
-admission path. CONNECTED, successful connect callbacks, PEER and application
+admission path. CONNECTED, epoll writability, PEER and application
 DATA remain unavailable until both runtime key directions are confirmed.
 The caller retains up to 64 early DATA datagrams and passes them to the runtime
 for authentication after handoff. Timeouts include time spent waiting for a
@@ -75,8 +75,8 @@ worker; cancellation and failed setup erase the actor's credential and proof
 state. Missing credentials fail connect or listen with `SRT_ESECFAIL`; a
 failed peer proof cannot fall back to a legacy handshake.
 
-Public socket tests cover blocking/nonblocking setup, authenticated identity in
-success callbacks, encrypted traffic in both directions, wrong passwords,
+Public socket tests cover blocking/nonblocking setup, authenticated identity after
+connection, encrypted traffic in both directions, wrong passwords,
 untrusted peers, an OFF listener, timeout, and close during discovery and key
 confirmation. A UDP relay drops a proof response and both initial key
 acknowledgements, duplicates M3, and delivers KMREQ before M3. Another relay

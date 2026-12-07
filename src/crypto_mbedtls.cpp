@@ -24,7 +24,8 @@
 
 #ifdef ROBOTWEAX_SRT_BUILDING
 #include "compat/process_state.hpp"
-#elif !defined(_WIN32)
+#endif
+#ifndef _WIN32
 #include <unistd.h>
 #endif
 
@@ -224,6 +225,14 @@ public:
     {
         if (destination.empty())
             return Error::none;
+#ifndef _WIN32
+        // A fork can copy both a seeded generator and a locked mutex.
+        // Check ownership before touching either inherited object.
+        if (owner_pid_ != getpid()) {
+            erase(destination);
+            return Error::cryptographic_failure;
+        }
+#endif
         const auto original_destination = destination;
         std::lock_guard lock(random_mutex_);
         if (retired_) {
@@ -391,6 +400,9 @@ public:
     }
 
 private:
+#ifndef _WIN32
+    const pid_t owner_pid_ = getpid();
+#endif
     ::robotweax::srt::compat::lks::Mutex<> random_mutex_;
     mbedtls_entropy_context entropy_ {};
     mbedtls_ctr_drbg_context random_ {};

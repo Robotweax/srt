@@ -68,9 +68,7 @@ ReceiveLossList::ReceiveLossList(std::size_t capacity)
 
 bool ReceiveLossList::contains(SequenceNumber sequence) const noexcept
 {
-    const std::size_t index = lower_bound(sequence);
-    return index < size_
-        && sequence.distance_from(entries_[index].range.first) >= 0;
+    return find_containing(sequence) != size_;
 }
 
 void ReceiveLossList::note_added(const Entry& entry) noexcept
@@ -174,6 +172,31 @@ namespace {
 }
 
 } // namespace
+
+std::size_t ReceiveLossList::find_containing(
+    SequenceNumber sequence) const noexcept
+{
+    if (single_epoch_) {
+        const auto index = lower_bound(sequence);
+        return index < size_ && range_contains(entries_[index].range, sequence)
+            ? index
+            : size_;
+    }
+    for (std::size_t index = 0; index < size_; ++index) {
+        if (range_contains(entries_[index].range, sequence)) {
+            return index;
+        }
+    }
+    return size_;
+}
+
+bool ReceiveLossList::shares_single_epoch(SequenceRange range) const noexcept
+{
+    SequenceNumber origin {};
+    return size_ != 0U && single_epoch_
+        && shares_single_sequence_origin(entries_[0].range,
+            entries_[size_ - 1U].range, range, range, origin);
+}
 
 bool ReceiveLossList::add(
     SequenceRange range, std::uint32_t initial_ttl) noexcept
@@ -476,19 +499,13 @@ void ReceiveLossList::erase(std::size_t index) noexcept
 ReceiveLossRemoval ReceiveLossList::remove(
     SequenceNumber sequence) noexcept
 {
-    // Sorted, disjoint entries: only the first entry ending at or after the
-    // sequence can contain it.
-    const std::size_t index = lower_bound(sequence);
+    const std::size_t index = find_containing(sequence);
     if (index < size_) {
         auto& entry = entries_[index];
         const std::int32_t from_first =
             sequence.distance_from(entry.range.first);
         const std::int32_t from_last =
             sequence.distance_from(entry.range.last);
-        if (from_first < 0 || from_last > 0) {
-            return {};
-        }
-
         const ReceiveLossRemoval result{
             .removed = true,
             .remaining_ttl = entry.fresh ? entry.ttl : 0U,
@@ -528,16 +545,28 @@ ReceiveLossRemoval ReceiveLossList::remove(
 void ReceiveLossList::remove_through(
     SequenceNumber last) noexcept
 {
+    if (size_ == 0U) {
+        return;
+    }
+    const auto origin = entries_[0].range.first;
+    const auto cutoff = last.distance_from(origin);
+    std::int32_t previous_end = -1;
     std::size_t removed = 0;
     while (removed < size_) {
         auto& entry = entries_[removed];
-        if (last.distance_from(entry.range.first) < 0) {
+        const auto first = entry.range.first.distance_from(origin);
+        if (first <= previous_end || first > cutoff) {
             break;
         }
-        if (last.distance_from(entry.range.last) < 0) {
+        // Unwrap the end relative to the entry itself. An end past the
+        // origin's forward half-range can still contain the cutoff.
+        const auto end = static_cast<std::int64_t>(first)
+            + entry.range.last.distance_from(entry.range.first);
+        if (cutoff < end) {
             entry.range.first = last.next();
             break;
         }
+        previous_end = static_cast<std::int32_t>(end);
         ++removed;
     }
     if (removed == 0U) {
@@ -570,16 +599,14 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
     if (size_ == 0U) {
         return true;
     }
-    SequenceNumber origin {};
-    const bool ordered = single_epoch_
-        && shares_single_sequence_origin(entries_[0].range,
-            entries_[size_ - 1U].range, range, range, origin);
-    // Across epochs the matching entries may be anywhere in the list.
-    std::size_t read = ordered ? lower_bound(range.first) : 0U;
+    if (!shares_single_epoch(range)) {
+        return remove_range_across_epochs(range);
+    }
+    std::size_t read = lower_bound(range.first);
     std::size_t write = read;
     for (; read < size_; ++read) {
         auto& entry = entries_[read];
-        if (ordered && range.last.distance_from(entry.range.first) < 0) {
+        if (range.last.distance_from(entry.range.first) < 0) {
             break;
         }
         if (ranges_overlap(range, entry.range)) {
@@ -630,12 +657,87 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
     return true;
 }
 
+bool ReceiveLossList::remove_range_across_epochs(SequenceRange range) noexcept
+{
+    // One cut can touch several copies of the same wire sequence. Count
+    // the final size first so a capacity failure cannot change the list.
+    std::size_t removed = 0;
+    std::size_t splits = 0;
+    for (std::size_t i = 0; i < size_; ++i) {
+        const auto entry = entries_[i].range;
+        if (!ranges_overlap(range, entry)) {
+            continue;
+        }
+        const bool head = range_contains(range, entry.first);
+        const bool tail = range_contains(range, entry.last);
+        removed += head && tail;
+        splits += !head && !tail;
+    }
+    const auto new_size = size_ - removed + splits;
+    if (new_size > entries_.size()) {
+        return false;
+    }
+
+    // Drop covered entries and trim the outer overlaps in one forward pass.
+    // Strict interior cuts remain intact until the backward split pass.
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < size_; ++i) {
+        auto& entry = entries_[i];
+        if (ranges_overlap(range, entry.range)) {
+            const bool head = range_contains(range, entry.range.first);
+            const bool tail = range_contains(range, entry.range.last);
+            if (head && tail) {
+                note_removed(entry);
+                continue;
+            }
+            if (head) {
+                entry.range.first = range.last.next();
+            } else if (tail) {
+                entry.range.last = range.first.advanced(SequenceNumber::mask);
+            }
+        }
+        if (kept != i) {
+            entries_[kept] = entry;
+        }
+        ++kept;
+    }
+
+    // Expand into the final positions without overwriting unread survivors.
+    for (std::size_t out = new_size; kept < out;) {
+        auto entry = entries_[--kept];
+        if (ranges_overlap(range, entry.range)) {
+            auto upper = entry;
+            upper.range.first = range.last.next();
+            entries_[--out] = upper;
+            note_added(upper);
+            entry.range.last = range.first.advanced(SequenceNumber::mask);
+        }
+        entries_[--out] = entry;
+    }
+    for (std::size_t i = new_size; i < size_; ++i) {
+        entries_[i] = {};
+    }
+    size_ = new_size;
+    if (size_ <= 1U) {
+        single_epoch_ = true;
+    }
+    return true;
+}
+
 void ReceiveLossList::rearm_report(SequenceRange range) noexcept
 {
-    for (std::size_t index = lower_bound(range.first); index < size_; ++index) {
+    if (range.last.distance_from(range.first) < 0) {
+        return;
+    }
+    const bool ordered = shares_single_epoch(range);
+    for (std::size_t index = ordered ? lower_bound(range.first) : 0U;
+        index < size_; ++index) {
         auto& entry = entries_[index];
-        if (entry.range.first.distance_from(range.last) > 0) {
+        if (ordered && entry.range.first.distance_from(range.last) > 0) {
             break;
+        }
+        if (!ordered && !ranges_overlap(range, entry.range)) {
+            continue;
         }
         if (entry.fresh) {
             continue;

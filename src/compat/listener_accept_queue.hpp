@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace robotweax::srt::compat {
+class ReadinessSource;
 
 struct ListenerAcceptedConnection {
     SRTSOCKET handle = SRT_INVALID_SOCK;
@@ -79,7 +80,8 @@ public:
         std::atomic_size_t* observed_size = nullptr) noexcept;
     [[nodiscard]] bool pop(bool blocking,
         ListenerAcceptedConnection& connection,
-        std::atomic_size_t* observed_size = nullptr) noexcept;
+        std::atomic_size_t* observed_size = nullptr,
+        ReadinessSource* readiness = nullptr) noexcept;
     void close(std::atomic_size_t* observed_size = nullptr) noexcept;
 
     [[nodiscard]] ListenerAcceptQueueSnapshot snapshot() const noexcept;

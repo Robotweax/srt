@@ -58,7 +58,7 @@ class ListenCallbackInteropUnitTests(unittest.TestCase):
             scenario.stream_id,
         )
         self.assertIn("--connect-callback", caller)
-        self.assertNotIn("--require-connect-callback", caller)
+        self.assertIn("--expect-peer-close-callback", caller)
 
         robotweax_caller_scenario = self.scenarios[1]
         robotweax_caller = run_listen_callback_interop.peer_command(
@@ -69,7 +69,7 @@ class ListenCallbackInteropUnitTests(unittest.TestCase):
             robotweax_caller_scenario,
             self.options,
         )
-        self.assertIn("--require-connect-callback", robotweax_caller)
+        self.assertIn("--expect-peer-close-callback", robotweax_caller)
         self.assertEqual(
             listener[
                 listener.index("--listen-callback-passphrase-env") + 1
@@ -148,10 +148,10 @@ class ListenCallbackInteropUnitTests(unittest.TestCase):
         event = {
             "event": "connect_callback",
             "valid": True,
-            "error_code": 0,
+            "error_code": 2001,
             "peer_family": 2,
             "token": -1,
-            "socket_state": 5,
+            "socket_state": 6,
             "peer_name_available": True,
         }
         self.assertTrue(
@@ -165,24 +165,6 @@ class ListenCallbackInteropUnitTests(unittest.TestCase):
                 json.dumps(event)
             )
         )
-
-    def test_reference_callback_error_is_diagnostic_only(self) -> None:
-        output = (
-            '{"event":"connect_callback","valid":false,'
-            '"error_code":2001,"peer_family":10,"token":-1,'
-            '"socket_state":6,"peer_name_available":false}'
-        )
-        self.assertTrue(
-            run_listen_callback_interop.connect_callback_meets_policy(
-                output, required=False
-            )
-        )
-        self.assertFalse(
-            run_listen_callback_interop.connect_callback_meets_policy(
-                output, required=True
-            )
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

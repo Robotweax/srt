@@ -9,6 +9,7 @@
 #include "srt/srt.h"
 
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1135,6 +1136,38 @@ TEST(compat_epoll_sparse_queries_only_changed_runtime_and_caches_idle_state)
     REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 1);
     REQUIRE_EQ(srt_epoll_uwait(other, &event, 1, 0), 0);
     REQUIRE_EQ(epoll_readiness_queries_for_testing(other), other_before);
+}
+
+TEST(compat_epoll_racing_source_bind_sees_publication_or_wake)
+{
+    auto source = std::make_shared<ReadinessSource>();
+    ReadinessObserver observer;
+    ReadinessWatch watch {observer, 1, false};
+    std::atomic_bool ready {false};
+    std::barrier phase {2};
+    constexpr unsigned rounds = 4096;
+    std::thread producer([&] {
+        for (unsigned round = 0; round < rounds; ++round) {
+            phase.arrive_and_wait();
+            ready.store(true, std::memory_order_release);
+            ReadinessSignal::notify(*source);
+            phase.arrive_and_wait();
+        }
+    });
+    unsigned missed = 0;
+    for (unsigned round = 0; round < rounds; ++round) {
+        ready.store(false, std::memory_order_relaxed);
+        const auto before = observer.arm_wait();
+        phase.arrive_and_wait();
+        (void)watch.bind(source);
+        const bool seen = ready.load(std::memory_order_acquire);
+        phase.arrive_and_wait();
+        if (!seen && observer.generation() == before)
+            ++missed;
+        (void)watch.bind({});
+    }
+    producer.join();
+    REQUIRE_EQ(missed, 0U);
 }
 
 TEST(compat_epoll_observers_target_waiters_and_preserve_legacy_broadcast)

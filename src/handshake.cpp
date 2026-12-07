@@ -753,10 +753,14 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
                 has_peer_extension_parameters_ = true;
                 peer_identity_ = message.implementation_identity;
             }
+            listener_conclusion_mss_ =
+                std::min(configuration_.maximum_transmission_unit,
+                    incoming.maximum_transmission_unit);
             peer_socket_id_ = incoming.socket_id;
             peer_flow_window_ = incoming.flow_window;
             retry_count_ = 0;
             auto response = base_packet(HandshakeRequest::conclusion);
+            response.maximum_transmission_unit = listener_conclusion_mss_;
             response.initial_sequence = negotiated_initial_sequence_;
             response.syn_cookie = cookie_;
             response.encryption_field =
@@ -856,6 +860,7 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
                             .caller = standby_rtt_identity_.caller}))
                 return actions;
             auto response = base_packet(HandshakeRequest::conclusion);
+            response.maximum_transmission_unit = listener_conclusion_mss_;
             response.initial_sequence = negotiated_initial_sequence_;
             response.syn_cookie = cookie_;
             response.extension_field =

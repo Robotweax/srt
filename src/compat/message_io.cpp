@@ -1,3 +1,4 @@
+#include "compat/group_io_snapshot_buffer.hpp"
 #include "compat/group_receive_retention.hpp"
 #include "compat/message_io.hpp"
 
@@ -126,98 +127,6 @@ struct GroupIoMember {
 struct FailedGroupIoMember {
     GroupIoMember member;
     MessageIoResult result;
-};
-
-// Typical groups fit in a bounded local snapshot. Larger groups retain the
-// existing heap-backed behavior without a new membership limit or cache.
-template <class Value> class GroupIoSnapshotBuffer {
-public:
-    static constexpr std::size_t inline_capacity = 16;
-
-    void reserve(std::size_t capacity)
-    {
-        if (capacity > inline_capacity) {
-            overflow_.reserve(capacity);
-        }
-    }
-
-    // Results can be sparse even with many members. Keep the known upper
-    // bound, but spill only when the inline result storage is exhausted.
-    void reserve_deferred(std::size_t capacity) noexcept
-    {
-        deferred_capacity_ = capacity;
-    }
-
-    void push_back(Value value)
-    {
-        if (overflow_.capacity() == 0U && size_ == inline_capacity) {
-            overflow_.reserve(std::max(deferred_capacity_, size_ + 1U));
-            for (auto& entry : inline_) {
-                overflow_.push_back(std::move(entry));
-            }
-        }
-        if (overflow_.capacity() != 0U) {
-            overflow_.push_back(std::move(value));
-        } else {
-            inline_[size_] = std::move(value);
-        }
-        ++size_;
-    }
-
-    void truncate(std::size_t size) noexcept
-    {
-        if (overflow_.capacity() != 0U) {
-            overflow_.resize(size);
-        } else {
-            for (std::size_t index = size; index < size_; ++index) {
-                inline_[index] = {};
-            }
-        }
-        size_ = size;
-    }
-
-    [[nodiscard]] std::span<Value> view() noexcept
-    {
-        return {overflow_.capacity() != 0U ? overflow_.data() : inline_.data(),
-            size_};
-    }
-
-    [[nodiscard]] std::span<const Value> view() const noexcept
-    {
-        return {overflow_.capacity() != 0U ? overflow_.data() : inline_.data(),
-            size_};
-    }
-
-    [[nodiscard]] auto begin() noexcept
-    {
-        return view().begin();
-    }
-    [[nodiscard]] auto end() noexcept
-    {
-        return view().end();
-    }
-    [[nodiscard]] auto begin() const noexcept
-    {
-        return view().begin();
-    }
-    [[nodiscard]] auto end() const noexcept
-    {
-        return view().end();
-    }
-    [[nodiscard]] std::size_t size() const noexcept
-    {
-        return size_;
-    }
-    [[nodiscard]] bool empty() const noexcept
-    {
-        return size_ == 0U;
-    }
-
-private:
-    std::array<Value, inline_capacity> inline_ {};
-    std::vector<Value> overflow_;
-    std::size_t size_ = 0;
-    std::size_t deferred_capacity_ = 0;
 };
 
 struct GroupReadVersion {
@@ -1088,10 +997,9 @@ int receive_message(
     auto bytes = std::as_writable_bytes(std::span{
         buffer, static_cast<std::size_t>(length)});
     const auto result = message_api
-        ? runtime->receive_message(bytes, blocking,
-              timeout_milliseconds)
-        : runtime->receive_stream(bytes, blocking,
-              timeout_milliseconds);
+        ? runtime->receive_message(bytes, blocking, timeout_milliseconds,
+              ShortMessageBuffer::truncate_message)
+        : runtime->receive_stream(bytes, blocking, timeout_milliseconds);
     return map_receive_result(result, control);
 }
 
@@ -1454,6 +1362,8 @@ int send_group_message_implementation(
                 GroupRegistry::refresh_coordinated_members(group);
                 return fail(SRT_ECONNLOST);
             }
+            if (result == Status::allocation_failure)
+                return fail(SRT_ENOBUF);
             if (result == Status::closed)
                 return fail(SRT_ESCLOSED);
             if (result == Status::failed)

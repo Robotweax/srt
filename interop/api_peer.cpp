@@ -104,7 +104,7 @@ struct Configuration {
     bool require_missing_injected_peer_error = false;
     bool allow_missing_injected_peer_error = false;
     bool connect_callback = false;
-    bool require_connect_callback = false;
+    bool expect_peer_close_callback = false;
     bool receive_contract_sender = false;
     bool receive_contract_receiver = false;
 #ifdef ROBOTWEAX_SRT_PEER_IDENTITY_VERSION
@@ -498,8 +498,8 @@ bool parse_arguments(int argc, char** argv, Configuration& configuration)
             }
         } else if (option == "--connect-callback") {
             configuration.connect_callback = true;
-        } else if (option == "--require-connect-callback") {
-            configuration.require_connect_callback = true;
+        } else if (option == "--expect-peer-close-callback") {
+            configuration.expect_peer_close_callback = true;
         } else if (option == "--receive-contract-sender") {
             configuration.receive_contract_sender = true;
         } else if (option == "--receive-contract-receiver") {
@@ -642,7 +642,7 @@ bool parse_arguments(int argc, char** argv, Configuration& configuration)
             || configuration.role == Role::caller)
         && (!configuration.connect_callback
             || configuration.role == Role::caller)
-        && (!configuration.require_connect_callback
+        && (!configuration.expect_peer_close_callback
             || configuration.connect_callback)
         && (!configuration.receive_contract_sender
             || (is_sender(configuration)
@@ -982,6 +982,7 @@ struct ListenCallbackContext {
 struct ConnectCallbackContext {
     SRTSOCKET expected_socket = SRT_INVALID_SOCK;
     int expected_error = SRT_SUCCESS;
+    std::atomic_uint calls = 0;
     std::atomic_bool called = false;
     std::atomic_bool valid = false;
     std::atomic_int error_code = SRT_SUCCESS;
@@ -1010,14 +1011,11 @@ void validate_connect_callback(
     const int peer_family = peer_address != nullptr
         ? peer_address->sa_family
         : AF_UNSPEC;
-    const bool success = error_code == SRT_SUCCESS;
-    const bool valid = socket == context.expected_socket
+
+    const bool valid = ++context.calls == 1 && socket == context.expected_socket
         && error_code == context.expected_error
-        && (peer_family == AF_INET || peer_family == AF_INET6)
-        && token == -1
-        && (success
-                ? state == SRTS_CONNECTED && peer_name_available
-                : state != SRTS_NONEXIST);
+        && (peer_family == AF_INET || peer_family == AF_INET6) && token == -1
+        && error_code != SRT_SUCCESS && state != SRTS_NONEXIST;
     context.error_code.store(error_code, std::memory_order_relaxed);
     context.peer_family.store(peer_family, std::memory_order_relaxed);
     context.token.store(token, std::memory_order_relaxed);
@@ -2544,7 +2542,9 @@ int run_caller(const Configuration& configuration)
         return 3;
     }
     callback_context.expected_socket = socket.value;
-    callback_context.expected_error = configuration.expected_connect_error;
+    callback_context.expected_error = configuration.expect_peer_close_callback
+        ? SRT_ECONNLOST
+        : configuration.expected_connect_error;
     if (configuration.connect_callback) {
         const bool asynchronous = false;
         if (!set_option(socket.value, SRTO_RCVSYN, asynchronous)
@@ -2598,14 +2598,6 @@ int run_caller(const Configuration& configuration)
             }
             return 3;
         }
-        if (configuration.require_connect_callback) {
-            if (!wait_for_connect_callback(callback_context, deadline)) {
-                std::cerr
-                    << "connect callback validation was not completed\n";
-                return 3;
-            }
-            print_connect_callback_observation(callback_context);
-        }
     }
     if (configuration.expected_rejection_reason >= 0) {
         std::cerr << "caller unexpectedly connected; expected reject_reason="
@@ -2622,8 +2614,15 @@ int run_caller(const Configuration& configuration)
 #endif
     const int result = transfer_payload(
         socket.value, configuration, role_name(configuration.role));
-    if (configuration.connect_callback
-        && !configuration.require_connect_callback) {
+    if (configuration.expect_peer_close_callback && result == 0) {
+        const auto deadline = Clock::now()
+            + std::chrono::milliseconds {configuration.timeout_milliseconds};
+        if (!wait_for_connect_callback(callback_context, deadline)) {
+            std::cerr << "peer close callback missing or invalid\n";
+            return 3;
+        }
+    }
+    if (configuration.connect_callback) {
         print_connect_callback_observation(callback_context);
     }
     return result;
@@ -2708,7 +2707,7 @@ void usage()
                  " [--listen-callback-stream-id ID]"
                  " [--listen-callback-passphrase-env NAME]"
                  " [--listen-callback-reject N] [--expect-reject N]"
-                 " [--connect-callback] [--require-connect-callback]"
+                 " [--connect-callback] [--expect-peer-close-callback]"
                  " [--receive-contract-sender|--receive-contract-receiver]"
                  " [--expect-connect-error N]"
 #ifdef ROBOTWEAX_SRT_PEER_IDENTITY_VERSION
