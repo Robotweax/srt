@@ -1286,9 +1286,13 @@ private:
     std::uint64_t last_key_material_revision_sent_ = 0;
     std::atomic<std::uint64_t> foreign_peer_packets_ {0};
     std::atomic<std::uint64_t> rejected_multicast_packets_ {0};
-    std::atomic<std::uint64_t> oversize_send_drops_ {0};
-    std::atomic<std::uint32_t> last_refused_send_bytes_ {0};
-    std::atomic<std::uint32_t> last_refused_send_error_ {0};
+    mutable std::mutex pmtu_mutex_;
+    ROBOTWEAX_SRT_PMTU_STATS_V1 pmtu_stats_ {
+        .abi_version = ROBOTWEAX_SRT_PMTU_STATS_VERSION,
+        .dontfrag_active = 0,
+        .oversize_send_drops = 0,
+        .last_refused_bytes = 0,
+        .last_system_error = 0};
     void record_oversize_send_drop(
         std::size_t bytes, int system_error) noexcept;
     IpEndpoint peer_{};

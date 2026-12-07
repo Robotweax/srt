@@ -8,6 +8,7 @@
 #include "compat/retransmission_budget.hpp"
 #include "compat/transport_runtime.hpp"
 #include "compat/runtime_work_executor.hpp"
+#include "compat/socket_registry.hpp"
 #include "compat/submillisecond_pacing_platform.hpp"
 #include "srt/srt.h"
 
@@ -10333,6 +10334,154 @@ TEST(compat_runtime_datagram_refused_for_its_size_is_lost_not_fatal)
     REQUIRE_EQ(fixture.output.attempts.size(), 3U);
     REQUIRE_EQ(fixture.runtime->pmtu_statistics().oversize_send_drops, 3U);
 }
+
+TEST(compat_runtime_pmtu_snapshot_keeps_concurrent_refusal_details_consistent)
+{
+    BackpressureFixture fixture;
+    fixture.output.failure = Error::io_error;
+    fixture.output.system_error = oversize_send_error;
+    constexpr std::array<std::byte, 17> payload {};
+    constexpr std::uint32_t rounds = 4'096;
+    std::barrier start {2};
+    bool coherent = true;
+    std::jthread reader([&](std::stop_token stop) {
+        start.arrive_and_wait();
+        do {
+            const auto stats = fixture.runtime->pmtu_statistics();
+            const auto count = stats.oversize_send_drops;
+            const auto expected_bytes = count == 0
+                ? 0U
+                : packet_header_size + (count % 2 == 0 ? payload.size() : 1U);
+            const auto expected_error = count == 0U
+                ? 0U
+                : static_cast<std::uint32_t>(oversize_send_error);
+            coherent &= stats.last_refused_bytes == expected_bytes
+                && stats.last_system_error == expected_error;
+        } while (!stop.stop_requested());
+    });
+    start.arrive_and_wait();
+    for (std::uint32_t index = 0; index < rounds; ++index) {
+        const auto message =
+            std::span {payload}.first(index % 2 == 0 ? 1U : payload.size());
+        REQUIRE_EQ(
+            fixture.runtime->queue_message(message, 0, true, false, -1).status,
+            MessageIoStatus::success);
+        fixture.now += 1'000;
+        (void)fixture.runtime->poll();
+        REQUIRE_EQ(fixture.output.attempts.size(), index + 1U);
+        std::array<std::byte, 4> acknowledgement {};
+        const auto encoded = encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::lite,
+                .next_sequence = SequenceNumber {700}.advanced(index + 1U)},
+            acknowledgement);
+        REQUIRE(encoded);
+        fixture.runtime->process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload =
+                    std::span {acknowledgement}.first(encoded.bytes_written)},
+            fixture.peer);
+    }
+    reader.request_stop();
+    reader.join();
+    REQUIRE(coherent);
+    const auto stats = fixture.runtime->pmtu_statistics();
+    REQUIRE_EQ(stats.oversize_send_drops, rounds);
+    REQUIRE_EQ(stats.last_refused_bytes, packet_header_size + payload.size());
+}
+
+#if defined(_WIN32) || defined(__linux__)
+namespace {
+
+struct Ipv6DontFragmentFixture {
+    SRTSOCKET socket = SRT_INVALID_SOCK;
+
+    ~Ipv6DontFragmentFixture()
+    {
+        if (socket != SRT_INVALID_SOCK)
+            (void)srt_close(socket);
+        (void)srt_cleanup();
+    }
+
+    [[nodiscard]] std::shared_ptr<DatagramChannel> bind(std::int32_t ipv6_only)
+    {
+        REQUIRE_EQ(srt_startup(), 0);
+        socket = srt_create_socket();
+        REQUIRE(socket != SRT_INVALID_SOCK);
+        const std::int32_t df = 1;
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_IPV6ONLY, &ipv6_only,
+                       static_cast<int>(sizeof(ipv6_only))),
+            0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_DONTFRAG, &df,
+                       static_cast<int>(sizeof(df))),
+            0);
+        sockaddr_in6 address {};
+        address.sin6_family = AF_INET6;
+        REQUIRE_EQ(srt_bind(socket, reinterpret_cast<const sockaddr*>(&address),
+                       static_cast<int>(sizeof(address))),
+            0);
+        const auto record = SocketRegistry::instance().find(socket);
+        REQUIRE(record);
+        std::lock_guard lock(record->mutex);
+        REQUIRE(record->channel);
+        return record->channel;
+    }
+
+    [[nodiscard]] std::uint32_t dontfrag_active() const
+    {
+        ROBOTWEAX_SRT_PMTU_STATS_V1 stats {};
+        int size = static_cast<int>(sizeof(stats));
+        REQUIRE_EQ(
+            srt_getsockflag(socket, SRTO_ROBOTWEAX_PMTU_STATS, &stats, &size),
+            0);
+        return stats.dontfrag_active;
+    }
+};
+
+} // namespace
+#endif
+
+#if defined(_WIN32)
+TEST(compat_runtime_dontfrag_enforces_native_windows_ipv6_policy)
+{
+    Ipv6DontFragmentFixture fixture;
+    const auto channel = fixture.bind(1);
+    DWORD enabled = 0;
+    int size = sizeof(enabled);
+    REQUIRE_EQ(
+        ::getsockopt(static_cast<SOCKET>(channel->socket.native_handle()),
+            IPPROTO_IPV6, IPV6_DONTFRAG, reinterpret_cast<char*>(&enabled),
+            &size),
+        0);
+    REQUIRE_EQ(enabled, 1UL);
+    REQUIRE_EQ(fixture.dontfrag_active(), 1U);
+}
+#elif defined(__linux__)
+TEST(compat_runtime_dontfrag_enforces_both_linux_dual_stack_policies)
+{
+    Ipv6DontFragmentFixture fixture;
+    const auto channel = fixture.bind(0);
+    const auto native = static_cast<int>(channel->socket.native_handle());
+    int value = 0;
+    socklen_t size = sizeof(value);
+    REQUIRE_EQ(
+        ::getsockopt(native, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value, &size),
+        0);
+    REQUIRE_EQ(value, IPV6_PMTUDISC_DO);
+    size = sizeof(value);
+    REQUIRE_EQ(
+        ::getsockopt(native, IPPROTO_IP, IP_MTU_DISCOVER, &value, &size), 0);
+    REQUIRE_EQ(value, IP_PMTUDISC_DO);
+    REQUIRE_EQ(fixture.dontfrag_active(), 1U);
+
+    // The readback must reflect both policies if IPv4 DF is cleared natively.
+    value = IP_PMTUDISC_DONT;
+    REQUIRE_EQ(::setsockopt(
+                   native, IPPROTO_IP, IP_MTU_DISCOVER, &value, sizeof(value)),
+        0);
+    REQUIRE_EQ(fixture.dontfrag_active(), 0U);
+}
+#endif
 
 TEST(compat_runtime_dontfrag_and_pmtu_stats_options)
 {

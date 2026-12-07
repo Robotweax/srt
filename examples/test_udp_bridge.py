@@ -498,7 +498,8 @@ def run_rtp_bridge(demo: Path, ts_pkts: int, payload_size: int,
                     raise AssertionError(f"RTP datagram mismatch at seq={seq}")
             if dont_fragment:
                 status = sender.wait_for("STATUS", contains="dontfrag_active=")
-                assert "oversize_send_drops=0" in status, status
+                assert "dontfrag_active=1" in status.split(), status
+                assert "oversize_send_drops=0" in status.split(), status
         finally:
             close_peers(peers)
 

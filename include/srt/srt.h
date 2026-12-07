@@ -318,7 +318,7 @@ typedef enum SRT_SOCKOPT {
     /** PRE_BIND int32_t, 0 (default, OS default fragmentation behavior) or 1
      * (force Don't-Fragment on the native UDP socket: IP_PMTUDISC_DO /
      * IPV6_PMTUDISC_DO on Linux; IP_DONTFRAG / IPV6_DONTFRAG on BSD/macOS;
-     * IP_DONTFRAGMENT / IPV6_DONTFRAGMENT on Windows). Returns SRT_EINVOP if
+     * IP_DONTFRAGMENT / IPV6_DONTFRAG on Windows). Returns SRT_EINVOP if
      * unsupported on the platform or address family. Groups are unsupported. */
     SRTO_ROBOTWEAX_DONTFRAG = 0x01000024,
     /** Read-only cumulative ROBOTWEAX_SRT_PMTU_STATS_V1 snapshot; no

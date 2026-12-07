@@ -7750,27 +7750,18 @@ ConnectionRuntime::idle_retirement_deadline() const noexcept
 void ConnectionRuntime::record_oversize_send_drop(
     std::size_t bytes, int system_error) noexcept
 {
-    oversize_send_drops_.fetch_add(1U, std::memory_order_relaxed);
-    last_refused_send_bytes_.store(
-        static_cast<std::uint32_t>(std::min<std::size_t>(bytes, UINT32_MAX)),
-        std::memory_order_relaxed);
-    last_refused_send_error_.store(
-        system_error > 0 ? static_cast<std::uint32_t>(system_error) : 0U,
-        std::memory_order_relaxed);
+    std::lock_guard lock(pmtu_mutex_);
+    ++pmtu_stats_.oversize_send_drops;
+    pmtu_stats_.last_refused_bytes =
+        static_cast<std::uint32_t>(std::min<std::size_t>(bytes, UINT32_MAX));
+    pmtu_stats_.last_system_error =
+        system_error > 0 ? static_cast<std::uint32_t>(system_error) : 0U;
 }
 
 ROBOTWEAX_SRT_PMTU_STATS_V1 ConnectionRuntime::pmtu_statistics() const noexcept
 {
-    return {
-        .abi_version = ROBOTWEAX_SRT_PMTU_STATS_VERSION,
-        .dontfrag_active = 0U,
-        .oversize_send_drops =
-            oversize_send_drops_.load(std::memory_order_relaxed),
-        .last_refused_bytes =
-            last_refused_send_bytes_.load(std::memory_order_relaxed),
-        .last_system_error =
-            last_refused_send_error_.load(std::memory_order_relaxed),
-    };
+    std::lock_guard lock(pmtu_mutex_);
+    return pmtu_stats_;
 }
 
 ROBOTWEAX_SRT_NPD_STATS_V1 ConnectionRuntime::npd_statistics() const noexcept

@@ -42,10 +42,10 @@ namespace {
     const Error tos_result =
         socket.set_ip_type_of_service(options.ip_type_of_service);
     if (tos_result == Error::unsupported) {
-        return options.ip_type_of_service_explicit
-            ? fail(SRT_EINVOP) : 0;
-    }
-    if (tos_result != Error::none) {
+        if (options.ip_type_of_service_explicit) {
+            return fail(SRT_EINVOP);
+        }
+    } else if (tos_result != Error::none) {
         return fail(SRT_ESOCKFAIL, socket.last_system_error());
     }
     if (options.ip_dont_fragment) {
@@ -426,6 +426,19 @@ private:
                 SRT_ESOCKFAIL,
                 channel.socket.last_system_error());
         }
+        if (requested.is_ipv6()) {
+            if (socket.public_options.ipv6_only != -1
+                && channel.socket.set_ipv6_only(
+                       socket.public_options.ipv6_only != 0)
+                    != Error::none) {
+                return fail(SRT_ESOCKFAIL, channel.socket.last_system_error());
+            }
+            const UdpIntegerOptionResult actual = channel.socket.ipv6_only();
+            if (!actual) {
+                return fail(SRT_ESOCKFAIL, actual.system_error);
+            }
+            effective_ipv6_only = actual.value;
+        }
         if (apply_native_network_options(
                 socket.public_options, channel.socket)
             == SRT_ERROR) {
@@ -446,22 +459,6 @@ private:
             }
         }
 
-        if (requested.is_ipv6()) {
-            if (socket.public_options.ipv6_only != -1
-                && channel.socket.set_ipv6_only(
-                       socket.public_options.ipv6_only != 0)
-                    != Error::none) {
-                return fail(SRT_ESOCKFAIL,
-                    channel.socket.last_system_error());
-            }
-            const UdpIntegerOptionResult actual =
-                channel.socket.ipv6_only();
-            if (!actual) {
-                return fail(
-                    SRT_ESOCKFAIL, actual.system_error);
-            }
-            effective_ipv6_only = actual.value;
-        }
         return 0;
     }
 

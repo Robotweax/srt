@@ -697,7 +697,24 @@ Error UdpSocket::set_dont_fragment(bool enabled) noexcept
 #endif
     }
 #if defined(__linux__) && defined(IPV6_MTU_DISCOVER)                           \
-    && defined(IPV6_PMTUDISC_DO) && defined(IPV6_PMTUDISC_WANT)
+    && defined(IPV6_PMTUDISC_DO) && defined(IPV6_PMTUDISC_WANT)                \
+    && defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)                     \
+    && defined(IP_PMTUDISC_WANT)
+    const auto only = ipv6_only();
+    if (!only) {
+        last_system_error_ = only.system_error;
+        return only.error;
+    }
+    if (only.value == 0) {
+        // Linux sends IPv4-mapped datagrams using the socket's IPv4 policy.
+        const int mapped = enabled ? IP_PMTUDISC_DO : IP_PMTUDISC_WANT;
+        if (::setsockopt(to_native(native_), IPPROTO_IP, IP_MTU_DISCOVER,
+                &mapped, static_cast<SocketLength>(sizeof(mapped)))
+            != 0) {
+            last_system_error_ = last_socket_error();
+            return Error::io_error;
+        }
+    }
     const int value = enabled ? IPV6_PMTUDISC_DO : IPV6_PMTUDISC_WANT;
     const int result = ::setsockopt(to_native(native_), IPPROTO_IPV6,
         IPV6_MTU_DISCOVER, &value, static_cast<SocketLength>(sizeof(value)));
@@ -769,7 +786,8 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
 #endif
     }
 #if defined(__linux__) && defined(IPV6_MTU_DISCOVER)                           \
-    && defined(IPV6_PMTUDISC_DO)
+    && defined(IPV6_PMTUDISC_DO) && defined(IP_MTU_DISCOVER)                   \
+    && defined(IP_PMTUDISC_DO)
     int value = 0;
     SocketLength size = static_cast<SocketLength>(sizeof(value));
     if (::getsockopt(
@@ -782,7 +800,25 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
         || value == IPV6_PMTUDISC_PROBE
 #endif
         ;
-    return {.value = active ? 1 : 0};
+    if (!active) {
+        return {.value = 0};
+    }
+    const auto only = ipv6_only();
+    if (!only || only.value != 0) {
+        return only;
+    }
+    size = static_cast<SocketLength>(sizeof(value));
+    if (::getsockopt(
+            to_native(native_), IPPROTO_IP, IP_MTU_DISCOVER, &value, &size)
+        != 0) {
+        return {.error = Error::io_error, .system_error = last_socket_error()};
+    }
+    const bool mapped = value == IP_PMTUDISC_DO
+#if defined(IP_PMTUDISC_PROBE)
+        || value == IP_PMTUDISC_PROBE
+#endif
+        ;
+    return {.value = mapped ? 1 : 0};
 #elif defined(_WIN32) && defined(IPV6_DONTFRAG)
     DWORD value = 0;
     SocketLength size = static_cast<SocketLength>(sizeof(value));
