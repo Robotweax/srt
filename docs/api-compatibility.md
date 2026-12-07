@@ -224,8 +224,8 @@ application threads retain their existing synchronous/asynchronous contracts.
 
 ## POSIX fork policy
 
-Forking before any stateful Robotweax API initializes the runtime is supported;
-the child may initialize its own runtime normally.
+Forking before the Robotweax runtime or default Mbed TLS provider is initialized
+is supported. The child may initialize its own runtime and provider normally.
 
 After runtime initialization, inherited sockets, epoll IDs, registries, and
 worker state are not usable in the child. Stateful API calls fail immediately
@@ -236,6 +236,11 @@ Stateless helpers such as `srt_getversion`, `srt_time_now`, error-string
 conversion, message-control initialization, and last-error inspection remain
 available. An affected child must call `exec` or `_exit`; Robotweax does not
 attempt to repair thread and mutex state copied from a multithreaded parent.
+
+If the parent initialized the default Mbed TLS provider, a nonempty
+`random_bytes` request through that inherited provider fails in the child and
+clears the destination before it can touch the copied RNG or its mutex. This
+also applies to direct C++ provider calls made before C API runtime startup.
 
 Static compatibility state records its constructing process. If inherited
 destructors run in a child, Robotweax leaves that state intact until the OS

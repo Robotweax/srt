@@ -26,6 +26,17 @@ def preparation_script() -> str:
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"),
                      "reference preparation runs in POSIX bash")
 class CiBuildScopeTests(unittest.TestCase):
+    def test_mbedtls_backend_builds_and_runs_the_fork_probe(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  mbedtls_backend:\n", 1)[1]
+        step = body.split("- name: Static backend and provider contracts without OpenSSL discovery", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertIn("--target robotweax_srt_tests", step)
+        self.assertIn("robotweax_srt_fork_tests\n", step)
+        selection = re.search(r'-R "([^"]+)"', step)
+        self.assertIsNotNone(selection)
+        self.assertTrue(re.fullmatch(selection.group(1), "robotweax_srt_fork_tests"))
+
     def test_experimental_provider_sources_compile_with_their_own_backend(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         for job, provider in (("mbedtls_backend", "mbedtls"), ("windows_bcrypt", "bcrypt")):
