@@ -25,7 +25,9 @@ from run_live_timing_interop import GroupPathOutageTraceProxy
 from reference_version import compatible_srt_version, parse_srt_version, format_srt_version
 
 
-PINNED_SRT_VERSION = compatible_srt_version()
+LOCAL_SRT_VERSION = compatible_srt_version()
+PINNED_SRT_VERSION = LOCAL_SRT_VERSION
+EXPECTED_PEER_VERSION_ENVIRONMENT = "ROBOTWEAX_SRT_GROUP_EXPECTED_PEER_VERSION"
 PEER_ERROR_PHASE_TIMEOUT_SECONDS = 6.0
 REPLACEMENT_SUFFIX_MESSAGE_COUNT = 14
 REPLACEMENT_FIRST_MESSAGE_NUMBER = 3
@@ -671,9 +673,38 @@ def has_member_count(output: str, role: str, expected: int) -> bool:
     return False
 
 
+def expected_peer_version_for(*, is_reference: bool) -> int:
+    return LOCAL_SRT_VERSION if is_reference else PINNED_SRT_VERSION
+
+
+def peer_environment(
+    environment: dict[str, str] | None,
+    expected_peer_version: int,
+) -> dict[str, str] | None:
+    source = os.environ if environment is None else environment
+    if (
+        PINNED_SRT_VERSION == LOCAL_SRT_VERSION
+        and EXPECTED_PEER_VERSION_ENVIRONMENT not in source
+    ):
+        return environment
+    merged = source.copy()
+    merged[EXPECTED_PEER_VERSION_ENVIRONMENT] = format_srt_version(
+        expected_peer_version
+    )
+    return merged
+
+
 def has_valid_peer_metadata(
-    output: str, role: str, expected_members: int
+    output: str,
+    role: str,
+    expected_members: int,
+    expected_peer_version: int | None = None,
 ) -> bool:
+    expected_version = (
+        PINNED_SRT_VERSION
+        if expected_peer_version is None
+        else expected_peer_version
+    )
     for line in output.splitlines():
         try:
             event = json.loads(line)
@@ -682,7 +713,7 @@ def has_valid_peer_metadata(
         if event.get("event") != "complete" or event.get("role") != role:
             continue
         valid = (
-            event.get("peer_version") == PINNED_SRT_VERSION
+            event.get("peer_version") == expected_version
             and event.get("peer_version_valid") is True
         )
         if role == "listener":
@@ -796,6 +827,24 @@ def run_case(
     while bonded_port == port:
         bonded_port = free_udp_port()
 
+    same_peer = listener_program == caller_program
+    listener_expected_version = (
+        LOCAL_SRT_VERSION
+        if same_peer
+        else expected_peer_version_for(is_reference=require_group_callback)
+    )
+    caller_expected_version = (
+        LOCAL_SRT_VERSION
+        if same_peer
+        else expected_peer_version_for(is_reference=not require_group_callback)
+    )
+    listener_environment = peer_environment(
+        environment, listener_expected_version
+    )
+    caller_environment = peer_environment(
+        environment, caller_expected_version
+    )
+
     with group_case_directory(evidence_directory) as directory:
         stdout_path = directory / "listener.stdout"
         stderr_path = directory / "listener.stderr"
@@ -826,7 +875,7 @@ def run_case(
                 stdout=stdout,
                 stderr=stderr,
                 text=True,
-                env=environment,
+                env=listener_environment,
             )
             if evidence_directory is not None:
                 identity_path = directory / "listener-process.json"
@@ -857,7 +906,7 @@ def run_case(
                         stderr=(caller_error if evidence_directory is not None
                                 else subprocess.PIPE),
                         text=True,
-                        env=environment,
+                        env=caller_environment,
                     )
                     try:
                         deadline = time.monotonic() + 5.0
@@ -912,7 +961,7 @@ def run_case(
                         stderr=(caller_error if evidence_directory is not None
                                 else subprocess.PIPE),
                         text=True,
-                        env=environment,
+                        env=caller_environment,
                     )
                     try:
                         deadline = time.monotonic() + 5.0
@@ -972,7 +1021,7 @@ def run_case(
                         text=True,
                         timeout=12,
                         check=False,
-                        env=environment,
+                        env=caller_environment,
                     )
                     if evidence_directory is not None:
                         caller.stdout = caller_stdout_path.read_text(errors="replace")
@@ -1013,10 +1062,16 @@ def run_case(
                 listener_stdout, "listener", expected_members
             )
             or not has_valid_peer_metadata(
-                caller.stdout, "caller", expected_members
+                caller.stdout,
+                "caller",
+                expected_members,
+                caller_expected_version,
             )
             or not has_valid_peer_metadata(
-                listener_stdout, "listener", expected_members
+                listener_stdout,
+                "listener",
+                expected_members,
+                listener_expected_version,
             )
             or (
                 not has_valid_payload(caller.stdout, "caller")
@@ -1096,8 +1151,11 @@ def has_valid_peer_error_evidence(
         or replacement_member in (healthy_member, failed_member)
     ):
         return False
+    expected_listener_peer_version = expected_peer_version_for(
+        is_reference=reference_listener
+    )
     listener_peer_version = (
-        listener.get("peer_version") == PINNED_SRT_VERSION
+        listener.get("peer_version") == expected_listener_peer_version
         and listener.get("peer_version_valid") is True
     ) or (
         reference_listener
@@ -1219,6 +1277,10 @@ def run_peer_error_case(
                 stdout=listener_stdout,
                 stderr=listener_stderr,
                 text=True,
+                env=peer_environment(
+                    None,
+                    expected_peer_version_for(is_reference=reference_listener),
+                ),
             )
             caller: subprocess.Popen[str] | None = None
             healthy_relay = CallerListenerFaultProxy(listener_ports[0])
@@ -1304,6 +1366,12 @@ def run_peer_error_case(
                         stdout=caller_stdout,
                         stderr=caller_stderr,
                         text=True,
+                        env=peer_environment(
+                            None,
+                            expected_peer_version_for(
+                                is_reference=not reference_listener
+                            ),
+                        ),
                     )
 
                     def phase_output(name: str) -> str:
@@ -2040,6 +2108,9 @@ def has_exact_path_outage_sender_events(
         "error_code",
         "srt_version",
     }
+    expected_own_version = (
+        PINNED_SRT_VERSION if reference_sender else LOCAL_SRT_VERSION
+    )
     if (
         set(ready)
         != {
@@ -2050,7 +2121,7 @@ def has_exact_path_outage_sender_events(
             "srt_version",
         }
         or ready.get("role") != "caller"
-        or ready.get("srt_version") != PINNED_SRT_VERSION
+        or ready.get("srt_version") != expected_own_version
         or type(ready.get("primary_member")) is not int
         or type(ready.get("backup_member")) is not int
         or int(ready["primary_member"]) <= 0
@@ -2061,7 +2132,7 @@ def has_exact_path_outage_sender_events(
         or set(terminal) != terminal_fields
         or terminal.get("event") != terminal_event
         or terminal.get("role") != "caller"
-        or terminal.get("srt_version") != PINNED_SRT_VERSION
+        or terminal.get("srt_version") != expected_own_version
         or terminal.get("sent_messages") != PATH_OUTAGE_MESSAGE_COUNT
         or terminal.get("first_active_member") != ready["primary_member"]
         or type(terminal.get("active_member_transitions")) is not int
@@ -2206,18 +2277,21 @@ def has_exact_path_outage_receiver_events(
     }
     if not reference_receiver:
         terminal_fields.add("error_code")
+    expected_own_version = (
+        PINNED_SRT_VERSION if reference_receiver else LOCAL_SRT_VERSION
+    )
     if (
         ready != {"event": "ready"}
         or receiver_ready
             != {
                 "event": "path_outage_receiver_ready",
                 "role": "listener",
-                "srt_version": PINNED_SRT_VERSION,
+                "srt_version": expected_own_version,
             }
         or set(terminal) != terminal_fields
         or terminal.get("event") != terminal_event
         or terminal.get("role") != "listener"
-        or terminal.get("srt_version") != PINNED_SRT_VERSION
+        or terminal.get("srt_version") != expected_own_version
         or type(terminal.get("received_messages")) is not int
         or type(terminal.get("group_state")) is not int
     ):
@@ -2275,7 +2349,7 @@ def has_exact_path_outage_receiver_events(
         or listener_complete.get("group_connected") is not True
         or type(listener_complete.get("payload_hash")) is not int
         or int(listener_complete["payload_hash"]) <= 0
-        or listener_complete.get("peer_version") != PINNED_SRT_VERSION
+        or listener_complete.get("peer_version") != LOCAL_SRT_VERSION
         or listener_complete.get("peer_version_valid") is not True
         or listener_complete.get("listener_callback_calls") != 2
         or listener_complete.get("listener_metadata_valid") is not True
@@ -2906,6 +2980,12 @@ def run_reference_backup_path_outage_case(
                     stdout=listener_stdout,
                     stderr=listener_stderr,
                     text=True,
+                    env=peer_environment(
+                        None,
+                        expected_peer_version_for(
+                            is_reference=not reference_sender
+                        ),
+                    ),
                 )
                 wait_ready(
                     listener,
@@ -2927,6 +3007,12 @@ def run_reference_backup_path_outage_case(
                     stdout=caller_stdout,
                     stderr=caller_stderr,
                     text=True,
+                    env=peer_environment(
+                        None,
+                        expected_peer_version_for(
+                            is_reference=reference_sender
+                        ),
+                    ),
                 )
                 deadline = (
                     time.monotonic() + PATH_OUTAGE_PHASE_TIMEOUT_SECONDS

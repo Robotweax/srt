@@ -5,7 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 INTEROP_DIRECTORY = Path(__file__).resolve().parents[1]
@@ -897,6 +897,74 @@ class GroupInteropUnitTests(unittest.TestCase):
                 caller.replace(str(reference_version), "0"), "caller", 2
             )
         )
+
+    def test_cross_version_peer_metadata_and_environment(self) -> None:
+        local_version = run_group_interop.LOCAL_SRT_VERSION
+        newer_version = run_group_interop.parse_srt_version("1.6.0")
+        env_key = run_group_interop.EXPECTED_PEER_VERSION_ENVIRONMENT
+
+        caller = (
+            '{"event":"complete","role":"caller",'
+            f'"peer_version":{newer_version},'
+            '"peer_version_valid":true}'
+        )
+        listener = (
+            '{"event":"complete","role":"listener",'
+            f'"peer_version":{local_version},'
+            '"peer_version_valid":true,'
+            '"listener_callback_calls":2,'
+            '"listener_metadata_valid":true}'
+        )
+        with patch.object(run_group_interop, "PINNED_SRT_VERSION", newer_version):
+            self.assertEqual(
+                run_group_interop.expected_peer_version_for(is_reference=False),
+                newer_version,
+            )
+            self.assertEqual(
+                run_group_interop.expected_peer_version_for(is_reference=True),
+                local_version,
+            )
+            self.assertTrue(
+                run_group_interop.has_valid_peer_metadata(
+                    caller, "caller", 2, newer_version
+                )
+            )
+            self.assertFalse(
+                run_group_interop.has_valid_peer_metadata(
+                    listener, "listener", 2, newer_version
+                )
+            )
+            self.assertTrue(
+                run_group_interop.has_valid_peer_metadata(
+                    listener, "listener", 2, local_version
+                )
+            )
+            rwx_env = run_group_interop.peer_environment(
+                {"EXISTING": "1"}, newer_version
+            )
+            ref_env = run_group_interop.peer_environment(
+                {"EXISTING": "1"}, local_version
+            )
+            assert rwx_env is not None and ref_env is not None
+            self.assertEqual(rwx_env["EXISTING"], "1")
+            self.assertEqual(rwx_env[env_key], "1.6.0")
+            self.assertEqual(
+                ref_env[env_key],
+                run_group_interop.format_srt_version(local_version),
+            )
+
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(
+                run_group_interop.peer_environment(None, local_version)
+            )
+            overridden = run_group_interop.peer_environment(
+                {env_key: "1.6.0"}, local_version
+            )
+            assert overridden is not None
+            self.assertEqual(
+                overridden[env_key],
+                run_group_interop.format_srt_version(local_version),
+            )
 
     def test_late_join_profile_rejects_bonded_composition(self) -> None:
         with self.assertRaisesRegex(ValueError, "cannot be combined"):

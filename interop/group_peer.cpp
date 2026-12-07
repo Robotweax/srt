@@ -256,6 +256,63 @@ bool parse_port(const char* text, std::uint16_t& port)
     }
 }
 
+bool parse_srt_version(const char* text, std::int32_t& version)
+{
+    if (text == nullptr || *text < '0' || *text > '9') {
+        return false;
+    }
+    if (std::strchr(text, '.') != nullptr) {
+        std::uint32_t parts[3] {};
+        const char* cursor = text;
+        for (int index = 0; index < 3; ++index) {
+            if (*cursor < '0' || *cursor > '9') {
+                return false;
+            }
+            std::uint32_t component = 0;
+            while (*cursor >= '0' && *cursor <= '9') {
+                component =
+                    component * 10U + static_cast<std::uint32_t>(*cursor - '0');
+                if (component > 0xFFU) {
+                    return false;
+                }
+                ++cursor;
+            }
+            parts[index] = component;
+            if (index < 2) {
+                if (*cursor != '.') {
+                    return false;
+                }
+                ++cursor;
+            }
+        }
+        if (*cursor != '\0') {
+            return false;
+        }
+        version = static_cast<std::int32_t>(
+            (parts[0] << 16U) | (parts[1] << 8U) | parts[2]);
+        return true;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(text, &end, 0);
+    if (errno != 0 || end == text || *end != '\0' || value > 0x00FF'FFFFUL) {
+        return false;
+    }
+    version = static_cast<std::int32_t>(value);
+    return true;
+}
+
+bool read_expected_peer_version(std::int32_t& expected_peer_version)
+{
+    const char* value =
+        std::getenv("ROBOTWEAX_SRT_GROUP_EXPECTED_PEER_VERSION");
+    if (value == nullptr) {
+        expected_peer_version = pinned_srt_version;
+        return true;
+    }
+    return parse_srt_version(value, expected_peer_version);
+}
+
 struct SecurityConfiguration {
     bool valid = true;
     bool enabled = false;
@@ -1211,6 +1268,7 @@ int run_listener(const sockaddr_storage& address, int address_size,
     SRT_GROUP_TYPE group_type, bool late_join, bool peer_error,
     bool replacement, bool path_outage, bool receive_contract,
     bool reference_receive_contract, const SecurityConfiguration& security,
+    std::int32_t expected_peer_version,
     const sockaddr_storage* bonded_address = nullptr,
     int bonded_address_size = 0)
 {
@@ -1552,9 +1610,8 @@ int run_listener(const sockaddr_storage& address, int address_size,
     (void)srt_group_data(group.value, nullptr, &size);
     std::int32_t peer_version = 0;
     const bool peer_version_valid =
-        read_integer_option(
-            group.value, SRTO_PEERVERSION, peer_version)
-        && peer_version == pinned_srt_version;
+        read_integer_option(group.value, SRTO_PEERVERSION, peer_version)
+        && peer_version == expected_peer_version;
     std::size_t listener_callback_calls = 0;
     bool listener_metadata_valid = false;
     {
@@ -1617,7 +1674,7 @@ int run_listener(const sockaddr_storage& address, int address_size,
 int run_caller(const sockaddr_storage& address, int address_size,
     SRT_GROUP_TYPE group_type, const char* policy_name, bool late_join,
     bool peer_error, bool replacement, bool path_outage, bool receive_contract,
-    const SecurityConfiguration& security,
+    const SecurityConfiguration& security, std::int32_t expected_peer_version,
     const sockaddr_storage* bonded_address = nullptr,
     int bonded_address_size = 0,
     const sockaddr_storage* replacement_address = nullptr,
@@ -1729,9 +1786,8 @@ int run_caller(const sockaddr_storage& address, int address_size,
     bool post_error_send_succeeded = false;
     std::int32_t peer_version = 0;
     const bool peer_version_valid =
-        read_integer_option(
-            group.value, SRTO_PEERVERSION, peer_version)
-        && peer_version == pinned_srt_version;
+        read_integer_option(group.value, SRTO_PEERVERSION, peer_version)
+        && peer_version == expected_peer_version;
     const bool baseline_payload =
         !late_join && !peer_error && !path_outage && !receive_contract;
     if (baseline_payload) {
@@ -2077,6 +2133,12 @@ int main(int argc, char** argv)
         (void)srt_cleanup();
         return 2;
     }
+    std::int32_t expected_peer_version = pinned_srt_version;
+    if (!read_expected_peer_version(expected_peer_version)) {
+        std::cerr << "invalid expected peer version environment\n";
+        (void)srt_cleanup();
+        return 2;
+    }
     sockaddr_storage bonded_address{};
     int bonded_address_size = 0;
     std::uint16_t bonded_port = 0;
@@ -2139,11 +2201,12 @@ int main(int argc, char** argv)
     const int result = listener_role
         ? run_listener(address, address_size, group_type, late_join, peer_error,
               replacement, path_outage, receive_contract,
-              reference_receive_contract, security,
+              reference_receive_contract, security, expected_peer_version,
               bonded ? &bonded_address : nullptr, bonded_address_size)
         : run_caller(address, address_size, group_type, policy.c_str(),
               late_join, peer_error, replacement, path_outage, receive_contract,
-              security, bonded ? &bonded_address : nullptr, bonded_address_size,
+              security, expected_peer_version,
+              bonded ? &bonded_address : nullptr, bonded_address_size,
               replacement ? &replacement_address : nullptr,
               replacement_address_size);
     (void)srt_cleanup();
