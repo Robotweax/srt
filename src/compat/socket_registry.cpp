@@ -126,13 +126,22 @@ void finish_close(DeferredClose close) noexcept
             }
         }
     }
+    bool retire_now = true;
     if (close.record != nullptr) {
         std::lock_guard lock(close.record->mutex);
         close.record->state = SRTS_CLOSED;
+        if (close.record->callback_retire_deferred) {
+            retire_now = false;
+        } else {
+            close.record->break_callback.reset();
+            close.record->connect_handshake_operation.reset();
+        }
     }
     if (close.record != nullptr) {
         publish_group_state(close.record);
-        SocketRegistry::instance().retire_closed(close.record);
+        if (retire_now) {
+            SocketRegistry::instance().retire_closed(close.record);
+        }
     }
     ReadinessSignal::notify();
 }
@@ -461,75 +470,91 @@ void shutdown_record(
     bool synchronous_linger = false;
     bool asynchronous_linger = false;
     std::int32_t linger_seconds = 0;
+    bool wait_only = false;
     {
         std::lock_guard lock(record->mutex);
         if (record->state == SRTS_CLOSING
             || record->state == SRTS_CLOSED) {
-            return;
-        }
-        synchronous_linger =
-            record->state == SRTS_CONNECTED
-            && record->public_options.send_synchronous
-            && record->public_options.linger_enabled;
-        asynchronous_linger =
-            record->state == SRTS_CONNECTED
-            && !record->public_options.send_synchronous
-            && record->public_options.linger_enabled;
-        linger_seconds =
-            record->public_options.linger_seconds;
-        // Publish a receive-only prefix before this socket disappears from
-        // group resolution. The registry rechecks group/member generations;
-        // no group metadata lock is held across the bounded runtime copy.
-        if (record->group_id != SRT_INVALID_SOCK
-            && record->member_generation != 0U) {
-            GroupRegistry::instance().retain_member_receive(record->group_id,
-                record->group_generation,
-                static_cast<SRTSOCKET>(record->protocol_socket_id),
-                record->member_generation, record->runtime);
-        }
-        record->state = SRTS_CLOSING;
+            break_callback = record->break_callback;
+            connect_handshake_operation = record->connect_handshake_operation;
+            wait_only = true;
+        } else {
+            synchronous_linger = record->state == SRTS_CONNECTED
+                && record->public_options.send_synchronous
+                && record->public_options.linger_enabled;
+            asynchronous_linger = record->state == SRTS_CONNECTED
+                && !record->public_options.send_synchronous
+                && record->public_options.linger_enabled;
+            linger_seconds = record->public_options.linger_seconds;
+            // Publish a receive-only prefix before this socket disappears from
+            // group resolution. The registry rechecks group/member generations;
+            // no group metadata lock is held across the bounded runtime copy.
+            if (record->group_id != SRT_INVALID_SOCK
+                && record->member_generation != 0U) {
+                GroupRegistry::instance().retain_member_receive(
+                    record->group_id, record->group_generation,
+                    static_cast<SRTSOCKET>(record->protocol_socket_id),
+                    record->member_generation, record->runtime);
+            }
+            record->state = SRTS_CLOSING;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-        live_ag1_watch = std::move(record->live_ag1_listener_watch);
-        live_ag1_member = std::move(record->live_ag1_prepared);
+            live_ag1_watch = std::move(record->live_ag1_listener_watch);
+            live_ag1_member = std::move(record->live_ag1_prepared);
 #endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-        ag1_configuration = std::move(record->ag1_configuration);
-        ag1_observer = std::move(record->ag1_observer);
-        if (ag1_observer)
-            ag1_observer->close(); // atomic-only invalidation under X
-        if (record->peer_setup_fixture) {
-            auto& observation = *record->peer_setup_fixture;
-            // A proof-only child closes immediately after verified M3.
-            observation = {
-                .selected = {},
-                .exchange = {},
-                .crypto = {},
-                .gone = true,
-                .private_m3_verified = observation.private_m3_verified,
-                .private_changed_m1_refused =
-                    observation.private_changed_m1_refused,
-            };
-        }
+            ag1_configuration = std::move(record->ag1_configuration);
+            ag1_observer = std::move(record->ag1_observer);
+            if (ag1_observer)
+                ag1_observer->close(); // atomic-only invalidation under X
+            if (record->peer_setup_fixture) {
+                auto& observation = *record->peer_setup_fixture;
+                // A proof-only child closes immediately after verified M3.
+                observation = {
+                    .selected = {},
+                    .exchange = {},
+                    .crypto = {},
+                    .gone = true,
+                    .private_m3_verified = observation.private_m3_verified,
+                    .private_changed_m1_refused =
+                        observation.private_changed_m1_refused,
+                };
+            }
 #endif
-        protocol_socket_id = record->protocol_socket_id;
-        channel = std::move(record->channel);
-        multicast_transmitter = std::move(record->multicast_transmit_channel);
-        record->multicast_transmit_source = {};
-        runtime = std::move(record->runtime);
+            protocol_socket_id = record->protocol_socket_id;
+            channel = std::move(record->channel);
+            multicast_transmitter =
+                std::move(record->multicast_transmit_channel);
+            record->multicast_transmit_source = {};
+            runtime = std::move(record->runtime);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
-        startup = std::move(record->hybrid_startup_session);
-        startup_options = std::move(record->hybrid_startup_options);
+            startup = std::move(record->hybrid_startup_session);
+            startup_options = std::move(record->hybrid_startup_options);
 #endif
-        crypto = std::move(record->crypto);
-        listener_inbox = std::move(record->listener_inbox);
-        listener_runtime = std::move(record->listener_runtime);
-        connect_handshake_operation =
-            std::move(record->connect_handshake_operation);
-        default_crypto_provider().secure_erase(
-            record->listener_cookie_secret);
-        break_callback = std::move(record->break_callback);
-        connect_worker = std::move(record->connect_worker);
-        record->pending_accepts.store(0U, std::memory_order_release);
+            crypto = std::move(record->crypto);
+            listener_inbox = std::move(record->listener_inbox);
+            listener_runtime = std::move(record->listener_runtime);
+            connect_handshake_operation = record->connect_handshake_operation;
+            default_crypto_provider().secure_erase(
+                record->listener_cookie_secret);
+            break_callback = record->break_callback;
+            if ((break_callback && break_callback->running_on_current_thread())
+                || (connect_handshake_operation
+                    && connect_handshake_operation
+                        ->running_on_current_thread())) {
+                record->callback_retire_deferred = true;
+            }
+            connect_worker = std::move(record->connect_worker);
+            record->pending_accepts.store(0U, std::memory_order_release);
+        }
+    }
+    if (wait_only) {
+        if (break_callback)
+            break_callback->cancel_and_wait();
+        if (connect_handshake_operation != nullptr
+            && !connect_handshake_operation->running_on_current_thread()) {
+            connect_handshake_operation->wait();
+        }
+        return;
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_member) {
@@ -912,6 +937,28 @@ void SocketRegistry::clear() noexcept
     clearing_.store(false, std::memory_order_release);
     close_manager.resume();
     epoll_clear_all();
+}
+
+void SocketRegistry::complete_deferred_callback_retire(
+    SRTSOCKET socket) noexcept
+{
+    const auto record = find(socket);
+    if (record == nullptr) {
+        return;
+    }
+    bool should_retire = false;
+    {
+        std::lock_guard lock(record->mutex);
+        if (record->state == SRTS_CLOSED && record->callback_retire_deferred) {
+            record->callback_retire_deferred = false;
+            record->break_callback.reset();
+            record->connect_handshake_operation.reset();
+            should_retire = true;
+        }
+    }
+    if (should_retire) {
+        retire_closed(record);
+    }
 }
 
 void SocketRegistry::retire_closed(

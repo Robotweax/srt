@@ -120,6 +120,7 @@ struct SocketRecord {
     bool has_connected_local_endpoint = false;
     bool has_peer_endpoint = false;
     bool listen_callback_active = false;
+    bool callback_retire_deferred = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     // Explicit private AG1 registration only; ordinary children reserve no slots.
     std::shared_ptr<ag1::ListenerObserver> ag1_observer;
@@ -203,6 +204,7 @@ public:
     // keep the object alive without retaining it in the public registry.
     void retire_closed(const std::shared_ptr<SocketRecord>& record) noexcept;
     void clear() noexcept;
+    void complete_deferred_callback_retire(SRTSOCKET socket) noexcept;
 
 private:
     friend class ProcessOwned<SocketRegistry>;

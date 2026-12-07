@@ -54,12 +54,16 @@ private:
 
 class ConnectionBreakCallback {
 public:
-    explicit ConnectionBreakCallback(ConnectCallbackExecutor::Task callback);
+    explicit ConnectionBreakCallback(ConnectCallbackExecutor::Task callback,
+        void (*after_complete)(std::uint32_t) noexcept = nullptr,
+        std::uint32_t socket_handle = 0);
     // Serialized by the connection mutex. Called once when the published
     // connection breaks, or at publication if it already broke.
     void notify() noexcept;
+    void notify_with_error(int error_code) noexcept;
     // External close joins running user code. A queued call can be cancelled.
     void cancel_and_wait() noexcept;
+    [[nodiscard]] bool running_on_current_thread() const noexcept;
 
 private:
     struct Invocation;
