@@ -510,33 +510,6 @@ void resolve_offered_extensions(
     return SRT_INVALID_SOCK;
 }
 
-[[nodiscard]] std::uint32_t mix(std::uint32_t value) noexcept
-{
-    value ^= value >> 16U;
-    value *= 0x7feb'352dU;
-    value ^= value >> 15U;
-    value *= 0x846c'a68bU;
-    value ^= value >> 16U;
-    return value;
-}
-
-[[nodiscard]] std::uint32_t endpoint_fingerprint(
-    IpEndpoint endpoint) noexcept
-{
-    std::uint32_t result = 2'166'136'261U;
-    for (std::size_t index = 0;
-         index < endpoint.address_size(); ++index) {
-        result ^= endpoint.address[index];
-        result *= 16'777'619U;
-    }
-    result ^= endpoint.port;
-    result *= 16'777'619U;
-    result ^= endpoint.scope_id;
-    result *= 16'777'619U;
-    result ^= static_cast<std::uint32_t>(endpoint.family);
-    return result;
-}
-
 [[nodiscard]] std::uint32_t approved_connection_cookie(
     const Handshake&, void* opaque_context) noexcept
 {
@@ -588,23 +561,18 @@ void resolve_offered_extensions(
     return endpoint;
 }
 
-[[nodiscard]] std::uint32_t make_rendezvous_cookie(
-    std::uint32_t socket_id,
-    IpEndpoint local,
-    IpEndpoint peer) noexcept
+[[nodiscard]] std::optional<std::uint32_t> make_rendezvous_cookie(
+    std::uint32_t socket_id, IpEndpoint local, IpEndpoint peer) noexcept
 {
-    const auto minutes = std::chrono::duration_cast<
-        std::chrono::minutes>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    const std::uint32_t local_value =
-        endpoint_fingerprint(local);
-    const std::uint32_t peer_value =
-        endpoint_fingerprint(peer);
-    const std::uint32_t cookie = mix(socket_id
-        ^ local_value
-        ^ ((peer_value << 13U) | (peer_value >> 19U))
-        ^ static_cast<std::uint32_t>(minutes));
-    return cookie == 0U ? 1U : cookie;
+    std::array<std::byte, 16> secret {};
+    if (!generate_listener_cookie_secret(secret)) {
+        default_crypto_provider().secure_erase(secret);
+        return std::nullopt;
+    }
+    const std::uint32_t cookie = detail::rendezvous_cookie_siphash24(
+        socket_id, local, peer, listener_cookie_time_window(), secret);
+    default_crypto_provider().secure_erase(secret);
+    return cookie;
 }
 
 [[nodiscard]] PacketTimestamp timestamp_since(
@@ -5354,10 +5322,14 @@ int connect_socket(
                         expanded_timeout,
                         std::numeric_limits<
                             std::int32_t>::max()));
+            const auto rendezvous_cookie = make_rendezvous_cookie(
+                socket->protocol_socket_id, socket->local_endpoint, peer);
+            if (!rendezvous_cookie) {
+                return fail(SRT_ESYSOBJ);
+            }
             setup.configuration = {
                 .local_socket_id = socket->protocol_socket_id,
-                .local_cookie = make_rendezvous_cookie(
-                    socket->protocol_socket_id, socket->local_endpoint, peer),
+                .local_cookie = *rendezvous_cookie,
                 .initial_sequence =
                     SequenceNumber {socket->connection_initial_sequence},
                 .maximum_transmission_unit = static_cast<std::uint32_t>(

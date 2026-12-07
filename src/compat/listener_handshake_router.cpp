@@ -120,6 +120,36 @@ void append_u64_le(std::array<std::byte, Size>& message,
     }
 }
 
+} // namespace
+
+std::uint32_t detail::rendezvous_cookie_siphash24(std::uint32_t socket_id,
+    IpEndpoint local, IpEndpoint peer, std::uint64_t time_window,
+    const std::array<std::byte, 16>& key) noexcept
+{
+    constexpr std::uint32_t rendezvous_domain = 0x5244'5635U;
+    std::array<std::byte, 62> message {};
+    std::size_t offset = 0;
+    append_u32_le(message, offset, rendezvous_domain);
+    append_u64_le(message, offset, time_window);
+    append_u32_le(message, offset, socket_id);
+    const auto append_endpoint = [&](IpEndpoint endpoint) noexcept {
+        message[offset++] = static_cast<std::byte>(endpoint.family);
+        for (std::uint8_t byte : endpoint.address) {
+            message[offset++] = static_cast<std::byte>(byte);
+        }
+        message[offset++] = static_cast<std::byte>(endpoint.port & 0xffU);
+        message[offset++] = static_cast<std::byte>(endpoint.port >> 8U);
+        append_u32_le(message, offset, endpoint.scope_id);
+    };
+    append_endpoint(local);
+    append_endpoint(peer);
+    const std::uint32_t result = static_cast<std::uint32_t>(
+        detail::listener_cookie_siphash24(message, key));
+    return result == 0U ? 1U : result;
+}
+
+namespace {
+
 [[nodiscard]] constexpr ListenerHandshakeProtocol
 classify_induction_request(const HandshakeMessage& message) noexcept
 {

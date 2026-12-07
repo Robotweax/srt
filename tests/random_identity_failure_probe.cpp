@@ -54,6 +54,34 @@ int main()
     require(socket != SRT_INVALID_SOCK, "socket after recovery");
     const SRTSOCKET group = srt_create_group(SRT_GTYPE_BROADCAST);
     require(group != SRT_INVALID_SOCK, "group after recovery");
+
+    // Rendezvous cookie generation must also fail closed when randomness fails.
+    const bool rendezvous = true;
+    require(srt_setsockflag(socket, SRTO_RENDEZVOUS, &rendezvous,
+                static_cast<int>(sizeof(rendezvous)))
+            == 0,
+        "enable rendezvous");
+    sockaddr_in local {};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    require(srt_bind(socket, reinterpret_cast<const sockaddr*>(&local),
+                static_cast<int>(sizeof(local)))
+            == 0,
+        "bind rendezvous socket");
+    sockaddr_in peer = local;
+    peer.sin_port = htons(9);
+    const unsigned failures_before_connect = injected_failures.load();
+    fail_random = true;
+    require(srt_connect(socket, reinterpret_cast<const sockaddr*>(&peer),
+                static_cast<int>(sizeof(peer)))
+            == SRT_ERROR,
+        "rendezvous connect must fail without randomness");
+    require(srt_getlasterror(nullptr) == SRT_ESYSOBJ,
+        "rendezvous cookie randomness failure returns SRT_ESYSOBJ");
+    require(injected_failures.load() > failures_before_connect,
+        "rendezvous cookie consulted random source");
+    fail_random = false;
+
     require(srt_close(socket) == 0, "close socket");
     require(srt_close(group) == 0, "close group");
     require(srt_cleanup() == 0, "cleanup");
