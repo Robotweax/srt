@@ -1092,6 +1092,9 @@ void GroupSendCoordinator::drive() noexcept
                 || (recipient.ticket->delivery == GroupOriginalDelivery::overlap
                     && frame.outcome.disposition
                         != Emitter::Disposition::submitted);
+            if (delegated)
+                RuntimeAdmission::record_overlap_refusal(
+                    *recipient.ticket, frame.outcome);
             const auto result = delegated ? A::duplicate_or_retired
                 : RuntimeAdmission::try_apply(*recipient.ticket, frame.outcome);
             if (result == A::busy) {
