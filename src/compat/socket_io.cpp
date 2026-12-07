@@ -241,17 +241,12 @@ public:
                 if (entry.acquired_reuseport) {
                     return fail(SRT_EBINDCONFLICT);
                 }
-                if (identical_binding(requested,
-                        effective_ipv6_only,
-                        entry.endpoint,
-                        entry.ipv6_only)
-                    && socket.public_options.reuse_address
-                    && entry.reusable
-                    && socket.public_options
-                            .udp_send_buffer_bytes
+                if (identical_binding(requested, effective_ipv6_only,
+                        entry.endpoint, entry.ipv6_only)
+                    && socket.public_options.reuse_address && entry.reusable
+                    && socket.public_options.udp_send_buffer_bytes
                         == entry.udp_send_buffer_bytes
-                    && socket.public_options
-                            .udp_receive_buffer_bytes
+                    && socket.public_options.udp_receive_buffer_bytes
                         == entry.udp_receive_buffer_bytes
                     && socket.public_options.ip_time_to_live
                         == entry.ip_time_to_live

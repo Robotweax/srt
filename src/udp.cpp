@@ -665,7 +665,7 @@ Error UdpSocket::set_dont_fragment(bool enabled) noexcept
         return Error::io_error;
     }
     if (family_ == IpAddressFamily::ipv4) {
-#if defined(__linux__) && defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO) \
+#if defined(__linux__) && defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)  \
     && defined(IP_PMTUDISC_WANT)
         const int value = enabled ? IP_PMTUDISC_DO : IP_PMTUDISC_WANT;
         const int result = ::setsockopt(to_native(native_), IPPROTO_IP,
@@ -691,7 +691,7 @@ Error UdpSocket::set_dont_fragment(bool enabled) noexcept
         return Error::unsupported;
 #endif
     }
-#if defined(__linux__) && defined(IPV6_MTU_DISCOVER) \
+#if defined(__linux__) && defined(IPV6_MTU_DISCOVER)                           \
     && defined(IPV6_PMTUDISC_DO) && defined(IPV6_PMTUDISC_WANT)
     const int value = enabled ? IPV6_PMTUDISC_DO : IPV6_PMTUDISC_WANT;
     const int result = ::setsockopt(to_native(native_), IPPROTO_IPV6,
@@ -727,16 +727,16 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
 #if defined(__linux__) && defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
         int value = 0;
         SocketLength size = static_cast<SocketLength>(sizeof(value));
-        if (::getsockopt(to_native(native_), IPPROTO_IP, IP_MTU_DISCOVER,
-                &value, &size)
+        if (::getsockopt(
+                to_native(native_), IPPROTO_IP, IP_MTU_DISCOVER, &value, &size)
             != 0) {
             return {
                 .error = Error::io_error, .system_error = last_socket_error()};
         }
         const bool active = value == IP_PMTUDISC_DO
-#  if defined(IP_PMTUDISC_PROBE)
+#if defined(IP_PMTUDISC_PROBE)
             || value == IP_PMTUDISC_PROBE
-#  endif
+#endif
             ;
         return {.value = active ? 1 : 0};
 #elif defined(_WIN32) && defined(IP_DONTFRAGMENT)
@@ -763,19 +763,19 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
         return {.error = Error::unsupported};
 #endif
     }
-#if defined(__linux__) && defined(IPV6_MTU_DISCOVER) \
+#if defined(__linux__) && defined(IPV6_MTU_DISCOVER)                           \
     && defined(IPV6_PMTUDISC_DO)
     int value = 0;
     SocketLength size = static_cast<SocketLength>(sizeof(value));
-    if (::getsockopt(to_native(native_), IPPROTO_IPV6, IPV6_MTU_DISCOVER,
-            &value, &size)
+    if (::getsockopt(
+            to_native(native_), IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value, &size)
         != 0) {
         return {.error = Error::io_error, .system_error = last_socket_error()};
     }
     const bool active = value == IPV6_PMTUDISC_DO
-#  if defined(IPV6_PMTUDISC_PROBE)
+#if defined(IPV6_PMTUDISC_PROBE)
         || value == IPV6_PMTUDISC_PROBE
-#  endif
+#endif
         ;
     return {.value = active ? 1 : 0};
 #elif defined(_WIN32) && defined(IPV6_DONTFRAG)

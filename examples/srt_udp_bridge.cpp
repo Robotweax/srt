@@ -223,13 +223,16 @@ void usage()
         << "  --packet-filter CONFIG  Request/configure a FEC filter\n"
         << "  --payload-format FMT ts|rtp (default ts; rtp enables RFC 2250 "
            "PT=33)\n"
-        << "  --payload-size N     Explicit SRTO_PAYLOADSIZE (default 1316 ts / "
+        << "  --payload-size N     Explicit SRTO_PAYLOADSIZE (default 1316 ts "
+           "/ "
            "1328 rtp;\n"
         << "                       use 1140 for 6-TS RTP MTU-safe profile)\n"
         << "  --dont-fragment      Opt-in SRTO_ROBOTWEAX_DONTFRAG=1 (DF "
            "enforced)\n"
-        << "Payload: raw MPEG-TS (1..7 aligned 188-byte packets) by default, or\n"
-        << "one complete RFC 2250 §2 RTP/MPEG-TS datagram per SRT Message with\n"
+        << "Payload: raw MPEG-TS (1..7 aligned 188-byte packets) by default, "
+           "or\n"
+        << "one complete RFC 2250 §2 RTP/MPEG-TS datagram per SRT Message "
+           "with\n"
         << "--payload-format rtp.\n"
         << "Start the UDP source after CONNECTED. Ctrl+C stops the bridge.\n"
         << "No transcoding, repacketization, or hard-real-time "
@@ -339,8 +342,7 @@ void usage()
             } else if (value == "rtp") {
                 c.rtp_payload = true;
             } else {
-                throw std::runtime_error(
-                    "--payload-format must be ts or rtp");
+                throw std::runtime_error("--payload-format must be ts or rtp");
             }
         } else if (option == "--payload-size") {
             c.payload_size = integer(value, 12, max_live_payload);
@@ -503,10 +505,8 @@ void validate_payload(const char* bytes, int size, const Configuration& c)
 {
     if (!c.rtp_payload) {
         if (size <= 0 || size > c.payload_size || size % 188 != 0) {
-            throw std::runtime_error(
-                "invalid MPEG-TS datagram: need 188.."
-                + std::to_string(c.payload_size)
-                + " bytes, multiple of 188");
+            throw std::runtime_error("invalid MPEG-TS datagram: need 188.."
+                + std::to_string(c.payload_size) + " bytes, multiple of 188");
         }
         for (int offset = 0; offset < size; offset += 188) {
             if (static_cast<unsigned char>(bytes[offset]) != 0x47U) {
@@ -518,8 +518,7 @@ void validate_payload(const char* bytes, int size, const Configuration& c)
         return;
     }
     if (size < 12 + 188 || size > c.payload_size) {
-        throw std::runtime_error(
-            "invalid RTP/MPEG-TS datagram: need 200.."
+        throw std::runtime_error("invalid RTP/MPEG-TS datagram: need 200.."
             + std::to_string(c.payload_size) + " bytes");
     }
     const auto b0 = static_cast<unsigned char>(bytes[0]);
@@ -739,9 +738,9 @@ void relay(SRTSOCKET srt, const Configuration& c, ConnectionHistory& history,
                 if (srt_getsockflag(
                         srt, SRTO_ROBOTWEAX_PMTU_STATS, &pmtu, &pmtu_size)
                     == 0) {
-                    std::cout << " dontfrag_active=" << pmtu.dontfrag_active
-                              << " oversize_send_drops="
-                              << pmtu.oversize_send_drops;
+                    std::cout
+                        << " dontfrag_active=" << pmtu.dontfrag_active
+                        << " oversize_send_drops=" << pmtu.oversize_send_drops;
                 }
             }
             std::cout << std::endl;

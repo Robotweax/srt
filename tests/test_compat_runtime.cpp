@@ -10110,8 +10110,8 @@ TEST(compat_runtime_dontfrag_and_pmtu_stats_options)
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    const int bind_rc = srt_bind(
-        sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int bind_rc =
+        srt_bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
 #if defined(__linux__) || defined(IP_DONTFRAG) || defined(_WIN32)
     REQUIRE_EQ(bind_rc, 0);
     df = 0;

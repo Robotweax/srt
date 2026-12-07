@@ -107,8 +107,7 @@ template <typename Value>
         || option == SRTO_MSS || option == SRTO_REUSEADDR
         || option == SRTO_IPV6ONLY || option == SRTO_IPTTL
         || option == SRTO_IPTOS || option == SRTO_BINDTODEVICE
-        || option == SRTO_ROBOTWEAX_DONTFRAG
-        || option == SRTO_TRANSTYPE
+        || option == SRTO_ROBOTWEAX_DONTFRAG || option == SRTO_TRANSTYPE
         || option == SRTO_ROBOTWEAX_MCAST_INDEPENDENT
         || option == SRTO_ROBOTWEAX_MCAST_SOURCE
         || option == SRTO_ROBOTWEAX_MCAST_COORDINATED;
@@ -449,8 +448,8 @@ int get_socket_option(
             return write_value(value, value_size, std::int32_t {0});
         }
         if (!actual) {
-            set_last_error(actual.error == Error::unsupported
-                    ? SRT_EINVOP : SRT_ESOCKFAIL,
+            set_last_error(
+                actual.error == Error::unsupported ? SRT_EINVOP : SRT_ESOCKFAIL,
                 actual.system_error);
             return SRT_ERROR;
         }

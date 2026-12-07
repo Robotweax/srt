@@ -7712,8 +7712,7 @@ void ConnectionRuntime::record_oversize_send_drop(
 {
     oversize_send_drops_.fetch_add(1U, std::memory_order_relaxed);
     last_refused_send_bytes_.store(
-        static_cast<std::uint32_t>(
-            std::min<std::size_t>(bytes, UINT32_MAX)),
+        static_cast<std::uint32_t>(std::min<std::size_t>(bytes, UINT32_MAX)),
         std::memory_order_relaxed);
     last_refused_send_error_.store(
         system_error > 0 ? static_cast<std::uint32_t>(system_error) : 0U,
