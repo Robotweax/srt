@@ -114,6 +114,12 @@ public:
     void close() noexcept;
 
 private:
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    friend struct PreparedWatchTestAccess;
+    enum class ClosePhase { before_lock, before_join };
+    void (*close_hook_for_testing_)(void*, ClosePhase) noexcept = nullptr;
+    void* close_hook_context_ = nullptr;
+#endif
     PreparedWatch() = default;
     void signal_locked() noexcept;
     struct EndedNode {
@@ -129,6 +135,7 @@ private:
 
     mutable lks::Mutex<> mutex_;
     lks::Mutex<> stop_mutex_;
+    lks::Mutex<> close_mutex_;
     lks::ConditionVariable changed_;
     std::thread expiry_worker_;
     std::vector<std::shared_ptr<PreparedMember>> queued_;
