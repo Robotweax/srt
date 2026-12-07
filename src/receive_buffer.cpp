@@ -686,7 +686,7 @@ BufferedMessageCopies ReceiveBuffer::copy_complete_messages(
 }
 
 ReceivedMessageResult ReceiveBuffer::pop_message(
-    std::span<std::byte> destination) noexcept
+    std::span<std::byte> destination, ShortMessageBuffer short_buffer) noexcept
 {
     auto& first = slots_[head_];
     if (!first.occupied || first.rejected_payload
@@ -706,12 +706,13 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
     const PacketTimestamp timestamp = first.header.timestamp;
     if (boundary == MessageBoundary::solo) {
         const std::size_t size = first.payload_size;
-        if (destination.size() < size) {
+        if (destination.size() < size
+            && short_buffer == ShortMessageBuffer::retain_message) {
             return {.error = Error::buffer_too_small};
         }
         invalidate_delivery_queries();
-        std::copy_n(payloads_.get(first.payload_index).begin(), size,
-            destination.begin());
+        std::copy_n(payloads_.get(first.payload_index).begin(),
+            std::min(destination.size(), size), destination.begin());
         buffered_payload_bytes_ -= size;
         payloads_.release(first.payload_index);
         index_occupied(head_, false);
@@ -725,7 +726,7 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
         trim_dropped_prefix();
         refresh_first_buffered_timestamp();
         return {
-            .bytes_written = size,
+            .bytes_written = std::min(destination.size(), size),
             .message_number = message_number,
             .first_sequence = message_first_sequence,
             .timestamp = timestamp,
@@ -757,7 +758,8 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
         }
         sequence = sequence.next();
     }
-    if (destination.size() < total_size) {
+    if (destination.size() < total_size
+        && short_buffer == ShortMessageBuffer::retain_message) {
         return {.error = Error::buffer_too_small};
     }
 
@@ -766,10 +768,11 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
     for (std::size_t index = 0; index < packet_count; ++index) {
         const std::size_t pos = wrap(head_, index);
         auto& slot = slots_[pos];
-        std::copy_n(payloads_.get(slot.payload_index).begin(),
-            slot.payload_size,
+        const auto count = std::min<std::size_t>(
+            slot.payload_size, destination.size() - written);
+        std::copy_n(payloads_.get(slot.payload_index).begin(), count,
             destination.begin() + static_cast<std::ptrdiff_t>(written));
-        written += slot.payload_size;
+        written += count;
         buffered_payload_bytes_ -= slot.payload_size;
         payloads_.release(slot.payload_index);
         index_occupied(pos, false);
@@ -792,14 +795,14 @@ ReceivedMessageResult ReceiveBuffer::pop_message(
 }
 
 ReceivedMessageResult ReceiveBuffer::pop_message_unordered(
-    std::span<std::byte> destination) noexcept
+    std::span<std::byte> destination, ShortMessageBuffer short_buffer) noexcept
 {
     const auto message = first_complete_message();
     if (!message.has_value()) {
         return {.error = Error::would_block};
     }
     if (message->first_sequence == first_stored_sequence_) {
-        return pop_message(destination);
+        return pop_message(destination, short_buffer);
     }
     if (message->first_sequence != message->last_sequence) {
         return {.error = Error::invalid_state};
@@ -809,7 +812,8 @@ ReceivedMessageResult ReceiveBuffer::pop_message_unordered(
         || slot->payload_offset != 0U) {
         return {.error = Error::invalid_state};
     }
-    if (destination.size() < slot->payload_size) {
+    if (destination.size() < slot->payload_size
+        && short_buffer == ShortMessageBuffer::retain_message) {
         return {.error = Error::buffer_too_small};
     }
 
@@ -817,8 +821,8 @@ ReceivedMessageResult ReceiveBuffer::pop_message_unordered(
     const std::size_t size = slot->payload_size;
     const std::uint32_t message_number = slot->header.message_number;
     const PacketTimestamp timestamp = slot->header.timestamp;
-    std::copy_n(
-        payloads_.get(slot->payload_index).begin(), size, destination.begin());
+    std::copy_n(payloads_.get(slot->payload_index).begin(),
+        std::min(destination.size(), size), destination.begin());
     payloads_.release(slot->payload_index);
     buffered_payload_bytes_ -= size;
     --occupied_;
@@ -839,7 +843,7 @@ ReceivedMessageResult ReceiveBuffer::pop_message_unordered(
     trim_dropped_prefix();
     refresh_buffered_timestamp_bounds();
     return {
-        .bytes_written = size,
+        .bytes_written = std::min(destination.size(), size),
         .message_number = message_number,
         .first_sequence = message->first_sequence,
         .timestamp = timestamp,

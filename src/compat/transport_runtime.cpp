@@ -2837,9 +2837,8 @@ MessageIoResult ConnectionRuntime::retire_group_prefix(
 }
 
 MessageIoResult ConnectionRuntime::receive_message(
-    std::span<std::byte> destination,
-    bool blocking,
-    std::int32_t timeout_milliseconds) noexcept
+    std::span<std::byte> destination, bool blocking,
+    std::int32_t timeout_milliseconds, ShortMessageBuffer short_buffer) noexcept
 {
     std::unique_lock lock(mutex_);
     const bool has_deadline = timeout_milliseconds >= 0;
@@ -2851,7 +2850,7 @@ MessageIoResult ConnectionRuntime::receive_message(
         bool wake_channel = false;
         bool became_not_ready = false;
         const auto result = try_receive_message_locked(
-            destination, now, wake_channel, became_not_ready);
+            destination, now, wake_channel, became_not_ready, short_buffer);
         if (result.status == MessageIoStatus::success) {
             lock.unlock();
             if (wake_channel) {
@@ -2888,7 +2887,7 @@ MessageIoResult ConnectionRuntime::receive_message(
 
 MessageIoResult ConnectionRuntime::try_receive_message_locked(
     std::span<std::byte> destination, std::uint64_t now, bool& wake_channel,
-    bool& became_not_ready) noexcept
+    bool& became_not_ready, ShortMessageBuffer short_buffer) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_
@@ -2902,7 +2901,8 @@ MessageIoResult ConnectionRuntime::try_receive_message_locked(
             .system_error = system_error_,
         };
     }
-    const auto received = session_.pop_message_at(destination, now);
+    const auto received =
+        session_.pop_message_at(destination, now, short_buffer);
     if (received) {
         if (receive_pop_hook_for_testing_ != nullptr) {
             receive_pop_hook_for_testing_(receive_pop_context_for_testing_);

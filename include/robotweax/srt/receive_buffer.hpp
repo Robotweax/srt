@@ -32,6 +32,8 @@ struct ReceiveInsertResult {
     }
 };
 
+enum class ShortMessageBuffer { retain_message, truncate_message };
+
 struct ReceivedMessageResult {
     Error error = Error::none;
     std::size_t bytes_written = 0;
@@ -123,9 +125,13 @@ public:
     [[nodiscard]] BufferedMessageCopies copy_complete_messages(
         std::size_t maximum_packets, std::size_t maximum_bytes) const noexcept;
     [[nodiscard]] ReceivedMessageResult pop_message(
-        std::span<std::byte> destination) noexcept;
+        std::span<std::byte> destination,
+        ShortMessageBuffer short_buffer =
+            ShortMessageBuffer::retain_message) noexcept;
     [[nodiscard]] ReceivedMessageResult pop_message_unordered(
-        std::span<std::byte> destination) noexcept;
+        std::span<std::byte> destination,
+        ShortMessageBuffer short_buffer =
+            ShortMessageBuffer::retain_message) noexcept;
     // Reads bytes from the head packets in order. With `due` set, stops in
     // front of the first packet for which due(timestamp, context) is false,
     // so a TSBPD stream never hands out bytes ahead of their delivery time.

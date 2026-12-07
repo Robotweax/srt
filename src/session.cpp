@@ -2133,8 +2133,8 @@ ReceivedMessageResult ReliabilitySession::pop_stream_at(
 }
 
 ReceivedMessageResult ReliabilitySession::pop_message_at(
-    std::span<std::byte> destination,
-    std::uint64_t now_microseconds) noexcept
+    std::span<std::byte> destination, std::uint64_t now_microseconds,
+    ShortMessageBuffer short_buffer) noexcept
 {
     std::optional<std::uint64_t> delivery;
     if (tsbpd_clock_.has_value()) {
@@ -2151,8 +2151,8 @@ ReceivedMessageResult ReliabilitySession::pop_message_at(
         }
     }
     auto result = is_sensor_profile_
-        ? receive_buffer_.pop_message_unordered(destination)
-        : receive_buffer_.pop_message(destination);
+        ? receive_buffer_.pop_message_unordered(destination, short_buffer)
+        : receive_buffer_.pop_message(destination, short_buffer);
     if (result) {
         result.delivery_time_microseconds = delivery;
     }
