@@ -1592,6 +1592,10 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_features(
             robotweax_srt_fork_tests PRIVATE cxx_std_20)
+        if(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "mbedtls")
+            target_compile_definitions(robotweax_srt_fork_tests PRIVATE
+                ROBOTWEAX_SRT_TEST_MBEDTLS_FORK_RNG)
+        endif()
         add_test(
             NAME robotweax_srt_fork_tests
             COMMAND robotweax_srt_fork_tests)
