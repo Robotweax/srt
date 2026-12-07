@@ -1,3 +1,4 @@
+#include "connect_state_wait.hpp"
 #include "test.hpp"
 #include "srt.h"
 
@@ -111,12 +112,18 @@ void verify_key_selection(int caller_length, int listener_length,
             REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
     } else {
         REQUIRE_EQ(connected, 0);
+        if (!reject)
+            REQUIRE(wait_for_connected_state(cleanup.caller));
         std::unique_lock lock(completion.mutex);
-        REQUIRE(
-            completion.changed.wait_for(lock, std::chrono::seconds {3}, [&] {
-                return completion.finished;
-            }));
-        REQUIRE_EQ(completion.error, reject ? SRT_ESECFAIL : SRT_SUCCESS);
+        if (reject) {
+            REQUIRE(completion.changed.wait_for(
+                lock, std::chrono::seconds {3}, [&] {
+                    return completion.finished;
+                }));
+            REQUIRE_EQ(completion.error, SRT_ESECFAIL);
+        } else {
+            REQUIRE(!completion.finished);
+        }
     }
     if (reject) {
         REQUIRE_EQ(srt_getrejectreason(cleanup.caller), SRT_REJ_BADSECRET);

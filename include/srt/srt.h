@@ -1070,11 +1070,12 @@ SRT_API int srt_listen_callback(
     void* opaque);
 
 /**
- * @brief Outgoing connection-completion callback.
+ * @brief Outgoing connection failure callback.
  *
  * The callback runs on a connection worker, possibly concurrently with the
  * registering thread. `peer_address` is borrowed only for the invocation.
- * `error_code` is `SRT_SUCCESS` on success; `token` identifies a group
+ * Asynchronous setup failures and later connection loss supply an error code.
+ * Use epoll or socket state to observe successful connection. `token` identifies a group
  * endpoint or is `-1` for an ordinary socket. Return promptly and do not throw
  * through the C ABI.
  */
@@ -1092,7 +1093,8 @@ typedef void srt_connect_callback_fn(
  * @param opaque Application context passed unchanged to `callback`.
  * @return 0 on success, or `SRT_ERROR` on failure.
  * @warning Keep the callback and `opaque` alive until cleared, the socket or
- * group is closed, or all member connection attempts that captured it finish.
+ * group is closed. Members retain the registration captured at connect until
+ * those members close.
  */
 SRT_API int srt_connect_callback(
     SRTSOCKET caller,

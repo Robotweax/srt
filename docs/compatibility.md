@@ -81,7 +81,7 @@ instead of causing an automatic downgrade.
 | Message and Stream I/O | Partial | Supported modes and blocking/nonblocking behavior are available; unsupported flag combinations fail explicitly |
 | Socket options | Supported for the current feature set | Option state, phase restrictions, inheritance, and connected getters follow the documented Robotweax 0.2 contract |
 | Epoll | Partial | SRT sockets, groups, system sockets, level/edge readiness, timeouts, release wakeups, async connect/accept, message/error readiness, and group update events |
-| Listener and connect callbacks | Supported | Pre-connection admission and one-shot nonblocking completion without invoking user code while internal socket/group locks are held |
+| Listener and connect callbacks | Supported | Pre-connection admission and notification of asynchronous setup failure or subsequent connection loss without invoking user code while internal socket/group locks are held |
 | Logging control | Supported | Public log level, facilities, handler, stream, and flags with secret-safe cryptographic diagnostics |
 | Connection Groups API | Supported for Broadcast and Backup | Group creation, configuration, connect, accept, membership, send/receive, state with independent receive activity, read-only group type, callbacks, and epoll integration |
 

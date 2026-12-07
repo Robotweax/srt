@@ -1,5 +1,6 @@
 #include "compat/group_receive_retention.hpp"
 #include "compat/transport_runtime.hpp"
+#include "compat/connect_callback_executor.hpp"
 #include "compat/group_runtime_admission.hpp"
 #include "null_packet_deletion.hpp"
 #include "compat/submillisecond_pacing_platform.hpp"
@@ -5466,6 +5467,8 @@ bool ConnectionRuntime::process_reliability_packet_locked(
 #endif
         peer_closed_ = true;
         broken_ = true;
+        if (break_callback_)
+            std::exchange(break_callback_, {})->notify();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
         if (hybrid_service_)
             hybrid_service_->close(hybrid::NativeService::Failure::lifetime);
@@ -7437,6 +7440,8 @@ void ConnectionRuntime::break_locked(int system_error) noexcept
     statistics_.update_send_duration(now, false);
     terminate_standby_rtt();
     broken_ = true;
+    if (break_callback_)
+        std::exchange(break_callback_, {})->notify();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (hybrid_service_)
         hybrid_service_->close(hybrid::NativeService::Failure::lifetime);
@@ -7468,6 +7473,16 @@ void ConnectionRuntime::notify_channel_receive_release() noexcept
     if (const auto channel = channel_.lock(); channel != nullptr) {
         channel->notify_receive_release();
     }
+}
+
+void ConnectionRuntime::arm_break_callback(
+    std::shared_ptr<ConnectionBreakCallback> callback) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (broken_)
+        callback->notify();
+    else
+        break_callback_ = std::move(callback);
 }
 
 void ConnectionRuntime::mark_broken(int system_error) noexcept

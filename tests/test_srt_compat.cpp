@@ -1,3 +1,4 @@
+#include "connect_state_wait.hpp"
 #include "test.hpp"
 #include "ipv6_probe.hpp"
 
@@ -5014,11 +5015,10 @@ TEST(srt_compat_nonblocking_rendezvous_uses_an_affinity_actor)
     REQUIRE_EQ(srt_connect(right, reinterpret_cast<const sockaddr*>(&left_name),
                    static_cast<int>(sizeof(left_name))),
         0);
-    REQUIRE(wait_for_connect_callback(left_callback, std::chrono::seconds {8}));
-    REQUIRE(
-        wait_for_connect_callback(right_callback, std::chrono::seconds {8}));
-    REQUIRE_EQ(left_callback.error_code.load(), SRT_SUCCESS);
-    REQUIRE_EQ(right_callback.error_code.load(), SRT_SUCCESS);
+    REQUIRE(wait_for_connected_state(left));
+    REQUIRE(wait_for_connected_state(right));
+    REQUIRE_EQ(left_callback.calls.load(), 0);
+    REQUIRE_EQ(right_callback.calls.load(), 0);
     REQUIRE_EQ(srt_getsockstate(left), SRTS_CONNECTED);
     REQUIRE_EQ(srt_getsockstate(right), SRTS_CONNECTED);
 
@@ -7096,16 +7096,11 @@ TEST(srt_compat_encrypted_callers_ignore_stale_induction_before_crypto_policy)
             });
             const int connected = srt_connect(caller,
                 reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-            const bool callback_done = blocking
-                || wait_for_connect_callback(
-                    callback, std::chrono::seconds {3});
             accept_thread.join();
             replay.channel->set_send_hook_for_testing(nullptr, nullptr);
             REQUIRE_EQ(connected, 0);
-            REQUIRE(callback_done);
-            if (!blocking) {
-                REQUIRE_EQ(callback.error_code.load(), SRT_SUCCESS);
-            }
+            REQUIRE(wait_for_connected_state(caller));
+            REQUIRE_EQ(callback.calls.load(), 0);
             REQUIRE(replay.injected);
             REQUIRE_EQ(srt_getsockstate(caller), SRTS_CONNECTED);
             REQUIRE(accepted != SRT_INVALID_SOCK);
@@ -7351,7 +7346,7 @@ TEST(srt_compat_epoll_drives_nonblocking_connect_and_accept)
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 
-TEST(srt_compat_connect_callback_reports_nonblocking_success_without_locks)
+TEST(srt_compat_connect_callback_reports_remote_close_without_locks)
 {
     constexpr std::int32_t timeout_milliseconds = 2'000;
     sockaddr_in bind_address{};
@@ -7400,16 +7395,7 @@ TEST(srt_compat_connect_callback_reports_nonblocking_success_without_locks)
                    reinterpret_cast<const sockaddr*>(&listener_name),
                    static_cast<int>(sizeof(listener_name))),
         0);
-    REQUIRE(wait_for_connect_callback(
-        observation, std::chrono::seconds{5}));
-    REQUIRE_EQ(observation.calls.load(), 1);
-    REQUIRE_EQ(observation.socket.load(), caller);
-    REQUIRE_EQ(observation.error_code.load(), SRT_SUCCESS);
-    REQUIRE_EQ(observation.peer_family.load(), AF_INET);
-    REQUIRE_EQ(observation.peer_port.load(), ntohs(listener_name.sin_port));
-    REQUIRE_EQ(observation.token.load(), -1);
-    REQUIRE_EQ(observation.socket_state.load(), SRTS_CONNECTED);
-    REQUIRE(observation.peer_name_available.load());
+    REQUIRE(wait_for_connected_state(caller));
     const auto caller_record =
         robotweax::srt::compat::SocketRegistry::instance().find(caller);
     REQUIRE(caller_record != nullptr);
@@ -7422,11 +7408,19 @@ TEST(srt_compat_connect_callback_reports_nonblocking_success_without_locks)
 
     const SRTSOCKET accepted = srt_accept(listener, nullptr, nullptr);
     REQUIRE(accepted != SRT_INVALID_SOCK);
-    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    REQUIRE_EQ(observation.calls.load(), 0);
+    REQUIRE_EQ(srt_close(accepted), 0);
+    REQUIRE(wait_for_connect_callback(observation, std::chrono::seconds {5}));
     REQUIRE_EQ(observation.calls.load(), 1);
+    REQUIRE_EQ(observation.socket.load(), caller);
+    REQUIRE_EQ(observation.error_code.load(), SRT_ECONNLOST);
+    REQUIRE_EQ(observation.peer_family.load(), AF_INET);
+    REQUIRE_EQ(observation.peer_port.load(), ntohs(listener_name.sin_port));
+    REQUIRE_EQ(observation.token.load(), -1);
+    REQUIRE_EQ(observation.socket_state.load(), SRTS_BROKEN);
 
     REQUIRE_EQ(srt_close(caller), 0);
-    REQUIRE_EQ(srt_close(accepted), 0);
+    REQUIRE_EQ(observation.calls.load(), 1);
     REQUIRE_EQ(srt_close(listener), 0);
     REQUIRE_EQ(srt_cleanup(), 0);
 }
@@ -7472,6 +7466,10 @@ TEST(srt_compat_external_close_waits_for_caller_actor_callback)
         srt_connect(caller, reinterpret_cast<const sockaddr*>(&listener_name),
             static_cast<int>(sizeof(listener_name))),
         0);
+    REQUIRE(wait_for_connected_state(caller));
+    const auto peer = srt_accept(listener, nullptr, nullptr);
+    REQUIRE(peer != SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_close(peer), 0);
     {
         std::unique_lock lock(observation.callback_mutex);
         REQUIRE(observation.callback_changed.wait_for(
@@ -7500,11 +7498,7 @@ TEST(srt_compat_external_close_waits_for_caller_actor_callback)
     REQUIRE_EQ(close_result.load(), 0);
     REQUIRE(close_finished.load(std::memory_order_acquire));
     REQUIRE_EQ(observation.calls.load(), 1);
-    REQUIRE_EQ(observation.error_code.load(), SRT_SUCCESS);
-    const SRTSOCKET accepted = srt_accept(listener, nullptr, nullptr);
-    if (accepted != SRT_INVALID_SOCK) {
-        REQUIRE_EQ(srt_close(accepted), 0);
-    }
+    REQUIRE_EQ(observation.error_code.load(), SRT_ECONNLOST);
     REQUIRE_EQ(srt_close(listener), 0);
     REQUIRE_EQ(srt_cleanup(), 0);
 }
@@ -7551,6 +7545,10 @@ TEST(srt_compat_caller_actor_callback_can_perform_final_cleanup)
             static_cast<int>(sizeof(listener_name))),
         0);
 
+    REQUIRE(wait_for_connected_state(caller));
+    const auto peer = srt_accept(listener, nullptr, nullptr);
+    REQUIRE(peer != SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_close(peer), 0);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds {5};
     while (!observation.finished.load(std::memory_order_acquire)
@@ -7650,15 +7648,7 @@ TEST(srt_compat_connect_callback_reports_timeout_and_close_cancellation)
         start_connect(30'000, close_observation);
     if (cancelled != SRT_INVALID_SOCK) {
         REQUIRE_EQ(srt_close(cancelled), 0);
-        REQUIRE(close_observation.finished.load(std::memory_order_acquire));
-        REQUIRE_EQ(close_observation.calls.load(), 1);
-        REQUIRE_EQ(close_observation.socket.load(), cancelled);
-        REQUIRE_EQ(close_observation.error_code.load(), SRT_ESCLOSED);
-        REQUIRE_EQ(close_observation.peer_family.load(), AF_INET);
-        REQUIRE_EQ(close_observation.peer_port.load(),
-            ntohs(sink_address.sin_port));
-        REQUIRE_EQ(close_observation.token.load(), -1);
-        REQUIRE(!close_observation.peer_name_available.load());
+        REQUIRE_EQ(close_observation.calls.load(), 0);
     }
 
     close_udp_socket(sink);
