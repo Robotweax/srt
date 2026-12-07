@@ -37,6 +37,17 @@ class CiBuildScopeTests(unittest.TestCase):
         self.assertIsNotNone(selection)
         self.assertTrue(re.fullmatch(selection.group(1), "robotweax_srt_fork_tests"))
 
+    def test_portable_release_compiles_win32_and_arm64_on_cpp_changes(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("  portable_release:\n", 1)[1]
+        body = re.split(r"\n  [a-z_]+:\n", body, maxsplit=1)[0]
+        step = body.split("- name: Compile Win32 and ARM64 library targets with warnings as errors\n", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        self.assertIn("runner.os == 'Windows' && needs.changes.outputs.cpp == 'true'", step)
+        self.assertIn("'Win32', 'ARM64'", step)
+        self.assertIn("-DROBOTWEAX_SRT_WARNINGS_AS_ERRORS=ON", step)
+        self.assertIn("--target robotweax_srt", step)
+
     def test_experimental_provider_sources_compile_with_their_own_backend(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         for job, provider in (("mbedtls_backend", "mbedtls"), ("windows_bcrypt", "bcrypt")):

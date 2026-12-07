@@ -70,6 +70,29 @@ class PythonLauncherTests(unittest.TestCase):
         self.assertIn("Python 3.10 or newer", result.stderr)
         self.assertIn(str(unsupported), result.stderr)
 
+    def test_launcher_falls_back_to_python3_14_when_python3_is_too_old(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = Path(directory)
+            old_python = bin_dir / "python3"
+            old_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            old_python.chmod(0o755)
+            (bin_dir / "python3.14").symlink_to(sys.executable)
+            environment = os.environ.copy()
+            environment.pop("ROBOTWEAX_SRT_PYTHON", None)
+            environment["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+            result = subprocess.run(
+                [str(PYTHON_LAUNCHER), "-c", "import sys; print(sys.executable)"],
+                cwd=directory,
+                env=environment,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                Path(result.stdout.strip()).resolve(),
+                Path(sys.executable).resolve(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,6 +60,14 @@ class WindowsSdkTests(unittest.TestCase):
         self.assertIn('configuration: [Debug, Release]', runtime)
         self.assertIn("@('consumer.exe', 'sdk-consumer.exe')", runtime)
         self.assertIn('if ($LASTEXITCODE -ne 0)', runtime)
+        installer = workflow.split('\n  installer:\n', 1)[1].split('\n  coexistence:\n', 1)[0]
+        self.assertIn('needs: [build, arm64-runtime]', installer)
+        signing = workflow.split('\n  sign:\n', 1)[1].split('\n  release-draft:\n', 1)[0]
+        self.assertIn('needs: [validate, rebuild, rebuild-arm64-runtime]', signing)
+        rebuilt_arm64 = workflow.split('\n  rebuild-arm64-runtime:\n', 1)[1]
+        self.assertIn('runs-on: windows-11-arm', rebuilt_arm64)
+        self.assertIn('artifact-ids: ${{ needs.rebuild.outputs.arm64-runtime-artifact-id }}', rebuilt_arm64)
+        self.assertNotIn('id-token:', rebuilt_arm64)
 
     def test_msvc_crypto_configurations_are_explicit(self):
         script = (ROOT / 'packaging/windows/build-sdk.ps1').read_text()

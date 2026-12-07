@@ -73,7 +73,8 @@ RESILIENCE_FLOW_WINDOW_PACKETS = 256
 RENDEZVOUS_SINGLE_LOSS_OCCURRENCE = 70
 RENDEZVOUS_BURST_LOSS_OCCURRENCES = (133, 134, 135)
 PASSPHRASE_ENVIRONMENT = "SRT_INTEROP_PASSPHRASE"
-PINNED_REFERENCE_SRT_VERSION = compatible_srt_version()
+LOCAL_SRT_VERSION = compatible_srt_version()
+PINNED_REFERENCE_SRT_VERSION = LOCAL_SRT_VERSION
 HAIVISION_1_5_5_VERSION = parse_srt_version("1.5.5")
 HAIVISION_REFERENCE_FILE_API_STATISTICS_LAG_VERSIONS = frozenset(
     {
@@ -1898,6 +1899,18 @@ def has_exact_native_rollover_incidental_rtos(
         if scenario.recovery == "RTO/LATEREXMIT"
         else None
     )
+    expected_caller_version = (
+        LOCAL_SRT_VERSION
+        if isinstance(scenario, Scenario)
+        and "robotweax-to-haivision" in scenario.name
+        else PINNED_REFERENCE_SRT_VERSION
+    )
+    expected_listener_version = (
+        LOCAL_SRT_VERSION
+        if isinstance(scenario, Scenario)
+        and "haivision-to-robotweax" in scenario.name
+        else PINNED_REFERENCE_SRT_VERSION
+    )
     if (
         not isinstance(scenario, Scenario)
         or scenario.rollover is not True
@@ -1909,10 +1922,8 @@ def has_exact_native_rollover_incidental_rtos(
         or faults[0].action != "drop"
         or faults[0].direction != "sender_to_receiver"
         or faults[0].occurrence != expected_fault_occurrence
-        or caller_complete.get("srt_version")
-            != PINNED_REFERENCE_SRT_VERSION
-        or listener_complete.get("srt_version")
-            != PINNED_REFERENCE_SRT_VERSION
+        or caller_complete.get("srt_version") != expected_caller_version
+        or listener_complete.get("srt_version") != expected_listener_version
         or not (
             expected_retransmissions + 1
             <= observed_retransmissions

@@ -24,6 +24,7 @@ class CiChangeClassifierTests(unittest.TestCase):
             "src/compat/hybrid/hybrid_native",
             "src/connection_group",
             "src/implementation_identity",
+            "src/socket_options",
             "src/standby_rtt",
         ):
             header = stem if "/compat/" in stem else stem.replace(
@@ -66,8 +67,10 @@ class CiChangeClassifierTests(unittest.TestCase):
             "src/compat/group_multicast_emitter.cpp",
             "src/compat/group_packet_encoder.cpp",
             "src/compat/group_send_coordinator.cpp",
+            "src/compat/group_unicast_budget.hpp",
             "src/compat/message_io.cpp",
             "src/compat/readiness.cpp",
+            "tests/process_exit_probe.cpp",
             "tests/test_compat_groups.cpp",
             "tests/test_group_packet_encoder.cpp",
         ):
@@ -107,6 +110,7 @@ class CiChangeClassifierTests(unittest.TestCase):
             "src/crypto_mbedtls.cpp",
             "src/session_authentication.cpp",
             "include/robotweax/srt/crypto.hpp",
+            "tests/fork_probe.cpp",
             "tests/test_crypto.cpp",
             "tests/test_aead.cpp",
             "tests/test_gcm.cpp",

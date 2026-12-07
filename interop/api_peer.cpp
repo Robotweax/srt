@@ -363,19 +363,21 @@ bool parse_arguments(int argc, char** argv, Configuration& configuration)
             }
         } else if (option == "--payload-size"
             && take_value(index, argc, argv, value)) {
+            constexpr int maximum_live_payload_size = 1456;
             if (!parse_integer(value, configuration.maximum_payload_size)
                 || configuration.maximum_payload_size <= 0
                 || configuration.maximum_payload_size
-                    > SRT_LIVE_MAX_PLSIZE) {
+                    > maximum_live_payload_size) {
                 return false;
             }
         } else if (option == "--expect-payload-size"
             && take_value(index, argc, argv, value)) {
+            constexpr int maximum_live_payload_size = 1456;
             if (!parse_integer(
                     value, configuration.expected_maximum_payload_size)
                 || configuration.expected_maximum_payload_size <= 0
                 || configuration.expected_maximum_payload_size
-                    > SRT_LIVE_MAX_PLSIZE) {
+                    > maximum_live_payload_size) {
                 return false;
             }
         } else if (option == "--loss-max-ttl"
