@@ -10337,11 +10337,12 @@ TEST(compat_runtime_datagram_refused_for_its_size_is_lost_not_fatal)
 
 TEST(compat_runtime_pmtu_snapshot_keeps_concurrent_refusal_details_consistent)
 {
-    BackpressureFixture fixture;
+    constexpr std::uint32_t rounds = 4'096;
+    // Lite ACKs retire DATA without reopening the negotiated flow window.
+    BackpressureFixture fixture {false, 5'000, false, rounds};
     fixture.output.failure = Error::io_error;
     fixture.output.system_error = oversize_send_error;
     constexpr std::array<std::byte, 17> payload {};
-    constexpr std::uint32_t rounds = 4'096;
     std::barrier start {2};
     bool coherent = true;
     std::jthread reader([&](std::stop_token stop) {
