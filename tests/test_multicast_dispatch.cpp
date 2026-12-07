@@ -6851,7 +6851,7 @@ struct HybridMultiScenario {
     {
         for (auto& p : peers) {
             while (p.read_next < static_cast<std::uint64_t>(next)) {
-                std::array<char, 256> data {};
+                std::array<char, SRT_LIVE_MAX_PLSIZE> data {};
                 const auto expected = message(static_cast<int>(p.read_next));
                 const auto n = srt_recvmsg(p.id, data.data(), data.size());
                 if (n != static_cast<int>(expected.size())
@@ -7779,11 +7779,12 @@ void hybrid_load_matrix(unsigned mode)
                 while (peer.read_next < static_cast<std::uint64_t>(f.next)) {
                     const auto expected =
                         hybrid_load_message(static_cast<int>(peer.read_next));
-                    std::array<char, 1316> actual {};
+                    std::array<char, SRT_LIVE_MAX_PLSIZE> actual {};
                     const auto n =
                         srt_recvmsg(peer.id, actual.data(), actual.size());
-                    if (n != static_cast<int>(actual.size())
-                        || actual != expected)
+                    if (n != static_cast<int>(expected.size())
+                        || !std::equal(
+                            expected.begin(), expected.end(), actual.begin()))
                         throw std::runtime_error(
                             "load DATA row=" + std::to_string(row)
                             + " crypto=" + std::to_string(mode)
@@ -8071,11 +8072,13 @@ void hybrid_upper_soak(unsigned mode,
                                 std::chrono::milliseconds {1});
                             continue;
                         }
-                        std::array<char, 1316> actual {};
+                        const auto expected = hybrid_load_message(next);
+                        std::array<char, SRT_LIVE_MAX_PLSIZE> actual {};
                         const auto n = srt_recvmsg(
                             f.peers[peer].id, actual.data(), actual.size());
-                        if (n != static_cast<int>(actual.size())
-                            || actual != hybrid_load_message(next)) {
+                        if (n != static_cast<int>(expected.size())
+                            || !std::equal(expected.begin(), expected.end(),
+                                actual.begin())) {
                             std::uint64_t identity = 0;
                             for (unsigned i = 0; i < sizeof(identity); ++i)
                                 identity |=
@@ -8092,6 +8095,8 @@ void hybrid_upper_soak(unsigned mode,
                                 f.peers[peer].owner->receiver()->snapshot();
                             const auto sent =
                                 senders[peer]->statistics(false, false).total;
+                            const auto canonical =
+                                hybrid_load_message(identity);
                             std::fprintf(stderr,
                                 "[HYBRID_SOAK_FAILURE] crypto=%u peer=%u "
                                 "expected=%d "
@@ -8104,7 +8109,8 @@ void hybrid_upper_soak(unsigned mode,
                                 mode, peer, next,
                                 static_cast<unsigned long long>(identity), n,
                                 static_cast<unsigned>(
-                                    actual == hybrid_load_message(identity)),
+                                    std::equal(canonical.begin(),
+                                        canonical.end(), actual.begin())),
                                 offered.load(),
                                 static_cast<unsigned long long>(
                                     received.received_unique.packets),
