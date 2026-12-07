@@ -175,6 +175,11 @@ namespace {
             || requested_ipv6_only == existing_ipv6_only);
 }
 
+struct BindingDontFragment {
+    bool active = false;
+    bool mixed = false;
+};
+
 struct BindingEntry {
     IpEndpoint endpoint{};
     std::int32_t ipv6_only = -1;
@@ -182,7 +187,7 @@ struct BindingEntry {
     std::int32_t udp_receive_buffer_bytes = 0;
     std::int32_t ip_time_to_live = 64;
     std::int32_t ip_type_of_service = 0xB8;
-    bool ip_dont_fragment = false;
+    BindingDontFragment dont_fragment;
     std::array<char, maximum_network_device_name_size> bound_device{};
     std::uint8_t bound_device_size = 0;
     bool reusable = false;
@@ -252,8 +257,9 @@ public:
                         == entry.ip_time_to_live
                     && socket.public_options.ip_type_of_service
                         == entry.ip_type_of_service
+                    && !entry.dont_fragment.mixed
                     && socket.public_options.ip_dont_fragment
-                        == entry.ip_dont_fragment
+                        == entry.dont_fragment.active
                     && socket.public_options.bound_device_size
                         == entry.bound_device_size
                     && socket.public_options.bound_device
@@ -288,7 +294,8 @@ public:
         channel = std::move(candidate);
         socket.effective_ipv6_only =
             effective_ipv6_only;
-        if (remember(socket, local, effective_ipv6_only, channel)
+        if (remember(socket, local, effective_ipv6_only, channel,
+                {.active = socket.public_options.ip_dont_fragment})
             == SRT_ERROR) {
             channel.reset();
             return SRT_ERROR;
@@ -296,12 +303,10 @@ public:
         return 0;
     }
 
-    [[nodiscard]] int register_acquired(
-        SocketRecord& socket,
-        IpEndpoint local,
+    [[nodiscard]] int register_acquired(SocketRecord& socket, IpEndpoint local,
         std::int32_t effective_ipv6_only,
-        const std::shared_ptr<DatagramChannel>& channel)
-        noexcept
+        const std::shared_ptr<DatagramChannel>& channel,
+        BindingDontFragment dont_fragment) noexcept
     {
         std::lock_guard lock(mutex_);
         remove_expired();
@@ -347,7 +352,7 @@ public:
                 return fail(SRT_EBINDCONFLICT);
             }
         }
-        if (remember(socket, local, effective_ipv6_only, channel,
+        if (remember(socket, local, effective_ipv6_only, channel, dont_fragment,
                 acquired_reuseport, acquired_socket_cookie)
             == SRT_ERROR) {
             return SRT_ERROR;
@@ -465,7 +470,7 @@ private:
     [[nodiscard]] int remember(const SocketRecord& socket, IpEndpoint endpoint,
         std::int32_t effective_ipv6_only,
         const std::shared_ptr<DatagramChannel>& channel,
-        bool acquired_reuseport = false,
+        BindingDontFragment dont_fragment, bool acquired_reuseport = false,
         std::uint64_t acquired_socket_cookie = 0) noexcept
     {
         try {
@@ -478,7 +483,7 @@ private:
                     socket.public_options.udp_receive_buffer_bytes,
                 .ip_time_to_live = socket.public_options.ip_time_to_live,
                 .ip_type_of_service = socket.public_options.ip_type_of_service,
-                .ip_dont_fragment = socket.public_options.ip_dont_fragment,
+                .dont_fragment = dont_fragment,
                 .bound_device = socket.public_options.bound_device,
                 .bound_device_size = socket.public_options.bound_device_size,
                 .reusable = socket.public_options.reuse_address,
@@ -568,23 +573,13 @@ private:
         (void)channel->socket.release_native();
         return fail(SRT_ESOCKFAIL, channel->socket.last_system_error());
     }
-    if (apply_native_network_options(
-            socket.public_options, channel->socket)
+    if (apply_native_network_options(socket.public_options, channel->socket)
         == SRT_ERROR) {
         (void)channel->socket.release_native();
         return SRT_ERROR;
     }
-    if (!socket.public_options.ip_dont_fragment) {
-        const UdpIntegerOptionResult actual = channel->socket.dont_fragment();
-        if (actual) {
-            socket.public_options.ip_dont_fragment = actual.value != 0;
-        } else if (actual.error != Error::unsupported) {
-            (void)channel->socket.release_native();
-            return fail(SRT_ESOCKFAIL, actual.system_error);
-        }
-    }
     if (socket.public_options.bound_device_size != 0U) {
-        const std::string_view device{
+        const std::string_view device {
             socket.public_options.bound_device.data(),
             socket.public_options.bound_device_size};
         const Error result = channel->socket.set_bind_to_device(device);
@@ -623,17 +618,25 @@ private:
             return fail(SRT_ESOCKFAIL, actual.system_error);
         }
         effective_ipv6_only = actual.value;
-        socket.effective_ipv6_only =
-            effective_ipv6_only;
+    }
+    BindingDontFragment dont_fragment;
+    const auto actual_df =
+        channel->socket.dont_fragment_policy(dont_fragment.mixed);
+    if (actual_df) {
+        dont_fragment.active = actual_df.value != 0;
+    } else if (actual_df.error != Error::unsupported) {
+        (void)channel->socket.release_native();
+        return fail(SRT_ESOCKFAIL, actual_df.system_error);
     }
     if (binding_registry().register_acquired(
-            socket, local.endpoint, effective_ipv6_only,
-            channel)
+            socket, local.endpoint, effective_ipv6_only, channel, dont_fragment)
         == SRT_ERROR) {
         (void)channel->socket.release_native();
         return SRT_ERROR;
     }
 
+    socket.public_options.ip_dont_fragment = dont_fragment.active;
+    socket.effective_ipv6_only = effective_ipv6_only;
     socket.channel = std::move(channel);
     socket.local_endpoint = local.endpoint;
     socket.has_local_endpoint = true;

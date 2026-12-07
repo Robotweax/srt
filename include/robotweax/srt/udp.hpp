@@ -221,6 +221,9 @@ public:
     [[nodiscard]] UdpIntegerOptionResult ip_type_of_service() const noexcept;
     [[nodiscard]] Error set_dont_fragment(bool enabled) noexcept;
     [[nodiscard]] UdpIntegerOptionResult dont_fragment() const noexcept;
+    /** Also reports whether a dual-stack socket enforces DF on just one family. */
+    [[nodiscard]] UdpIntegerOptionResult dont_fragment_policy(
+        bool& mixed) const noexcept;
     [[nodiscard]] static constexpr bool bind_to_device_supported() noexcept
     {
 #if defined(__linux__)

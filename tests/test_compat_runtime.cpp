@@ -41,6 +41,14 @@
 
 #if defined(_WIN32)
 #include <winsock2.h>
+#else
+#include <unistd.h>
+#endif
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #endif
 
 using namespace robotweax::srt;
@@ -10528,7 +10536,16 @@ TEST(compat_runtime_dontfrag_enforces_native_apple_ipv6_and_dual_stack_policy)
             ::getsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG, &value, &size),
             0);
         REQUIRE(value != 0);
-        REQUIRE_EQ(fixture.dontfrag_active(), 1U);
+        bool mapped_df = true;
+#if TARGET_OS_OSX
+        if (__builtin_available(macOS 15.0, *)) {
+            mapped_df = true;
+        } else {
+            mapped_df = false;
+        }
+#endif
+        REQUIRE_EQ(
+            fixture.dontfrag_active(), (ipv6_only != 0 || mapped_df) ? 1U : 0U);
 
         value = 0;
         REQUIRE_EQ(::setsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG, &value,
@@ -10536,6 +10553,118 @@ TEST(compat_runtime_dontfrag_enforces_native_apple_ipv6_and_dual_stack_policy)
             0);
         REQUIRE_EQ(fixture.dontfrag_active(), 0U);
     }
+}
+
+#if TARGET_OS_OSX
+TEST(compat_runtime_dontfrag_controls_apple_mapped_sends)
+{
+    Ipv6DontFragmentFixture fixture;
+    const auto channel = fixture.bind(0);
+    UdpSocket receiver {IpAddressFamily::ipv4};
+    REQUIRE_EQ(
+        receiver.bind(IpEndpoint {.address = {127, 0, 0, 1}}), Error::none);
+    const auto bound = receiver.local_endpoint();
+    REQUIRE(bound);
+    auto destination = IpEndpoint::ipv6_any(bound.endpoint.port);
+    destination.address[10] = destination.address[11] = 0xff;
+    destination.address[12] = 127;
+    destination.address[15] = 1;
+
+    ifreq loopback {};
+    std::memcpy(loopback.ifr_name, "lo0", sizeof("lo0"));
+    REQUIRE_EQ(::ioctl(static_cast<int>(receiver.native_handle()), SIOCGIFMTU,
+                   &loopback),
+        0);
+    REQUIRE(loopback.ifr_mtu > 0);
+    const std::vector<std::byte> payload(
+        static_cast<std::size_t>(loopback.ifr_mtu));
+    const auto sent = channel->socket.send_to(payload, destination);
+    if (__builtin_available(macOS 15.0, *)) {
+        REQUIRE_EQ(sent.error, Error::io_error);
+        REQUIRE_EQ(sent.system_error, EMSGSIZE);
+    } else {
+        REQUIRE(sent);
+    }
+    REQUIRE_EQ(channel->socket.set_dont_fragment(false), Error::none);
+    REQUIRE(channel->socket.send_to(payload, destination));
+}
+#endif
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+TEST(compat_runtime_dontfrag_is_unchanged_after_rejected_acquire)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    UdpSocket raw {IpAddressFamily::ipv4};
+    REQUIRE_EQ(raw.set_dont_fragment(true), Error::none);
+    REQUIRE_EQ(raw.bind(IpEndpoint {.address = {127, 0, 0, 1}}), Error::none);
+    const int duplicate = ::dup(static_cast<int>(raw.native_handle()));
+    REQUIRE(duplicate >= 0);
+    const auto owner = srt_create_socket();
+    const auto rejected = srt_create_socket();
+    REQUIRE_EQ(
+        srt_bind_acquire(owner, static_cast<UDPSOCKET>(raw.release_native())),
+        0);
+    REQUIRE_EQ(srt_bind_acquire(rejected, duplicate), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EBINDCONFLICT);
+    REQUIRE_EQ(::close(duplicate), 0);
+    REQUIRE_EQ(srt_getsockstate(rejected), SRTS_INIT);
+    std::int32_t df = -1;
+    int size = sizeof(df);
+    REQUIRE_EQ(
+        srt_getsockflag(rejected, SRTO_ROBOTWEAX_DONTFRAG, &df, &size), 0);
+    REQUIRE_EQ(df, 0);
+    REQUIRE_EQ(srt_close(rejected), 0);
+    REQUIRE_EQ(srt_close(owner), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+#endif
+
+#if defined(__linux__) || defined(_WIN32)
+TEST(compat_runtime_dontfrag_blocks_sharing_acquired_mixed_dual_stack_policy)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    for (const bool native_ipv6_df : {false, true}) {
+        UdpSocket raw {IpAddressFamily::ipv6};
+        REQUIRE_EQ(raw.set_ipv6_only(false), Error::none);
+        REQUIRE_EQ(raw.set_reuse_address(true), Error::none);
+        REQUIRE_EQ(raw.set_dont_fragment(true), Error::none);
+        const int level = native_ipv6_df ? IPPROTO_IP : IPPROTO_IPV6;
+#if defined(_WIN32)
+        const auto native = static_cast<SOCKET>(raw.native_handle());
+        const int option = native_ipv6_df ? IP_DONTFRAGMENT : IPV6_DONTFRAG;
+        const DWORD off = 0;
+        REQUIRE_EQ(::setsockopt(native, level, option,
+                       reinterpret_cast<const char*>(&off), sizeof(off)),
+            0);
+#else
+        const auto native = static_cast<int>(raw.native_handle());
+        const int option = native_ipv6_df ? IP_MTU_DISCOVER : IPV6_MTU_DISCOVER;
+        const int off = native_ipv6_df ? IP_PMTUDISC_WANT : IPV6_PMTUDISC_WANT;
+        REQUIRE_EQ(::setsockopt(native, level, option, &off, sizeof(off)), 0);
+#endif
+        REQUIRE_EQ(raw.bind(IpEndpoint::ipv6_any()), Error::none);
+        const auto bound = raw.local_endpoint();
+        REQUIRE(bound);
+        const auto owner = srt_create_socket();
+        REQUIRE_EQ(srt_bind_acquire(
+                       owner, static_cast<UDPSOCKET>(raw.release_native())),
+            0);
+        const auto other = srt_create_socket();
+        const std::int32_t dual = 0;
+        REQUIRE_EQ(
+            srt_setsockflag(other, SRTO_IPV6ONLY, &dual, sizeof(dual)), 0);
+        sockaddr_in6 address {};
+        address.sin6_family = AF_INET6;
+        address.sin6_port = htons(bound.endpoint.port);
+        REQUIRE_EQ(srt_bind(other, reinterpret_cast<const sockaddr*>(&address),
+                       sizeof(address)),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EBINDCONFLICT);
+        REQUIRE_EQ(srt_close(other), 0);
+        REQUIRE_EQ(srt_close(owner), 0);
+    }
+    REQUIRE_EQ(srt_cleanup(), 0);
 }
 #endif
 

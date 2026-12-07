@@ -31,6 +31,9 @@
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
 #else
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #  include <arpa/inet.h>
 #  include <fcntl.h>
 #  if defined(__linux__)
@@ -768,6 +771,14 @@ Error UdpSocket::set_dont_fragment(bool enabled) noexcept
 
 UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
 {
+    bool mixed = false;
+    return dont_fragment_policy(mixed);
+}
+
+UdpIntegerOptionResult UdpSocket::dont_fragment_policy(
+    bool& mixed) const noexcept
+{
+    mixed = false;
     if (!valid()) {
         return {.error = Error::io_error, .system_error = open_system_error_};
     }
@@ -826,12 +837,12 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
         || value == IPV6_PMTUDISC_PROBE
 #endif
         ;
-    if (!active) {
-        return {.value = 0};
-    }
     const auto only = ipv6_only();
-    if (!only || only.value != 0) {
+    if (!only) {
         return only;
+    }
+    if (only.value != 0) {
+        return {.value = active ? 1 : 0};
     }
     size = static_cast<SocketLength>(sizeof(value));
     if (::getsockopt(
@@ -844,7 +855,8 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
         || value == IP_PMTUDISC_PROBE
 #endif
         ;
-    return {.value = mapped ? 1 : 0};
+    mixed = active != mapped;
+    return {.value = active && mapped ? 1 : 0};
 #elif defined(_WIN32) && defined(IPV6_DONTFRAG) && defined(IP_DONTFRAGMENT)
     DWORD value = 0;
     SocketLength size = static_cast<SocketLength>(sizeof(value));
@@ -853,17 +865,18 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
         != 0) {
         return {.error = Error::io_error, .system_error = last_socket_error()};
     }
-    if (value == 0UL) {
-        return {.value = 0};
-    }
+    const bool active = value != 0UL;
     const auto only = ipv6_only();
-    if (!only || only.value != 0) {
+    if (!only) {
         return only;
+    }
+    if (only.value != 0) {
+        return {.value = active ? 1 : 0};
     }
     const auto bound = local_endpoint();
     if (bound && bound.endpoint.is_ipv6() && !bound.endpoint.is_wildcard()
         && !bound.endpoint.is_ipv4_mapped_ipv6()) {
-        return {.value = 1};
+        return {.value = active ? 1 : 0};
     }
     size = static_cast<SocketLength>(sizeof(value));
     if (::getsockopt(to_native(native_), IPPROTO_IP, IP_DONTFRAGMENT,
@@ -871,7 +884,9 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
         != 0) {
         return {.error = Error::io_error, .system_error = last_socket_error()};
     }
-    return {.value = value != 0UL ? 1 : 0};
+    const bool mapped = value != 0UL;
+    mixed = active != mapped;
+    return {.value = active && mapped ? 1 : 0};
 #elif defined(IPV6_DONTFRAG)
     int value = 0;
     SocketLength size = static_cast<SocketLength>(sizeof(value));
@@ -880,6 +895,26 @@ UdpIntegerOptionResult UdpSocket::dont_fragment() const noexcept
         != 0) {
         return {.error = Error::io_error, .system_error = last_socket_error()};
     }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (__builtin_available(macOS 15.0, *)) {
+        return {.value = value != 0 ? 1 : 0};
+    }
+    if (value != 0) {
+        const auto only = ipv6_only();
+        if (!only) {
+            return only;
+        }
+        if (only.value == 0) {
+            const auto local = local_endpoint();
+            // Older Darwin kernels apply IPV6_DONTFRAG to native IPv6 only.
+            if (!local || local.endpoint.is_wildcard()
+                || local.endpoint.is_ipv4_mapped_ipv6()) {
+                mixed = true;
+                return {.value = 0};
+            }
+        }
+    }
+#endif
     return {.value = value != 0 ? 1 : 0};
 #else
     return {.error = Error::unsupported};
