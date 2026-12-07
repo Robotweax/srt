@@ -166,6 +166,8 @@ NegotiatedLiveOptions negotiate_live_options(
                 : 0),
         .peer_periodic_nak =
             has_flag(peer.flags, HandshakeExtensionFlag::periodic_nak),
+        .local_periodic_nak =
+            has_flag(local.flags, HandshakeExtensionFlag::periodic_nak),
     };
 }
 
