@@ -19,9 +19,20 @@ capacity failure behavior, NAK encoding and timer/reorder rules are unchanged.
 A cutoff before the first range leaves the list intact; complete removal permits
 reuse of the full existing capacity.
 
+Direct callers of `ReceiveLossList` may retain entries across a full 31-bit
+sequence cycle. Point removal uses the first matching entry in list order.
+Exact range removal and report rearming consider every matching entry. Prefix
+retirement interprets its cutoff within the forward half-range from the first
+entry. A later cycle can retain the same wire sequence number.
+
+For a cut that touches several entries across cycles, the loss list checks
+the final size against its reserved storage, compacts survivors in place,
+then splits remaining overlaps backward into the final slots. Fresh TTL,
+report flags, and retry times are preserved for both halves.
+
 ## Focused validation
 
-`receive_loss_list` includes three added regression cases:
+The single-cycle prefix regressions cover three cases:
 
 - A per-packet bitmask oracle checks all 256 missing-packet patterns in an
   eight-packet window at ten cutoffs, both normally and across 31-bit sequence

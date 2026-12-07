@@ -49,11 +49,11 @@ struct ReceiveLossRemoval {
     bool capacity_exhausted = false;
 };
 
-// Tracks disjoint missing sequence ranges in preallocated storage. New ranges
-// are limited to `capacity`; another `capacity` slots are reserved for splits
-// when a received or dropped sequence bisects an existing range. A fresh range
-// delays its first loss report by a packet-count TTL; periodic reports continue
-// to cover every outstanding range after that initial delay.
+// Tracks missing sequence ranges in preallocated storage. New ranges are
+// limited to `capacity`; another `capacity` slots are reserved for splits.
+// Sessions stay within one half-range. Direct callers can append through
+// multiple wraps, so ranges from different cycles can share sequence values.
+// A fresh range delays its first report by a packet-count TTL.
 class ReceiveLossList {
 public:
     explicit ReceiveLossList(std::size_t capacity);
@@ -85,13 +85,14 @@ public:
     [[nodiscard]] bool insert_sorted_batch(
         std::span<const SequenceRange> ranges,
         std::uint32_t initial_ttl) noexcept;
+    // A point removal selects the first matching entry in list order.
     [[nodiscard]] ReceiveLossRemoval remove(
         SequenceNumber sequence) noexcept;
+    // Retire a prefix through last in the forward half-range from the first
+    // entry. Later cycles that reuse the same sequence are left pending.
     void remove_through(SequenceNumber last) noexcept;
-    // Remove exactly the sequences inside `range`, trimming or splitting the
-    // entries that overlap it. Entries outside the range are untouched. A
-    // split that would exhaust the reserved slots returns false and leaves
-    // that entry unchanged; callers must handle the failed removal.
+    // Remove matching sequences from every entry, including across cycles.
+    // If the resulting splits exceed storage, fail without modifying the list.
     [[nodiscard]] bool remove_range(SequenceRange range) noexcept;
     // Retry a report that was prepared but never submitted. Only surviving
     // non-fresh losses become eligible; recovered/dropped ranges stay absent.
@@ -136,6 +137,10 @@ private:
     // (entries are sorted and disjoint), or size_ when none does.
     [[nodiscard]] std::size_t lower_bound(
         SequenceNumber sequence) const noexcept;
+    [[nodiscard]] std::size_t find_containing(
+        SequenceNumber sequence) const noexcept;
+    [[nodiscard]] bool shares_single_epoch(SequenceRange range) const noexcept;
+    [[nodiscard]] bool remove_range_across_epochs(SequenceRange range) noexcept;
     void note_added(const Entry& entry) noexcept;
     void note_removed(const Entry& entry) noexcept;
 
