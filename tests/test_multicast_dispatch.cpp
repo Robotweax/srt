@@ -518,7 +518,8 @@ struct DiagnosticSender {
     DiagnosticSender& operator=(const DiagnosticSender&) = delete;
 };
 void report_unexpected_message(SRTSOCKET receiver, int index, int first,
-    int count, int received, const std::array<char, 256>& buffer,
+    int count, int received,
+    const std::array<char, SRT_LIVE_MAX_PLSIZE>& buffer,
     const SRT_MSGCTRL& control)
 {
     const int error = received == SRT_ERROR ? srt_getlasterror(nullptr) : 0;
