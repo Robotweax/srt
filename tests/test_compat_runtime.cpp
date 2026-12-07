@@ -2314,6 +2314,63 @@ TEST(compat_runtime_control_profile_forces_order_and_infinite_ttl)
         command.begin(), command.end()));
 }
 
+TEST(compat_runtime_file_rate_control_starts_on_injected_clock)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const auto peer = Ipv4Endpoint::loopback(12'020);
+    SocketOptions options;
+    REQUIRE_EQ(options.set(SocketOption::transmission_type,
+                   static_cast<std::int64_t>(TransmissionType::file)),
+        Error::none);
+    std::uint64_t now = 50'000;
+    const SequenceNumber first {700};
+    ConnectionRuntime runtime {{.channel = channel,
+        .peer = peer,
+        .peer_socket_id = 200,
+        .initial_sequence = first,
+        .options = options,
+        .origin = ConnectionRuntime::Clock::now() - std::chrono::seconds {1},
+        .now_function = injected_now,
+        .now_context = &now}};
+    const auto window = [&] {
+        return runtime.statistics(false, true)
+            .instantaneous.congestion_window_packets;
+    };
+    const auto initial_window = window();
+    const auto send_and_ack = [&](SequenceNumber sequence, std::uint64_t time) {
+        const std::array payload {std::byte {'x'}};
+        REQUIRE_EQ(runtime.queue_stream(payload, false, -1).status,
+            MessageIoStatus::success);
+        (void)runtime.poll();
+        const auto sent = take_datagrams(output);
+        REQUIRE(std::ranges::any_of(sent, [&](const auto& datagram) {
+            const auto packet = decode_packet(datagram);
+            return packet && packet.packet.kind == PacketKind::data
+                && packet.packet.data.sequence == sequence;
+        }));
+        now = time;
+        std::array<std::byte, 64> bytes {};
+        const auto encoded = encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::small,
+                .next_sequence = sequence.next(),
+                .round_trip_time_microseconds = 1'000,
+                .available_receive_buffer_packets = 256},
+            bytes);
+        REQUIRE(encoded);
+        runtime.process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload = std::span {bytes}.first(encoded.bytes_written)},
+            peer);
+    };
+    send_and_ack(first, 51'000);
+    REQUIRE_EQ(window(), initial_window);
+    send_and_ack(first.next(), 60'000);
+    REQUIRE_EQ(window(), initial_window + 2U);
+}
+
 TEST(compat_runtime_message_ttl_uses_injected_clock_and_sends_dropreq)
 {
     const auto channel = std::make_shared<DatagramChannel>();

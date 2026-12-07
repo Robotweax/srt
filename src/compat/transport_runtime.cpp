@@ -2240,8 +2240,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
                     ? static_cast<std::uint64_t>(maximum_bandwidth.value)
                     : 0U,
                 .rate_control_interval_microseconds = 10'000,
-                .start_microseconds =
-                    elapsed_microseconds(configuration.origin),
+                .start_microseconds = now_microseconds(),
             },
             configuration.negotiated_options.retransmit_flag);
     } else {
@@ -2618,17 +2617,9 @@ MessageIoResult ConnectionRuntime::try_queue_message_locked(
     }
     if (live_ag1_ && !live_ag1_->member && !peer_closed_ && !broken_
         && !message.empty()) {
-        bool enforce = true;
-#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-        if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
-                == ag1_r6::KeyLifetimeMutant::sender_ignores_limit
-            || ag1_r6::key_lifetime_test_sender_overrun.load(
-                std::memory_order_acquire))
-            enforce = false;
-#endif
         const std::size_t max_payload =
             session_.send_buffer().maximum_payload_size();
-        if (enforce && max_payload != 0U) {
+        if (ag1_enforces_send_limit() && max_payload != 0U) {
             const auto limits = ag1::key_lifetime_limits();
             const std::size_t packet_count =
                 (message.size() + max_payload - 1U) / max_payload;
@@ -4233,6 +4224,13 @@ bool ConnectionRuntime::send_actions(
 {
     for (std::size_t index = 0; index < actions.size; ++index) {
         const auto& action = actions.values[index];
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+        // Sender drops consume sequence positions even if the DATA was
+        // never selected. In particular a drop can retire the final position.
+        if (action.sender_drop_reason != SenderDropReason::none)
+            (void)note_ag1_sender_position_locked(
+                action.drop.sequences.last, now);
+#endif
         switch (action.sender_drop_reason) {
         case SenderDropReason::message_ttl:
             statistics_.note_sender_message_ttl_drop(
@@ -6795,29 +6793,10 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         if (crypto_ != nullptr && crypto_->enabled() && !retransmission) {
             candidate = session_.send_buffer().peek_new_packet();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-            if (live_ag1_ && !live_ag1_->member && candidate.has_value()) {
-                const auto limits = ag1::key_lifetime_limits();
-                const auto position = ag1::key_lifetime_position(
-                    candidate->header.sequence.value(), ag1_send_base_);
-                bool enforce = true;
-#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
-                if (ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
-                        == ag1_r6::KeyLifetimeMutant::sender_ignores_limit
-                    || ag1_r6::key_lifetime_test_sender_overrun.load(
-                        std::memory_order_acquire))
-                    enforce = false;
-#endif
-                if (enforce && position >= limits.positions)
-                    begin_ag1_send_end_locked(packet_time);
-                if (enforce && position > limits.positions)
-                    break; // Nothing beyond the limit is ever sent.
-                if (position > ag1_sent_position_) {
-                    ag1_sent_position_ = position;
-                    if (live_ag1_->end)
-                        live_ag1_->end->position.store(
-                            position, std::memory_order_release);
-                }
-            }
+            if (candidate
+                && !note_ag1_sender_position_locked(
+                    candidate->header.sequence, packet_time))
+                break;
 #endif
             if (candidate.has_value() && !candidate->canonical_group) {
                 observe_key_sequence_position(
@@ -7261,6 +7240,40 @@ void ConnectionRuntime::note_ag1_terminal_locked(bool by_peer_shutdown) noexcept
         ag1_end_pending_.store(true, std::memory_order_release);
 }
 
+bool ConnectionRuntime::ag1_enforces_send_limit() const noexcept
+{
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+    return ag1_r6::key_lifetime_mutant.load(std::memory_order_acquire)
+        != ag1_r6::KeyLifetimeMutant::sender_ignores_limit
+        && !ag1_r6::key_lifetime_test_sender_overrun.load(
+            std::memory_order_acquire);
+#else
+    return true;
+#endif
+}
+
+bool ConnectionRuntime::note_ag1_sender_position_locked(
+    SequenceNumber sequence, std::uint64_t now) noexcept
+{
+    if (!live_ag1_ || live_ag1_->member)
+        return true;
+    const auto position =
+        ag1::key_lifetime_position(sequence.value(), ag1_send_base_);
+    const auto limit = ag1::key_lifetime_limits().positions;
+    if (ag1_enforces_send_limit()) {
+        if (position >= limit)
+            begin_ag1_send_end_locked(now);
+        if (position > limit)
+            return false;
+    }
+    if (position > ag1_sent_position_) {
+        ag1_sent_position_ = position;
+        if (live_ag1_->end)
+            live_ag1_->end->position.store(position, std::memory_order_release);
+    }
+    return true;
+}
+
 void ConnectionRuntime::begin_ag1_send_end_locked(std::uint64_t now) noexcept
 {
     if (ag1_send_ended_)
@@ -7509,6 +7522,9 @@ void ConnectionRuntime::disconnect_peer() noexcept
 bool ConnectionRuntime::report_peer_error(
     std::int32_t error_code) noexcept
 {
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    Ag1EndFlush ag1_end_flush {*this};
+#endif
     std::unique_lock lock(mutex_);
     if (locally_closed_ || peer_closed_ || broken_) {
         return false;
@@ -7814,8 +7830,7 @@ SocketReadinessSnapshot ConnectionRuntime::readiness_snapshot(
     } else {
         readiness.read_wakeup = wakeup;
     }
-    if (!locally_closed_ && !peer_closed_ && !broken_ && !group_send_state_
-        && (peer_error_pending_ || session_.send_buffer().available() != 0U)) {
+    if (writable_locked()) {
         readiness.events |= SRT_EPOLL_OUT;
     }
     return readiness;
@@ -7823,11 +7838,16 @@ SocketReadinessSnapshot ConnectionRuntime::readiness_snapshot(
 
 bool ConnectionRuntime::writable() const noexcept
 {
+    std::lock_guard lock(mutex_);
+    return writable_locked();
+}
+
+bool ConnectionRuntime::writable_locked() const noexcept
+{
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
-    if (live_ag1_ && live_ag1_->member)
+    if (live_ag1_ && (live_ag1_->member || ag1_send_ended_))
         return false;
 #endif
-    std::lock_guard lock(mutex_);
     return !locally_closed_ && !peer_closed_ && !broken_ && !group_send_state_
         && (peer_error_pending_ || session_.send_buffer().available() != 0U);
 }
