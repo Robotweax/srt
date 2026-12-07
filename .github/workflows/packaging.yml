@@ -10,6 +10,7 @@ on:
       - 'packaging/vcpkg/**'
       - 'packaging/tests/**'
       - 'packaging/source-*.json'
+      - 'packaging/select_source.py'
       - 'tests/package_consumer/**'
       - '.github/workflows/packaging.yml'
   push:
@@ -24,7 +25,42 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  source_manifest:
+    name: Select packaging source
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      recipe_sha: ${{ steps.source.outputs.recipe_sha }}
+      source_url: ${{ steps.source.outputs.source_url }}
+      source_sha256: ${{ steps.source.outputs.source_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pinned archive manifest is committed after its product commit.
+          ref: ${{ github.ref_type == 'tag' && github.event.repository.default_branch || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m unittest discover -s packaging/tests -p test_select_source.py
+      - name: Validate source manifest
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tagged_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
+            args=(--tag "$GITHUB_REF_NAME" --tagged-commit "$tagged_commit")
+          fi
+          source=$(python3 packaging/select_source.py "${args[@]}")
+          read -r source_url source_sha256 <<< "$source"
+          {
+            echo "recipe_sha=$(git rev-parse HEAD)"
+            echo "source_url=$source_url"
+            echo "source_sha256=$source_sha256"
+          } >> "$GITHUB_OUTPUT"
+
   linux_package:
+    needs: source_manifest
     strategy:
       fail-fast: false
       matrix:
@@ -37,24 +73,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.source_manifest.outputs.recipe_sha }}
           persist-credentials: false
       - name: Download and verify pinned release source archive
         shell: bash
+        env:
+          SOURCE_URL: ${{ needs.source_manifest.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.source_manifest.outputs.source_sha256 }}
         run: |
           set -euo pipefail
-          read -r source_url source_sha256 < <(python3 - <<'PY'
-          import json
-          from pathlib import Path
-          manifests = sorted(
-              Path("packaging").glob("source-*.json"),
-              key=lambda p: tuple(int(x) for x in p.stem.removeprefix("source-").split(".")),
-          )
-          data = json.loads(manifests[-1].read_text(encoding="utf-8"))
-          print(data["url"], data["sha256"])
-          PY
-          )
-          curl -fL --retry 3 --output "$RUNNER_TEMP/source.tar.gz" "$source_url"
-          echo "$source_sha256  $RUNNER_TEMP/source.tar.gz" | sha256sum --check -
+          curl -fL --retry 3 --output "$RUNNER_TEMP/source.tar.gz" "$SOURCE_URL"
+          echo "$SOURCE_SHA256  $RUNNER_TEMP/source.tar.gz" | sha256sum --check -
       - name: Build, install, test coexistence and removal
         shell: bash
         run: |
@@ -75,6 +104,7 @@ jobs:
           if-no-files-found: ignore
 
   homebrew:
+    needs: source_manifest
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -84,6 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.source_manifest.outputs.recipe_sha }}
           persist-credentials: false
       - name: Install Robotweax without Haivision
         run: |
@@ -114,6 +145,7 @@ jobs:
           test "$(pkg-config --modversion srt)" != ''
 
   vcpkg:
+    needs: source_manifest
     strategy:
       fail-fast: false
       matrix:
@@ -131,6 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.source_manifest.outputs.recipe_sha }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
