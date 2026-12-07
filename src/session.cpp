@@ -1756,12 +1756,14 @@ ReliabilityProcessResult ReliabilitySession::receive(
             return result;
         }
 #endif
-        return result;
+        break;
     }
     case ControlType::negative_acknowledgement: {
         receive_negative_acknowledgement(
             packet.payload, now_microseconds, result);
-        return result;
+        if (!result)
+            return result;
+        break;
     }
     case ControlType::acknowledgement_of_ack: {
         if (!is_zero_word_payload(packet.payload)) {
@@ -1800,7 +1802,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             rtt_.observe(*sample, now_microseconds);
             update_loss_timer(now_microseconds);
         }
-        return result;
+        break;
     }
     case ControlType::drop_request: {
         const auto decoded = decode_drop_request(packet);
@@ -1930,7 +1932,7 @@ ReliabilityProcessResult ReliabilitySession::receive(
             result.actions.push(make_acknowledgement(
                 now_microseconds, AcknowledgementKind::lite));
         }
-        return result;
+        break;
     }
     case ControlType::keepalive:
         if (!is_zero_word_payload(packet.payload)) {
@@ -1941,21 +1943,21 @@ ReliabilityProcessResult ReliabilitySession::receive(
         return result;
     case ControlType::congestion_warning:
     case ControlType::shutdown:
-        if (!is_zero_word_payload(packet.payload)) {
-            result.error = Error::invalid_control_payload;
-            return result;
-        }
-        return result;
     case ControlType::peer_error:
         if (!is_zero_word_payload(packet.payload)) {
             result.error = Error::invalid_control_payload;
             return result;
         }
-        return result;
+        break;
     default:
         result.error = Error::unsupported;
         return result;
     }
+    // Control traffic can suppress keepalives for an entire timestamp wrap.
+    // Its local arrival maintains the DATA epoch without sampling clock drift.
+    if (tsbpd_clock_)
+        tsbpd_clock_->observe_idle_arrival(now_microseconds);
+    return result;
 }
 
 void ReliabilitySession::observe_tsbpd_drift(PacketTimestamp timestamp,
