@@ -129,3 +129,22 @@ See the [0.3.4 release contract](release-process-0.3.4.md) and the
 - [ ] Qualify the Homebrew tap and bottle separately, including upgrade from
   the published 0.3.4 bottle and a digest check on the public bottle. Apply the
   distribution-specific qualification before publishing to other channels.
+
+## 5. Subsequent workflow and minor-version packaging notes (0.3.7+ / 0.4.0)
+
+- **Consolidated `packaging.yml` and tag-matched source manifests:** Linux
+  packages, Homebrew, and vcpkg now run in `.github/workflows/packaging.yml`,
+  validated by `packaging/select_source.py`. On a `vX.Y.Z` tag push,
+  `packaging.yml` reads `packaging/source-X.Y.Z.json` from `main` and requires
+  `commit` in that manifest to match the tagged commit SHA. Merge
+  `packaging/source-X.Y.Z.json` (and the updated packaging recipes) to `main`
+  *before* pushing the annotated `vX.Y.Z` tag onto the frozen product commit
+  recorded in `packaging/source-X.Y.Z.json` (not onto the post-freeze manifest
+  merge commit).
+- **Shared-library `<major>.<minor>` SONAME bumps (e.g. `0.3` to `0.4`):** when
+  bumping `project(robotweax_srt VERSION ...)` across a minor series, update the
+  SONAME-versioned Linux package definitions together with the archive pin:
+  `librobotweax-srt<major>.<minor>` in `packaging/debian/control` (and any
+  matching `packaging/debian/` install/shlibs metadata) and
+  `%{_libdir}/librobotweax-srt.so.<major>.<minor>*` in
+  `packaging/fedora/robotweax-srt.spec`.
