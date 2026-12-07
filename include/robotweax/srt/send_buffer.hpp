@@ -236,6 +236,8 @@ public:
     // restart the sender-drop clock.
     bool note_group_original_submitted(GroupOriginalSubmission submission,
         std::uint64_t now_microseconds) noexcept;
+    bool expire_unsubmitted_group_original(
+        GroupOriginalSubmission, std::uint64_t now_microseconds) noexcept;
     bool note_group_unicast_submitted(GroupOriginalSubmission submission,
         std::uint64_t now_microseconds) noexcept;
     // Wire ACKs require successful submission; acknowledge_before is also

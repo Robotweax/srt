@@ -1093,11 +1093,6 @@ void GroupSendCoordinator::drive() noexcept
                     && frame.outcome.disposition
                         != Emitter::Disposition::submitted);
             const auto result = delegated ? A::duplicate_or_retired
-                // A negative source outcome cannot authorize history. Its
-                // captured member ID is never reused, so retirement needs no
-                // runtime lock.
-                : frame.outcome.disposition != Emitter::Disposition::submitted
-                ? A::not_submitted
                 : RuntimeAdmission::try_apply(*recipient.ticket, frame.outcome);
             if (result == A::busy) {
                 // drive() runs on every accepted send as well as on the poll

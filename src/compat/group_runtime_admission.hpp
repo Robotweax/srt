@@ -86,6 +86,7 @@ public:
         busy,
         stale,
         not_submitted,
+        expiring_unsubmitted,
         invalid_time,
         duplicate_or_retired,
     };
