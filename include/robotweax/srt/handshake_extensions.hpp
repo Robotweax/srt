@@ -164,6 +164,8 @@ struct NegotiatedLiveOptions {
     bool too_late_packet_drop = false;
     // Sender dropping is enabled by the peer's TSBPD receiver policy.
     bool sender_too_late_packet_drop = false;
+    // Bidirectional periodic reporting. Direct session callers may set both
+    // directions together with this flag.
     bool periodic_nak = false;
     bool retransmit_flag = false;
     std::uint16_t receive_delay_milliseconds = 0;
@@ -171,6 +173,7 @@ struct NegotiatedLiveOptions {
     // Sender recovery depends on the peer's receive direction, even when
     // the local receiver has disabled periodic reports.
     bool peer_periodic_nak = false;
+    bool local_periodic_nak = false;
 };
 
 [[nodiscard]] NegotiatedLiveOptions negotiate_live_options(

@@ -5235,6 +5235,50 @@ TEST(live_session_periodic_nak_late_ack_does_not_duplicate_delivered_data)
     }
 }
 
+TEST(
+    live_session_repeats_a_missing_packet_report_when_local_reporting_is_enabled)
+{
+    for (const bool local_reports : {false, true}) {
+        for (const bool peer_reports : {false, true}) {
+            HandshakeExtensionParameters local, peer;
+            const auto flag = static_cast<std::uint32_t>(
+                HandshakeExtensionFlag::periodic_nak);
+            local.flags = local_reports ? flag : 0U;
+            peer.flags = peer_reports ? flag : 0U;
+            ReliabilitySession receiver {
+                {.peer_initial_sequence = SequenceNumber {10},
+                    .send_capacity_packets = 4,
+                    .receive_capacity_packets = 4}};
+            receiver.configure_live(
+                negotiate_live_options(local, peer), 0, PacketTimestamp {0});
+            const std::array payload {std::byte {'x'}};
+            const PacketView packet {.kind = PacketKind::data,
+                .data = {.sequence = SequenceNumber {11},
+                    .message_number = 2,
+                    .boundary = MessageBoundary::solo},
+                .payload = payload};
+            const auto reports_gap = [](const ReliabilityActions& actions) {
+                for (std::size_t i = 0; i < actions.size; ++i) {
+                    const auto& action = actions.values[i];
+                    if (action.kind != ReliabilityActionKind::loss_report)
+                        continue;
+                    for (const auto& range : actions.loss_ranges(action)) {
+                        if (range.first == SequenceNumber {10}
+                            && range.last == SequenceNumber {10})
+                            return true;
+                    }
+                }
+                return false;
+            };
+            const auto initial = receiver.receive(packet, 100);
+            REQUIRE(initial);
+            REQUIRE(reports_gap(initial.actions));
+            REQUIRE_EQ(
+                reports_gap(receiver.poll_timers(1'000'000)), local_reports);
+        }
+    }
+}
+
 TEST(live_session_blind_recovery_depends_on_peer_periodic_nak)
 {
     for (const bool local_reports : {false, true}) {

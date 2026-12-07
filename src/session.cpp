@@ -512,7 +512,7 @@ void ReliabilitySession::configure_live(const NegotiatedLiveOptions& options,
 #endif
     reliability_mode_ = ReliabilityMode::live;
     live_options_ = options;
-    periodic_nak_enabled_ = options.periodic_nak;
+    periodic_nak_enabled_ = options.local_periodic_nak || options.periodic_nak;
     if (options.receive_tsbpd) {
         enable_tsbpd(handshake_arrival_microseconds, peer_handshake_timestamp,
             static_cast<std::uint32_t>(options.receive_delay_milliseconds) * 1'000U);
@@ -2860,7 +2860,7 @@ bool ReliabilitySession::poll_sender_retransmission_timeout(
     // shared flag also covers callers using the bidirectional session API.
     if (reliability_mode_ == ReliabilityMode::live
         && (peer_periodic_nak_ || live_options_.peer_periodic_nak
-            || periodic_nak_enabled_)) {
+            || live_options_.periodic_nak)) {
         return false;
     }
     if (send_buffer_.packets_in_flight() == 0U) {
