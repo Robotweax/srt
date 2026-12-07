@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import socket
 import sys
 import unittest
 from pathlib import Path
@@ -19,14 +20,17 @@ class Ipv6MtuInteropUnitTests(unittest.TestCase):
             robotweax, reference
         )
 
-        self.assertEqual(len(scenarios), 2)
+        self.assertEqual(len(scenarios), 3)
         self.assertEqual(scenarios[0].caller, robotweax)
         self.assertEqual(scenarios[0].listener, reference)
         self.assertEqual(scenarios[1].caller, reference)
         self.assertEqual(scenarios[1].listener, robotweax)
         self.assertTrue(
-            all(scenario.negotiated_mss == 1_280 for scenario in scenarios)
+            all(scenario.negotiated_mss == 1_280 for scenario in scenarios[:2])
         )
+
+        self.assertEqual((scenarios[2].caller, scenarios[2].listener), (reference, robotweax))
+        self.assertLess(scenarios[2].caller_mss, scenarios[2].listener_mss)
 
     def test_peer_command_passes_ipv6_mss_and_exact_chunk_size(self) -> None:
         options = run_ipv6_mtu_interop.RunOptions()
@@ -100,7 +104,7 @@ class Ipv6MtuInteropUnitTests(unittest.TestCase):
     def test_connect_callback_requires_ipv6_success_contract(self) -> None:
         event = (
             '{"event":"connect_callback","valid":true,'
-            '"error_code":0,"peer_family":10,"token":-1,'
+            f'"error_code":0,"peer_family":{int(socket.AF_INET6)},"token":-1,'
             '"socket_state":5,"peer_name_available":true}'
         )
         self.assertTrue(
@@ -108,7 +112,7 @@ class Ipv6MtuInteropUnitTests(unittest.TestCase):
         )
         self.assertFalse(
             run_ipv6_mtu_interop.connect_callback_was_valid(
-                event.replace('"peer_family":10', '"peer_family":2')
+                event.replace(f'"peer_family":{int(socket.AF_INET6)}', '"peer_family":2')
             )
         )
 

@@ -428,6 +428,7 @@ private:
     HandshakeState state_ = HandshakeState::idle;
     std::uint32_t peer_socket_id_ = 0;
     std::uint32_t admitted_peer_after_npd_rejection_ = 0;
+    std::uint32_t listener_conclusion_mss_ = 0;
     std::uint32_t peer_flow_window_ = 0;
     std::uint32_t cookie_ = 0;
     std::uint32_t retry_count_ = 0;

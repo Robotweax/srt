@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,15 @@ def scenario_matrix(robotweax: Path, reference: Path) -> list[Scenario]:
             listener=robotweax,
             seed=60_002,
             stream_id="#!::r=live/haivision-ipv6,m=request",
+        ),
+        Scenario(
+            name="ipv6-mss-haivision-smaller-caller",
+            caller=reference,
+            listener=robotweax,
+            seed=60_003,
+            stream_id="#!::r=live/haivision-small-mss,m=request",
+            caller_mss=1_360,
+            listener_mss=1_500,
         ),
     ]
 
@@ -154,7 +164,7 @@ def connect_callback_was_valid(output: str) -> bool:
             (
                 event.get("valid") is True,
                 event.get("error_code") == 0,
-                event.get("peer_family") == 10,
+                event.get("peer_family") == socket.AF_INET6,
                 event.get("token") == -1,
                 event.get("socket_state") == 5,
                 event.get("peer_name_available") is True,
