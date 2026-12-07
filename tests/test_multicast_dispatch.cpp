@@ -1906,7 +1906,7 @@ void investigate_hybrid_wire(bool encrypted, bool gcm, bool isolated = false)
     REQUIRE_EQ(srt_setsockflag(
                    receiver, SRTO_RCVSYN, &nonblocking, sizeof(nonblocking)),
         0);
-    std::array<char, 256> output {};
+    std::array<char, SRT_LIVE_MAX_PLSIZE> output {};
     REQUIRE_EQ(srt_recvmsg(receiver, output.data(), output.size()), SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
 }
@@ -4791,7 +4791,7 @@ TEST(
 
     // The detached receiver observes the loss within a bounded wait.
     REQUIRE(wait_until_not_connected(f.receiver));
-    std::array<char, 256> buffer {};
+    std::array<char, SRT_LIVE_MAX_PLSIZE> buffer {};
     int drained = 0;
     int received = 0;
     while (drained <= sent
