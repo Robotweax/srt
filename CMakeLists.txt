@@ -1368,6 +1368,8 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
     # Lifecycle tests intentionally manipulate process-wide startup and
     # cleanup state. Keep them in a separate process so their reference-count
     # assertions cannot be affected by other compatibility tests.
+    set_property(SOURCE src/compat/socket_registry.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS ROBOTWEAX_SRT_REGISTRY_TEST_HOOKS)
     add_executable(robotweax_srt_lifecycle_tests
         tests/test_main.cpp
         tests/test_lifecycle.cpp)

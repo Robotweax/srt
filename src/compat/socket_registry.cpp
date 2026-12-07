@@ -1,6 +1,9 @@
 #include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/hybrid/hybrid_setup.hpp"
 #include "compat/socket_registry.hpp"
+#ifdef ROBOTWEAX_SRT_REGISTRY_TEST_HOOKS
+#include "compat/socket_registry_test_hooks.hpp"
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 #include "compat/ag1_live_prepared.hpp"
 #endif
@@ -871,11 +874,14 @@ void SocketRegistry::clear() noexcept
     auto& close_manager = deferred_close_manager();
     close_manager.pause();
     clearing_.store(true, std::memory_order_release);
-    const std::uint64_t next_epoch =
-        clear_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
     std::array<std::unordered_map<SRTSOCKET, std::shared_ptr<SocketRecord>>,
         shard_count>
         drained;
+#ifdef ROBOTWEAX_SRT_REGISTRY_TEST_HOOKS
+    if (registry_test::before_shard_drain) {
+        registry_test::before_shard_drain->wait();
+    }
+#endif
     for (std::size_t i = 0; i < shard_count; ++i) {
         std::lock_guard lock(shards_[i].mutex);
         shards_[i].clearing = true;
@@ -887,7 +893,10 @@ void SocketRegistry::clear() noexcept
     }
     {
         std::lock_guard lock(closed_mutex_);
-        closed_epoch_ = next_epoch;
+        // Advance only after detaching every record. A close that found an
+        // old record under its shard lock must have sampled the old epoch.
+        closed_epoch_ =
+            clear_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
         closed_handles_.clear();
     }
     for (const auto& bucket : drained) {
@@ -928,6 +937,11 @@ void SocketRegistry::retire_closed(
         }
         epoch = clear_epoch_.load(std::memory_order_acquire);
     }
+#ifdef ROBOTWEAX_SRT_REGISTRY_TEST_HOOKS
+    if (registry_test::before_history_write) {
+        registry_test::before_history_write->wait();
+    }
+#endif
     // Record the closed tombstone before erasing from the shard so concurrent
     // state() queries never observe a transient SRTS_NONEXIST gap, without
     // nesting shard and closed-history locks.
