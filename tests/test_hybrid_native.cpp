@@ -106,7 +106,7 @@ TEST(hybrid_native_unconfigured_carrier_cannot_refresh_ordinary_peer_liveness)
     REQUIRE(decoded);
     now = 999;
     r.process_packet(decoded.packet, IpEndpoint::loopback(9000));
-    now = 1001;
+    now = 5'110'001;
     (void)r.poll();
     REQUIRE(r.broken());
 }

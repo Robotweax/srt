@@ -252,7 +252,8 @@ only better-priority failback probes and cancels a lower-priority probe on
 recovery. With no alternative candidate, the existing probe continues waiting
 for ACK qualification. Probe rotation alone does not change sender authority.
 
-An established connection exceeding `SRTO_PEERIDLETIMEO` makes one best-effort
+An established connection exceeding both its `SRTO_PEERIDLETIMEO` budget
+and the [response-expiration guard](idle-readiness.md#short-peer-idle-liveness-budgets) makes one best-effort
 SHUTDOWN send attempt before publishing terminal failure. Forward DATA can keep
 a Backup receiver alive while reverse control traffic is lost; the notice lets
 that receiver stop sending ACK/NAK after the local member expires. It bypasses

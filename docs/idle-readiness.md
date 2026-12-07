@@ -127,12 +127,13 @@ A 2-second budget uses 500 ms, leaving additional heartbeat opportunities when
 one control is lost. The existing action batches, send budgets and per-runtime
 scheduler ownership remain in force; there is no heartbeat thread.
 
-This adjusts heartbeat frequency, not the idle deadline. The last valid peer
-packet still anchors expiration; no local send or invalid peer control grants
-additional time. A completely silent peer still breaks after the configured
-budget. The 10 ms floor caps idle heartbeat generation at 100 per second;
-very small timeouts or long bursts of loss can still break the connection.
-This is not a guarantee for arbitrary loss or scheduling delays.
+Peer-idle expiration requires both the configured silence budget and the
+libsrt 1.5.7 response-expiration guard to elapse. Both run from the last
+valid peer packet. The guard is the greater of 5.1 seconds and
+`17 × (smoothed RTT + 4 × RTT variation) + 10 ms`. A timeout of zero
+uses the guard alone and sends idle keepalives once per second.
+Short positive timeouts still request more frequent local keepalives,
+down to a 10 ms interval.
 
 The cadence uses the local timeout because this API does not negotiate the
 peer's idle budget. Applications must configure compatible policies at both
@@ -142,8 +143,5 @@ selected by the compatibility runtime.
 
 Deterministic evidence in `compat_runtime_idle_liveness_*` uses an injected
 clock, 21 ms carrier delay, one omitted heartbeat and all four profile bundles.
-The previous 1-second cadence exhausted a 2-second budget before the next
-heartbeat arrived. The revised cadence survives that case; exact silence
-expiration, default cadence, minimum interval, same-time polling bounds and
-timer-anchor preservation are separately checked. This classifies the original
-observation as a short-budget loss-tolerance gap, rather than a scheduler stall.
+The tests also cover the silence deadline, default cadence, minimum
+interval, repeated polls at the same time and timer anchors.
