@@ -122,6 +122,8 @@ SRT_API int32_t robotweax_srt_private_ag1_remaining_positions_v1(
     SRTSOCKET member, uint64_t* remaining);
 SRT_API int32_t robotweax_srt_private_ag1_watch_queue_full_count_v1(
     robotweax_srt_private_ag1_watch_v1* watch, uint64_t* out);
+// Close calls may overlap. Release the handle after they and any other
+// callers have returned.
 SRT_API void robotweax_srt_private_ag1_watch_close_v1(
     robotweax_srt_private_ag1_watch_v1* watch);
 SRT_API void robotweax_srt_private_ag1_watch_release_v1(
