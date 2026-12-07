@@ -6004,16 +6004,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         return;
     }
 
-    std::uint64_t now = 0U;
-    if (now_function_ == nullptr && ingress.has_value()) {
-        const auto elapsed =
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                *ingress - origin_)
-                .count();
-        now = elapsed <= 0 ? 0U : static_cast<std::uint64_t>(elapsed);
-    } else {
-        now = now_microseconds();
-    }
+    // Ingress precedes dispatch and lock acquisition. An older datagram can
+    // be processed after a newer packet or timer. Take protocol time under
+    // the runtime lock; arrival measurements use the captured ingress.
+    const auto now = now_microseconds();
     statistics_.update_send_duration(
         now, session_.send_buffer().size() != 0U);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_FILTERS
