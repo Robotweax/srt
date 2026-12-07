@@ -3393,8 +3393,10 @@ UdpIoResult ConnectionRuntime::send_budgeted_datagram(DatagramChannel& channel,
 {
     const auto send = [&]() noexcept {
         auto sent = channel.send_datagram(bytes, peer_);
-        if (refused_for_size(sent))
+        if (refused_for_size(sent)) {
+            record_oversize_send_drop(bytes.size(), sent.system_error);
             sent = {.bytes_transferred = bytes.size()};
+        }
         return sent;
     };
     if (completion.unicast_repeat_state) {
@@ -3862,6 +3864,10 @@ bool ConnectionRuntime::flush_send_stage() noexcept
     // Exactly the accepted prefix completes, in submission order. A datagram
     // refused for its size counts as lost on the path and completes with it.
     const bool refused = accepted < count && refused_for_size(rejection);
+    if (refused) {
+        record_oversize_send_drop(
+            datagram(accepted).size(), rejection.system_error);
+    }
     const std::size_t completed = accepted + (refused ? 1U : 0U);
     completing_staged_datagram_ = true;
     for (std::size_t index = 0; index < completed; ++index) {
@@ -7739,6 +7745,23 @@ ConnectionRuntime::idle_retirement_deadline() const noexcept
 {
     std::lock_guard lock(mutex_);
     return idle_retirement_deadline_;
+}
+
+void ConnectionRuntime::record_oversize_send_drop(
+    std::size_t bytes, int system_error) noexcept
+{
+    std::lock_guard lock(pmtu_mutex_);
+    ++pmtu_stats_.oversize_send_drops;
+    pmtu_stats_.last_refused_bytes =
+        static_cast<std::uint32_t>(std::min<std::size_t>(bytes, UINT32_MAX));
+    pmtu_stats_.last_system_error =
+        system_error > 0 ? static_cast<std::uint32_t>(system_error) : 0U;
+}
+
+ROBOTWEAX_SRT_PMTU_STATS_V1 ConnectionRuntime::pmtu_statistics() const noexcept
+{
+    std::lock_guard lock(pmtu_mutex_);
+    return pmtu_stats_;
 }
 
 ROBOTWEAX_SRT_NPD_STATS_V1 ConnectionRuntime::npd_statistics() const noexcept

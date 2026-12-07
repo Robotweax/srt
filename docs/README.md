@@ -74,6 +74,9 @@ developers and transport integrators using the installed public API.
   Listener sender to multiple Caller receivers, with encoder and player commands
 - [Live UDP/SRT bridge](udp-srt-bridge.md) — continuous MPEG-TS UDP → SRT → UDP
   forwarding with the public API.
+- [RTP over SRT](rtp-over-srt.md) — RFC 2250 §2 Live Message carriage profile,
+  MTU/size accounting, pinned Haivision `v1.5.7` boundaries, and external
+  dual-path merge guidance.
 - [Public API examples](../examples/README.md) — runnable Caller, Listener,
   Rendezvous, and Connection Group demonstrations for Message, File/Stream,
   Broadcast, and weighted Backup APIs.

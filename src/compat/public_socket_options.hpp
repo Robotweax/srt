@@ -53,6 +53,7 @@ struct PublicSocketOptions {
     std::int32_t ip_time_to_live = 64;
     std::int32_t ip_type_of_service = 0xB8;
     bool ip_type_of_service_explicit = false;
+    bool ip_dont_fragment = false;
     std::array<char, maximum_network_device_name_size> bound_device {};
     std::uint8_t bound_device_size = 0;
     StreamId stream_id {};

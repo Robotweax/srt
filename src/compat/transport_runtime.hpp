@@ -931,6 +931,7 @@ public:
     idle_retirement_deadline() const noexcept;
     [[nodiscard]] bool has_received_data() const noexcept;
     [[nodiscard]] ROBOTWEAX_SRT_NPD_STATS_V1 npd_statistics() const noexcept;
+    [[nodiscard]] ROBOTWEAX_SRT_PMTU_STATS_V1 pmtu_statistics() const noexcept;
     [[nodiscard]] bool readable() noexcept;
     [[nodiscard]] std::optional<Clock::time_point>
     next_readable_deadline() noexcept;
@@ -1285,6 +1286,15 @@ private:
     std::uint64_t last_key_material_revision_sent_ = 0;
     std::atomic<std::uint64_t> foreign_peer_packets_ {0};
     std::atomic<std::uint64_t> rejected_multicast_packets_ {0};
+    mutable std::mutex pmtu_mutex_;
+    ROBOTWEAX_SRT_PMTU_STATS_V1 pmtu_stats_ {
+        .abi_version = ROBOTWEAX_SRT_PMTU_STATS_VERSION,
+        .dontfrag_active = 0,
+        .oversize_send_drops = 0,
+        .last_refused_bytes = 0,
+        .last_system_error = 0};
+    void record_oversize_send_drop(
+        std::size_t bytes, int system_error) noexcept;
     IpEndpoint peer_{};
     std::uint32_t peer_socket_id_ = 0;
     bool npd_enabled_ = false;

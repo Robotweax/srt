@@ -220,3 +220,21 @@ does not replace ordinary RTT or sender authority.
 `srt_bstats`/`srt_bistats` accept group handles. Their counters describe logical
 group operations rather than a sum of all member wire traffic. See
 [group statistics](connection-groups.md) for counting and availability rules.
+
+## Path-MTU and oversize-send snapshot
+
+Query `SRTO_ROBOTWEAX_PMTU_STATS` (`0x01000025`) with `srt_getsockflag` into a
+`ROBOTWEAX_SRT_PMTU_STATS_V1` buffer (`abi_version == 1`, cumulative, never
+cleared on read, without changing the `CBytePerfMon` ABI):
+
+- `dontfrag_active`: `1` when forced Don't-Fragment (`SRTO_ROBOTWEAX_DONTFRAG`)
+  is active on the bound native UDP socket, `0` otherwise. Linux dual-stack
+  sockets report `1` only when both the IPv6 and mapped IPv4 policies are active.
+- `oversize_send_drops`: count of UDP datagrams refused by the operating system
+  with `EMSGSIZE` (`WSAEMSGSIZE` on Windows) and treated as sent-and-lost
+  without breaking the connection.
+- `last_refused_bytes`: UDP payload length in bytes of the most recently
+  refused datagram (`0` if none).
+- `last_system_error`: native error code recorded for that refusal (`0` if none).
+
+This option is per-socket and returns `SRT_EINVOP` on group handles.

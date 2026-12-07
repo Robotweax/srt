@@ -295,12 +295,23 @@ socket's lifetime is unknown. Retry never blindly resends that datagram.
 
 - Numeric IPv4 unicast and any-source multicast. No hostname resolution,
   IPv6, Source-Specific Multicast, or broadcast output.
-- Raw MPEG-TS only: each datagram must contain 1–7 complete 188-byte packets
-  (188–1316 bytes), with `0x47` at every packet boundary. This is basic framing
+- Default `--payload-format ts`: raw MPEG-TS only — each datagram must contain
+  1–7 complete 188-byte packets (188–1316 bytes, configurable ceiling via
+  `--payload-size`), with `0x47` at every packet boundary. This is basic framing
   validation, not validation of the entire MPEG transport stream.
-- 192/204-byte TS variants, RTP headers, empty/oversized/unaligned datagrams
-  and bad sync bytes are rejected with a diagnostic and exit code 1. They
-  are not truncated or automatically repacketized. The receiver validates
+- Optional `--payload-format rtp`: carries one intact RFC 2250 §2 RTP/MPEG-TS
+  datagram (`V=2`, `PT=33`, valid CSRC/extension/padding bounds, aligned
+  `N*188`-byte payload with `0x47` sync bytes) per SRT Live Message without
+  repacketizing or rewriting headers. Defaults `--payload-size` to `1328`
+  (7 TS + 12 B RTP; set `--payload-size 1140` for 6 TS on lower-MTU/IPv6 paths)
+  and keeps `SRTO_ROBOTWEAX_NPD_POLICY=OFF`. Both endpoints must use the same
+  `--payload-format` and `--payload-size`; see [RTP over SRT](rtp-over-srt.md).
+- Optional `--dont-fragment` enables `SRTO_ROBOTWEAX_DONTFRAG=1` (forced
+  Don't-Fragment) and appends `dontfrag_active` and `oversize_send_drops` from
+  `SRTO_ROBOTWEAX_PMTU_STATS` to each `STATUS` line.
+- 192/204-byte TS variants, empty/oversized/unaligned datagrams, wrong payload
+  types, and bad sync bytes are rejected with a diagnostic and exit code 1.
+  They are not truncated or automatically repacketized. The receiver validates
   incoming SRT Messages in the same way.
 - SRT Live/Message mode, TSBPD enabled, configurable latency (default 120 ms).
   The bridge does not add a second pacing queue. Late SRT packets may be
