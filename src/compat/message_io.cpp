@@ -242,12 +242,17 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
 {
     auto members = group_members(group, snapshot_version);
     std::shared_ptr<GroupReceiveRetention> retained;
+    std::int32_t retained_payload_size = 0;
     {
         std::lock_guard lock(group->mutex);
         retained = group->retained_receive;
+        retained_payload_size =
+            group->member_public_options.maximum_payload_size;
     }
     if (retained != nullptr) {
-        members.push_back({.retained = std::move(retained), .terminal = true});
+        members.push_back({.retained = std::move(retained),
+            .maximum_payload_size = retained_payload_size,
+            .terminal = true});
     }
     return members;
 }
@@ -958,6 +963,7 @@ int receive_message(
     std::int32_t maximum_payload_size = 0;
     bool message_api = true;
     bool tsbpd_mode = true;
+    bool live_message_mode = true;
     {
         std::lock_guard lock(socket->mutex);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -985,12 +991,17 @@ int receive_message(
         maximum_payload_size = socket->public_options.maximum_payload_size;
         message_api = socket->public_options.message_api;
         tsbpd_mode = socket->public_options.tsbpd_mode;
+        live_message_mode = message_api
+            && (tsbpd_mode
+                || (socket->public_options.transmission_type == SRTT_LIVE
+                    && socket->native_options.congestion_controller()
+                        == CongestionController::live));
     }
-    // Haivision's Live Message API validates the application buffer against
-    // the configured maximum payload before inspecting the receive queue.
+    // Haivision's LiveCC validates the application buffer against the
+    // configured maximum payload before inspecting the receive queue.
     // Reject without consuming the due message so a correctly sized retry
     // can still drain it, including after peer shutdown.
-    if (message_api && tsbpd_mode && length < maximum_payload_size) {
+    if (live_message_mode && length < maximum_payload_size) {
         return fail(SRT_EINVALMSGAPI);
     }
 
@@ -1931,10 +1942,15 @@ int receive_group_message_implementation(
                     continue;
             }
 #endif
+            const auto short_buffer = selected->maximum_payload_size > 0
+                    && length < selected->maximum_payload_size
+                ? ShortMessageBuffer::retain_message
+                : ShortMessageBuffer::truncate_message;
             const auto result = selected->retained != nullptr
                 ? selected->retained->receive_message(
-                      bytes, SequenceNumber {expected})
-                : selected->runtime->receive_message(bytes, false, -1);
+                      bytes, SequenceNumber {expected}, short_buffer)
+                : selected->runtime->receive_message(
+                      bytes, false, -1, short_buffer);
             if (result.status == MessageIoStatus::success) {
                 {
                     std::lock_guard lock(group->mutex);

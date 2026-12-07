@@ -44,7 +44,9 @@ public:
     [[nodiscard]] RuntimeReceiveSnapshot snapshot(
         SequenceNumber expected, bool retire_consumed_prefix) noexcept;
     [[nodiscard]] MessageIoResult receive_message(
-        std::span<std::byte> destination, SequenceNumber expected) noexcept;
+        std::span<std::byte> destination, SequenceNumber expected,
+        ShortMessageBuffer short_buffer =
+            ShortMessageBuffer::retain_message) noexcept;
     void discard_before(SequenceNumber consumed) noexcept;
     void close() noexcept;
 

@@ -5,6 +5,7 @@
 #include "compat/group_config.hpp"
 #include "compat/group_replay_buffer.hpp"
 #include "compat/epoll.hpp"
+#include "compat/group_io_snapshot_buffer.hpp"
 #include "compat/group_registry.hpp"
 #include "compat/message_io.hpp"
 #include "compat/socket_registry.hpp"
@@ -9370,4 +9371,116 @@ TEST(investigation_hybrid_source_port_and_original_data_merge)
         REQUIRE_EQ(receiver.receive_message(output, false, 0).status,
             compat::MessageIoStatus::would_block);
     }
+}
+
+TEST(
+    compat_group_recvmsg2_truncates_peer_oversize_live_message_at_local_payload_size)
+{
+    for (const bool retire_member_first : {false, true}) {
+        REQUIRE_EQ(srt_startup(), 0);
+        const SRTSOCKET group = srt_create_group(SRT_GTYPE_BROADCAST);
+        REQUIRE(group != SRT_INVALID_SOCK);
+        const bool nonblocking = false;
+        REQUIRE_EQ(srt_setsockflag(
+                       group, SRTO_RCVSYN, &nonblocking, sizeof(nonblocking)),
+            0);
+        const auto record =
+            robotweax::srt::compat::GroupRegistry::instance().find(group);
+        REQUIRE(record != nullptr);
+        const robotweax::srt::SequenceNumber first_seq {
+            record->initial_sequence};
+        TestClock clock {
+            .channel =
+                std::make_shared<robotweax::srt::compat::DatagramChannel>()};
+        clock.channel->set_send_hook_for_testing(accept_test_datagram, nullptr);
+        const auto origin =
+            robotweax::srt::compat::ConnectionRuntime::Clock::now();
+        const SRTSOCKET member = srt_create_socket();
+        auto runtime = attach_group_runtime(group, member, first_seq.value(), 1,
+            &clock, 0, true, 20, origin, record);
+        REQUIRE(runtime != nullptr);
+
+        std::array<std::byte, 1328> oversized {};
+        oversized.fill(std::byte {'A'});
+        std::array<std::byte, 200> followup {};
+        followup.fill(std::byte {'B'});
+
+        robotweax::srt::PacketView first;
+        first.kind = robotweax::srt::PacketKind::data;
+        first.data.sequence = first_seq;
+        first.data.message_number = 1;
+        first.data.boundary = robotweax::srt::MessageBoundary::solo;
+        first.data.in_order = true;
+        first.data.timestamp = robotweax::srt::PacketTimestamp {0};
+        first.payload = oversized;
+        runtime->process_packet(first, IpEndpoint::loopback(9'000));
+
+        robotweax::srt::PacketView second = first;
+        second.data.sequence = first_seq.advanced(1);
+        second.data.message_number = 2;
+        second.payload = followup;
+        runtime->process_packet(second, IpEndpoint::loopback(9'000));
+
+        if (retire_member_first) {
+            REQUIRE_EQ(srt_close(member), 0);
+            runtime.reset();
+        }
+
+        clock.now_microseconds = 25'000;
+        // Buffer < local SRTO_PAYLOADSIZE (1316) still fails unconsumed.
+        std::array<char, 100> too_small {};
+        SRT_MSGCTRL control = srt_msgctrl_default;
+        REQUIRE_EQ(srt_recvmsg2(group, too_small.data(),
+                       static_cast<int>(too_small.size()), &control),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ELARGEMSG);
+
+        // Buffer == local SRTO_PAYLOADSIZE (1316) truncates 1328 B to 1316 B,
+        // consumes the message, and advances to sequence 501.
+        std::array<char, 1316> local_max {};
+        REQUIRE_EQ(srt_recvmsg2(group, local_max.data(),
+                       static_cast<int>(local_max.size()), &control),
+            1316);
+        REQUIRE(std::all_of(local_max.begin(), local_max.end(), [](char c) {
+            return c == 'A';
+        }));
+        REQUIRE_EQ(control.msgno, 1);
+
+        REQUIRE_EQ(srt_recvmsg2(group, local_max.data(),
+                       static_cast<int>(local_max.size()), &control),
+            200);
+        REQUIRE_EQ(local_max[0], 'B');
+        REQUIRE_EQ(control.msgno, 2);
+
+        if (!retire_member_first) {
+            REQUIRE_EQ(srt_close(member), 0);
+        }
+        REQUIRE_EQ(srt_close(group), 0);
+        REQUIRE_EQ(srt_cleanup(), 0);
+    }
+}
+
+TEST(compat_group_io_snapshot_buffer_move_and_truncate_preserve_invariants)
+{
+    robotweax::srt::compat::GroupIoSnapshotBuffer<int> spilled;
+    for (int i = 0; i < 20; ++i) {
+        spilled.push_back(i + 1);
+    }
+    REQUIRE_EQ(spilled.size(), 20U);
+    spilled.truncate(99);
+    REQUIRE_EQ(spilled.size(), 20U);
+
+    robotweax::srt::compat::GroupIoSnapshotBuffer<int> moved {
+        std::move(spilled)};
+    REQUIRE_EQ(spilled.size(), 0U);
+    REQUIRE(spilled.view().empty());
+    REQUIRE_EQ(moved.size(), 20U);
+    REQUIRE_EQ(moved.view()[19], 20);
+
+    robotweax::srt::compat::GroupIoSnapshotBuffer<int> small;
+    small.push_back(42);
+    moved = std::move(small);
+    REQUIRE_EQ(small.size(), 0U);
+    REQUIRE_EQ(moved.size(), 1U);
+    REQUIRE_EQ(moved.view()[0], 42);
 }

@@ -241,7 +241,8 @@ RuntimeReceiveSnapshot GroupReceiveRetention::snapshot(
 }
 
 MessageIoResult GroupReceiveRetention::receive_message(
-    std::span<std::byte> destination, SequenceNumber expected) noexcept
+    std::span<std::byte> destination, SequenceNumber expected,
+    ShortMessageBuffer short_buffer) noexcept
 {
     std::lock_guard lock(mutex_);
     expire_locked();
@@ -260,11 +261,13 @@ MessageIoResult GroupReceiveRetention::receive_message(
             if (now(batch) < due) {
                 return {.status = MessageIoStatus::would_block};
             }
-            if (destination.size() < message.payload.size()) {
+            if (destination.size() < message.payload.size()
+                && short_buffer == ShortMessageBuffer::retain_message) {
                 return {.status = MessageIoStatus::buffer_too_small};
             }
-            std::copy(message.payload.begin(), message.payload.end(),
-                destination.begin());
+            const std::size_t copied =
+                std::min(destination.size(), message.payload.size());
+            std::copy_n(message.payload.begin(), copied, destination.begin());
             const auto source_time =
                 due <= static_cast<std::uint64_t>(
                     std::numeric_limits<std::int64_t>::max())
@@ -276,7 +279,7 @@ MessageIoResult GroupReceiveRetention::receive_message(
                 : 0;
             MessageIoResult result {
                 .status = MessageIoStatus::success,
-                .bytes = message.payload.size(),
+                .bytes = copied,
                 .message_number = message.message_number,
                 .first_sequence = message.first_sequence,
                 .next_sequence = message.next_sequence,

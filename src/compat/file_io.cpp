@@ -28,8 +28,8 @@ struct FileRuntime {
     bool file_mode = false;
 };
 
-[[nodiscard]] bool connected_runtime(
-    SocketRecord* socket, FileRuntime& result) noexcept
+[[nodiscard]] bool connected_runtime(SocketRecord* socket, FileRuntime& result,
+    bool allow_broken_drain = false) noexcept
 {
     if (socket == nullptr) {
         (void)fail(SRT_EINVSOCK);
@@ -41,18 +41,30 @@ struct FileRuntime {
         (void)fail(SRT_EINVSOCK);
         return false;
     }
-    if (socket->state == SRTS_BROKEN) {
-        (void)fail(SRT_ECONNLOST);
-        return false;
-    }
-    if (socket->state != SRTS_CONNECTED
-        || socket->runtime == nullptr) {
-        (void)fail(SRT_ENOCONN);
-        return false;
+    if (allow_broken_drain) {
+        if (socket->state == SRTS_BROKEN && socket->runtime == nullptr) {
+            (void)fail(SRT_ECONNLOST);
+            return false;
+        }
+        if ((socket->state != SRTS_CONNECTED && socket->state != SRTS_BROKEN)
+            || socket->runtime == nullptr) {
+            (void)fail(SRT_ENOCONN);
+            return false;
+        }
+    } else {
+        if (socket->state == SRTS_BROKEN) {
+            (void)fail(SRT_ECONNLOST);
+            return false;
+        }
+        if (socket->state != SRTS_CONNECTED || socket->runtime == nullptr) {
+            (void)fail(SRT_ENOCONN);
+            return false;
+        }
     }
     result.runtime = socket->runtime;
-    result.file_mode =
-        socket->public_options.transmission_type == SRTT_FILE
+    result.file_mode = (socket->public_options.transmission_type == SRTT_FILE
+                           || socket->native_options.congestion_controller()
+                               == CongestionController::file)
         && !socket->public_options.message_api
         && !socket->public_options.tsbpd_mode;
     return true;
@@ -269,7 +281,7 @@ static std::int64_t receive_file_impl(SocketRecord* socket,
 
     try {
         FileRuntime context;
-        if (!connected_runtime(socket, context)) {
+        if (!connected_runtime(socket, context, true)) {
             return SRT_ERROR;
         }
         if (size <= 0) {
