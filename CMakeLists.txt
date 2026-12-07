@@ -2113,6 +2113,11 @@ if(ROBOTWEAX_SRT_BUILD_TOOLS)
     target_compile_features(robotweax_srt_group_peer PRIVATE cxx_std_17)
 
     if(ROBOTWEAX_SRT_BUILD_TESTS AND Python3_Interpreter_FOUND AND UNIX)
+        add_test(NAME robotweax_srt_group_peer_version_syntax
+            COMMAND ${CMAKE_COMMAND} -E env
+                "ROBOTWEAX_SRT_TEST_GROUP_PEER=$<TARGET_FILE:robotweax_srt_group_peer>"
+                ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/interop/tests/test_reference_version.py)
         add_test(NAME robotweax_srt_npd_interop_self
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/interop/run_npd_interop.py

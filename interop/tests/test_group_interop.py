@@ -5,7 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 INTEROP_DIRECTORY = Path(__file__).resolve().parents[1]
@@ -898,6 +898,74 @@ class GroupInteropUnitTests(unittest.TestCase):
             )
         )
 
+    def test_cross_version_peer_metadata_and_environment(self) -> None:
+        local_version = run_group_interop.LOCAL_SRT_VERSION
+        newer_version = run_group_interop.parse_srt_version("1.6.0")
+        env_key = run_group_interop.EXPECTED_PEER_VERSION_ENVIRONMENT
+
+        caller = (
+            '{"event":"complete","role":"caller",'
+            f'"peer_version":{newer_version},'
+            '"peer_version_valid":true}'
+        )
+        listener = (
+            '{"event":"complete","role":"listener",'
+            f'"peer_version":{local_version},'
+            '"peer_version_valid":true,'
+            '"listener_callback_calls":2,'
+            '"listener_metadata_valid":true}'
+        )
+        with patch.object(run_group_interop, "PINNED_SRT_VERSION", newer_version):
+            self.assertEqual(
+                run_group_interop.expected_peer_version_for(is_reference=False),
+                newer_version,
+            )
+            self.assertEqual(
+                run_group_interop.expected_peer_version_for(is_reference=True),
+                local_version,
+            )
+            self.assertTrue(
+                run_group_interop.has_valid_peer_metadata(
+                    caller, "caller", 2, newer_version
+                )
+            )
+            self.assertFalse(
+                run_group_interop.has_valid_peer_metadata(
+                    listener, "listener", 2, newer_version
+                )
+            )
+            self.assertTrue(
+                run_group_interop.has_valid_peer_metadata(
+                    listener, "listener", 2, local_version
+                )
+            )
+            rwx_env = run_group_interop.peer_environment(
+                {"EXISTING": "1"}, newer_version
+            )
+            ref_env = run_group_interop.peer_environment(
+                {"EXISTING": "1"}, local_version
+            )
+            assert rwx_env is not None and ref_env is not None
+            self.assertEqual(rwx_env["EXISTING"], "1")
+            self.assertEqual(rwx_env[env_key], "1.6.0")
+            self.assertEqual(
+                ref_env[env_key],
+                run_group_interop.format_srt_version(local_version),
+            )
+
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(
+                run_group_interop.peer_environment(None, local_version)
+            )
+            overridden = run_group_interop.peer_environment(
+                {env_key: "1.6.0"}, local_version
+            )
+            assert overridden is not None
+            self.assertEqual(
+                overridden[env_key],
+                run_group_interop.format_srt_version(local_version),
+            )
+
     def test_late_join_profile_rejects_bonded_composition(self) -> None:
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             run_group_interop.run_case(
@@ -920,6 +988,7 @@ class GroupInteropUnitTests(unittest.TestCase):
             "peer_error_group_update": True,
             "group_connected": True,
             "members": 2,
+            "peer_version": run_group_interop.LOCAL_SRT_VERSION,
             "peer_version_valid": True,
             "healthy_member": 101,
             "failed_member": 102,
@@ -993,6 +1062,40 @@ class GroupInteropUnitTests(unittest.TestCase):
             )
         )
 
+        reference_version = run_group_interop.parse_srt_version("1.6.0")
+        with patch.object(run_group_interop, "PINNED_SRT_VERSION", reference_version):
+            for reference_listener in (False, True):
+                expected_caller_version, expected_listener_version = (
+                    (reference_version, run_group_interop.LOCAL_SRT_VERSION)
+                    if reference_listener
+                    else (run_group_interop.LOCAL_SRT_VERSION, reference_version)
+                )
+                receiving_peer = {**listener, "peer_version": expected_listener_version}
+                with self.subTest(reference_listener=reference_listener):
+                    self.assertTrue(
+                        run_group_interop.has_valid_peer_error_evidence(
+                            {**caller, "peer_version": expected_caller_version},
+                            receiving_peer,
+                            injection,
+                            reference_listener=reference_listener,
+                        )
+                    )
+                    for reported_version in (expected_listener_version, None):
+                        with self.subTest(reported_version=reported_version):
+                            reported_caller = caller.copy()
+                            if reported_version is None:
+                                del reported_caller["peer_version"]
+                            else:
+                                reported_caller["peer_version"] = reported_version
+                            self.assertFalse(
+                                run_group_interop.has_valid_peer_error_evidence(
+                                    reported_caller,
+                                    receiving_peer,
+                                    injection,
+                                    reference_listener=reference_listener,
+                                )
+                            )
+
     def test_group_peer_error_replacement_requires_distinct_member(self) -> None:
         caller = {
             "payload_valid": True,
@@ -1007,6 +1110,7 @@ class GroupInteropUnitTests(unittest.TestCase):
             "replacement_connected": True,
             "group_connected": True,
             "members": 2,
+            "peer_version": run_group_interop.LOCAL_SRT_VERSION,
             "peer_version_valid": True,
             "healthy_member": 101,
             "failed_member": 102,
