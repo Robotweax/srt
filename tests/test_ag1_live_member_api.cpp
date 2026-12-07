@@ -1,16 +1,31 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
 #include "compat/ag1_live_member_api.hpp"
+#include "compat/group_registry.hpp"
 #include "compat/socket_registry.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <future>
+#include <semaphore>
 #include <poll.h>
 #include <thread>
 
 using namespace std::chrono_literals;
 namespace compat = robotweax::srt::compat;
 namespace ag1 = compat::ag1;
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+namespace robotweax::srt::compat {
+struct Ag1MemberRemovalTestAccess {
+    static void before_join_cancel(void (*hook)(void*) noexcept, void* context)
+    {
+        GroupRegistry::before_join_cancel_for_testing_ = hook;
+        GroupRegistry::before_join_cancel_context_ = context;
+    }
+};
+}
+#endif
 
 namespace {
 struct Sockets {
@@ -212,3 +227,90 @@ TEST(ag1_live_api_listener_selection_has_no_ordinary_fallback)
     REQUIRE_EQ(srt_close(caller), 0);
     REQUIRE_EQ(srt_close(listener), 0);
 }
+
+#ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_live_member_removal_preserves_replacement_after_unlocked_cancel)
+{
+    Sockets sockets;
+    auto& registry = compat::GroupRegistry::instance();
+    auto watch = ag1::PreparedWatch::open();
+    REQUIRE(watch);
+    const auto expiry = ag1::PreparedMember::Clock::now() + 30s;
+    const auto reserve = [&](std::uint8_t slot, std::uint64_t generation,
+                             std::uint8_t operation,
+                             std::shared_ptr<ag1::PreparedMember>& member) {
+        ag1::PreparedMember::Snapshot snapshot {};
+        snapshot.slot = slot;
+        snapshot.operation = operation;
+        snapshot.attempt_id = generation;
+        snapshot.member_generation = generation;
+        snapshot.member_socket = static_cast<SRTSOCKET>(generation);
+        SRT_SOCKGROUPDATA row {};
+        row.id = snapshot.member_socket;
+        return registry.reserve_live_member(
+            77, snapshot, row, 100, 64, {}, expiry, nullptr, member);
+    };
+    const auto take = [&](const std::shared_ptr<ag1::PreparedMember>& member) {
+        std::shared_ptr<ag1::PreparedMember> taken;
+        ag1::PreparedMember::Snapshot snapshot {};
+        const auto offered = watch->enqueue(member);
+        return offered == ROBOTWEAX_SRT_PRIVATE_AG1_OK
+            ? watch->take(taken, snapshot)
+            : offered;
+    };
+    std::shared_ptr<ag1::PreparedMember> incumbent, joining, replacement;
+    REQUIRE_EQ(reserve(0, 101, 1, incumbent), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(take(incumbent), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(incumbent->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(reserve(1, 102, 2, joining), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(take(joining), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+
+    struct CancelGate {
+        std::binary_semaphore unlocked {0};
+        std::binary_semaphore resume {0};
+    } gate;
+    auto first = std::async(std::launch::async, [&] {
+        compat::Ag1MemberRemovalTestAccess::before_join_cancel(
+            [](void* context) noexcept {
+                auto& gate = *static_cast<CancelGate*>(context);
+                gate.unlocked.release();
+                gate.resume.acquire();
+            },
+            &gate);
+        registry.remove_live_member(incumbent->reservation());
+        compat::Ag1MemberRemovalTestAccess::before_join_cancel(
+            nullptr, nullptr);
+    });
+    const bool unlocked = gate.unlocked.try_acquire_for(5s);
+    int joined = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    int replaced = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    int replacement_taken = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    int replacement_committed = ROBOTWEAX_SRT_PRIVATE_AG1_INVALID;
+    if (unlocked) {
+        joined = joining->commit();
+        registry.remove_live_member(incumbent->reservation());
+        replaced = reserve(0, 103, 2, replacement);
+        if (replaced == ROBOTWEAX_SRT_PRIVATE_AG1_OK) {
+            replacement_taken = take(replacement);
+            replacement_committed = replacement->commit();
+        }
+    }
+    gate.resume.release();
+    first.get();
+    const auto group = incumbent->reservation().listener_group_socket;
+    const auto view = registry.live_group_view(group);
+
+    REQUIRE(unlocked);
+    REQUIRE_EQ(joined, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(replaced, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(replacement_taken, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE_EQ(replacement_committed, ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    REQUIRE(view);
+    REQUIRE_EQ(view->size, 2U);
+    REQUIRE_EQ(view->members[0].id, replacement->reservation().member_socket);
+    REQUIRE_EQ(view->members[1].id, joining->reservation().member_socket);
+    registry.remove_live_member(replacement->reservation());
+    registry.remove_live_member(joining->reservation());
+    REQUIRE(!registry.live_group_view(group));
+}
+#endif
