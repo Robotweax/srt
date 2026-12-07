@@ -1152,6 +1152,9 @@ def has_valid_peer_error_evidence(
         or replacement_member in (healthy_member, failed_member)
     ):
         return False
+    expected_caller_peer_version = expected_peer_version_for(
+        is_reference=not reference_listener
+    )
     expected_listener_peer_version = expected_peer_version_for(
         is_reference=reference_listener
     )
@@ -1186,6 +1189,7 @@ def has_valid_peer_error_evidence(
         )
         and caller.get("group_connected") is True
         and caller.get("members") == 2
+        and caller.get("peer_version") == expected_caller_peer_version
         and caller.get("peer_version_valid") is True
         and listener.get("payload_valid") is True
         and listener.get("peer_error") is True

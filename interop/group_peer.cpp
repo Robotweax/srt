@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -265,10 +266,24 @@ bool parse_srt_version(const char* text, std::int32_t& version)
             (parts[0] << 16U) | (parts[1] << 8U) | parts[2]);
         return true;
     }
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long value = std::strtoul(text, &end, 0);
-    if (errno != 0 || end == text || *end != '\0' || value > 0x00FF'FFFFUL) {
+    // A leading zero alone does not select octal. Only an explicit prefix
+    // changes the base, as in reference_version.py.
+    int base = 10;
+    if (text[0] == '0') {
+        switch (text[1]) {
+            case 'x': case 'X': base = 16; break;
+            case 'o': case 'O': base = 8; break;
+            case 'b': case 'B': base = 2; break;
+            default: break;
+        }
+        if (base != 10) {
+            text += 2;
+        }
+    }
+    std::uint32_t value = 0;
+    const char* end = text + std::strlen(text);
+    const auto parsed = std::from_chars(text, end, value, base);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value > 0x00FF'FFFFU) {
         return false;
     }
     version = static_cast<std::int32_t>(value);

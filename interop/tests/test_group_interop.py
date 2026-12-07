@@ -988,6 +988,7 @@ class GroupInteropUnitTests(unittest.TestCase):
             "peer_error_group_update": True,
             "group_connected": True,
             "members": 2,
+            "peer_version": run_group_interop.LOCAL_SRT_VERSION,
             "peer_version_valid": True,
             "healthy_member": 101,
             "failed_member": 102,
@@ -1061,6 +1062,40 @@ class GroupInteropUnitTests(unittest.TestCase):
             )
         )
 
+        reference_version = run_group_interop.parse_srt_version("1.6.0")
+        with patch.object(run_group_interop, "PINNED_SRT_VERSION", reference_version):
+            for reference_listener in (False, True):
+                expected_caller_version, expected_listener_version = (
+                    (reference_version, run_group_interop.LOCAL_SRT_VERSION)
+                    if reference_listener
+                    else (run_group_interop.LOCAL_SRT_VERSION, reference_version)
+                )
+                receiving_peer = {**listener, "peer_version": expected_listener_version}
+                with self.subTest(reference_listener=reference_listener):
+                    self.assertTrue(
+                        run_group_interop.has_valid_peer_error_evidence(
+                            {**caller, "peer_version": expected_caller_version},
+                            receiving_peer,
+                            injection,
+                            reference_listener=reference_listener,
+                        )
+                    )
+                    for reported_version in (expected_listener_version, None):
+                        with self.subTest(reported_version=reported_version):
+                            reported_caller = caller.copy()
+                            if reported_version is None:
+                                del reported_caller["peer_version"]
+                            else:
+                                reported_caller["peer_version"] = reported_version
+                            self.assertFalse(
+                                run_group_interop.has_valid_peer_error_evidence(
+                                    reported_caller,
+                                    receiving_peer,
+                                    injection,
+                                    reference_listener=reference_listener,
+                                )
+                            )
+
     def test_group_peer_error_replacement_requires_distinct_member(self) -> None:
         caller = {
             "payload_valid": True,
@@ -1075,6 +1110,7 @@ class GroupInteropUnitTests(unittest.TestCase):
             "replacement_connected": True,
             "group_connected": True,
             "members": 2,
+            "peer_version": run_group_interop.LOCAL_SRT_VERSION,
             "peer_version_valid": True,
             "healthy_member": 101,
             "failed_member": 102,

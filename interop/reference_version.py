@@ -22,17 +22,20 @@ def make_srt_version(major: int, minor: int, patch: int) -> int:
 
 
 def parse_srt_version(value: str) -> int:
-    """Parse either a dotted SRT version or its integer wire value."""
-    dotted = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", value)
+    """Parse ASCII dotted, decimal, or explicitly prefixed hex/octal/binary."""
+    dotted = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", value)
     if dotted is not None:
-        return make_srt_version(*(int(part) for part in dotted.groups()))
-    try:
+        major, minor, patch = (int(part.lstrip("0") or "0") for part in dotted.groups())
+        return make_srt_version(major, minor, patch)
+    if re.fullmatch(r"[0-9]+", value):
+        parsed = int(value.lstrip("0") or "0")
+    elif re.fullmatch(r"0(?:[xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)", value):
         parsed = int(value, 0)
-    except ValueError as error:
+    else:
         raise ValueError(
             f"invalid SRT version {value!r}; expected MAJOR.MINOR.PATCH or integer"
-        ) from error
-    if parsed < 0 or parsed > 0xFF_FF_FF:
+        )
+    if parsed > 0xFF_FF_FF:
         raise ValueError("SRT version integer must fit in 24 bits")
     return parsed
 
