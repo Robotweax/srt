@@ -157,6 +157,8 @@ public:
         std::uint64_t abandoned_completions = 0;
         std::uint64_t delegated_completions = 0;
         std::uint64_t duplicate_completions = 0;
+        // Expired or retry-exhausted originals the members retired.
+        std::uint64_t retired_completions = 0;
         std::size_t unicast_members = 0;
         std::size_t unicast_reservations = 0;
         std::size_t unicast_recipient_limit = 0;

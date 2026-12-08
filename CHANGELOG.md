@@ -6,6 +6,17 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Close: after the final ACK, SHUTDOWN is sent straight to the socket, as in
+  Haivision SRT, and retried alone for up to 10 ms when the UDP send buffer
+  is full. Before, it could queue behind DATA waiting for the socket and be
+  dropped with it, so a send-only Live peer closing under load reached the
+  other side only at its idle timeout (at least 5 s) and was reported as a
+  lost connection. Data still queued at close is dropped, and a final ACK
+  that cannot be sent still prevents SHUTDOWN, as before.
+- Coordinated multicast: originals that expired or ran out of send attempts
+  and were retired by the members are counted as `retired_completions` in the
+  coordinator snapshot, not as abandoned completions, which now count only
+  real failures.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

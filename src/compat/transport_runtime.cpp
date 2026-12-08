@@ -7722,7 +7722,7 @@ void ConnectionRuntime::finish_close() noexcept
             pending_ack |= entry->completion.kind == DatagramKind::control
                 && entry->completion.control == ControlType::acknowledgement;
         }
-        const auto deadline = Clock::now() + std::chrono::milliseconds {10};
+        auto deadline = Clock::now() + std::chrono::milliseconds {10};
         const auto drain = [&]() {
             while (!broken_ && pending_datagram_size_ != 0U
                 && Clock::now() < deadline) {
@@ -7748,11 +7748,21 @@ void ConnectionRuntime::finish_close() noexcept
         const bool ack_submitted =
             send_actions(final_ack, now) && (!pending_ack || drain());
         if (ack_submitted && !broken_) {
+            // Like Haivision SRT, SHUTDOWN goes straight to the socket:
+            // anything still queued is dropped, and only SHUTDOWN is retried
+            // under local backpressure, with its own budget. Queued behind
+            // DATA it was cleared below, and the peer only noticed the close
+            // at its idle timeout.
+            pending_datagram_head_.reset();
+            pending_datagram_tail_ = nullptr;
+            pending_datagram_size_ = 0U;
+            next_datagram_retry_microseconds_ = 0U;
             ReliabilityActions shutdown;
             shutdown.push({.kind = ReliabilityActionKind::shutdown});
-            if (send_actions(shutdown, now_microseconds()) && pending_ack) {
+            deadline = Clock::now() + std::chrono::milliseconds {10};
+            if (send_actions(shutdown, now_microseconds())
+                && pending_datagram_size_ != 0U)
                 (void)drain();
-            }
         }
     }
     statistics_.update_send_duration(

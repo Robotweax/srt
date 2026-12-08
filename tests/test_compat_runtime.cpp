@@ -11760,10 +11760,19 @@ TEST(compat_runtime_backpressure_close_cancels_and_permanent_errors_still_break)
     fixture.enqueue();
     (void)fixture.runtime->poll();
     fixture.runtime->close();
+    // Close retried only SHUTDOWN; the queued DATA was never sent again.
+    for (std::size_t index = 1; index < fixture.output.attempts.size();
+        ++index) {
+        const auto decoded = decode_packet(fixture.output.attempts[index]);
+        REQUIRE(decoded);
+        REQUIRE(decoded.packet.kind == PacketKind::control);
+        REQUIRE(decoded.packet.control.type == ControlType::shutdown);
+    }
+    const auto attempts_at_close = fixture.output.attempts.size();
     fixture.now += 1'000;
     fixture.output.blocked = false;
     (void)fixture.runtime->poll();
-    REQUIRE_EQ(fixture.output.attempts.size(), 1U);
+    REQUIRE_EQ(fixture.output.attempts.size(), attempts_at_close);
     REQUIRE(take_datagrams(fixture.output.accepted).empty());
 
     BackpressureFixture permanent;
@@ -11777,6 +11786,54 @@ TEST(compat_runtime_backpressure_close_cancels_and_permanent_errors_still_break)
         permanent.runtime->queue_message(payload, 0, true, false, -1, -1);
     REQUIRE_EQ(after_failure.status, MessageIoStatus::broken);
     REQUIRE_EQ(after_failure.system_error, permanent_send_error);
+}
+
+TEST(compat_runtime_close_sends_shutdown_ahead_of_queued_data)
+{
+    const auto shutdown_count = [](CapturedDatagrams& captured) {
+        std::size_t shutdowns = 0;
+        for (const auto& datagram : take_datagrams(captured)) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            // The DATA queued behind backpressure is dropped at close.
+            REQUIRE(decoded.packet.kind == PacketKind::control);
+            if (decoded.packet.control.type == ControlType::shutdown)
+                ++shutdowns;
+        }
+        return shutdowns;
+    };
+
+    // DATA waits for the socket when the application closes. SHUTDOWN must
+    // not queue behind it: the socket accepts the next attempt.
+    BackpressureFixture queued;
+    queued.output.alternate = true;
+    queued.enqueue();
+    (void)queued.runtime->poll();
+    REQUIRE_EQ(queued.output.attempts.size(), 1U);
+    queued.runtime->close();
+    REQUIRE_EQ(shutdown_count(queued.output.accepted), 1U);
+
+    // SHUTDOWN itself meets backpressure: close retries it until the socket
+    // accepts it, within its bounded budget.
+    struct BlockThenAccept {
+        int blocked_attempts = 3;
+        CapturedDatagrams accepted;
+        static UdpIoResult send(std::span<const std::byte> bytes,
+            Ipv4Endpoint peer, void* context) noexcept
+        {
+            auto& self = *static_cast<BlockThenAccept*>(context);
+            if (self.blocked_attempts > 0) {
+                --self.blocked_attempts;
+                return {.error = Error::would_block};
+            }
+            return capture_datagram(bytes, peer, &self.accepted);
+        }
+    } output;
+    BackpressureFixture blocked;
+    blocked.channel->set_send_hook_for_testing(BlockThenAccept::send, &output);
+    blocked.runtime->close();
+    REQUIRE_EQ(output.blocked_attempts, 0);
+    REQUIRE_EQ(shutdown_count(output.accepted), 1U);
 }
 
 TEST(compat_runtime_backpressure_control_queue_has_a_bounded_failure)
