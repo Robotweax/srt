@@ -1229,8 +1229,9 @@ private:
     [[nodiscard]] std::optional<Clock::time_point>
     next_receive_wakeup_locked(
         std::uint64_t now_microseconds) noexcept;
-    [[nodiscard]] std::optional<Clock::time_point>
-    live_linger_tsbpd_deadline_locked() const noexcept;
+    [[nodiscard]] bool send_drain_complete_locked() const noexcept;
+    [[nodiscard]] bool linger_drain_ready_locked(
+        Clock::time_point now) const noexcept;
     [[nodiscard]] bool send_peer_error_locked(
         std::int32_t error_code,
         std::uint64_t now_microseconds) noexcept;
@@ -1392,8 +1393,7 @@ private:
     std::shared_ptr<CryptoSession> crypto_;
     CryptoState receiver_key_state_ = CryptoState::unsecured;
     bool outbound_data_requested_ = false;
-    bool sent_data_packet_ = false;
-    Clock::time_point last_data_sent_steady_ {};
+    std::optional<Clock::time_point> linger_playout_deadline_;
     // Non-null only during poll(), while mutex_ is held. Counts actual UDP
     // attempts; yielding for the channel budget is not UDP backpressure.
     std::size_t* poll_send_budget_ = nullptr;

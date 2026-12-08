@@ -3993,8 +3993,25 @@ bool ConnectionRuntime::complete_datagram(std::span<const std::byte> bytes,
 #endif
         statistics_.note_data_sent(
             completion.payload_size, completion.data.retransmitted);
-        sent_data_packet_ = true;
-        last_data_sent_steady_ = Clock::now();
+        const auto& live = session_.live_options();
+        if (live.send_tsbpd && live.peer_receive_delay_milliseconds != 0U) {
+            // Compare wrapped DATA timestamps with the connection-relative
+            // send time. An earlier source time cannot shorten the grace
+            // window, and a later packet cannot erase a future playout time.
+            const auto future_source_microseconds = std::max<std::int64_t>(0,
+                completion.data.timestamp.distance_from(
+                    PacketTimestamp {static_cast<std::uint32_t>(now)}));
+            // Give the peer's playout thread time to release the tail before
+            // SHUTDOWN. The configured linger deadline still caps the wait.
+            constexpr std::uint64_t peer_playout_grace_microseconds = 20'000U;
+            const auto deadline = deadline_after_relative_microseconds(0U,
+                static_cast<std::uint64_t>(future_source_microseconds)
+                    + live.peer_receive_delay_milliseconds * 1'000ULL
+                    + peer_playout_grace_microseconds);
+            if (!linger_playout_deadline_
+                || deadline > *linger_playout_deadline_)
+                linger_playout_deadline_ = deadline;
+        }
         diagnostics::trace_udp_submit(now, completion.data.sequence.value(),
             completion.data.retransmitted, completion.payload_size,
             session_.send_buffer().size(),
@@ -7920,48 +7937,38 @@ std::size_t ConnectionRuntime::retained_payload_capacity() const noexcept
     return packets * maximum_data_payload_size;
 }
 
+bool ConnectionRuntime::send_drain_complete_locked() const noexcept
+{
+    return session_.send_buffer().size() == 0U && pending_datagram_size_ == 0U
+        && !group_budget_pending_;
+}
+
 bool ConnectionRuntime::wait_for_send_drain(
     std::chrono::milliseconds timeout) noexcept
 {
     std::unique_lock lock(mutex_);
     const auto complete = [this] {
-        return (session_.send_buffer().size() == 0U
-                   && pending_datagram_size_ == 0U && !group_budget_pending_)
-            || locally_closed_ || peer_closed_ || broken_;
+        return send_drain_complete_locked() || locally_closed_ || peer_closed_
+            || broken_;
     };
     if (!complete() && timeout.count() > 0) {
         (void)send_ready_.wait_for(lock, timeout, complete);
     }
-    return session_.send_buffer().size() == 0U && pending_datagram_size_ == 0U
-        && !group_budget_pending_;
+    return send_drain_complete_locked();
 }
 
-std::optional<ConnectionRuntime::Clock::time_point>
-ConnectionRuntime::live_linger_tsbpd_deadline_locked() const noexcept
+bool ConnectionRuntime::linger_drain_ready_locked(
+    Clock::time_point now) const noexcept
 {
-    if (!sent_data_packet_ || locally_closed_ || peer_closed_ || broken_) {
-        return std::nullopt;
-    }
-    const auto& live = session_.live_options();
-    if (!live.send_tsbpd || live.peer_receive_delay_milliseconds == 0U) {
-        return std::nullopt;
-    }
-    return last_data_sent_steady_
-        + std::chrono::milliseconds {live.peer_receive_delay_milliseconds};
+    return locally_closed_ || peer_closed_ || broken_
+        || (send_drain_complete_locked()
+            && (!linger_playout_deadline_ || now >= *linger_playout_deadline_));
 }
 
 bool ConnectionRuntime::linger_drain_ready(Clock::time_point now) const noexcept
 {
     std::lock_guard lock(mutex_);
-    if (locally_closed_ || peer_closed_ || broken_) {
-        return true;
-    }
-    if (session_.send_buffer().size() != 0U || pending_datagram_size_ != 0U
-        || group_budget_pending_) {
-        return false;
-    }
-    const auto tsbpd_deadline = live_linger_tsbpd_deadline_locked();
-    return !tsbpd_deadline.has_value() || now >= *tsbpd_deadline;
+    return linger_drain_ready_locked(now);
 }
 
 bool ConnectionRuntime::wait_for_linger_drain(
@@ -7969,41 +7976,20 @@ bool ConnectionRuntime::wait_for_linger_drain(
 {
     std::unique_lock lock(mutex_);
     const auto overall_deadline = Clock::now() + timeout;
-    const auto buffer_drained_or_terminal = [this] {
-        return (session_.send_buffer().size() == 0U
-                   && pending_datagram_size_ == 0U && !group_budget_pending_)
-            || locally_closed_ || peer_closed_ || broken_;
-    };
-    if (!buffer_drained_or_terminal() && timeout.count() > 0) {
-        (void)send_ready_.wait_until(
-            lock, overall_deadline, buffer_drained_or_terminal);
-    }
-    if (locally_closed_ || peer_closed_ || broken_) {
-        return true;
-    }
-    if (session_.send_buffer().size() != 0U || pending_datagram_size_ != 0U
-        || group_budget_pending_) {
-        return false;
-    }
-    // Live senders with explicit SRTO_LINGER wait for the negotiated peer
-    // TSBPD window after the final DATA packet was transmitted before emitting
-    // UMSG_SHUTDOWN so peers that discard buffered TSBPD packets on shutdown
-    // can deliver the tail of a finite stream.
-    const auto tsbpd_deadline = live_linger_tsbpd_deadline_locked();
-    if (!tsbpd_deadline.has_value()) {
-        return true;
-    }
-    if (Clock::now() < *tsbpd_deadline) {
-        if (timeout.count() <= 0) {
+    for (;;) {
+        const auto now = Clock::now();
+        if (linger_drain_ready_locked(now))
+            return true;
+        if (now >= overall_deadline)
             return false;
-        }
-        const auto wait_deadline = std::min(overall_deadline, *tsbpd_deadline);
-        (void)send_ready_.wait_until(lock, wait_deadline, [this] {
-            return locally_closed_ || peer_closed_ || broken_;
-        });
+        const auto wake =
+            send_drain_complete_locked() && linger_playout_deadline_
+            ? std::min(overall_deadline, *linger_playout_deadline_)
+            : overall_deadline;
+        // A send already inside the runtime can refill the buffer or submit
+        // later DATA while this wait releases the mutex.
+        send_ready_.wait_until(lock, wake);
     }
-    return locally_closed_ || peer_closed_ || broken_
-        || Clock::now() >= *tsbpd_deadline;
 }
 
 CryptoState ConnectionRuntime::sender_crypto_state() const noexcept
