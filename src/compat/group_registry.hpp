@@ -194,6 +194,8 @@ struct GroupRecord {
     // Protected by mutex during connection setup; the shared receive clock
     // serializes its own short timestamp/drift operations, never socket I/O.
     std::optional<std::chrono::steady_clock::time_point> timestamp_origin;
+    // First connected transport's open time, shared by later member sends.
+    std::int64_t open_time_microseconds = 0;
     std::shared_ptr<TsbpdClockState> receive_clock;
     // Group I/O is serialized independently from membership mutation. No
     // potentially blocking member operation may hold `mutex`.
@@ -463,7 +465,8 @@ public:
     void mark_opened(SRTSOCKET group, std::uint64_t group_generation) noexcept;
     void update_member(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation, SRT_SOCKSTATUS state,
-        int result, bool broken_connection = false) noexcept;
+        int result, bool broken_connection = false,
+        std::int64_t open_time_microseconds = 0) noexcept;
     void retain_member_receive(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation,
         const std::shared_ptr<ConnectionRuntime>& runtime,
