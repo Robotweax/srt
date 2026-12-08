@@ -1192,3 +1192,139 @@ TEST(udp_socket_send_batch_delivers_whole_datagrams_in_order)
     REQUIRE_EQ(receiver.receive_from(none).error, Error::would_block);
 }
 #endif
+
+TEST(udp_segmentation_is_refused_only_for_segmentation_errors)
+{
+#if defined(_WIN32)
+    REQUIRE(!robotweax::srt::UdpSocket::is_segmentation_refusal(0));
+#else
+    using robotweax::srt::UdpSocket;
+    for (const int error : {EMSGSIZE, EINVAL, EIO, EOPNOTSUPP, ENOPROTOOPT})
+        REQUIRE(UdpSocket::is_segmentation_refusal(error));
+    // Backpressure, interrupted calls and errors about one peer or route
+    // leave segmentation on for the socket's other connections.
+    for (const int error :
+        {EAGAIN, EWOULDBLOCK, ENOBUFS, ENOMEM, EINTR, EHOSTUNREACH, ENETUNREACH,
+            ENETDOWN, ECONNREFUSED, EPERM, EADDRNOTAVAIL})
+        REQUIRE(!UdpSocket::is_segmentation_refusal(error));
+#endif
+}
+
+#if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
+namespace robotweax::srt {
+struct UdpSegmentationTestAccess {
+    std::int64_t now_ns = 0;
+    int error = 0;
+    std::size_t attempts = 0;
+
+    std::size_t send(UdpSocket& socket,
+        std::span<const std::span<const std::byte>> datagrams,
+        IpEndpoint destination, UdpIoResult& rejection)
+    {
+        const UdpSocket::SegmentationTestHooks hooks {
+            .now_ns =
+                [](void* context) noexcept {
+                    return static_cast<UdpSegmentationTestAccess*>(context)
+                        ->now_ns;
+                },
+            .send_error =
+                [](IpEndpoint, std::size_t, void* context) noexcept {
+                    auto& test =
+                        *static_cast<UdpSegmentationTestAccess*>(context);
+                    ++test.attempts;
+                    return test.error;
+                },
+            .context = this,
+        };
+        return socket.send_batch_impl(
+            datagrams, destination, rejection, &hooks);
+    }
+};
+}
+
+namespace {
+struct SegmentationFixture {
+    static constexpr std::int64_t cooldown_ns = 60'000'000'000;
+    UdpSegmentationTestAccess kernel;
+    UdpSocket sender;
+
+    void submit(UdpSocket& receiver, std::size_t segment, bool try_segmentation,
+        int error = 0)
+    {
+        std::array<std::byte, 1500> first;
+        std::array<std::byte, 1500> second;
+        first.fill(std::byte {1});
+        second.fill(std::byte {2});
+        const std::array<std::span<const std::byte>, 2> datagrams {
+            std::span {first}.first(segment),
+            std::span {second}.first(segment)};
+        const auto address = receiver.local_endpoint();
+        REQUIRE(address);
+        kernel.error = error;
+        const auto attempts = kernel.attempts;
+        UdpIoResult rejection;
+        REQUIRE_EQ(kernel.send(sender, datagrams, address.endpoint, rejection),
+            datagrams.size());
+        REQUIRE(rejection);
+        REQUIRE_EQ(kernel.attempts - attempts, try_segmentation ? 1U : 0U);
+        if (!try_segmentation || error != 0) {
+            std::array<std::byte, 1500> received;
+            for (const auto datagram : datagrams) {
+                REQUIRE(receiver.wait_readable(1000).ready);
+                const auto result = receiver.receive_from(received);
+                REQUIRE(result);
+                REQUIRE_EQ(result.bytes_transferred, segment);
+                REQUIRE(std::equal(
+                    datagram.begin(), datagram.end(), received.begin()));
+            }
+        }
+    }
+};
+}
+
+TEST(udp_segmentation_cooldown_is_per_destination_and_expires)
+{
+    UdpSocket limited;
+    UdpSocket healthy;
+    auto other_address = IpEndpoint::loopback();
+    other_address.address[3] = 2;
+    REQUIRE_EQ(limited.bind(IpEndpoint::loopback()), Error::none);
+    REQUIRE_EQ(healthy.bind(other_address), Error::none);
+    SegmentationFixture fixture;
+
+    fixture.submit(limited, 1100, true, ENETUNREACH);
+    fixture.submit(limited, 1100, true, EIO);
+    fixture.submit(limited, 1100, false);
+    fixture.submit(healthy, 1100, true);
+    fixture.submit(healthy, 1100, true, EOPNOTSUPP);
+    fixture.submit(limited, 1100, false);
+    fixture.submit(healthy, 1100, false);
+
+    fixture.kernel.now_ns = SegmentationFixture::cooldown_ns - 1;
+    fixture.submit(limited, 1100, false);
+    ++fixture.kernel.now_ns;
+    fixture.submit(limited, 1100, true, EIO);
+    fixture.submit(healthy, 1100, true);
+    fixture.kernel.now_ns += SegmentationFixture::cooldown_ns;
+    fixture.submit(limited, 1100, true);
+}
+
+TEST(udp_segmentation_mtu_cooldown_preserves_smaller_segments)
+{
+    for (const int error : {EMSGSIZE, EINVAL}) {
+        UdpSocket receiver;
+        REQUIRE_EQ(receiver.bind(IpEndpoint::loopback()), Error::none);
+        SegmentationFixture fixture;
+
+        fixture.submit(receiver, 1400, true, error);
+        fixture.submit(receiver, 1400, false);
+        fixture.submit(receiver, 1450, false);
+        fixture.submit(receiver, 1100, true);
+
+        fixture.kernel.now_ns = SegmentationFixture::cooldown_ns - 1;
+        fixture.submit(receiver, 1400, false);
+        ++fixture.kernel.now_ns;
+        fixture.submit(receiver, 1400, true);
+    }
+}
+#endif

@@ -16,6 +16,11 @@ version returned by `srt_getversion()`.
   multicast receipt for [B,B+32) when it learns B, using the same exact-copy
   validation, so the proof no longer depends on how far reception has advanced.
   Holes, uncached copies and membership loss still refuse the proof.
+- Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
+  pauses segmented sends to the affected destination for 60 seconds. For
+  `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
+  Other destinations on the same socket retain segmentation, and transient
+  failures such as `ENETUNREACH` leave the cooldown unchanged.
 - Close: after the final ACK, SHUTDOWN is sent straight to the socket, as in
   Haivision SRT. Close drops queued DATA before sending either control. If
   the UDP send buffer is full, close retries SHUTDOWN for up to 10 ms when
