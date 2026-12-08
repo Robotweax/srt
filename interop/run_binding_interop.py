@@ -25,7 +25,8 @@ from interop_common import (
 from reference_version import compatible_srt_version, parse_srt_version
 
 
-PINNED_SRT_VERSION = compatible_srt_version()
+LOCAL_SRT_VERSION = compatible_srt_version()
+PINNED_SRT_VERSION = LOCAL_SRT_VERSION
 
 
 @dataclass(frozen=True)
@@ -331,12 +332,17 @@ def validate_ipv6_only(
 
 
 def validate_compatibility_version(
-    event: dict[str, object], name: str
+    event: dict[str, object],
+    name: str,
+    expected_version: int | None = None,
 ) -> None:
-    if event.get("srt_version") != PINNED_SRT_VERSION:
+    expected = (
+        PINNED_SRT_VERSION if expected_version is None else expected_version
+    )
+    if event.get("srt_version") != expected:
         raise RuntimeError(
             f"{name}: SRT compatibility version is "
-            f"{event.get('srt_version')}, expected {PINNED_SRT_VERSION}"
+            f"{event.get('srt_version')}, expected {expected}"
         )
 
 
@@ -361,7 +367,10 @@ def valid_acquired_release_wait(event: dict[str, object]) -> bool:
 
 
 def run_shared_scenario(
-    scenario: SharedScenario, options: RunOptions, directory: Path
+    scenario: SharedScenario,
+    options: RunOptions,
+    directory: Path,
+    robotweax: Path | None = None,
 ) -> None:
     with reserved_udp_ports(3, scenario.listener_host) as ports:
         source_port, first_port, second_port = ports
@@ -463,7 +472,13 @@ def run_shared_scenario(
         validate_ipv6_only(
             caller_event, scenario.ipv6_only, scenario.name
         )
-        validate_compatibility_version(caller_event, scenario.name)
+        validate_compatibility_version(
+            caller_event,
+            scenario.name,
+            LOCAL_SRT_VERSION
+            if robotweax is not None and scenario.caller == robotweax
+            else PINNED_SRT_VERSION,
+        )
         for index, listener in enumerate(listeners):
             stdout, _ = listener.output()
             event = parse_complete(stdout, "listener")
@@ -478,7 +493,13 @@ def run_shared_scenario(
                 event, "local_host", scenario.peer_host, scenario.name
             )
             validate_ipv6_only(event, scenario.ipv6_only, scenario.name)
-            validate_compatibility_version(event, scenario.name)
+            validate_compatibility_version(
+                event,
+                scenario.name,
+                LOCAL_SRT_VERSION
+                if robotweax is not None and scenario.listener == robotweax
+                else PINNED_SRT_VERSION,
+            )
         if file_sha256(first_output) != first_digest:
             raise RuntimeError(
                 f"{scenario.name}: first payload SHA-256 mismatch"
@@ -499,7 +520,10 @@ def run_shared_scenario(
 
 
 def run_acquired_scenario(
-    scenario: AcquiredScenario, options: RunOptions, directory: Path
+    scenario: AcquiredScenario,
+    options: RunOptions,
+    directory: Path,
+    robotweax: Path | None = None,
 ) -> None:
     listener_host = "::" if scenario.ipv6_only == 0 else scenario.peer_host
     with reserved_udp_ports(1, listener_host) as ports:
@@ -570,7 +594,13 @@ def run_acquired_scenario(
             event, "local_host", scenario.peer_host, scenario.name
         )
         validate_ipv6_only(event, scenario.ipv6_only, scenario.name)
-        validate_compatibility_version(event, scenario.name)
+        validate_compatibility_version(
+            event,
+            scenario.name,
+            LOCAL_SRT_VERSION
+            if robotweax is not None and scenario.caller == robotweax
+            else PINNED_SRT_VERSION,
+        )
         listener_stdout, _ = listener.output()
         listener_event = parse_complete(listener_stdout, "listener")
         if listener_event.get("bytes") != options.acquired_bytes:
@@ -580,7 +610,13 @@ def run_acquired_scenario(
         validate_local_host(
             listener_event, "local_host", scenario.peer_host, scenario.name
         )
-        validate_compatibility_version(listener_event, scenario.name)
+        validate_compatibility_version(
+            listener_event,
+            scenario.name,
+            LOCAL_SRT_VERSION
+            if robotweax is not None and scenario.listener == robotweax
+            else PINNED_SRT_VERSION,
+        )
         if file_sha256(output_path) != digest:
             raise RuntimeError(f"{scenario.name}: SHA-256 mismatch")
         print(
@@ -620,12 +656,12 @@ def main() -> int:
         directory = Path(temporary)
         for scenario in shared_scenario_matrix(robotweax, reference):
             try:
-                run_shared_scenario(scenario, options, directory)
+                run_shared_scenario(scenario, options, directory, robotweax)
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 failures.append(f"{scenario.name}: {error}")
         for scenario in acquired_scenario_matrix(robotweax, reference):
             try:
-                run_acquired_scenario(scenario, options, directory)
+                run_acquired_scenario(scenario, options, directory, robotweax)
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 failures.append(f"{scenario.name}: {error}")
 

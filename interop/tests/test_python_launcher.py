@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,40 @@ class PythonLauncherTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("Python 3.10 or newer", result.stderr)
         self.assertIn(str(unsupported), result.stderr)
+
+    def test_launcher_falls_back_to_recent_versioned_python(self) -> None:
+        dirname = shutil.which("dirname")
+        self.assertIsNotNone(dirname)
+        for candidate in ("python3.14", "python3.15"):
+            with (
+                self.subTest(candidate=candidate),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                launcher = root / "tools" / "python"
+                launcher.parent.mkdir()
+                shutil.copy2(PYTHON_LAUNCHER, launcher)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "dirname").symlink_to(dirname)
+                old_python = bin_dir / "python3"
+                old_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                old_python.chmod(0o755)
+                fallback = bin_dir / candidate
+                fallback.write_text(
+                    f"#!/bin/sh\nprintf '%s\\n' '{candidate}'\n",
+                    encoding="utf-8",
+                )
+                fallback.chmod(0o755)
+                result = subprocess.run(
+                    [str(launcher), "--version"],
+                    cwd=root,
+                    env={"PATH": str(bin_dir)},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.stdout.strip(), candidate)
 
 
 if __name__ == "__main__":

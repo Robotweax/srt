@@ -252,16 +252,19 @@ bool parse_arguments(int argc, char** argv, Configuration& configuration)
             }
         } else if (option == "--chunk-size"
             && take_value(index, argc, argv, value)) {
+            constexpr int maximum_live_payload_size = 1456;
             if (!parse_integer(value, configuration.chunk_size)
                 || configuration.chunk_size <= 0
-                || configuration.chunk_size > SRT_LIVE_MAX_PLSIZE) {
+                || configuration.chunk_size > maximum_live_payload_size) {
                 return false;
             }
         } else if (option == "--second-chunk-size"
             && take_value(index, argc, argv, value)) {
+            constexpr int maximum_live_payload_size = 1456;
             if (!parse_integer(value, configuration.second_chunk_size)
                 || configuration.second_chunk_size <= 0
-                || configuration.second_chunk_size > SRT_LIVE_MAX_PLSIZE) {
+                || configuration.second_chunk_size
+                    > maximum_live_payload_size) {
                 return false;
             }
         } else if (option == "--timeout-ms"

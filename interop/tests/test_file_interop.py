@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import errno
+from dataclasses import replace
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -26,6 +28,77 @@ class FileInteropTests(unittest.TestCase):
             maximum_bandwidth_bytes_per_second=20_000_000,
             shutdown_grace_milliseconds=250,
         )
+
+    def test_completion_versions_follow_executable_in_each_filecc_role(self) -> None:
+        local_version = run_file_interop.LOCAL_SRT_VERSION
+        reference_version = run_file_interop.parse_srt_version("1.6.0")
+        options = replace(
+            self.options,
+            peer_versions={
+                self.robotweax: local_version,
+                self.reference: reference_version,
+            },
+        )
+        caller_listener = run_file_interop.scenario_matrix(
+            self.robotweax, self.reference
+        )
+        rendezvous = run_file_interop.rendezvous_scenario_matrix(
+            self.robotweax, self.reference
+        )
+        for scenario, roles, expected in (
+            (caller_listener[0], ("caller", "listener"),
+             (local_version, reference_version)),
+            (caller_listener[4], ("caller", "listener"),
+             (reference_version, local_version)),
+            (rendezvous[0], ("rendezvous-sender", "rendezvous-receiver"),
+             (local_version, reference_version)),
+            (rendezvous[1], ("rendezvous-sender", "rendezvous-receiver"),
+             (reference_version, local_version)),
+        ):
+            with self.subTest(scenario=scenario.name):
+                completions = [{"srt_version": version} for version in expected]
+                self.assertEqual(
+                    run_file_interop.validate_completion_versions(
+                        scenario, *completions, options
+                    ),
+                    expected,
+                )
+                for index, role in enumerate(roles):
+                    for invalid in ({}, {"srt_version": expected[1 - index]}):
+                        wrong = completions.copy()
+                        wrong[index] = invalid
+                        with self.assertRaisesRegex(RuntimeError, f"{role} reported SRT version"):
+                            run_file_interop.validate_completion_versions(
+                                scenario, *wrong, options
+                            )
+
+    def test_file_wire_reads_retransmit_capability_from_libsrt_1_6(self) -> None:
+        class Relay:
+            def handshake_observations(self) -> list[dict[str, object]]:
+                observations = []
+                for direction, extension_type, version in (
+                    ("sender_to_receiver", 1, 0x010507),
+                    ("receiver_to_sender", 2, 0x010600),
+                ):
+                    content = struct.pack(">III", version, 0xA0, 0)
+                    if version == 0x010600:
+                        content += struct.pack(">Q", 0x0123456789ABCDEF)
+                    datagram = (
+                        struct.pack(">IIII", 0x80000000, 0, 123, 77)
+                        + struct.pack(">IIIIIiII4I",
+                                      5, 1, 1_000, 1_500, 8192, -1,
+                                      88, 1234, 0, 0, 0, 0)
+                        + struct.pack(">HH", extension_type, len(content) // 4)
+                        + content
+                    )
+                    observation = srt_handshake_trace.describe_handshake_datagram(
+                        datagram, direction
+                    )
+                    assert observation is not None
+                    observations.append(observation)
+                return observations
+
+        run_file_interop.validate_file_retransmit_wire("mixed versions", Relay(), [])
 
     def test_file_wire_requires_capability_and_retransmission_flag(
         self,

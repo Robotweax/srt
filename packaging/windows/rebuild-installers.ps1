@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Revision,
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$Destination,
-    [Parameter(Mandatory)][string]$WorkRoot
+    [Parameter(Mandatory)][string]$WorkRoot,
+    [string]$Arm64ProbeDestination = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -22,10 +23,14 @@ $ActualVersion = [regex]::Match((Get-Content "$Source/CMakeLists.txt" -Raw), 'pr
 if ($ActualVersion -cne $Version) { throw 'Rebuild version differs from source' }
 $OpenSSLRevision = & git -C "$Source/openssl-source" rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $OpenSSLRevision -cne 'aae016bfd52fcad2bc9657c2c782cfdf73b1ed5f') { throw 'Unexpected OpenSSL rebuild source' }
-if ((Test-Path $WorkRoot) -or (Test-Path $Destination)) { throw 'Rebuild requires fresh directories' }
+if ((Test-Path $WorkRoot) -or (Test-Path $Destination) -or ($Arm64ProbeDestination -and (Test-Path $Arm64ProbeDestination))) { throw 'Rebuild requires fresh directories' }
 $WorkRoot = [IO.Path]::GetFullPath($WorkRoot)
 $Destination = [IO.Path]::GetFullPath($Destination)
 New-Item -ItemType Directory $WorkRoot, $Destination | Out-Null
+if ($Arm64ProbeDestination) {
+    $Arm64ProbeDestination = [IO.Path]::GetFullPath($Arm64ProbeDestination)
+    New-Item -ItemType Directory $Arm64ProbeDestination | Out-Null
+}
 $VisualStudio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if ($LASTEXITCODE -ne 0 -or !$VisualStudio) { throw 'Visual Studio is required' }
 $Compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -49,6 +54,9 @@ foreach ($Backend in @('openssl','bcrypt')) {
             try {
                 Invoke-RebuildChecked cmd @('/c', "`"$VisualStudio\VC\Auxiliary\Build\vcvarsall.bat`" $Arch && `"$PowerShell`" -NoProfile -File `"$Script`" -Platform $Platform -Configuration $Configuration -CryptoBackend $Backend")
                 Move-Item "$VariantRoot/output/sdk-$Configuration-$Platform" "$Variants/sdk-$Configuration-$Platform"
+                if ($Platform -eq 'Arm64' -and $Arm64ProbeDestination) {
+                    Move-Item "$VariantRoot/output/sdk-consumers-$Configuration-Arm64" "$Arm64ProbeDestination/$Backend-$Configuration"
+                }
             } finally { Pop-Location }
         }
     }
