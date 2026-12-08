@@ -12,13 +12,16 @@ version returned by `srt_getversion()`.
   connection breaks (`SRT_ECONNLOST`), and no longer fires on non-blocking
   connect `SRT_SUCCESS` or local `srt_close` cancellation. Applications that
   previously awaited non-blocking connect completion through
-  `srt_connect_callback` must observe `SRT_EPOLL_OUT` or `srt_getsockstate`.
+  `srt_connect_callback` should watch for `SRT_EPOLL_OUT | SRT_EPOLL_ERR` and
+  use `srt_getsockstate` to confirm `SRTS_CONNECTED` before proceeding. A failed
+  connection can also report `SRT_EPOLL_OUT`.
 - Path MTU / Don't-Fragment options and RTP-over-SRT tooling
   ([#562](https://github.com/Robotweax/srt/pull/562)): add
   `SRTO_ROBOTWEAX_DONTFRAG` (`0x01000024`), read-only `SRTO_ROBOTWEAX_PMTU_STATS`
   (`0x01000025`) returning `ROBOTWEAX_SRT_PMTU_STATS_V1`,
-  `srt_udp_bridge --validate-rtp` (RFC 3550 and RFC 2250 MPEG-TS framing
-  validation), and the [RTP-over-SRT guide](docs/rtp-over-srt.md).
+  RTP validation in `robotweax_srt_udp_bridge` with `--payload-format rtp`
+  (RFC 3550 and RFC 2250 MPEG-TS framing), and the
+  [RTP-over-SRT guide](docs/rtp-over-srt.md).
 - Hot-path, sharded-registry, and coordinated-multicast optimizations
   ([#535](https://github.com/Robotweax/srt/pull/535),
   [#547](https://github.com/Robotweax/srt/pull/547),
@@ -149,16 +152,24 @@ version returned by `srt_getversion()`.
   `CONCLUSION` MSS as `min(local_mss, caller_mss)`, and preserve negotiated
   `CONCLUSION` parameters through authenticated `AGREEMENT` across
   `SESSIONAUTH`, experimental `ACP1`, and Rendezvous.
+- Short message reads ([#550](https://github.com/Robotweax/srt/pull/550),
+  [#573](https://github.com/Robotweax/srt/pull/573)): in File Message mode
+  with TSBPD disabled, a short buffer receives the prefix that fits and consumes
+  the entire message. LiveCC message receives and TSBPD-enabled message
+  receives require a buffer at least as large as the configured maximum
+  payload. Group receives use the selected member's limit, including for
+  messages retained after that member closes.
+  A buffer below the limit returns `SRT_EINVALMSGAPI` and leaves the message
+  queued. Once the buffer meets the limit, an oversized message is truncated
+  to the buffer and consumed.
 - Reliability, timing, and statistics
   ([#541](https://github.com/Robotweax/srt/pull/541),
   [#543](https://github.com/Robotweax/srt/pull/543),
   [#545](https://github.com/Robotweax/srt/pull/545),
   [#546](https://github.com/Robotweax/srt/pull/546),
   [#549](https://github.com/Robotweax/srt/pull/549),
-  [#550](https://github.com/Robotweax/srt/pull/550),
   [#553](https://github.com/Robotweax/srt/pull/553),
-  [#558](https://github.com/Robotweax/srt/pull/558)): copy the fitting prefix
-  and consume the remainder on short message reads; drive receiver periodic NAKs
+  [#558](https://github.com/Robotweax/srt/pull/558)): drive receiver periodic NAKs
   from local `SRTO_NAKREPORT` and sender fast-retransmit RTO from the peer flag;
   compact expired File Message tombstone prefixes and wake blocked senders across
   31-bit wrap; sample monotonic protocol packet time under

@@ -132,19 +132,28 @@ See the [0.3.4 release contract](release-process-0.3.4.md) and the
 
 ## 5. Subsequent workflow and minor-version packaging notes (0.3.7+ / 0.4.0)
 
-- **Consolidated `packaging.yml` and tag-matched source manifests:** Linux
-  packages, Homebrew, and vcpkg now run in `.github/workflows/packaging.yml`,
-  validated by `packaging/select_source.py`. On a `vX.Y.Z` tag push,
-  `packaging.yml` reads `packaging/source-X.Y.Z.json` from `main` and requires
-  `commit` in that manifest to match the tagged commit SHA. Merge
-  `packaging/source-X.Y.Z.json` (and the updated packaging recipes) to `main`
-  *before* pushing the annotated `vX.Y.Z` tag onto the frozen product commit
-  recorded in `packaging/source-X.Y.Z.json` (not onto the post-freeze manifest
-  merge commit).
-- **Shared-library `<major>.<minor>` SONAME bumps (e.g. `0.3` to `0.4`):** when
-  bumping `project(robotweax_srt VERSION ...)` across a minor series, update the
-  SONAME-versioned Linux package definitions together with the archive pin:
-  `librobotweax-srt<major>.<minor>` in `packaging/debian/control` (and any
-  matching `packaging/debian/` install/shlibs metadata) and
-  `%{_libdir}/librobotweax-srt.so.<major>.<minor>*` in
-  `packaging/fedora/robotweax-srt.spec`.
+Linux packages, Homebrew, and vcpkg are qualified by
+`.github/workflows/packaging.yml`. On a tag push it checks out the default
+branch. `packaging/select_source.py` selects the numerically highest version
+in `packaging/source-*.json`, then verifies that its version, tag, and commit
+match the release tag and the commit it points to. An older tag fails this
+check whenever a higher-version manifest is present, even if a manifest for
+the older tag still exists.
+
+- [ ] Freeze the 0.4.0 product commit. Pin its archive URL and SHA-256 in
+  `packaging/source-0.4.0.json` and verify that this is the highest-version
+  source manifest on `main` before tagging.
+- [ ] Update `packaging/debian/control` and the matching install and shlibs
+  metadata for the `librobotweax-srt0.4` package and `0.4` SONAME. Update the
+  Debian changelog and the Fedora spec's version, source archive, extracted
+  directory, and `%{_libdir}/librobotweax-srt.so.0.4*` file entry.
+- [ ] Update `packaging/linux/qualify-ubuntu.sh` and
+  `packaging/linux/qualify-fedora.sh` to match the new archive digest,
+  source revision, package filenames, and expected installed version. Update
+  the Ubuntu removal check to use `librobotweax-srt0.4`.
+- [ ] Update the Homebrew formula and vcpkg port to the same frozen revision
+  and release version. Use the archive SHA-256 for Homebrew and SHA-512 for
+  vcpkg.
+- [ ] Merge the manifest and updated recipes to `main` and qualify them with
+  the Packaging workflow. Then push the annotated `v0.4.0` tag pointing at the
+  frozen product commit named in the manifest.
