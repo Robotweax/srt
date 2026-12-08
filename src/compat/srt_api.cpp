@@ -376,10 +376,10 @@ int srt_close(SRTSOCKET socket)
         return SRT_ERROR;
     }
     /*
-     * This boundary also accepts unknown handles as an idempotent no-op;
-     * the reference instead reports EINVSOCK. Closed status is retained in
-     * bounded tombstone histories. Numeric handles
-     * are not recycled, so stale IDs cannot alias a newly created socket.
+     * An unknown, closing or closed handle is a no-op that returns 0, as in
+     * Haivision SRT 1.5.7 (srt_c_api.cpp checks srt_getsockstate first).
+     * Closed status is retained in bounded tombstone histories. Numeric
+     * handles are not recycled, so stale IDs cannot alias a newer socket.
      */
     if (robotweax::srt::compat::is_group_handle(socket)) {
         robotweax::srt::compat::GroupRegistry::instance().close(socket);
