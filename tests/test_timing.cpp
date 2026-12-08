@@ -494,11 +494,11 @@ TEST(tsbpd_clock_slews_bounded_drift_without_a_deadline_step)
 {
     TsbpdClock clock{1'000'000, PacketTimestamp{100'000}, 120'000};
     DriftUpdate update;
-    // The first window is the reference; the second arrives 8 ms later.
-    for (std::uint32_t index = 0; index < 2'000; ++index) {
+    // Two windows establish the reference; the next two confirm an 8 ms rise.
+    for (std::uint32_t index = 0; index < 4'000; ++index) {
         update = clock.observe_arrival(PacketTimestamp {100'000U + index},
-            1'000'000U + index + (index >= 1'000U ? 8'000U : 0U));
-        if (index == 999U) {
+            1'000'000U + index + (index >= 2'000U ? 8'000U : 0U));
+        if (index < 3'000U && index % 1'000U == 999U) {
             REQUIRE(update.window_complete);
             REQUIRE_EQ(update.correction_microseconds, 0);
         }
@@ -506,8 +506,8 @@ TEST(tsbpd_clock_slews_bounded_drift_without_a_deadline_step)
     REQUIRE(update.window_complete);
     REQUIRE_EQ(update.correction_microseconds, 5'000);
     REQUIRE_EQ(update.residual_drift_microseconds, 3'000);
-    REQUIRE_EQ(clock.delivery_time(PacketTimestamp{102'000}), 1'122'002U);
-    REQUIRE_EQ(clock.delivery_time(PacketTimestamp {103'000}), 1'123'003U);
+    REQUIRE_EQ(clock.delivery_time(PacketTimestamp{104'000}), 1'124'004U);
+    REQUIRE_EQ(clock.delivery_time(PacketTimestamp {105'000}), 1'125'005U);
 }
 
 TEST(tsbpd_clock_deadlines_stay_monotonic_across_drift_and_timestamp_wrap)
@@ -547,7 +547,7 @@ TEST(tsbpd_clock_deadlines_stay_monotonic_across_drift_and_timestamp_wrap)
         }
         previous_delivery = delivery;
     }
-    // The first window's 8 ms is the reference; the 15 ms step is corrected
+    // The startup windows establish the 8 ms reference; the 15 ms step is corrected
     // in three bounded windows.
     REQUIRE_EQ(completed_windows, 20U);
     REQUIRE_EQ(correction_windows, 3U);
@@ -557,7 +557,8 @@ TEST(tsbpd_clock_deadlines_stay_monotonic_across_drift_and_timestamp_wrap)
 TEST(tsbpd_clock_sustained_source_rate_is_preserved_while_phase_converges)
 {
     constexpr std::uint64_t timestamp_step = 1'400;
-    constexpr std::uint32_t sample_count = 4'096;
+    constexpr std::uint32_t correction_index = 3'999;
+    constexpr std::uint32_t sample_count = 6'000;
     TsbpdClock clock{5'000'000, PacketTimestamp{0}, 600'000};
 
     std::uint64_t first_delivery = 0;
@@ -567,24 +568,22 @@ TEST(tsbpd_clock_sustained_source_rate_is_preserved_while_phase_converges)
             static_cast<std::uint64_t>(index) * timestamp_step;
         const auto timestamp = PacketTimestamp{
             static_cast<std::uint32_t>(source_offset)};
-        static_cast<void>(
-            clock.observe_arrival(timestamp, 4'960'000U + source_offset));
-        const auto delivery = clock.delivery_time(timestamp);
-        if (index == 0U) {
-            first_delivery = delivery;
+        const auto arrival_offset = index < 2'000U ? 0U : 8'000U;
+        const auto update = clock.observe_arrival(
+            timestamp, 5'000'000U + source_offset + arrival_offset);
+        last_delivery = clock.delivery_time(timestamp);
+        if (index == correction_index) {
+            REQUIRE_EQ(update.correction_microseconds, 5'000);
+            first_delivery = last_delivery;
         }
-        last_delivery = delivery;
     }
 
+    // Measure the rate once slew is active and verify the deadline moved.
     const std::uint64_t source_span =
-        static_cast<std::uint64_t>(sample_count - 1U) * timestamp_step;
+        (sample_count - 1U - correction_index) * timestamp_step;
     const std::uint64_t delivery_span = last_delivery - first_delivery;
-    const std::uint64_t absolute_span_error = source_span > delivery_span
-        ? source_span - delivery_span
-        : delivery_span - source_span;
-    const std::uint64_t rate_error_parts_per_million =
-        absolute_span_error * 1'000'000U / source_span;
-    REQUIRE(rate_error_parts_per_million <= 1'000U);
+    REQUIRE(delivery_span > source_span);
+    REQUIRE((delivery_span - source_span) * 1'000'000U <= source_span * 1'000U);
 }
 
 TEST(control_timer_next_deadline_tracks_ack_lite_nak_and_keepalive)

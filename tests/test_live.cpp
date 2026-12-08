@@ -125,20 +125,25 @@ TEST(live_rate_controller_framed_estimate_preserves_explicit_bandwidth)
 TEST(drift_sampler_bounds_each_timebase_correction)
 {
     DriftSampler sampler{4, 5'000};
-    // The first window is the reference and is never corrected.
     for (int index = 0; index < 3; ++index) {
         REQUIRE(!sampler.observe(1'000).window_complete);
     }
-    const auto reference = sampler.observe(1'000);
-    REQUIRE(reference.window_complete);
-    REQUIRE_EQ(reference.correction_microseconds, 0);
-    REQUIRE(sampler.has_reference());
+    REQUIRE(sampler.observe(1'000).window_complete);
+    REQUIRE(!sampler.has_reference());
 
-    for (int index = 0; index < 3; ++index) {
-        REQUIRE(!sampler.observe(9'000).window_complete);
-    }
-    const auto positive = sampler.observe(9'000);
-    REQUIRE(positive.window_complete);
+    const auto window = [&sampler](std::int64_t sample) {
+        for (int index = 0; index < 3; ++index) {
+            REQUIRE(!sampler.observe(sample).window_complete);
+        }
+        const auto update = sampler.observe(sample);
+        REQUIRE(update.window_complete);
+        return update;
+    };
+    REQUIRE_EQ(window(1'000).correction_microseconds, 0);
+    REQUIRE(sampler.has_reference());
+    REQUIRE_EQ(window(9'000).correction_microseconds, 0);
+
+    const auto positive = window(9'000);
     REQUIRE_EQ(positive.correction_microseconds, 5'000);
     REQUIRE_EQ(positive.residual_drift_microseconds, 3'000);
 
@@ -187,6 +192,35 @@ TEST(drift_sampler_does_not_correct_a_constant_offset_or_late_samples)
     REQUIRE_EQ(windows, 12U);
 }
 
+TEST(drift_sampler_qualifies_the_reference_after_a_delayed_startup_window)
+{
+    for (const int delayed_window : {0, 1}) {
+        DriftSampler sampler;
+        for (int window = 0; window < 6; ++window) {
+            const std::int64_t sample = window == delayed_window ? 20'000 : 0;
+            for (int index = 0; index < 1'000; ++index) {
+                const auto update = sampler.observe(sample);
+                REQUIRE_EQ(update.correction_microseconds, 0);
+                REQUIRE_EQ(update.residual_drift_microseconds, 0);
+            }
+        }
+        REQUIRE(sampler.has_reference());
+    }
+}
+
+TEST(drift_sampler_ignores_a_stall_that_delays_a_full_window)
+{
+    DriftSampler sampler;
+    for (int window = 0; window < 8; ++window) {
+        const std::int64_t sample = window == 4 ? 20'400 : 400;
+        for (int index = 0; index < 1'000; ++index) {
+            const auto update = sampler.observe(sample);
+            REQUIRE_EQ(update.correction_microseconds, 0);
+            REQUIRE_EQ(update.residual_drift_microseconds, 0);
+        }
+    }
+}
+
 TEST(drift_sampler_tracks_real_drift_from_the_lower_envelope)
 {
     // A 40 ppm drift at 2.2 ms spacing moves the envelope by 88 us per
@@ -208,11 +242,10 @@ TEST(drift_sampler_tracks_real_drift_from_the_lower_envelope)
             }
         }
     }
-    // 29 windows after the reference, 88 us each: 2.55 ms, corrected in
-    // steps just above the deadband, with less than one step outstanding.
+    // The final confirmed envelope trails the newest one by one window.
     REQUIRE(corrections >= 7U);
-    REQUIRE(corrected <= 29 * 88 + 50);
-    REQUIRE(corrected > 29 * 88 - 350);
+    REQUIRE(corrected <= 28 * 88 + 50);
+    REQUIRE(corrected > 28 * 88 - 350);
 }
 
 TEST(drift_sampler_deadband_withholds_but_retains_small_errors)
@@ -223,8 +256,10 @@ TEST(drift_sampler_deadband_withholds_but_retains_small_errors)
         return sampler.observe(value);
     };
     REQUIRE_EQ(window(0).correction_microseconds, 0);
+    REQUIRE_EQ(window(0).correction_microseconds, 0);
     REQUIRE_EQ(window(100).correction_microseconds, 0);
-    REQUIRE_EQ(window(200).residual_drift_microseconds, 200);
+    REQUIRE_EQ(window(200).residual_drift_microseconds, 100);
+    REQUIRE_EQ(window(300).residual_drift_microseconds, 200);
     const auto due = window(300);
     REQUIRE_EQ(due.correction_microseconds, 300);
     REQUIRE_EQ(due.residual_drift_microseconds, 0);
@@ -243,6 +278,7 @@ TEST(drift_sampler_corrects_a_lasting_path_delay_change_once)
         for (int index = 0; index < 1'000; ++index) {
             const auto update = sampler.observe(path + (index * 7'919) % 1'500);
             if (update.correction_microseconds != 0) {
+                REQUIRE_EQ(window, 4);
                 ++corrections;
                 total += update.correction_microseconds;
             }

@@ -247,19 +247,22 @@ process stall arrives seconds late. None of it is drift, so the estimator:
 - summarises each window of 1000 samples by its lower envelope (about the
   first percentile), which late samples cannot raise while the window still
   holds punctual packets;
-- takes the first completed window as its reference and never corrects the
-  constant offset between the handshake mapping and that envelope; and
-- corrects only how far the envelope has moved since the reference, and only
-  once that exceeds 250 µs. A smaller error is withheld, not discarded.
+- takes the lower envelope of the first two completed windows as its reference.
+  A delay confined to one startup window leaves the reference unchanged;
+- uses the lower of two consecutive window envelopes to estimate changes.
+  A rise must persist across two windows before it can steer the clock; and
+- corrects changes relative to the reference once the remaining error exceeds
+  250 µs. A smaller error is withheld, not discarded.
 
 A completed estimator window changes the target phase by at most 5 ms, and the
 delivery clock approaches the target at no more than 1000 ppm. This bounded
 slew prevents a correction from moving queued deadlines backwards or
 collapsing correctly spaced messages into an artificial catch-up burst.
 
-Without real drift, `srctime` therefore stays the sender's timeline plus one
-constant for the life of the connection, which relays that forward `srctime`
-rely on. Earlier versions averaged the samples from the handshake mapping:
+With stable clocks and a stable path, a constant dispatch offset or an
+isolated delayed window leaves the sender's timeline and the forwarded
+`srctime` in phase. A lasting path delay change can still move the timeline
+within the same bounds. Earlier versions averaged the samples from the handshake mapping:
 the first window moved the clock by the mean dispatch delay (about 0.15 to
 0.85 ms per relay hop on one Linux host) and a 3 s stall by up to 5 ms.
 

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace robotweax::srt {
 
@@ -97,16 +98,19 @@ struct DriftUpdate {
 // observed the packet: path queueing, the sender's own scheduling, and the
 // time a datagram waits before the receive path dispatches it. Those delays
 // are not drift, and they are large and one-sided compared with a real clock
-// drift (tens of microseconds per second). Two rules keep them out:
+// drift (tens of microseconds per second). The estimator filters them as follows:
 //
 // - Each window is summarised by a low order statistic (the
 //   `reference_rank`-th smallest sample) instead of the mean. A stall or a
 //   dispatch backlog only adds late samples, so it does not move the
 //   window's lower envelope while the window still holds punctual packets.
-// - The first completed window is the reference. A constant offset between
-//   the handshake-derived time base and the packets' lower envelope is not
-//   drift and is never corrected; later windows correct only how far the
-//   envelope has moved since then.
+// - The lower envelope of two startup windows establishes the reference,
+//   so a startup delay in either window does not steer the clock. The
+//   constant offset between the handshake mapping and the reference is
+//   left in place.
+// - The lower of two consecutive windows drives later corrections. A rise
+//   needs two windows of evidence, so one fully delayed window cannot
+//   change the phase target when the clock is stable.
 //
 // No RTT term is applied. The RTT measured on a live connection includes
 // both ends' ACK processing, which changes with load by milliseconds and
@@ -147,6 +151,7 @@ private:
     // The reference_rank_ smallest samples of the current window, ascending.
     std::array<std::int64_t, maximum_reference_rank> lowest_ {};
     std::size_t lowest_count_ = 0;
+    std::optional<std::int64_t> previous_window_microseconds_;
     std::int64_t reference_microseconds_ = 0;
     std::int64_t estimated_drift_microseconds_ = 0;
     std::int64_t residual_drift_microseconds_ = 0;

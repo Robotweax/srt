@@ -379,7 +379,9 @@ def robotweax_livecc_dynamic_rate(reference_peer: Path, robotweax: Path) -> None
 
 def injected_clock_skew_interop(reference_peer: Path, robotweax: Path) -> None:
     port = free_udp_port()
-    message_count = 1_200
+    # Two 1,000-sample startup windows establish the reference. The next
+    # pair corroborates a positive correction. Leave room for non-samples.
+    message_count = 4_500
     listener = subprocess.Popen(
         [
             str(robotweax), "listener", str(port),
@@ -404,7 +406,7 @@ def injected_clock_skew_interop(reference_peer: Path, robotweax: Path) -> None:
         corrections = int(corrections_match.group(1)) if corrections_match else 0
         total = int(total_match.group(1)) if total_match else 0
         if (sender.returncode != 0 or listener.returncode != 0
-                or corrections == 0 or total == 0):
+                or corrections == 0 or not 0 < total <= corrections * 5_000):
             raise RuntimeError(
                 "Injected-clock-skew interoperability test failed\n"
                 + sender.stdout + sender.stderr + stdout + stderr

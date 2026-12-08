@@ -224,14 +224,21 @@ DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds) noexcept
     samples_ = 0;
     lowest_count_ = 0;
 
-    if (!has_reference_) {
-        has_reference_ = true;
-        reference_microseconds_ = observed;
-        residual_drift_microseconds_ = 0;
+    const auto previous = previous_window_microseconds_;
+    previous_window_microseconds_ = observed;
+    if (!previous) {
         return {.window_complete = true};
     }
 
-    const std::int64_t observed_drift = observed - reference_microseconds_;
+    // A rise is credible only if it persists into the next window.
+    const std::int64_t envelope = std::min(*previous, observed);
+    if (!has_reference_) {
+        reference_microseconds_ = envelope;
+        has_reference_ = true;
+        return {.window_complete = true};
+    }
+
+    const std::int64_t observed_drift = envelope - reference_microseconds_;
     const std::int64_t estimation_error =
         observed_drift - estimated_drift_microseconds_;
     const std::int64_t magnitude =

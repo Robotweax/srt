@@ -14,9 +14,8 @@ version returned by `srt_getversion()`.
   The tracer now uses each window's lower envelope, learns its reference from
   two startup windows, and requires two windows to confirm a rise. It ignores
   changes up to 250 µs and omits the RTT term, which a stall can inflate for
-  seconds. Real drift and lasting path
-  changes are still corrected within the existing 5 ms per window and
-  1000 ppm bounds.
+  seconds. Real drift and lasting path changes are still corrected within
+  the existing 5 ms per window and 1000 ppm bounds.
 - **Breaking change — `srt_connect_callback` contract aligned with Haivision SRT
   1.5.7 ([#551](https://github.com/Robotweax/srt/pull/551)):** the callback now
   fires only on asynchronous connection setup failure and when an established
