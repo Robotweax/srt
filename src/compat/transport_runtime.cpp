@@ -7555,6 +7555,14 @@ void ConnectionRuntime::arm_break_callback(
         break_callback_ = std::move(callback);
 }
 
+void ConnectionRuntime::replace_break_callback(
+    std::shared_ptr<ConnectionBreakCallback> callback) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (!broken_)
+        break_callback_ = std::move(callback);
+}
+
 void ConnectionRuntime::mark_broken(int system_error) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE

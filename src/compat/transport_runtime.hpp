@@ -912,6 +912,8 @@ public:
     void apply_options(const SocketOptions& options) noexcept;
     void arm_break_callback(
         std::shared_ptr<ConnectionBreakCallback> callback) noexcept;
+    void replace_break_callback(
+        std::shared_ptr<ConnectionBreakCallback> callback) noexcept;
     void mark_broken(int system_error) noexcept;
     // Break an established connection from this side and tell the peer once
     // with SHUTDOWN, as the idle expiry does: no retry, no queued DATA. The

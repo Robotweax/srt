@@ -1,5 +1,6 @@
 #include "test.hpp"
 #include "compat/connection.hpp"
+#include "compat/connect_handshake_operation.hpp"
 #include "compat/group_registry.hpp"
 #include "compat/group_send_coordinator.hpp"
 #include "compat/message_io.hpp"
@@ -342,6 +343,52 @@ TEST(connection_async_caller_stays_connecting_until_runtime_is_attached)
 {
     publication_waits_for_runtime(2);
 }
+TEST(connection_callback_failed_registration_preserves_the_previous_hook)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    Sockets sockets;
+    struct PendingSetup final : ConnectHandshakeOperation {
+        void close() noexcept override { }
+        void wait() noexcept override { }
+        [[nodiscard]] bool running_on_current_thread() const noexcept override
+        {
+            return false;
+        }
+    };
+    const auto record = SocketRegistry::instance().find(sockets.caller);
+    REQUIRE(record);
+    {
+        std::lock_guard lock(record->mutex);
+        record->state = SRTS_CONNECTING;
+        record->connect_handshake_operation = std::make_shared<PendingSetup>();
+    }
+    const auto original = +[](void*, SRTSOCKET, int, const sockaddr*, int) { };
+    const auto replacement =
+        +[](void*, SRTSOCKET, int, const sockaddr*, int) { };
+    int original_context = 0;
+    int replacement_context = 0;
+    REQUIRE_EQ(
+        srt_connect_callback(sockets.caller, original, &original_context), 0);
+    std::shared_ptr<ConnectionBreakCallback> original_invocation;
+    {
+        std::lock_guard lock(record->mutex);
+        original_invocation = record->break_callback;
+    }
+    REQUIRE(original_invocation);
+    test::fail_all_allocations_on_thread = true;
+    const int result =
+        srt_connect_callback(sockets.caller, replacement, &replacement_context);
+    test::fail_all_allocations_on_thread = false;
+    REQUIRE_EQ(result, SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ENOBUF);
+    {
+        std::lock_guard lock(record->mutex);
+        REQUIRE_EQ(record->connect_callback, original);
+        REQUIRE_EQ(record->connect_callback_opaque, &original_context);
+        REQUIRE_EQ(record->break_callback, original_invocation);
+    }
+}
+
 TEST(connection_full_backlog_rejects_before_callback_and_runtime_allocation)
 {
     REQUIRE_EQ(srt_startup(), 0);

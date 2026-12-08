@@ -1,10 +1,13 @@
 #include "connect_state_wait.hpp"
 #include "compat/connect_callback_executor.hpp"
+#include "compat/connect_handshake_operation.hpp"
+#include "compat/socket_registry.hpp"
 #include "srt/srt.h"
 #include "test.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -286,4 +289,227 @@ TEST(connect_callback_lifecycle_overload_rejects_before_handshake)
     REQUIRE_EQ(created, 64U);
     REQUIRE(rejected);
     REQUIRE_EQ(callbacks.load(), 0U);
+}
+
+namespace {
+using namespace std::chrono_literals;
+using robotweax::srt::compat::SocketRegistry;
+
+struct HeldConnectCallback {
+    bool self_close = false;
+    std::atomic_bool entered = false;
+    std::atomic_bool close_now = false;
+    std::atomic_bool self_closed = false;
+    std::atomic_bool release = false;
+    std::atomic_int self_close_result = SRT_ERROR;
+
+    static void run(void* context, SRTSOCKET handle, int, const sockaddr*, int)
+    {
+        auto& gate = *static_cast<HeldConnectCallback*>(context);
+        gate.entered = true;
+        if (gate.self_close) {
+            gate.close_now.wait(false);
+            gate.self_close_result = srt_close(handle);
+            gate.self_closed = true;
+        }
+        gate.release.wait(false);
+    }
+
+    void unblock() noexcept
+    {
+        close_now = true;
+        close_now.notify_all();
+        release = true;
+        release.notify_all();
+    }
+};
+
+sockaddr_in bind_callback_test_socket(SRTSOCKET socket)
+{
+    REQUIRE(socket != SRT_INVALID_SOCK);
+    sockaddr_in local {};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof(local);
+    REQUIRE_EQ(
+        srt_bind(socket, reinterpret_cast<const sockaddr*>(&local), size), 0);
+    REQUIRE_EQ(
+        srt_getsockname(socket, reinterpret_cast<sockaddr*>(&local), &size), 0);
+    return local;
+}
+
+template <typename Predicate>
+bool wait_for_callback_test_state(Predicate predicate)
+{
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!predicate() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    return predicate();
+}
+} // namespace
+
+TEST(connect_callback_lifecycle_late_failure_stays_visible_to_clear_and_close)
+{
+    using robotweax::srt::compat::ConnectHandshakeOperation;
+    for (const bool rendezvous : {false, true}) {
+        REQUIRE_EQ(srt_startup(), 0);
+        const auto first = srt_create_socket();
+        const auto second = srt_create_socket();
+        const bool synchronous = false;
+        if (rendezvous) {
+            const int file = SRTT_FILE;
+            REQUIRE_EQ(srt_setsockflag(second, SRTO_RENDEZVOUS, &rendezvous,
+                           sizeof(rendezvous)),
+                0);
+            REQUIRE_EQ(srt_setsockflag(second, SRTO_RCVSYN, &synchronous,
+                           sizeof(synchronous)),
+                0);
+            REQUIRE_EQ(
+                srt_setsockflag(second, SRTO_TRANSTYPE, &file, sizeof(file)),
+                0);
+        }
+        const auto first_address = bind_callback_test_socket(first);
+        const auto second_address = bind_callback_test_socket(second);
+        REQUIRE_EQ(srt_setsockflag(
+                       first, SRTO_RCVSYN, &synchronous, sizeof(synchronous)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(
+                       first, SRTO_RENDEZVOUS, &rendezvous, sizeof(rendezvous)),
+            0);
+        REQUIRE_EQ(srt_connect(first,
+                       reinterpret_cast<const sockaddr*>(&second_address),
+                       sizeof(second_address)),
+            0);
+        const auto record = SocketRegistry::instance().find(first);
+        REQUIRE(record);
+        std::shared_ptr<ConnectHandshakeOperation> operation;
+        {
+            std::lock_guard lock(record->mutex);
+            operation = record->connect_handshake_operation;
+        }
+        REQUIRE(operation);
+        HeldConnectCallback gate;
+        REQUIRE_EQ(
+            srt_connect_callback(first, HeldConnectCallback::run, &gate), 0);
+        // The peer starts only after late registration. Both variants reject
+        // setup and dispatch the newly installed hook from the executor.
+        int peer_result = SRT_ERROR;
+        if (rendezvous) {
+            peer_result = srt_connect(second,
+                reinterpret_cast<const sockaddr*>(&first_address),
+                sizeof(first_address));
+        } else if (srt_listen_callback(
+                       second,
+                       [](void*, SRTSOCKET, int, const sockaddr*, const char*) {
+                           return -1;
+                       },
+                       nullptr)
+            == 0) {
+            peer_result = srt_listen(second, 1);
+        }
+        const bool entered = peer_result == 0 && wait_finished(gate.entered);
+        auto setup = std::async(std::launch::async, [&] {
+            operation->wait();
+        });
+        const bool setup_finished =
+            entered && setup.wait_for(2s) == std::future_status::ready;
+        bool tracked = false;
+        {
+            std::lock_guard lock(record->mutex);
+            tracked =
+                record->break_callback && record->break_callback->running();
+        }
+        auto waiter = std::async(std::launch::async, [&] {
+            return rendezvous ? srt_close(first)
+                              : srt_connect_callback(first, nullptr, nullptr);
+        });
+        const bool waiting_state = entered && wait_for_callback_test_state([&] {
+            std::lock_guard lock(record->mutex);
+            return rendezvous
+                ? record->state == SRTS_CLOSING
+                : (record->connect_callback == nullptr
+                      && record->retiring_break_callback != nullptr);
+        });
+        gate.unblock();
+        setup.get();
+        const int result = waiter.get();
+        (void)srt_close(first);
+        (void)srt_close(second);
+        REQUIRE_EQ(srt_cleanup(), 0);
+        REQUIRE(entered);
+        REQUIRE(setup_finished);
+        REQUIRE(tracked);
+        REQUIRE(waiting_state);
+        REQUIRE_EQ(result, 0);
+    }
+}
+
+TEST(
+    connect_callback_lifecycle_replaced_break_is_visible_to_self_and_external_close)
+{
+    using namespace robotweax::srt;
+    using namespace robotweax::srt::compat;
+    REQUIRE_EQ(srt_startup(), 0);
+    const auto socket = srt_create_socket();
+    const auto record = SocketRegistry::instance().find(socket);
+    REQUIRE(record);
+    const auto channel = std::make_shared<DatagramChannel>();
+    const auto runtime = std::make_shared<ConnectionRuntime>(
+        ConnectionRuntime::Configuration {.channel = channel,
+            .peer = IpEndpoint::loopback(9'101),
+            .peer_socket_id = 42,
+            .initial_sequence = SequenceNumber {1},
+            .flow_window_packets = 64});
+    {
+        std::lock_guard lock(record->mutex);
+        record->state = SRTS_CONNECTED;
+        record->peer_endpoint = IpEndpoint::loopback(9'101);
+        record->runtime = runtime;
+    }
+    HeldConnectCallback gate {.self_close = true};
+    REQUIRE_EQ(
+        srt_connect_callback(socket, HeldConnectCallback::run, &gate), 0);
+    runtime->mark_broken(0);
+    const bool entered = wait_finished(gate.entered);
+    const auto replacement =
+        +[](void*, SRTSOCKET, int, const sockaddr*, int) { };
+    auto replacing = std::async(std::launch::async, [&] {
+        return srt_connect_callback(socket, replacement, nullptr);
+    });
+    const bool replacement_visible =
+        entered && wait_for_callback_test_state([&] {
+            std::lock_guard lock(record->mutex);
+            return record->connect_callback == replacement;
+        });
+    gate.close_now = true;
+    gate.close_now.notify_all();
+    const bool self_closed = entered && wait_finished(gate.self_closed);
+    const bool still_registered =
+        SocketRegistry::instance().find(socket) == record;
+    bool deferred = false;
+    {
+        std::lock_guard lock(record->mutex);
+        deferred = record->callback_retire_deferred
+            && record->retiring_break_callback != nullptr;
+    }
+    std::promise<void> close_started;
+    auto closing = std::async(std::launch::async, [&] {
+        close_started.set_value();
+        return srt_close(socket);
+    });
+    close_started.get_future().wait();
+    const auto while_callback_held = closing.wait_for(30ms);
+    gate.unblock();
+    const int replacement_result = replacing.get();
+    const int close_result = closing.get();
+    REQUIRE_EQ(srt_cleanup(), 0);
+    REQUIRE(entered);
+    REQUIRE(replacement_visible);
+    REQUIRE(self_closed);
+    REQUIRE(still_registered);
+    REQUIRE(deferred);
+    REQUIRE_EQ(while_callback_held, std::future_status::timeout);
+    REQUIRE_EQ(gate.self_close_result.load(), 0);
+    REQUIRE_EQ(replacement_result, 0);
+    REQUIRE_EQ(close_result, 0);
 }

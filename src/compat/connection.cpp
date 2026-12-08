@@ -1290,6 +1290,26 @@ void invoke_connect_callback(const std::shared_ptr<SocketRecord>& socket,
         args.invoke(error_code);
 }
 
+void complete_callback_retirement(std::uint32_t handle) noexcept
+{
+    SocketRegistry::instance().complete_deferred_callback_retire(
+        static_cast<SRTSOCKET>(handle));
+}
+
+std::shared_ptr<ConnectionBreakCallback> make_break_callback(
+    ConnectCallbackArguments arguments)
+{
+    auto args = std::make_shared<ConnectCallbackArguments>(arguments);
+    return std::make_shared<ConnectionBreakCallback>(
+        ConnectCallbackExecutor::Task {
+            [](void* context, int error) noexcept {
+                static_cast<ConnectCallbackArguments*>(context)->invoke(error);
+            },
+            std::move(args), SRT_ECONNLOST},
+        complete_callback_retirement,
+        static_cast<std::uint32_t>(arguments.handle));
+}
+
 // Replace an unusable KMREQ with the four-byte state the reference
 // implementation answers with; the handshake echoes it as the KMRSP.
 void set_key_material_state_response(
@@ -1324,15 +1344,8 @@ void set_key_material_state_response(
     try {
         std::lock_guard lock(socket.mutex);
         if (socket.connect_callback) {
-            auto args = std::make_shared<ConnectCallbackArguments>(
+            socket.break_callback = make_break_callback(
                 callback_arguments(socket, socket.peer_endpoint));
-            socket.break_callback = std::make_shared<ConnectionBreakCallback>(
-                ConnectCallbackExecutor::Task {
-                    [](void* context, int error) noexcept {
-                        static_cast<ConnectCallbackArguments*>(context)->invoke(
-                            error);
-                    },
-                    std::move(args), SRT_ECONNLOST});
         }
         SocketOptions runtime_options = socket.native_options;
         runtime_options.constrain_to_address_family(
@@ -1885,23 +1898,51 @@ int set_connect_callback(
         return fail(SRT_EINVSOCK);
     }
 
-    std::lock_guard lock(socket->mutex);
-    switch (socket->state) {
-    case SRTS_INIT:
-    case SRTS_OPENED:
+    std::shared_ptr<ConnectionBreakCallback> retiring_break;
+    std::shared_ptr<ConnectHandshakeOperation> pending_connect;
+    try {
+        std::lock_guard lock(socket->mutex);
+        if (socket->state == SRTS_CLOSING || socket->state == SRTS_CLOSED) {
+            return fail(SRT_EINVSOCK);
+        }
+        pending_connect = socket->connect_handshake_operation;
+        const bool established =
+            socket->state == SRTS_CONNECTED && socket->runtime != nullptr;
+        std::shared_ptr<ConnectionBreakCallback> next_break;
+        if (callback != nullptr
+            && ((established && !socket->runtime->terminal())
+                || pending_connect)) {
+            auto args = callback_arguments(*socket, socket->peer_endpoint);
+            args.callback = callback;
+            args.opaque = opaque;
+            next_break = make_break_callback(args);
+        }
+
+        // Publish only after all fallible preparation has succeeded. A
+        // connecting runtime gets its break hook at connected publication.
         socket->connect_callback = callback;
         socket->connect_callback_opaque =
             callback == nullptr ? nullptr : opaque;
-        return 0;
-    case SRTS_LISTENING:
-    case SRTS_CONNECTING:
-    case SRTS_CONNECTED:
-        return fail(SRT_ECONNSOCK);
-    case SRTS_CLOSED:
-        return fail(SRT_EINVSOCK);
-    default:
-        return fail(SRT_EINVOP);
+        if (established)
+            socket->runtime->replace_break_callback(next_break);
+        auto old_break =
+            std::exchange(socket->break_callback, std::move(next_break));
+        if (old_break && old_break->cancel()) {
+            // Setup failure and established break are terminal. A replaced
+            // invocation that is already running remains visible to close.
+            socket->retiring_break_callback = std::move(old_break);
+        }
+        retiring_break = socket->retiring_break_callback;
+    } catch (const std::bad_alloc&) {
+        return fail(SRT_ENOBUF);
+    } catch (...) {
+        return fail(SRT_ESYSOBJ);
     }
+    if (retiring_break)
+        retiring_break->cancel_and_wait();
+    if (pending_connect)
+        pending_connect->wait_callback();
+    return 0;
 }
 
 namespace {
@@ -2832,6 +2873,22 @@ public:
         });
     }
 
+    void wait_callback() noexcept override
+    {
+        std::unique_lock lock(state_mutex_);
+        if (callback_thread_ != std::this_thread::get_id()) {
+            completed_signal_.wait(lock, [this] {
+                return callback_thread_ == std::thread::id {};
+            });
+        }
+    }
+
+    [[nodiscard]] bool callback_running() const noexcept override
+    {
+        std::lock_guard lock(state_mutex_);
+        return callback_thread_ != std::thread::id {};
+    }
+
     [[nodiscard]] bool running_on_current_thread() const noexcept override
     {
         std::lock_guard lock(state_mutex_);
@@ -3579,8 +3636,19 @@ private:
             std::lock_guard lock(state_mutex_);
             callback_thread_ = std::this_thread::get_id();
         }
-        if (callback_reserved_)
+        const auto handle = socket_->protocol_socket_id;
+        if (callback_reserved_) {
             invoke_connect_callback(socket_, callback_peer_, error_code);
+        } else if (error_code != SRT_SUCCESS && error_code != SRT_ESCLOSED) {
+            std::shared_ptr<ConnectionBreakCallback> deferred;
+            {
+                std::lock_guard lock(socket_->mutex);
+                deferred = socket_->break_callback;
+            }
+            if (deferred != nullptr) {
+                deferred->notify_with_error(error_code);
+            }
+        }
         {
             std::lock_guard lock(socket_->mutex);
             if (socket_->connect_worker.joinable()
@@ -3588,7 +3656,8 @@ private:
                     == std::this_thread::get_id()) {
                 socket_->connect_worker.detach();
             }
-            if (socket_->connect_handshake_operation.get() == this) {
+            if (socket_->connect_handshake_operation.get() == this
+                && !socket_->callback_retire_deferred) {
                 socket_->connect_handshake_operation.reset();
             }
         }
@@ -3599,6 +3668,7 @@ private:
             callback_thread_ = {};
         }
         completed_signal_.notify_all();
+        complete_callback_retirement(handle);
     }
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
@@ -4800,6 +4870,22 @@ public:
         });
     }
 
+    void wait_callback() noexcept override
+    {
+        std::unique_lock lock(state_mutex_);
+        if (callback_thread_ != std::this_thread::get_id()) {
+            completed_signal_.wait(lock, [this] {
+                return callback_thread_ == std::thread::id {};
+            });
+        }
+    }
+
+    [[nodiscard]] bool callback_running() const noexcept override
+    {
+        std::lock_guard lock(state_mutex_);
+        return callback_thread_ != std::thread::id {};
+    }
+
     [[nodiscard]] bool running_on_current_thread() const noexcept override
     {
         std::lock_guard lock(state_mutex_);
@@ -5099,8 +5185,19 @@ private:
             std::lock_guard lock(state_mutex_);
             callback_thread_ = std::this_thread::get_id();
         }
-        if (callback_reserved_)
+        const auto handle = socket_->protocol_socket_id;
+        if (callback_reserved_) {
             invoke_connect_callback(socket_, callback_peer_, error_code);
+        } else if (error_code != SRT_SUCCESS && error_code != SRT_ESCLOSED) {
+            std::shared_ptr<ConnectionBreakCallback> deferred;
+            {
+                std::lock_guard lock(socket_->mutex);
+                deferred = socket_->break_callback;
+            }
+            if (deferred != nullptr) {
+                deferred->notify_with_error(error_code);
+            }
+        }
         {
             std::lock_guard lock(socket_->mutex);
             if (socket_->connect_worker.joinable()
@@ -5108,7 +5205,8 @@ private:
                     == std::this_thread::get_id()) {
                 socket_->connect_worker.detach();
             }
-            if (socket_->connect_handshake_operation.get() == this) {
+            if (socket_->connect_handshake_operation.get() == this
+                && !socket_->callback_retire_deferred) {
                 socket_->connect_handshake_operation.reset();
             }
         }
@@ -5119,6 +5217,7 @@ private:
             callback_thread_ = {};
         }
         completed_signal_.notify_all();
+        complete_callback_retirement(handle);
     }
 
     std::shared_ptr<RuntimeScheduler> scheduler_;

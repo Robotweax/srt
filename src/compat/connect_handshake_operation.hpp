@@ -12,6 +12,11 @@ public:
 
     virtual void close() noexcept = 0;
     virtual void wait() noexcept = 0;
+    virtual void wait_callback() noexcept { }
+    [[nodiscard]] virtual bool callback_running() const noexcept
+    {
+        return false;
+    }
     [[nodiscard]] virtual bool running_on_current_thread() const noexcept = 0;
 };
 
