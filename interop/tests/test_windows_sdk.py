@@ -66,8 +66,24 @@ class WindowsSdkTests(unittest.TestCase):
         self.assertIn('needs: [validate, rebuild, rebuild-arm64-runtime]', signing)
         rebuilt_arm64 = workflow.split('\n  rebuild-arm64-runtime:\n', 1)[1]
         self.assertIn('runs-on: windows-11-arm', rebuilt_arm64)
-        self.assertIn('artifact-ids: ${{ needs.rebuild.outputs.arm64-runtime-artifact-id }}', rebuilt_arm64)
+        self.assertIn('artifact-ids: ${{ steps.probes.outputs.artifact-id }}', rebuilt_arm64)
         self.assertNotIn('id-token:', rebuilt_arm64)
+
+    def test_unsigned_qualification_runs_its_own_rebuilt_probes(self):
+        workflow = (ROOT / '.github/workflows/windows-sdk.yml').read_text()
+        qualification = workflow.split('\n  rebuild-qualification:\n', 1)[1].split('\n  rebuild:\n', 1)[0]
+        self.assertIn('inputs.qualify_rebuild && !inputs.sign', qualification)
+        self.assertIn('-Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"', qualification)
+        self.assertIn('path: rebuilt-arm64-probes/', qualification)
+        self.assertIn('arm64-runtime-artifact-id: ${{ steps.upload_arm64_probes.outputs.artifact-id }}', qualification)
+        self.assertNotIn('environment:', qualification)
+        runtime = workflow.split('\n  rebuild-arm64-runtime:\n', 1)[1]
+        self.assertIn('needs: [rebuild, rebuild-qualification]', runtime)
+        self.assertIn('!cancelled() &&', runtime)
+        self.assertIn("needs.rebuild-qualification.result == 'success'", runtime)
+        self.assertIn('needs.rebuild.outputs.arm64-runtime-artifact-id || needs.rebuild-qualification.outputs.arm64-runtime-artifact-id', runtime)
+        for variants in ("@('openssl', 'bcrypt')", "@('Debug', 'Release')", "@('consumer.exe', 'sdk-consumer.exe')"):
+            self.assertIn(variants, runtime)
 
     def test_msvc_crypto_configurations_are_explicit(self):
         script = (ROOT / 'packaging/windows/build-sdk.ps1').read_text()

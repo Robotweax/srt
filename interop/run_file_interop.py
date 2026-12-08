@@ -74,7 +74,6 @@ RENDEZVOUS_SINGLE_LOSS_OCCURRENCE = 70
 RENDEZVOUS_BURST_LOSS_OCCURRENCES = (133, 134, 135)
 PASSPHRASE_ENVIRONMENT = "SRT_INTEROP_PASSPHRASE"
 LOCAL_SRT_VERSION = compatible_srt_version()
-PINNED_REFERENCE_SRT_VERSION = LOCAL_SRT_VERSION
 HAIVISION_1_5_5_VERSION = parse_srt_version("1.5.5")
 HAIVISION_REFERENCE_FILE_API_STATISTICS_LAG_VERSIONS = frozenset(
     {
@@ -203,6 +202,39 @@ class RunOptions:
     maximum_bandwidth_bytes_per_second: int
     shutdown_grace_milliseconds: int
     host: str = "127.0.0.1"
+    peer_versions: dict[Path, int] | None = None
+
+
+def validate_completion_versions(
+    scenario: Scenario | RendezvousScenario,
+    sender_complete: dict[str, object],
+    receiver_complete: dict[str, object],
+    options: RunOptions,
+) -> tuple[int, int]:
+    # The standalone FileCC CLI supplies identities for both executables.
+    # Specialized runners select their own reference builds.
+    if options.peer_versions is None:
+        return LOCAL_SRT_VERSION, LOCAL_SRT_VERSION
+
+    if isinstance(scenario, Scenario):
+        sender, receiver = scenario.caller, scenario.listener
+        sender_role, receiver_role = "caller", "listener"
+    else:
+        sender, receiver = scenario.sender, scenario.receiver
+        sender_role, receiver_role = "rendezvous-sender", "rendezvous-receiver"
+    expected_sender = options.peer_versions[sender]
+    expected_receiver = options.peer_versions[receiver]
+    for role, completion, expected in (
+        (sender_role, sender_complete, expected_sender),
+        (receiver_role, receiver_complete, expected_receiver),
+    ):
+        version = completion.get("srt_version")
+        if type(version) is not int or version != expected:
+            raise RuntimeError(
+                f"{scenario.name}: {role} reported SRT version {version!r}, "
+                f"expected {expected:#08x}"
+            )
+    return expected_sender, expected_receiver
 
 
 def scenario_matrix(robotweax: Path, reference: Path) -> list[Scenario]:
@@ -1887,6 +1919,7 @@ def has_exact_native_rollover_incidental_rtos(
     events: list[dict[str, object]],
     expected_retransmissions: int,
     observed_retransmissions: int,
+    expected_versions: tuple[int, int],
 ) -> bool:
     faults = scenario_faults(scenario)
     # The bounded timer race is independent of whether the deliberately late
@@ -1899,18 +1932,7 @@ def has_exact_native_rollover_incidental_rtos(
         if scenario.recovery == "RTO/LATEREXMIT"
         else None
     )
-    expected_caller_version = (
-        LOCAL_SRT_VERSION
-        if isinstance(scenario, Scenario)
-        and "robotweax-to-haivision" in scenario.name
-        else PINNED_REFERENCE_SRT_VERSION
-    )
-    expected_listener_version = (
-        LOCAL_SRT_VERSION
-        if isinstance(scenario, Scenario)
-        and "haivision-to-robotweax" in scenario.name
-        else PINNED_REFERENCE_SRT_VERSION
-    )
+    expected_caller_version, expected_listener_version = expected_versions
     if (
         not isinstance(scenario, Scenario)
         or scenario.rollover is not True
@@ -2183,6 +2205,7 @@ def validate_encrypted_stream(
     listener_complete: dict[str, object],
     relay: CallerListenerFaultProxy | FileRendezvousTraceProxy,
     trace: str,
+    expected_versions: tuple[int, int] = (LOCAL_SRT_VERSION, LOCAL_SRT_VERSION),
 ) -> dict[str, int]:
     if scenario.key_length not in (16, 24, 32):
         raise ValueError("encrypted stream validation requires an AES key")
@@ -2276,6 +2299,7 @@ def validate_encrypted_stream(
                 events,
                 expected_retransmissions,
                 uncontrolled["sender retransmission"],
+                expected_versions,
             )
         ):
             raise RuntimeError(
@@ -2650,6 +2674,9 @@ def run_scenario(
             listener_complete = parse_complete(
                 listener_stdout, "listener"
             )
+            expected_versions = validate_completion_versions(
+                scenario, caller_complete, listener_complete, options
+            )
             if (
                 caller_complete.get("bytes") != byte_count
                 or listener_complete.get("bytes") != byte_count
@@ -2757,6 +2784,7 @@ def run_scenario(
                         listener_complete,
                         relay,
                         relay.render(scenario.name),
+                        expected_versions,
                     )
                     if scenario.key_length != 0
                     and relay is not None
@@ -3128,6 +3156,9 @@ def run_rendezvous_scenario(
     receiver_complete = parse_complete(
         receiver_stdout, "rendezvous-receiver"
     )
+    expected_versions = validate_completion_versions(
+        scenario, sender_complete, receiver_complete, options
+    )
     if (
         sender_complete.get("bytes") != byte_count
         or receiver_complete.get("bytes") != byte_count
@@ -3218,6 +3249,7 @@ def run_rendezvous_scenario(
                 receiver_complete,
                 trace_proxy,
                 handshake_trace,
+                expected_versions,
             )
             if scenario.key_length != 0
             else None
@@ -3418,7 +3450,6 @@ def run_rendezvous_role_matrix(
 
 
 def main() -> int:
-    global PINNED_REFERENCE_SRT_VERSION
     parser = argparse.ArgumentParser()
     parser.add_argument("--robotweax-peer", type=Path, required=True)
     parser.add_argument("--reference-peer", type=Path, required=True)
@@ -3471,7 +3502,6 @@ def main() -> int:
         help="run only the focused IPv6 FileCC rendezvous matrix",
     )
     arguments = parser.parse_args()
-    PINNED_REFERENCE_SRT_VERSION = arguments.expected_reference_version
     if (
         arguments.bytes <= 0
         or arguments.timeout_seconds <= 0
@@ -3522,11 +3552,22 @@ def main() -> int:
     try:
         robotweax = resolve_program_path(arguments.robotweax_peer)
         reference = resolve_program_path(arguments.reference_peer)
+        if (
+            robotweax == reference
+            and arguments.expected_reference_version != LOCAL_SRT_VERSION
+        ):
+            raise RuntimeError(
+                "Different local and reference versions require distinct peer executables"
+            )
         options = RunOptions(
             byte_count=arguments.bytes,
             timeout_seconds=arguments.timeout_seconds,
             maximum_bandwidth_bytes_per_second=arguments.max_bw,
             shutdown_grace_milliseconds=arguments.shutdown_grace_ms,
+            peer_versions={
+                robotweax: LOCAL_SRT_VERSION,
+                reference: arguments.expected_reference_version,
+            },
         )
         with tempfile.TemporaryDirectory(
             prefix="robotweax-srt-file-interop-"
