@@ -510,33 +510,6 @@ void resolve_offered_extensions(
     return SRT_INVALID_SOCK;
 }
 
-[[nodiscard]] std::uint32_t mix(std::uint32_t value) noexcept
-{
-    value ^= value >> 16U;
-    value *= 0x7feb'352dU;
-    value ^= value >> 15U;
-    value *= 0x846c'a68bU;
-    value ^= value >> 16U;
-    return value;
-}
-
-[[nodiscard]] std::uint32_t endpoint_fingerprint(
-    IpEndpoint endpoint) noexcept
-{
-    std::uint32_t result = 2'166'136'261U;
-    for (std::size_t index = 0;
-         index < endpoint.address_size(); ++index) {
-        result ^= endpoint.address[index];
-        result *= 16'777'619U;
-    }
-    result ^= endpoint.port;
-    result *= 16'777'619U;
-    result ^= endpoint.scope_id;
-    result *= 16'777'619U;
-    result ^= static_cast<std::uint32_t>(endpoint.family);
-    return result;
-}
-
 [[nodiscard]] std::uint32_t approved_connection_cookie(
     const Handshake&, void* opaque_context) noexcept
 {
@@ -588,23 +561,18 @@ void resolve_offered_extensions(
     return endpoint;
 }
 
-[[nodiscard]] std::uint32_t make_rendezvous_cookie(
-    std::uint32_t socket_id,
-    IpEndpoint local,
-    IpEndpoint peer) noexcept
+[[nodiscard]] std::optional<std::uint32_t> make_rendezvous_cookie(
+    std::uint32_t socket_id, IpEndpoint local, IpEndpoint peer) noexcept
 {
-    const auto minutes = std::chrono::duration_cast<
-        std::chrono::minutes>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    const std::uint32_t local_value =
-        endpoint_fingerprint(local);
-    const std::uint32_t peer_value =
-        endpoint_fingerprint(peer);
-    const std::uint32_t cookie = mix(socket_id
-        ^ local_value
-        ^ ((peer_value << 13U) | (peer_value >> 19U))
-        ^ static_cast<std::uint32_t>(minutes));
-    return cookie == 0U ? 1U : cookie;
+    std::array<std::byte, 16> secret {};
+    if (!generate_listener_cookie_secret(secret)) {
+        default_crypto_provider().secure_erase(secret);
+        return std::nullopt;
+    }
+    const std::uint32_t cookie = detail::rendezvous_cookie_siphash24(
+        socket_id, local, peer, listener_cookie_time_window(), secret);
+    default_crypto_provider().secure_erase(secret);
+    return cookie;
 }
 
 [[nodiscard]] PacketTimestamp timestamp_since(
@@ -1490,6 +1458,7 @@ void set_key_material_state_response(
                 : *acp1_caller_transcript,
             .crypto = socket.crypto,
             .receiver_key_state = socket.receiver_key_state,
+            .data_sender = socket.public_options.data_sender,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
             .live_ag1 = std::move(live_ag1),
 #endif
@@ -1686,6 +1655,12 @@ void set_key_material_state_response(
         && (tos != Error::unsupported || options.ip_type_of_service_explicit))
         return fail(tos == Error::unsupported ? SRT_EINVOP : SRT_ESOCKFAIL,
             transmit.last_system_error());
+    if (options.ip_dont_fragment) {
+        const auto df = transmit.set_dont_fragment(true);
+        if (df != Error::none)
+            return fail(df == Error::unsupported ? SRT_EINVOP : SRT_ESOCKFAIL,
+                transmit.last_system_error());
+    }
     const auto local = transmit.local_endpoint();
     if (!local)
         return fail(SRT_ESOCKFAIL, local.system_error);
@@ -5417,6 +5392,11 @@ int connect_socket(
                     ? SRT_ESCLOSED
                     : SRT_ERDVUNBOUND);
             }
+            const auto rendezvous_cookie = make_rendezvous_cookie(
+                socket->protocol_socket_id, socket->local_endpoint, peer);
+            if (!rendezvous_cookie) {
+                return fail(SRT_ESYSOBJ);
+            }
             if (reserve_caller_channel(*socket) == SRT_ERROR) {
                 return SRT_ERROR;
             }
@@ -5441,8 +5421,7 @@ int connect_socket(
                             std::int32_t>::max()));
             setup.configuration = {
                 .local_socket_id = socket->protocol_socket_id,
-                .local_cookie = make_rendezvous_cookie(
-                    socket->protocol_socket_id, socket->local_endpoint, peer),
+                .local_cookie = *rendezvous_cookie,
                 .initial_sequence =
                     SequenceNumber {socket->connection_initial_sequence},
                 .maximum_transmission_unit = static_cast<std::uint32_t>(
@@ -5850,7 +5829,7 @@ struct ListenerRuntime::SetupContext {
     ListenerGroupAdmission group_admission;
     ApprovedCookieContext cookie_context;
     HandshakeEnvelope initial;
-    SocketOptions native_options;
+    HandshakeExtensionParameters response_parameters {};
     std::shared_ptr<CryptoSession> crypto;
     Clock::time_point origin {};
     SRTSOCKET accepted_handle = SRT_INVALID_SOCK;
@@ -6614,6 +6593,24 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         }
     }
 
+    auto response_parameters = native_options.handshake_parameters();
+    if (native_options.transmission_type() == TransmissionType::live
+        && !native_options.packet_filter_configuration().sensor_profile()
+        && !conclusion.has_group_membership) {
+        constexpr auto send =
+            static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_send);
+        constexpr auto receive =
+            static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_receive);
+        const auto caller_flags = conclusion.extension_parameters.flags;
+        // The listener can honor a caller's playout delay independently of
+        // its own receive-side TSBPD setting.
+        response_parameters.flags &= ~send;
+        if ((caller_flags & receive) != 0U)
+            response_parameters.flags |= send;
+        if ((caller_flags & send) == 0U)
+            response_parameters.flags &= ~receive;
+    }
+
     if (!policy_rejected && !peer_enabled
         && native_options.session_authentication()) {
         Acp1Transcript listener_transcript {};
@@ -6643,8 +6640,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                              public_options.maximum_segment_size),
                     conclusion.packet.maximum_transmission_unit),
                 advertised_flow_window(native_options, public_options),
-                wire_enc, admission.validated_cookie,
-                native_options.handshake_parameters(),
+                wire_enc, admission.validated_cookie, response_parameters,
                 conclusion.extension_parameters,
                 native_options.congestion_controller(),
                 public_options.npd_policy == ROBOTWEAX_SRT_EXTENSION_REQUIRED,
@@ -6680,7 +6676,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         }
     }
 
-    setup_context->native_options = native_options;
+    setup_context->response_parameters = response_parameters;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     setup_context->capture_conclusions = public_options.multicast_independent;
 #endif
@@ -6707,7 +6703,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         .maximum_retries = retry_budget(timeout_milliseconds),
         .encryption_field = static_cast<std::uint16_t>(
             encryption_field_for_key_length(response_key_length)),
-        .extension_parameters = native_options.handshake_parameters(),
+        .extension_parameters = response_parameters,
         .minimum_peer_srt_version =
             static_cast<std::uint32_t>(public_options.minimum_peer_srt_version),
         .congestion_controller = native_options.congestion_controller(),
@@ -7611,8 +7607,7 @@ bool ListenerRuntime::process_setup_result(
         const ConnectedNegotiation negotiation {
             .peer_srt_version =
                 result.runtime.peer_extension_parameters.srt_version,
-            .live_options = negotiate_live_options(
-                context->native_options.handshake_parameters(),
+            .live_options = negotiate_live_options(context->response_parameters,
                 result.runtime.peer_extension_parameters),
             .packet_filter = result.runtime.packet_filter,
             .peer_stream_id = result.runtime.peer_stream_id,
@@ -7702,8 +7697,7 @@ bool ListenerRuntime::process_setup_result(
         const ConnectedNegotiation negotiation {
             .peer_srt_version =
                 result.runtime.peer_extension_parameters.srt_version,
-            .live_options = negotiate_live_options(
-                context->native_options.handshake_parameters(),
+            .live_options = negotiate_live_options(context->response_parameters,
                 result.runtime.peer_extension_parameters),
             .packet_filter = result.runtime.packet_filter,
             .peer_stream_id = result.runtime.peer_stream_id,

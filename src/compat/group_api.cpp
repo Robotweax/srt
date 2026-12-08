@@ -449,6 +449,10 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
                 description.initial_sequence;
             record->peer_connection_initial_sequence =
                 description.initial_sequence;
+            if (description.starts_backup_replay)
+                record->backup_replay_join_sequence =
+                    ::robotweax::srt::SequenceNumber {
+                        description.initial_sequence};
             record->group_id = group;
             record->group_generation = group_generation;
             record->member_generation = member_generation;

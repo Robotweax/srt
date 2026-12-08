@@ -56,8 +56,9 @@ extern "C" int RAND_bytes(unsigned char* bytes, int length)
     using Function = int (*)(unsigned char*, int);
     static auto real =
         reinterpret_cast<Function>(dlsym(RTLD_NEXT, "RAND_bytes"));
-    // The probe uses AES-128: salt and key requests are 16 bytes. Counting is
-    // restarted after listener setup, excluding its cookie-secret generation.
+    // The probe uses AES-128: salt, key, and rendezvous cookie-secret requests
+    // are 16 bytes. Counting is restarted after listener setup, excluding the
+    // listener's cookie-secret generation.
     if (length == 16 && ++key_random_calls == fail_at) {
         ++injected_failures;
         return 0;
@@ -69,9 +70,16 @@ int main(int argc, char** argv)
 {
     require(argc == 4, "expected rendezvous, failure-index, and GCM arguments");
     const bool rendezvous = std::atoi(argv[1]) != 0;
-    fail_at = static_cast<unsigned>(std::atoi(argv[2]));
+    const unsigned requested_fail_at =
+        static_cast<unsigned>(std::atoi(argv[2]));
     const bool gcm = std::atoi(argv[3]) != 0;
-    const bool optional_fallback = fail_at == 99;
+    const bool optional_fallback = requested_fail_at == 99;
+    // Rendezvous draws one 16-byte CSPRNG cookie secret per peer at connect
+    // time before the four handshake/directional key-material draws.
+    const unsigned rendezvous_cookie_draws = rendezvous ? 2U : 0U;
+    fail_at = (requested_fail_at != 0U && !optional_fallback)
+        ? requested_fail_at + rendezvous_cookie_draws
+        : requested_fail_at;
     require(srt_startup() == 0, "startup");
     const auto first = srt_create_socket();
     const auto second = srt_create_socket();
@@ -188,8 +196,10 @@ int main(int argc, char** argv)
                 "the passphrase side must not emit plaintext DATA");
         } else {
             // A directional key reuses the handshake salt, so each
-            // direction draws one key and no salt.
-            require(key_random_calls == 4,
+            // direction draws one key and no salt. Rendezvous also draws one
+            // 16-byte cookie secret per peer during connect setup.
+            const unsigned expected_calls = 4U + rendezvous_cookie_draws;
+            require(key_random_calls == expected_calls,
                 "initial salt and key plus one key per direction");
         }
     }

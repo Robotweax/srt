@@ -757,6 +757,7 @@ public:
         // local session exists, e.g. NOSECRET after answering the peer's KMREQ
         // without a passphrase under optional encryption.
         CryptoState receiver_key_state = CryptoState::unsecured;
+        bool data_sender = false;
         NowFunction now_function = nullptr;
         void* now_context = nullptr;
         // Bounded Live pacing coalescing in microseconds; zero disables it.
@@ -941,6 +942,9 @@ public:
     [[nodiscard]] std::size_t retained_payload_capacity() const noexcept;
     [[nodiscard]] bool wait_for_send_drain(
         std::chrono::milliseconds timeout) noexcept;
+    [[nodiscard]] bool wait_for_linger_drain(
+        std::chrono::milliseconds timeout) noexcept;
+    [[nodiscard]] bool linger_drain_ready(Clock::time_point now) const noexcept;
     [[nodiscard]] CryptoState sender_crypto_state() const noexcept;
     [[nodiscard]] CryptoState receiver_crypto_state() const noexcept;
     [[nodiscard]] std::size_t crypto_key_length() const noexcept;
@@ -1221,11 +1225,15 @@ private:
         SequenceNumber next_sequence) noexcept;
     [[nodiscard]] bool service_key_rotation(
         std::uint64_t now_microseconds) noexcept;
+    [[nodiscard]] bool key_exchange_deferred_locked() const noexcept;
     [[nodiscard]] bool service_receiver_tlpktdrop_locked(
         std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] std::optional<Clock::time_point>
     next_receive_wakeup_locked(
         std::uint64_t now_microseconds) noexcept;
+    [[nodiscard]] bool send_drain_complete_locked() const noexcept;
+    [[nodiscard]] bool linger_drain_ready_locked(
+        Clock::time_point now) const noexcept;
     [[nodiscard]] bool send_peer_error_locked(
         std::int32_t error_code,
         std::uint64_t now_microseconds) noexcept;
@@ -1386,6 +1394,8 @@ private:
 #endif
     std::shared_ptr<CryptoSession> crypto_;
     CryptoState receiver_key_state_ = CryptoState::unsecured;
+    bool outbound_data_requested_ = false;
+    std::optional<Clock::time_point> linger_playout_deadline_;
     // Non-null only during poll(), while mutex_ is held. Counts actual UDP
     // attempts; yielding for the channel budget is not UDP backpressure.
     std::size_t* poll_send_budget_ = nullptr;

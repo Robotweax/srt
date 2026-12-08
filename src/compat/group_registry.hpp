@@ -219,8 +219,11 @@ struct GroupRecord {
     std::uint32_t next_send_message = 1;
     // Replay history is accessed only while `send_mutex` is held. The ACK
     // point is the oldest group sequence that may still be needed by a
-    // replacement member.
+    // replacement member; `replay_first_sequence` mirrors
+    // `replay_history.first_sequence()` under `mutex` so `describe_connect()`
+    // can choose a replayable Backup ISN without acquiring `send_mutex`.
     std::uint32_t replay_acknowledged_sequence = 0;
+    std::optional<std::uint32_t> replay_first_sequence;
     GroupReplayBuffer replay_history;
     // Receive-only ownership detached from explicitly closed members.
     std::shared_ptr<GroupReceiveRetention> retained_receive;
@@ -277,6 +280,8 @@ struct GroupRecord {
     // the process scheduler; it runs the send-path failover decision when the
     // application does not send again before the active member's deadline.
     bool backup_recheck_scheduled = false;
+    // Admission has its own slot so an old response deadline cannot delay it.
+    bool backup_join_recheck_scheduled = false;
     std::vector<GroupMemberSnapshot> members;
 };
 
@@ -291,6 +296,7 @@ public:
         SRT_GROUP_TYPE type = SRT_GTYPE_UNDEFINED;
         std::uint64_t generation = 0;
         std::uint32_t initial_sequence = 0;
+        bool starts_backup_replay = false;
         srt_connect_callback_fn* connect_callback = nullptr;
         void* connect_callback_opaque = nullptr;
         bool block_until_connected = false;
@@ -460,7 +466,8 @@ public:
         int result, bool broken_connection = false) noexcept;
     void retain_member_receive(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation,
-        const std::shared_ptr<ConnectionRuntime>& runtime) noexcept;
+        const std::shared_ptr<ConnectionRuntime>& runtime,
+        std::size_t maximum_payload_size) noexcept;
     void remove_member(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation,
         RetiredGroupMemberStatistics* retirement = nullptr) noexcept;
