@@ -36,9 +36,9 @@ struct GroupReceiveReadiness {
     char* buffer,
     int length,
     SRT_MSGCTRL* control) noexcept;
-// Backup failover decision without new application data; normally run from
-// the process scheduler at the active member's response deadline.
+// Run the Backup response-deadline decision without new application data.
 void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept;
+// Catch up a newly connected Backup member without an application write.
 void schedule_backup_join_recheck(
     const std::shared_ptr<GroupRecord>& group) noexcept;
 

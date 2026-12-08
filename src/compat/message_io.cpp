@@ -1080,17 +1080,25 @@ namespace {
 }
 
 constexpr std::uint64_t backup_join_retry_microseconds = 5'000U;
-void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
-    std::uint64_t delay_microseconds) noexcept;
+enum class BackupRecheck { response_deadline, join };
 
-} // namespace
+bool& backup_recheck_pending(GroupRecord& group, BackupRecheck reason) noexcept
+{
+    return reason == BackupRecheck::join ? group.backup_join_recheck_scheduled
+                                         : group.backup_recheck_scheduled;
+}
+
+void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
+    std::uint64_t delay_microseconds,
+    BackupRecheck reason = BackupRecheck::response_deadline) noexcept;
 
 // Runs the Backup failover decision without new application data. When the
 // active member has missed its response deadline, the parallel probe starts
 // now and receives the retained, still unacknowledged messages, instead of
 // waiting for the next group send. A concurrent send already performs the
 // same decision, so a busy send lock skips this turn.
-void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
+void recheck_backup_group_impl(
+    const std::shared_ptr<GroupRecord>& group, BackupRecheck reason) noexcept
 {
     if (group == nullptr) {
         return;
@@ -1099,7 +1107,7 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
     bool may_need_cold_replay = false;
     {
         std::lock_guard lock(group->mutex);
-        group->backup_recheck_scheduled = false;
+        backup_recheck_pending(*group, reason) = false;
         if (group->closed || group->type != SRT_GTYPE_BACKUP
             || group->dispatch != nullptr) {
             return;
@@ -1109,9 +1117,11 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
     }
     if (!io_lock.owns_lock()) {
         if (may_need_cold_replay)
-            schedule_backup_recheck(group, backup_join_retry_microseconds);
+            schedule_backup_recheck(
+                group, backup_join_retry_microseconds, BackupRecheck::join);
         return;
     }
+    bool retry_cold_replay = false;
     std::uint64_t delay = 0U;
     try {
         GroupIoSnapshotBuffer<GroupIoMember> members = group_members(group);
@@ -1160,7 +1170,7 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
                 const auto result =
                     prepare_backup_member(member, group, target);
                 if (result.status == MessageIoStatus::would_block) {
-                    delay = backup_join_retry_microseconds;
+                    retry_cold_replay = true;
                     break;
                 }
                 if (result.status != MessageIoStatus::success)
@@ -1182,33 +1192,36 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
                 break;
             }
         }
-        if (delay == 0U)
+        if (!retry_cold_replay)
             delay = backup_recheck_delay(members.view(), group);
     } catch (...) {
         return;
     }
     io_lock.unlock();
-    if (delay != 0U) {
+    if (retry_cold_replay)
+        schedule_backup_recheck(
+            group, backup_join_retry_microseconds, BackupRecheck::join);
+    else if (delay != 0U)
         schedule_backup_recheck(group, delay);
-    }
 }
-
-namespace {
 
 struct BackupRecheckContext
     : std::enable_shared_from_this<BackupRecheckContext> {
-    explicit BackupRecheckContext(std::weak_ptr<GroupRecord> target) noexcept
+    BackupRecheckContext(
+        std::weak_ptr<GroupRecord> target, BackupRecheck why) noexcept
         : group(std::move(target))
+        , reason(why)
     {
     }
 
     std::weak_ptr<GroupRecord> group;
+    BackupRecheck reason;
 };
 
 void run_backup_recheck(void* context) noexcept
 {
     const auto* recheck = static_cast<BackupRecheckContext*>(context);
-    recheck_backup_group(recheck->group.lock());
+    recheck_backup_group_impl(recheck->group.lock(), recheck->reason);
 }
 
 void dispatch_backup_recheck(void* context) noexcept
@@ -1235,26 +1248,28 @@ void dispatch_backup_recheck(void* context) noexcept
     }
     if (!submitted) {
         std::lock_guard lock(group->mutex);
-        group->backup_recheck_scheduled = false;
+        backup_recheck_pending(*group, recheck->reason) = false;
     }
 }
 
 void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
-    std::uint64_t delay_microseconds) noexcept
+    std::uint64_t delay_microseconds, BackupRecheck reason) noexcept
 {
     {
         std::lock_guard lock(group->mutex);
-        if (group->closed || group->backup_recheck_scheduled) {
+        auto& pending = backup_recheck_pending(*group, reason);
+        if (group->closed || pending) {
             return;
         }
-        group->backup_recheck_scheduled = true;
+        pending = true;
     }
     bool scheduled = false;
     try {
         const auto scheduler = acquire_runtime_scheduler();
         const auto executor = acquire_runtime_work_executor();
         if (scheduler != nullptr && executor != nullptr) {
-            auto context = std::make_shared<BackupRecheckContext>(group);
+            auto context =
+                std::make_shared<BackupRecheckContext>(group, reason);
             const auto deadline = std::chrono::steady_clock::now()
                 + std::chrono::microseconds {delay_microseconds};
             scheduled =
@@ -1272,7 +1287,7 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
     if (!scheduled) {
         // Fail open to the send-driven decision.
         std::lock_guard lock(group->mutex);
-        group->backup_recheck_scheduled = false;
+        backup_recheck_pending(*group, reason) = false;
     }
 }
 
@@ -1281,7 +1296,7 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
 void schedule_backup_join_recheck(
     const std::shared_ptr<GroupRecord>& group) noexcept
 {
-    schedule_backup_recheck(group, 0U);
+    schedule_backup_recheck(group, 0U, BackupRecheck::join);
 }
 
 int send_group_message_implementation(

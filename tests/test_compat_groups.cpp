@@ -5298,6 +5298,12 @@ TEST(compat_backup_group_join_replays_suffix_after_eviction_during_handshake)
 TEST(compat_backup_group_cold_join_replays_without_an_application_send)
 {
     BackupReplayJoinFixture f;
+    {
+        // A prior authority's response recheck can still be queued much
+        // later than the new connection's replay deadline.
+        std::lock_guard lock(f.record->mutex);
+        f.record->backup_recheck_scheduled = true;
+    }
     REQUIRE_EQ(srt_send(f.group, "a", 1), 1);
     REQUIRE_EQ(srt_send(f.group, "b", 1), 1);
     REQUIRE_EQ(srt_close(f.first), 0);

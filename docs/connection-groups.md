@@ -477,8 +477,8 @@ Replay is limited to:
 
 A newly connected Backup member joins at the oldest retained, unacknowledged
 sequence and catches up without waiting for another application send when the
-old authority is gone. If the replay buffer evicts that starting sequence during
-the handshake, the new member sends a sequence-only drop request for the evicted
+old authority is gone. If the replay buffer evicts that starting sequence before
+the new member starts replay, it sends a sequence-only drop request for the evicted
 prefix before replaying the surviving suffix. Other gaps outside retained
 history still fail sender-side failover explicitly. On receive,
 negotiated TLPKTDROP may retire an unrecoverable gap. The group advances past

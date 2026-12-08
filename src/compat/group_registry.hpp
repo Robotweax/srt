@@ -280,6 +280,8 @@ struct GroupRecord {
     // the process scheduler; it runs the send-path failover decision when the
     // application does not send again before the active member's deadline.
     bool backup_recheck_scheduled = false;
+    // Admission has its own slot so an old response deadline cannot delay it.
+    bool backup_join_recheck_scheduled = false;
     std::vector<GroupMemberSnapshot> members;
 };
 
