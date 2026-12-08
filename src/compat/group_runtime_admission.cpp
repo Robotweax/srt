@@ -416,24 +416,24 @@ GroupRuntimeAdmission::RecoveryGuard GroupRuntimeAdmission::try_recover_prefix(
     std::optional<GroupRuntimeSendState::RecoveryKeyLease> key_lease;
     if (result.error == Error::none && binding->schedule_
         && history.sequence_span()) {
-        const auto first =
-            history.group_original_submission(history.first_sequence());
-        if (!first
-            || first->sequence_position < binding->runtime_position_origin_)
-            return RecoveryGuard {Status::invalid};
-        const auto delta =
-            first->sequence_position - binding->runtime_position_origin_;
-        if (delta > std::numeric_limits<std::uint64_t>::max()
-                - binding->source_position_origin_)
-            return RecoveryGuard {Status::invalid};
-        const auto oldest = binding->schedule_->generation_at(
-            binding->source_position_origin_ + delta);
-        const auto newest = runtime->group_send_state_->prepared_key_generation;
-        // No key rollback. A later KM may already have replaced this parity.
-        if (newest >= oldest && newest - oldest >= 2U)
-            return RecoveryGuard {Status::invalid};
-        key_lease = {.generation = oldest,
-            .end_position = history.next_sequence_position()};
+        if (const auto first = history.first_recoverable_group_original()) {
+            if (first->sequence_position < binding->runtime_position_origin_)
+                return RecoveryGuard {Status::invalid};
+            const auto delta =
+                first->sequence_position - binding->runtime_position_origin_;
+            if (delta > std::numeric_limits<std::uint64_t>::max()
+                    - binding->source_position_origin_)
+                return RecoveryGuard {Status::invalid};
+            const auto oldest = binding->schedule_->generation_at(
+                binding->source_position_origin_ + delta);
+            const auto newest =
+                runtime->group_send_state_->prepared_key_generation;
+            // No key rollback. A later KM may already have replaced this parity.
+            if (newest >= oldest && newest - oldest >= 2U)
+                return RecoveryGuard {Status::invalid};
+            key_lease = {.generation = oldest,
+                .end_position = history.next_sequence_position()};
+        }
     }
     if (result.error != Error::none)
         return RecoveryGuard {result.error == Error::buffer_too_small
@@ -499,6 +499,23 @@ void GroupRuntimeAdmission::notify_work(const Binding& binding) noexcept
     }
 }
 
+void GroupRuntimeAdmission::record_overlap_refusal(const Ticket& ticket,
+    const GroupMulticastEmitter::Outcome& outcome) noexcept
+{
+    const auto& binding = ticket.binding;
+    if (ticket.delivery != GroupOriginalDelivery::overlap
+        || !UdpSocket::is_datagram_too_large_error(outcome.system_error)
+        || !binding || outcome.group_id != binding->group_id_
+        || outcome.generation != binding->stream_generation_
+        || outcome.sequence != ticket.original.sequence)
+        return;
+    // The refusal already happened on UDP. Counting it does not depend on
+    // whether the unicast copy is pending, submitted, or acknowledged.
+    if (auto runtime = binding->runtime_.lock())
+        runtime->record_oversize_send_drop(
+            outcome.datagram_size, outcome.system_error);
+}
+
 GroupRuntimeAdmission::Application GroupRuntimeAdmission::try_apply(
     const Ticket& ticket,
     const GroupMulticastEmitter::Outcome& outcome) noexcept
@@ -525,6 +542,10 @@ GroupRuntimeAdmission::Application GroupRuntimeAdmission::try_apply(
         || runtime->peer_closed_ || runtime->broken_)
         return Application::stale;
     if (retire) {
+        if (UdpSocket::is_datagram_too_large_error(outcome.system_error)) {
+            runtime->record_oversize_send_drop(
+                outcome.datagram_size, outcome.system_error);
+        }
         if (!runtime->session_.expire_unsubmitted_group_original(
                 ticket.original, runtime->now_microseconds()))
             return Application::duplicate_or_retired;

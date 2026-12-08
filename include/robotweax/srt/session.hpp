@@ -348,6 +348,8 @@ public:
     [[nodiscard]] SendBuffer::GroupRecovery group_recovery(
         SequenceNumber next, bool apply) noexcept
     {
+        if (compacted_group_gap_)
+            return {.error = Error::invalid_state};
         return apply ? send_buffer_.recover_group_prefix(next)
                      : send_buffer_.group_recovery(next);
     }
@@ -597,6 +599,7 @@ public:
     void enable_tsbpd(std::uint64_t handshake_arrival_microseconds,
         PacketTimestamp handshake_timestamp,
         std::uint32_t delay_microseconds) noexcept;
+    void observe_idle_control_arrival(std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] ReceivedMessageResult pop_message_at(
         std::span<std::byte> destination, std::uint64_t now_microseconds,
         ShortMessageBuffer short_buffer =
@@ -920,7 +923,7 @@ private:
     void append_pending_loss_report(ReliabilityActions& actions,
         bool action_slot_available, std::uint64_t now_microseconds) noexcept;
     void append_pending_drop_requests(ReliabilityActions& actions) noexcept;
-    void compact_file_retired_prefix() noexcept;
+    void compact_file_retired_prefix(bool force_live = false) noexcept;
     void compact_sensor_retired_prefix() noexcept;
     void prune_peer_window_sequence() noexcept;
     void update_loss_timer(
@@ -1030,6 +1033,8 @@ private:
     PacketFilterPolicy packet_filter_policy_{};
     std::uint64_t next_sensor_retirement_repeat_microseconds_ = 0;
     std::optional<DropRequest> file_retired_prefix_;
+    // The last compacted group gap blocks replay until a real peer ACK.
+    std::optional<SequenceNumber> compacted_group_gap_;
     // Expired contiguous prefix detached from the payload ring. Constant
     // storage, bounded sequence distance, single-sequence wire retirements.
     std::optional<SequenceRange> sensor_retired_prefix_;

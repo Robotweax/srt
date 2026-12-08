@@ -6,11 +6,16 @@
 #include "robotweax/srt/handshake_datagram.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <future>
 #include <limits>
 #include <semaphore>
 #include <thread>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#endif
 
 using namespace robotweax::srt;
 using namespace robotweax::srt::compat;
@@ -136,6 +141,7 @@ struct Output {
     std::condition_variable changed;
     std::vector<std::vector<std::byte>> packets;
     Error error = Error::none;
+    int system_error = 0;
     bool partial = false;
     unsigned data_failures = 0;
     static UdpIoResult send(
@@ -151,7 +157,7 @@ struct Output {
             return {.error = Error::would_block};
         }
         if (self.error != Error::none)
-            return {.error = self.error};
+            return {.error = self.error, .system_error = self.system_error};
         return {.bytes_transferred =
                     bytes.size() - static_cast<std::size_t>(self.partial)};
     }
@@ -1844,6 +1850,37 @@ TEST(compat_group_policy_modes_persist_and_preserve_canonical_wire_identity)
         REQUIRE_EQ(a.buffered(), 0U);
         REQUIRE_EQ(f.actor->snapshot().unicast_reservations, 0U);
     }
+}
+
+TEST(compat_group_policy_overlap_records_multicast_pmtu_refusal_once)
+{
+    Fixture f;
+    Receiver overlap(f), multicast(f);
+    REQUIRE_EQ(f.actor->set_delivery(overlap.id, 0, Delivery::overlap).status,
+        Transition::applied);
+    f.output.error = Error::io_error;
+#if defined(_WIN32)
+    f.output.system_error = WSAEMSGSIZE;
+#else
+    f.output.system_error = EMSGSIZE;
+#endif
+    REQUIRE_EQ(f.send(), Status::accepted);
+    overlap.exchange_keys(true);
+    REQUIRE_EQ(overlap.data_attempts.size(), 1U);
+    overlap.ack(initial.next(), true);
+    REQUIRE_EQ(overlap.buffered(), 0U);
+    f.pump();
+    f.pump();
+    for (auto* receiver : {&overlap, &multicast}) {
+        const auto stats = receiver->runtime->pmtu_statistics();
+        REQUIRE_EQ(stats.oversize_send_drops, 1U);
+        REQUIRE_EQ(
+            stats.last_refused_bytes, packet_header_size + payload.size());
+        REQUIRE_EQ(stats.last_system_error,
+            static_cast<std::uint32_t>(f.output.system_error));
+    }
+    REQUIRE_EQ(f.output.size(), 1U);
+    REQUIRE_EQ(f.actor->snapshot().detached_members, 0U);
 }
 
 TEST(
@@ -3928,6 +3965,37 @@ TEST(
         REQUIRE_EQ(f.bridge->snapshot().overlap_expirations, 1U);
         REQUIRE_EQ(f.f.actor->snapshot().unicast_reservations, 1U);
     }
+}
+TEST(hybrid_return_sender_keeps_unicast_reservation_when_recovery_has_expired)
+{
+    BridgeFixture f(256, true, 1, {}, return_policy());
+    to_unicast(f);
+    ready(f, 2, 1, hb::Mode::overlap);
+    REQUIRE_EQ(f.reply().mode, hb::Mode::overlap);
+
+    // The overlap has two queued unicast originals. The first TTL makes the
+    // replay prefix unusable at the runtime clock without draining either.
+    REQUIRE_EQ(f.f.send(f.f.origin + 6ms), Status::accepted);
+    REQUIRE_EQ(f.f.send(f.f.origin + 8ms), Status::accepted);
+    f.f.pump();
+    f.receiver.now = 7000;
+    REQUIRE_EQ(f.receiver.buffered(), 2U);
+    ready(f, 3, 2, hb::Mode::multicast, 0, 2);
+    REQUIRE_EQ(f.reply().mode, hb::Mode::multicast);
+    REQUIRE_EQ(f.f.actor->snapshot().unicast_members, 0U);
+    REQUIRE_EQ(f.f.actor->snapshot().unicast_reservations, 1U);
+
+    Receiver other(f.f, 8, true, initial.advanced(2));
+    REQUIRE_EQ(f.f.actor->set_delivery(other.id, 0, Delivery::unicast).status,
+        Transition::full);
+    f.receiver.now = 9000;
+    for (int step = 0; step < 2; ++step)
+        (void)f.receiver.runtime->poll();
+    REQUIRE_EQ(f.receiver.buffered(), 0U);
+    f.f.pump();
+    REQUIRE_EQ(f.f.actor->snapshot().unicast_reservations, 0U);
+    REQUIRE_EQ(f.f.actor->set_delivery(other.id, 0, Delivery::unicast).status,
+        Transition::applied);
 }
 TEST(
     hybrid_return_sender_rejects_wrong_boundary_short_stale_or_out_of_horizon_coverage)

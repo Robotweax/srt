@@ -94,6 +94,36 @@ TEST(listener_cookie_siphash_matches_the_standard_vectors)
                0xa129'ca61'49be'45e5ULL);
 }
 
+TEST(rendezvous_cookie_siphash_depends_on_secret_key_and_endpoints)
+{
+    std::array<std::byte, 16> first_key {};
+    std::array<std::byte, 16> second_key {};
+    for (std::size_t index = 0; index < first_key.size(); ++index) {
+        first_key[index] = static_cast<std::byte>(index + 1U);
+        second_key[index] = static_cast<std::byte>(index + 17U);
+    }
+    const auto local = IpEndpoint::loopback(40'001U);
+    const auto peer = IpEndpoint::loopback(40'002U);
+
+    const std::uint32_t first =
+        detail::rendezvous_cookie_siphash24(1234U, local, peer, 99U, first_key);
+    const std::uint32_t repeated =
+        detail::rendezvous_cookie_siphash24(1234U, local, peer, 99U, first_key);
+    const std::uint32_t rekeyed = detail::rendezvous_cookie_siphash24(
+        1234U, local, peer, 99U, second_key);
+    const std::uint32_t other_peer = detail::rendezvous_cookie_siphash24(
+        1234U, local, IpEndpoint::loopback(40'003U), 99U, first_key);
+    const std::uint32_t other_window = detail::rendezvous_cookie_siphash24(
+        1234U, local, peer, 100U, first_key);
+
+    REQUIRE(first != 0U);
+    REQUIRE_EQ(first, repeated);
+    REQUIRE(rekeyed != 0U);
+    REQUIRE(first != rekeyed);
+    REQUIRE(first != other_peer);
+    REQUIRE(first != other_window);
+}
+
 TEST(listener_handshake_router_selects_hsv5_without_connection_state)
 {
     constexpr std::uint64_t window = 42U;

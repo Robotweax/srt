@@ -26,6 +26,10 @@ namespace detail {
 listener_cookie_siphash24(std::span<const std::byte> message,
                           const std::array<std::byte, 16>& key) noexcept;
 
+[[nodiscard]] std::uint32_t rendezvous_cookie_siphash24(std::uint32_t socket_id,
+    IpEndpoint local, IpEndpoint peer, std::uint64_t time_window,
+    const std::array<std::byte, 16>& key) noexcept;
+
 } // namespace detail
 
 // The version-4 discovery packet is shared by both protocol generations.
