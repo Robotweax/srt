@@ -285,10 +285,8 @@ with the same delivered rate within two points. Its CPU time is not lower at 5
 and 8 Mbit/s, and whether the fewer wake-ups save energy is not measured, so it
 stays off.
 
-This is covered by deterministic unit tests of the pacer and the connection
-runtime only. It has not been measured on any device: no wake-up, CPU, energy
-or network result exists for it, and wake-ups from sources other than pacing
-are not reduced by it. The setting is not a public socket option.
+Wake-ups from sources other than pacing are not reduced by coalescing, and the
+setting is not a public socket option.
 
 Android consumers must package the matching shared C++ runtime and link Crypto
 and all transitive dependencies. iOS consumers must link matching target libraries;
