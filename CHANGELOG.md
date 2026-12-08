@@ -7,16 +7,19 @@ version returned by `srt_getversion()`.
 ## 0.4.0 (unreleased)
 
 - Close: after the final ACK, SHUTDOWN is sent straight to the socket, as in
-  Haivision SRT, and retried alone for up to 10 ms when the UDP send buffer
-  is full. Before, it could queue behind DATA waiting for the socket and be
-  dropped with it, so a send-only Live peer closing under load reached the
-  other side only at its idle timeout (at least 5 s) and was reported as a
-  lost connection. Data still queued at close is dropped, and a final ACK
-  that cannot be sent still prevents SHUTDOWN, as before.
-- Coordinated multicast: originals that expired or ran out of send attempts
-  and were retired by the members are counted as `retired_completions` in the
-  coordinator snapshot, not as abandoned completions, which now count only
-  real failures.
+  Haivision SRT. Close drops queued DATA before sending either control. If
+  the UDP send buffer is full, close retries SHUTDOWN for up to 10 ms when
+  running off the scheduler shard. If the executor cannot accept a
+  shard-initiated close, the shard attempts each control once. SHUTDOWN
+  still requires any pending final ACK to reach UDP first.
+- Coordinated multicast: the coordinator snapshot adds one
+  `retired_completions` count per member that retires an expired or
+  retry-exhausted original. `abandoned_completions` includes failed member
+  completions and pending member completions discarded at coordinator close.
+- pkg-config: a static build's `robotweax-srt.pc` now lists the C++ runtime
+  (for example `-lstdc++` or `-lc++`) in `Libs.private`, so a C program can
+  link the static library with `pkg-config --static --libs robotweax-srt`
+  and the C compiler. Before, the link failed with undefined C++ symbols.
 - Haivision SRT 1.5.7 alignment for three API results:
   - `srt_sendmsg2` rejects a non-zero `srctime` earlier than the start time
     that `srt_connection_time` reports with `SRT_EINVALMSGAPI`. Bonding

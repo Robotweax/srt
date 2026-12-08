@@ -218,21 +218,19 @@ export PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 cc -std=c11 app.c $(pkg-config --cflags --libs robotweax-srt) -o app
 ```
 
-For a **static-library installation**, compile the source as C and use the
-C++ compiler driver for the final link:
+For a **static-library installation**, use the C driver with the full
+static dependency list:
 
 ```sh
 cc -std=c11 $(pkg-config --cflags robotweax-srt) -c app.c -o app.o
-c++ app.o $(pkg-config --static --libs robotweax-srt) -o app
+cc app.o $(pkg-config --static --libs robotweax-srt) -o app
 ```
 
-`--static` supplies the package's private OpenSSL and platform dependencies;
-it does not select a C++ runtime or force the linker to prefer `librobotweax-srt.a` over
-a shared library in the same search directory. Use a static-only installation
-for this recipe. The C and C++ compiler drivers must use a compatible toolchain
-and target architecture. Do not compile the `.c` source as C++ merely to obtain
-the runtime; link its C object with `c++` instead. A CMake C-only target can
-likewise set `LINKER_LANGUAGE CXX` in a project enabling both `C` and `CXX`.
+`--static` supplies private dependencies, including the C++ runtime for
+GCC- and Clang-compatible toolchains. Use a static-only installation to
+select the archive. The C and C++ drivers must target the same architecture.
+Custom toolchains can set `ROBOTWEAX_SRT_PKGCONFIG_CXX_LIBS` to the exact
+runtime linker flags, including any needed runtime library search paths.
 
 Both recipes require the installed library's runtime dependencies to be
 discoverable when executing `app`; shared installations also require the
