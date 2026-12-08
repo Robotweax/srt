@@ -1673,6 +1673,12 @@ void set_key_material_state_response(
         && (tos != Error::unsupported || options.ip_type_of_service_explicit))
         return fail(tos == Error::unsupported ? SRT_EINVOP : SRT_ESOCKFAIL,
             transmit.last_system_error());
+    if (options.ip_dont_fragment) {
+        const auto df = transmit.set_dont_fragment(true);
+        if (df != Error::none)
+            return fail(df == Error::unsupported ? SRT_EINVOP : SRT_ESOCKFAIL,
+                transmit.last_system_error());
+    }
     const auto local = transmit.local_endpoint();
     if (!local)
         return fail(SRT_ESOCKFAIL, local.system_error);

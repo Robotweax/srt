@@ -463,7 +463,8 @@ public:
         int result, bool broken_connection = false) noexcept;
     void retain_member_receive(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation,
-        const std::shared_ptr<ConnectionRuntime>& runtime) noexcept;
+        const std::shared_ptr<ConnectionRuntime>& runtime,
+        std::size_t maximum_payload_size) noexcept;
     void remove_member(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation,
         RetiredGroupMemberStatistics* retirement = nullptr) noexcept;

@@ -5,6 +5,7 @@
 #include "compat/group_config.hpp"
 #include "compat/group_replay_buffer.hpp"
 #include "compat/epoll.hpp"
+#include "compat/group_io_snapshot_buffer.hpp"
 #include "compat/group_registry.hpp"
 #include "compat/message_io.hpp"
 #include "compat/socket_registry.hpp"
@@ -665,7 +666,7 @@ TEST(compat_group_receive_activity_is_independent_of_logical_delivery)
         SRT_MSGCTRL control = srt_msgctrl_default;
         control.grpdata = data.data();
         control.grpdata_size = data.size();
-        std::array<char, 32> received {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
         REQUIRE_EQ(
             srt_recvmsg2(group, received.data(), received.size(), &control),
             static_cast<int>(payload.size()));
@@ -1419,7 +1420,7 @@ TEST(compat_group_snapshot_filters_pending_and_stale_identities)
                 packet, IpEndpoint::loopback(9'000));
             REQUIRE(robotweax::srt::compat::group_receive_readiness(record)
                     .message_ready);
-            std::array<char, 1> received {};
+            std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
             REQUIRE_EQ(srt_recvmsg(group, received.data(), received.size()), 1);
             REQUIRE_EQ(received[0], 's');
             REQUIRE_EQ(srt_close(group), 0);
@@ -1497,7 +1498,7 @@ TEST(compat_group_pop_refreshes_a_newly_connected_member_without_a_false_edge)
         REQUIRE_EQ(srt_epoll_add_usock(poll, group, &watched), 0);
         SRT_EPOLL_EVENT event {};
         REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 1);
-        std::array<char, 1> received {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
         REQUIRE_EQ(srt_recvmsg(group, received.data(), received.size()), 1);
         // Continuous logical IN must not manufacture a new ET event when
         // the next message becomes reachable during the previous pop.
@@ -1559,7 +1560,7 @@ TEST(compat_group_receive_snapshots_preserve_members_across_inline_boundary)
         REQUIRE_EQ(event.fd, group);
         REQUIRE_EQ(event.events, SRT_EPOLL_IN);
         REQUIRE_EQ(srt_epoll_uwait(eid, &event, 1, 0), 0);
-        std::array<char, 4> received {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
         REQUIRE_EQ(srt_recvmsg2(group, received.data(),
                        static_cast<int>(received.size()), nullptr),
             4);
@@ -1998,7 +1999,7 @@ TEST(compat_group_member_on_second_listener_joins_mirror_admitted_before_bond)
     constexpr char payload[] = "one mirror";
     REQUIRE_EQ(srt_sendmsg(cleanup.group, payload, sizeof(payload), -1, 1),
         static_cast<int>(sizeof(payload)));
-    std::array<char, 64> received {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(srt_recvmsg(cleanup.mirror, received.data(), received.size()),
         static_cast<int>(sizeof(payload)));
     REQUIRE_EQ(std::memcmp(received.data(), payload, sizeof(payload)), 0);
@@ -2193,7 +2194,7 @@ TEST(compat_group_handshakes_keep_one_origin_without_reusing_timeout_budget)
     constexpr char payload[] = "shared group origin";
     REQUIRE_EQ(
         srt_sendmsg(group, payload, sizeof(payload), -1, 1), sizeof(payload));
-    std::array<char, 64> received {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(
         srt_recvmsg(mirror, received.data(), received.size()), sizeof(payload));
     REQUIRE_EQ(std::memcmp(received.data(), payload, sizeof(payload)), 0);
@@ -2394,7 +2395,7 @@ TEST(compat_group_connect_joins_with_unread_messages_across_rollover)
             REQUIRE_EQ(origin, receiver_origin);
         }
 
-        std::array<char, 8> received {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
         SRT_MSGCTRL control = srt_msgctrl_default;
         for (std::size_t index = 0; index < before_join.size(); ++index) {
             REQUIRE_EQ(srt_recvmsg2(cleanup.mirror, received.data(),
@@ -2646,7 +2647,7 @@ TEST(compat_broadcast_group_receives_once_and_discards_path_duplicates)
     first_runtime->process_packet(packet, peer);
     second_runtime->process_packet(packet, peer);
 
-    std::array<char, 32> received{};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     SRT_MSGCTRL control = srt_msgctrl_default;
     REQUIRE_EQ(srt_recvmsg2(group, received.data(),
                    static_cast<int>(received.size()), &control),
@@ -2719,7 +2720,7 @@ TEST(compat_group_receive_withholds_a_message_beyond_the_logical_prefix)
         REQUIRE_EQ(srt_setsockflag(group, SRTO_RCVSYN, &asynchronous,
                        static_cast<int>(sizeof(asynchronous))),
             0);
-        std::array<char, 32> received {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
         SRT_MSGCTRL control = srt_msgctrl_default;
         REQUIRE_EQ(srt_recvmsg2(group, received.data(),
                        static_cast<int>(received.size()), &control),
@@ -3125,7 +3126,7 @@ TEST(compat_group_receive_skips_a_gap_every_member_has_dropped)
         SRT_EPOLL_EVENT event {};
         REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
 
-        std::array<char, 8> buffer {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
         SRT_MSGCTRL control = srt_msgctrl_default;
         // Before the delivery deadline the gap can still be recovered.
         REQUIRE_EQ(srt_recvmsg2(group, buffer.data(), buffer.size(), &control),
@@ -3238,7 +3239,7 @@ TEST(compat_group_receive_preserves_terminal_member_pending_message)
         REQUIRE_EQ(srt_setsockflag(group, SRTO_RCVSYN, &asynchronous,
                        static_cast<int>(sizeof(asynchronous))),
             0);
-        std::array<char, 8> buffer {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
         SRT_MSGCTRL control = srt_msgctrl_default;
         REQUIRE_EQ(srt_recvmsg2(group, buffer.data(), buffer.size(), &control),
             SRT_ERROR);
@@ -3306,7 +3307,7 @@ TEST(compat_group_shared_tsbpd_clock_gates_member_switch_and_late_replay)
             primary_clock.now_microseconds = first_deadline;
             inject(
                 primary_runtime, sequence, rollover ? 0xffff'fff0U : 10'000U);
-            std::array<char, 8> buffer {};
+            std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
             SRT_MSGCTRL first = srt_msgctrl_default;
             REQUIRE_EQ(
                 srt_recvmsg2(group, buffer.data(), buffer.size(), &first), 1);
@@ -3451,15 +3452,16 @@ TEST(compat_group_tsbpd_rtt_defaults_cannot_shift_the_shared_clock)
             }
             for (;;) {
                 std::uint32_t payload = 0;
+                std::array<char, SRT_LIVE_DEF_PLSIZE> input {};
                 SRT_MSGCTRL control = srt_msgctrl_default;
                 const int received =
-                    srt_recvmsg2(group, reinterpret_cast<char*>(&payload),
-                        sizeof(payload), &control);
+                    srt_recvmsg2(group, input.data(), input.size(), &control);
                 if (received == SRT_ERROR) {
                     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
                     break;
                 }
                 REQUIRE_EQ(received, static_cast<int>(sizeof(payload)));
+                std::memcpy(&payload, input.data(), sizeof(payload));
                 REQUIRE_EQ(payload, delivered);
                 REQUIRE(delivered < count);
                 const auto nominal = 160'000ULL + delivered * 1'000ULL;
@@ -3542,7 +3544,7 @@ TEST(compat_group_receive_preserves_deadline_when_member_joins_after_pop)
             barrier.joined.set_value();
             return true;
         });
-        std::array<char, 8> buffer {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
         SRT_MSGCTRL first = srt_msgctrl_default;
         REQUIRE_EQ(
             srt_recvmsg2(group, buffer.data(), buffer.size(), &first), 1);
@@ -3612,7 +3614,7 @@ TEST(compat_broadcast_group_receive_wakes_at_the_tsbpd_deadline)
         + std::chrono::microseconds {packet_time
             + static_cast<std::int64_t>(receive_delay_milliseconds) * 1'000};
 
-    std::array<char, 32> received{};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(srt_recvmsg2(group, received.data(),
                    static_cast<int>(received.size()), nullptr),
         static_cast<int>(payload.size()));
@@ -3774,7 +3776,7 @@ TEST(compat_group_receive_drains_a_terminal_member_after_tsbpd)
         runtime->process_packet(shutdown, IpEndpoint::loopback(9'000));
         REQUIRE_EQ(srt_getsockstate(member), SRTS_BROKEN);
 
-        std::array<char, payload.size()> received {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
         REQUIRE_EQ(srt_recvmsg(group, received.data(),
                        static_cast<int>(received.size())),
             SRT_ERROR);
@@ -3786,7 +3788,7 @@ TEST(compat_group_receive_drains_a_terminal_member_after_tsbpd)
         REQUIRE_EQ(srt_recvmsg(group, short_buffer.data(),
                        static_cast<int>(short_buffer.size())),
             SRT_ERROR);
-        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ELARGEMSG);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
         REQUIRE_EQ(srt_recvmsg(group, received.data(),
                        static_cast<int>(received.size())),
             static_cast<int>(payload.size()));
@@ -4495,7 +4497,7 @@ TEST(compat_broadcast_group_rebases_and_deduplicates_a_late_receiver_member)
     constexpr std::array<std::byte, 3> prefix{
         std::byte{'o'}, std::byte{'n'}, std::byte{'e'}};
     inject(first_runtime, SequenceNumber{initial_sequence}, 1, prefix);
-    std::array<char, 32> received{};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(srt_recv(group, received.data(),
                    static_cast<int>(received.size())),
         static_cast<int>(prefix.size()));
@@ -6149,7 +6151,7 @@ TEST(compat_backup_group_receives_from_the_running_path)
     active_runtime->process_packet(
         packet, IpEndpoint::loopback(9'000));
 
-    std::array<char, 32> received{};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     std::array<SRT_SOCKGROUPDATA, 2> data{};
     SRT_MSGCTRL control = srt_msgctrl_default;
     control.grpdata = data.data();
@@ -6481,11 +6483,12 @@ TEST(compat_backup_group_member_stability_replay_preserves_ordered_payload)
             f.clock.now_microseconds += 10'000;
         }
         REQUIRE_EQ(forwarded, packets);
-        char value = 0;
+        std::array<char, SRT_LIVE_DEF_PLSIZE> input {};
         SRT_MSGCTRL control = srt_msgctrl_default;
-        while (srt_recvmsg2(receiver, &value, 1, &control) == 1) {
+        while (
+            srt_recvmsg2(receiver, input.data(), input.size(), &control) == 1) {
             REQUIRE(delivered < sent.size());
-            REQUIRE_EQ(value, sent[delivered]);
+            REQUIRE_EQ(input[0], sent[delivered]);
             REQUIRE_EQ(control.pktseq,
                 static_cast<std::int32_t>(
                     f.initial.advanced(delivered).value()));
@@ -6572,18 +6575,19 @@ TEST(
         REQUIRE_EQ(srt_bstats(alternate, &statistics, 0), 0);
         REQUIRE_EQ(statistics.pktRcvDropTotal, 3);
 
-        char value = 0;
-        REQUIRE_EQ(srt_recvmsg(group, &value, 1), SRT_ERROR);
+        std::array<char, SRT_LIVE_DEF_PLSIZE> input {};
+        REQUIRE_EQ(srt_recvmsg(group, input.data(), input.size()), SRT_ERROR);
         REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
         clock.now_microseconds = 500'000;
         for (std::uint32_t i = 0; i < 4; ++i) {
             SRT_MSGCTRL control = srt_msgctrl_default;
-            REQUIRE_EQ(srt_recvmsg2(group, &value, 1, &control), 1);
-            REQUIRE_EQ(value, static_cast<char>('a' + i));
+            REQUIRE_EQ(
+                srt_recvmsg2(group, input.data(), input.size(), &control), 1);
+            REQUIRE_EQ(input[0], static_cast<char>('a' + i));
             REQUIRE_EQ(control.pktseq,
                 static_cast<std::int32_t>(initial.advanced(i).value()));
         }
-        REQUIRE_EQ(srt_recvmsg(group, &value, 1), SRT_ERROR);
+        REQUIRE_EQ(srt_recvmsg(group, input.data(), input.size()), SRT_ERROR);
         REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
         REQUIRE_EQ(srt_bstats(group, &statistics, 0), 0);
         REQUIRE_EQ(statistics.pktRecvUniqueTotal, 4);
@@ -7403,7 +7407,7 @@ TEST(compat_group_epoll_rearms_in_after_drain_and_refill)
         inject(initial, 1);
         REQUIRE_EQ(srt_epoll_uwait(eid, &event, 1, 0), 1);
         REQUIRE_EQ(event.events, SRT_EPOLL_IN);
-        std::array<char, 8> buffer {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
         REQUIRE_EQ(srt_recvmsg(group, buffer.data(), buffer.size()), 1);
         inject(initial.next(), 2);
         REQUIRE_EQ(srt_epoll_uwait(eid, &event, 1, 0), 1);
@@ -7464,7 +7468,7 @@ TEST(compat_group_epoll_waits_for_logical_receive_prefix)
             std::byte {'a'});
         inject(later, first_sequence.advanced(2), 2,
             robotweax::srt::MessageBoundary::solo, std::byte {'b'});
-        std::array<char, 8> buffer {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
         REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
         REQUIRE_EQ(srt_recvmsg(group, buffer.data(), buffer.size()), SRT_ERROR);
         REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
@@ -7542,7 +7546,7 @@ TEST(compat_group_receive_skips_expired_gap_with_unused_standby)
         SRT_EPOLL_EVENT event {};
         REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
 
-        std::array<char, 8> buffer {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
         SRT_MSGCTRL control = srt_msgctrl_default;
         // Before the delivery deadline the gap can still be recovered.
         REQUIRE_EQ(srt_recvmsg2(group, buffer.data(), buffer.size(), &control),
@@ -7647,7 +7651,7 @@ TEST(compat_group_receive_observes_terminal_without_state_getter)
         shutdown.payload = shutdown_padding;
         runtime->process_packet(shutdown, IpEndpoint::loopback(9'000));
 
-        std::array<char, payload.size()> received {};
+        std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
         REQUIRE_EQ(srt_recvmsg(group, received.data(),
                        static_cast<int>(received.size())),
             SRT_ERROR);
@@ -7659,7 +7663,7 @@ TEST(compat_group_receive_observes_terminal_without_state_getter)
         REQUIRE_EQ(srt_recvmsg(group, short_buffer.data(),
                        static_cast<int>(short_buffer.size())),
             SRT_ERROR);
-        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ELARGEMSG);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
         std::array<SRT_SOCKGROUPDATA, 1> group_data {};
         SRT_MSGCTRL control = srt_msgctrl_default;
         control.grpdata = group_data.data();
@@ -7731,7 +7735,7 @@ TEST(compat_group_epoll_delays_terminal_error_until_buffered_delivery)
             REQUIRE_EQ(srt_epoll_add_usock(poll, group, &watched), 0);
             SRT_EPOLL_EVENT event {};
             REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
-            std::array<char, 8> buffer {};
+            std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
             REQUIRE_EQ(
                 srt_recvmsg(group, buffer.data(), buffer.size()), SRT_ERROR);
             REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
@@ -7774,7 +7778,7 @@ TEST(compat_group_epoll_and_receive_wake_when_group_closes)
         REQUIRE_EQ(srt_epoll_add_usock(poll, group, &watched), 0);
 
         auto receive = std::async(std::launch::async, [group] {
-            std::array<char, 8> buffer {};
+            std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
             const int result = srt_recvmsg(group, buffer.data(), buffer.size());
             return std::pair {result, srt_getlasterror(nullptr)};
         });
@@ -8077,7 +8081,7 @@ TEST(compat_group_terminal_gap_keeps_future_messages_before_replacement_floor)
             REQUIRE_EQ(srt_epoll_add_usock(poll, group, &watched), 0);
             SRT_EPOLL_EVENT event {};
             REQUIRE_EQ(srt_epoll_uwait(poll, &event, 1, 0), 0);
-            std::array<char, 8> buffer {};
+            std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
             SRT_MSGCTRL control = srt_msgctrl_default;
             REQUIRE_EQ(
                 srt_recvmsg2(group, buffer.data(), buffer.size(), &control),
@@ -8602,10 +8606,12 @@ TEST(compat_group_closed_member_retains_due_and_future_prefix)
                 REQUIRE(old_record != nullptr);
                 GroupRegistry::instance().retain_member_receive(group,
                     record->generation + 1, old_socket,
-                    old_record->member_generation, old);
+                    old_record->member_generation, old,
+                    old_record->public_options.maximum_payload_size);
                 GroupRegistry::instance().retain_member_receive(group,
                     record->generation, old_socket,
-                    old_record->member_generation + 1, old);
+                    old_record->member_generation + 1, old,
+                    old_record->public_options.maximum_payload_size);
                 REQUIRE(record->retained_receive == nullptr);
                 const bool synchronous = false;
                 REQUIRE_EQ(srt_setsockflag(group, SRTO_RCVSYN, &synchronous,
@@ -8624,7 +8630,7 @@ TEST(compat_group_closed_member_retains_due_and_future_prefix)
                 std::size_t count = 0;
                 REQUIRE_EQ(srt_group_data(group, nullptr, &count), 0);
                 REQUIRE_EQ(count, 1U);
-                std::array<char, 8> buffer {};
+                std::array<char, SRT_LIVE_DEF_PLSIZE> buffer {};
                 SRT_MSGCTRL control = srt_msgctrl_default;
                 REQUIRE_EQ(
                     srt_recvmsg2(group, buffer.data(), buffer.size(), &control),
@@ -8708,7 +8714,7 @@ TEST(compat_group_receive_racing_member_close_preserves_exact_prefix)
             (void)srt_close(old_socket);
         });
         for (unsigned offset = 0; offset < 3; ++offset) {
-            std::array<char, 1> output {};
+            std::array<char, SRT_LIVE_DEF_PLSIZE> output {};
             REQUIRE_EQ(srt_recvmsg(group, output.data(), output.size()), 1);
             REQUIRE_EQ(output[0], static_cast<char>('a' + offset));
         }
@@ -8762,7 +8768,7 @@ TEST(compat_group_closed_fragment_keeps_shared_clock_and_small_buffer_retry)
     REQUIRE_EQ(
         srt_setsockflag(group, SRTO_RCVSYN, &synchronous, sizeof(synchronous)),
         0);
-    std::array<char, 4> output {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> output {};
     SRT_MSGCTRL control = srt_msgctrl_default;
     clock.now_microseconds = 309'999;
     REQUIRE_EQ(
@@ -8770,10 +8776,11 @@ TEST(compat_group_closed_fragment_keeps_shared_clock_and_small_buffer_retry)
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
     clock.now_microseconds = 310'000;
     REQUIRE_EQ(srt_recvmsg2(group, output.data(), 3, &control), SRT_ERROR);
-    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ELARGEMSG);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
     REQUIRE_EQ(record->next_receive_sequence, first.value());
     REQUIRE_EQ(srt_recvmsg2(group, output.data(), output.size(), &control), 4);
-    REQUIRE_EQ(output, (std::array<char, 4> {'a', 'b', 'a', 'b'}));
+    constexpr std::array expected {'a', 'b', 'a', 'b'};
+    REQUIRE(std::equal(expected.begin(), expected.end(), output.begin()));
     REQUIRE_EQ(control.msgno, 7);
     REQUIRE_EQ(control.pktseq, static_cast<std::int32_t>(first.value()));
     REQUIRE_EQ(control.srctime, epoch + 310'000);
@@ -9038,7 +9045,7 @@ TEST(compat_group_retained_prefix_expiry_drops_data_and_keeps_group_usable)
         const auto poll = srt_epoll_create();
         const int flags = SRT_EPOLL_IN | SRT_EPOLL_ERR;
         REQUIRE_EQ(srt_epoll_add_usock(poll, group, &flags), 0);
-        std::array<std::byte, 1> output {};
+        std::array<std::byte, SRT_LIVE_DEF_PLSIZE> output {};
         if (expire) {
             clock.now_microseconds =
                 GroupReceiveRetention::maximum_age_microseconds - 1U;
@@ -9154,7 +9161,7 @@ TEST(compat_group_receive_control_reads_only_metadata_buffer_inputs)
             std::memset(&control, 0xa5, sizeof(control));
             control.grpdata = metadata.data();
             control.grpdata_size = capacity;
-            std::array<char, 8> output {};
+            std::array<char, SRT_LIVE_DEF_PLSIZE> output {};
             REQUIRE_EQ(
                 srt_sendmsg2(group, output.data(), 1, &control), SRT_ERROR);
             REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
@@ -9518,4 +9525,132 @@ TEST(investigation_hybrid_source_port_and_original_data_merge)
         REQUIRE_EQ(receiver.receive_message(output, false, 0).status,
             compat::MessageIoStatus::would_block);
     }
+}
+
+TEST(
+    compat_group_receive_truncates_peer_oversize_live_message_at_member_payload_size)
+{
+    for (const bool retire_member_first : {false, true}) {
+        REQUIRE_EQ(srt_startup(), 0);
+        const SRTSOCKET group = srt_create_group(SRT_GTYPE_BROADCAST);
+        REQUIRE(group != SRT_INVALID_SOCK);
+        const bool nonblocking = false;
+        REQUIRE_EQ(srt_setsockflag(
+                       group, SRTO_RCVSYN, &nonblocking, sizeof(nonblocking)),
+            0);
+        const auto record =
+            robotweax::srt::compat::GroupRegistry::instance().find(group);
+        REQUIRE(record != nullptr);
+        const robotweax::srt::SequenceNumber first_seq {
+            record->initial_sequence};
+        TestClock clock {
+            .channel =
+                std::make_shared<robotweax::srt::compat::DatagramChannel>()};
+        clock.channel->set_send_hook_for_testing(accept_test_datagram, nullptr);
+        const auto origin =
+            robotweax::srt::compat::ConnectionRuntime::Clock::now();
+        const SRTSOCKET member = srt_create_socket();
+        auto runtime = attach_group_runtime(group, member, first_seq.value(), 1,
+            &clock, 0, true, 20, origin, record);
+        REQUIRE(runtime != nullptr);
+        // The group template stays at 1316. A member can override it or
+        // negotiate a lower effective limit before receiving data.
+        constexpr std::size_t member_payload_size = 1200;
+        const auto member_record = SocketRegistry::instance().find(member);
+        REQUIRE(member_record);
+        {
+            std::lock_guard lock(member_record->mutex);
+            member_record->public_options.maximum_payload_size =
+                member_payload_size;
+        }
+
+        std::array<std::byte, 1328> oversized {};
+        oversized.fill(std::byte {'A'});
+        std::array<std::byte, 200> followup {};
+        followup.fill(std::byte {'B'});
+
+        robotweax::srt::PacketView first;
+        first.kind = robotweax::srt::PacketKind::data;
+        first.data.sequence = first_seq;
+        first.data.message_number = 1;
+        first.data.boundary = robotweax::srt::MessageBoundary::solo;
+        first.data.in_order = true;
+        first.data.timestamp = robotweax::srt::PacketTimestamp {0};
+        first.payload = oversized;
+        runtime->process_packet(first, IpEndpoint::loopback(9'000));
+
+        robotweax::srt::PacketView second = first;
+        second.data.sequence = first_seq.advanced(1);
+        second.data.message_number = 2;
+        second.payload = followup;
+        runtime->process_packet(second, IpEndpoint::loopback(9'000));
+
+        if (retire_member_first) {
+            REQUIRE_EQ(srt_close(member), 0);
+            runtime.reset();
+        }
+
+        clock.now_microseconds = 25'000;
+        // A short buffer fails before consuming the oversized message.
+        std::array<char, 100> too_small {};
+        SRT_MSGCTRL control = srt_msgctrl_default;
+        REQUIRE_EQ(srt_recvmsg2(group, too_small.data(),
+                       static_cast<int>(too_small.size()), &control),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
+
+        // A buffer at the member limit truncates and consumes the oversized
+        // message, even after it has moved into group retention.
+        std::array<char, member_payload_size> local_max {};
+        REQUIRE_EQ(srt_recvmsg2(group, local_max.data(),
+                       static_cast<int>(local_max.size()), &control),
+            static_cast<int>(member_payload_size));
+        REQUIRE(std::all_of(local_max.begin(), local_max.end(), [](char c) {
+            return c == 'A';
+        }));
+        REQUIRE_EQ(control.msgno, 1);
+
+        std::array<char, 200> fits_message {};
+        REQUIRE_EQ(srt_recvmsg2(group, fits_message.data(),
+                       static_cast<int>(fits_message.size()), &control),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
+        REQUIRE_EQ(control.msgno, 1);
+        REQUIRE_EQ(srt_recvmsg2(group, local_max.data(),
+                       static_cast<int>(local_max.size()), &control),
+            200);
+        REQUIRE_EQ(local_max[0], 'B');
+        REQUIRE_EQ(control.msgno, 2);
+
+        if (!retire_member_first) {
+            REQUIRE_EQ(srt_close(member), 0);
+        }
+        REQUIRE_EQ(srt_close(group), 0);
+        REQUIRE_EQ(srt_cleanup(), 0);
+    }
+}
+
+TEST(compat_group_io_snapshot_buffer_move_and_truncate_preserve_invariants)
+{
+    robotweax::srt::compat::GroupIoSnapshotBuffer<int> spilled;
+    for (int i = 0; i < 20; ++i) {
+        spilled.push_back(i + 1);
+    }
+    REQUIRE_EQ(spilled.size(), 20U);
+    spilled.truncate(99);
+    REQUIRE_EQ(spilled.size(), 20U);
+
+    robotweax::srt::compat::GroupIoSnapshotBuffer<int> moved {
+        std::move(spilled)};
+    REQUIRE_EQ(spilled.size(), 0U);
+    REQUIRE(spilled.view().empty());
+    REQUIRE_EQ(moved.size(), 20U);
+    REQUIRE_EQ(moved.view()[19], 20);
+
+    robotweax::srt::compat::GroupIoSnapshotBuffer<int> small;
+    small.push_back(42);
+    moved = std::move(small);
+    REQUIRE_EQ(small.size(), 0U);
+    REQUIRE_EQ(moved.size(), 1U);
+    REQUIRE_EQ(moved.view()[0], 42);
 }

@@ -6045,7 +6045,7 @@ TEST(srt_compat_caller_receives_from_the_conclusion_peer_initial_sequence)
     packet.payload = payload;
     caller_runtime->process_packet(packet,
         robotweax::srt::IpEndpoint::loopback(ntohs(listener_name.sin_port)));
-    std::array<char, payload.size()> received {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(
         srt_recv(caller, received.data(), static_cast<int>(received.size())),
         static_cast<int>(payload.size()));
@@ -8035,7 +8035,7 @@ TEST(srt_compat_receive_control_is_output_only)
     runtime->process_packet(packet, peer);
     SRT_MSGCTRL control;
     std::memset(&control, 0xa5, sizeof(control));
-    std::array<char, 8> output {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> output {};
     REQUIRE_EQ(srt_sendmsg2(socket, output.data(), 1, &control), SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
     REQUIRE_EQ(srt_recvmsg2(socket, output.data(), output.size(), &control), 2);
@@ -8627,7 +8627,7 @@ void exercise_duplicate_handoff(bool late_duplicate)
     REQUIRE_EQ(
         srt_sendmsg(cleanup.caller, payload.data(), payload.size(), -1, 1),
         static_cast<int>(payload.size()));
-    std::array<char, 32> received {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(srt_recvmsg(cleanup.accepted, received.data(), received.size()),
         static_cast<int>(payload.size()));
     REQUIRE(std::equal(payload.begin(), payload.end(), received.begin()));
