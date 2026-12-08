@@ -6,8 +6,8 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
-- Live: the TSBPD drift tracer no longer corrects clock drift that is not
-  there. It averaged arrival samples that include the receive path's dispatch
+- Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
+  tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about
   0.15 to 0.85 ms some 1000 packets in, and a receiver stall of a few seconds
   moved it by up to 5 ms. Relays forwarding `srctime` passed each move on.
@@ -25,6 +25,77 @@ version returned by `srt_getversion()`.
   `srt_connect_callback` should watch for `SRT_EPOLL_OUT | SRT_EPOLL_ERR` and
   use `srt_getsockstate` to confirm `SRTS_CONNECTED` before proceeding. A failed
   connection can also report `SRT_EPOLL_OUT`.
+  `srt_connect_callback` can now also be installed, replaced or cleared on a
+  socket that is connecting or connected, as in Haivision SRT 1.5.7; before,
+  only an unconnected socket was accepted
+  ([#580](https://github.com/Robotweax/srt/pull/580)).
+- **Security — Rendezvous cookies
+  ([#578](https://github.com/Robotweax/srt/pull/578)):** Rendezvous handshake
+  cookies are now SipHash-2-4 keyed by a fresh CSPRNG secret, like listener
+  cookies, instead of an unkeyed hash of the endpoints, socket ID and minute.
+  An attacker could previously predict them from public values. If the random
+  source fails, a Rendezvous `srt_connect` now fails with `SRT_ESYSOBJ`. The
+  wire format is unchanged.
+- Epoll ([#580](https://github.com/Robotweax/srt/pull/580)): fix a race in
+  which `SRT_EPOLL_ET` could lose an edge when another thread drained and
+  refilled a socket during the readiness refresh. An external `srt_close`
+  now also waits while a connect or break callback that has already closed its
+  own socket is still running.
+- Live `SRTO_LINGER` close ([#579](https://github.com/Robotweax/srt/pull/579)):
+  with linger enabled, close now also waits for the peer's TSBPD delivery
+  window after the final ACK, still capped by the linger time. Finite transfers
+  to a Haivision receiver (FFmpeg `linger=2`, TSDuck `--linger 2`) previously
+  lost their last `SRTO_LATENCY` milliseconds. The Live default (linger off)
+  still closes immediately.
+- Live with `SRTO_TSBPDMODE=0`
+  ([#576](https://github.com/Robotweax/srt/pull/576)): the socket still
+  announces that it sends with TSBPD timestamps and only stops requesting
+  TSBPD on receive, as Haivision SRT does. Before, a peer that wanted TSBPD
+  (for example a player connecting to an SRS server with `tsbpdmode off`)
+  negotiated it off.
+- Encryption ([#575](https://github.com/Robotweax/srt/pull/575)): an encrypted
+  socket that only receives no longer sends its own directional KMREQ right
+  after the handshake. It is sent when the application first queues data or
+  sets `SRTO_SENDER=1`. Receive-only endpoints with gosrt peers no longer
+  receive an unsolicited key exchange, and they stop polling every 1 ms for it.
+  Until then such a socket reports `SRTO_SNDKMSTATE` as `SRT_KM_S_SECURING`.
+- Backup groups ([#574](https://github.com/Robotweax/srt/pull/574)): a
+  replacement member that joins after the only active link failed now starts
+  at the oldest unacknowledged message still held for replay, not at the next
+  new sequence, so messages sent during the outage are replayed instead of
+  dropped. Messages already evicted from the 8,192-message replay buffer still
+  cannot be replayed.
+- Live sender and multicast recovery
+  ([#581](https://github.com/Robotweax/srt/pull/581)): a standard Live sender
+  whose ring fills with expired `msgttl` or retired multicast entries now
+  compacts them and acknowledges an immediate DROPREQ, so it keeps making
+  progress as Haivision SRT does. Coordinated multicast prefix recovery and
+  Hybrid return skip originals that were never sent. KMREQ, KMRSP, FEC control
+  and late CONCLUSION packets now keep the TSBPD wrap epoch current.
+  `SRTO_PACKETFILTER` now rejects an out-of-range FEC geometry when only `cols`
+  or only `rows` is given (for example `fec,cols:200`) with `SRT_EINVPARAM`,
+  at `srt_setsockflag` time. Fix a loss-list case in which removals across
+  several sequence cycles could drop a later entry early. `docs/statistics.md`
+  now states that `byteAvailSndBuf` is the instantaneous free capacity.
+- Statistics ([#577](https://github.com/Robotweax/srt/pull/577)):
+  `pktRcvRetrans` no longer counts received FEC parity packets that carry the
+  retransmission flag (as gosrt sends them); only retransmitted media packets
+  are counted.
+- Don't-Fragment and path MTU
+  ([#572](https://github.com/Robotweax/srt/pull/572)):
+  `SRTO_ROBOTWEAX_DONTFRAG=1` now works on IPv6 sockets on macOS and iOS and
+  sets both IPv4 and IPv6 Don't-Fragment on Windows dual-stack sockets. A
+  socket adopted with `srt_bind_acquire` reports its real Don't-Fragment state.
+  Multicast listeners apply Don't-Fragment to their transmit channel, and
+  `EMSGSIZE` on multicast egress is treated as a dropped oversize datagram,
+  recorded in `SRTO_ROBOTWEAX_PMTU_STATS`, without breaking the connection or
+  detaching group members.
+- Hybrid multicast ([#582](https://github.com/Robotweax/srt/pull/582)): a
+  dual-stack caller (`[::]`) can now attach to an IPv4 multicast listener;
+  IPv4-mapped peer addresses are normalised. Startup options with a poll
+  interval not shorter than the detector sample gap are rejected. Unencrypted
+  in-place passthrough no longer copies over itself, and Mbed TLS reports
+  too-short key-wrap input with the same error as the other providers.
 - Path MTU / Don't-Fragment options and RTP-over-SRT tooling
   ([#562](https://github.com/Robotweax/srt/pull/562)): add
   `SRTO_ROBOTWEAX_DONTFRAG` (`0x01000024`), read-only `SRTO_ROBOTWEAX_PMTU_STATS`
