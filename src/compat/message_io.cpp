@@ -122,7 +122,7 @@ struct GroupIoMember {
     bool tsbpd_mode = true;
     bool terminal = false;
     RuntimeResponseHealth response_health {};
-    std::optional<SequenceNumber> backup_replay_join_sequence;
+    std::optional<SequenceNumber> backup_replay_join_sequence {};
 };
 
 struct FailedGroupIoMember {
