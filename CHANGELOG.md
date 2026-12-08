@@ -10,7 +10,9 @@ version returned by `srt_getversion()`.
   segmented sends only after errors that mean the kernel or route cannot
   segment (`EINVAL`, `EIO`, `EOPNOTSUPP`, `ENOPROTOOPT`). Before, any other
   error, such as `ENETUNREACH` or a firewall's `EPERM` for one peer, turned
-  segmentation off for every connection on that socket until it closed.
+  segmentation off for every connection on that socket until it closed. A
+  refusal now pauses segmentation for 60 seconds instead of for the socket's
+  lifetime, so one peer's smaller path MTU no longer disables it for good.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

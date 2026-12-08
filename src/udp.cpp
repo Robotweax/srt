@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -52,6 +53,15 @@ namespace {
 // UDP_SEGMENT (Linux 4.18). Its defining header, <linux/udp.h>, conflicts
 // with <netinet/udp.h> on some C libraries, so the value is stated here.
 constexpr int udp_segment_option = 103;
+// How long a socket sends unsegmented after a segmentation refusal.
+constexpr std::int64_t segmentation_pause_ns = 60'000'000'000;
+
+[[nodiscard]] std::int64_t steady_now_ns() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 #endif
 
 #if defined(__linux__)
@@ -368,7 +378,8 @@ UdpSocket::UdpSocket(UdpSocket&& other) noexcept
     , last_system_error_(std::exchange(other.last_system_error_, 0))
     , family_(std::exchange(other.family_, IpAddressFamily::ipv4))
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-    , segmentation_refused_(std::exchange(other.segmentation_refused_, false))
+    , segmentation_paused_until_ns_(
+          std::exchange(other.segmentation_paused_until_ns_, 0))
 #endif
 {
 }
@@ -383,8 +394,8 @@ UdpSocket& UdpSocket::operator=(UdpSocket&& other) noexcept
         family_ = std::exchange(
             other.family_, IpAddressFamily::ipv4);
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-        segmentation_refused_ =
-            std::exchange(other.segmentation_refused_, false);
+        segmentation_paused_until_ns_ =
+            std::exchange(other.segmentation_paused_until_ns_, 0);
 #endif
     }
     return *this;
@@ -1574,7 +1585,11 @@ std::size_t UdpSocket::send_batch(
             std::min(datagrams.size() - accepted, maximum_send_batch);
         std::size_t submitted = 0;
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-        if (count > 1U && !segmentation_refused_) {
+        if (count > 1U && segmentation_paused_until_ns_ != 0
+            && steady_now_ns() >= segmentation_paused_until_ns_) {
+            segmentation_paused_until_ns_ = 0;
+        }
+        if (count > 1U && segmentation_paused_until_ns_ == 0) {
             // One segmented datagram: at most 64 segments within one UDP
             // payload, all of the first length except possibly the last.
             constexpr std::size_t maximum_segmented_payload = 65'000;
@@ -1633,9 +1648,14 @@ std::size_t UdpSocket::send_batch(
                 // segment (a segment above its MTU, no offload support)
                 // would refuse every later run as well. Unreachable, refused
                 // or filtered sends to one peer must not turn segmentation
-                // off for every connection on this socket.
+                // off for every connection on this socket. A refusal pauses
+                // it for a while rather than for the socket's lifetime: the
+                // refused route may be one peer's smaller path MTU, which
+                // can recover, while a kernel without support only pays one
+                // failed attempt per pause.
                 if (is_segmentation_refusal(last_socket_error())) {
-                    segmentation_refused_ = true;
+                    segmentation_paused_until_ns_ =
+                        steady_now_ns() + segmentation_pause_ns;
                 }
             }
         }

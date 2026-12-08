@@ -349,7 +349,9 @@ private:
     int last_system_error_ = 0;
     IpAddressFamily family_ = IpAddressFamily::ipv4;
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-    bool segmentation_refused_ = false;
+    // Steady-clock time (ns) until which segmented sends stay off after a
+    // refusal; 0 while they are on.
+    std::int64_t segmentation_paused_until_ns_ = 0;
 #endif
 };
 
