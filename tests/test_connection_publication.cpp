@@ -787,16 +787,18 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     REQUIRE_EQ(srt_close(closing_a), 0);
     REQUIRE_EQ(srt_close(closing_b), 0);
     REQUIRE_EQ(srt_close(closing_group), 0);
-    REQUIRE(weak_closing.expired());
+    REQUIRE(GroupRegistry::instance().find(closing_group) == nullptr);
     REQUIRE_EQ(srt_close(members[0]), 0);
     REQUIRE_EQ(srt_close(members[1]), 0);
     REQUIRE_EQ(srt_close(group), 0);
 
+    // A recheck already dispatched may own the record until it returns.
     const auto drain_deadline = std::chrono::steady_clock::now() + 5s;
     for (;;) {
         const auto sched = scheduler->snapshot();
         const auto exec = executor->snapshot();
-        if (sched.timers == 0U && exec.queued == 0U && exec.executing == 0U) {
+        if (sched.timers == 0U && exec.queued == 0U && exec.executing == 0U
+            && weak_closing.expired()) {
             break;
         }
         REQUIRE(std::chrono::steady_clock::now() < drain_deadline);

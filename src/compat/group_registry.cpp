@@ -1333,10 +1333,9 @@ int GroupRegistry::set_io_option(SRTSOCKET group, SRT_SOCKOPT option,
         configured.public_options = record->member_public_options;
         configured.native_options = record->member_native_options;
         configured.state = record->opened ? SRTS_CONNECTED : SRTS_INIT;
-        // Group-only combinations and member-filter rejection need the owner.
-        // ARQ-first FEC and the tail loss probe are rejected on groups, so
-        // the template must carry its group for the setter to see it.
+        // The socket setter needs the group for group-specific option rules.
         if (option == SRTO_PACKETFILTER || option == SRTO_RENDEZVOUS
+            || option == SRTO_PAYLOADSIZE
             || option == SRTO_ROBOTWEAX_PEERAUTH_POLICY
             || option == SRTO_ROBOTWEAX_FECPOLICY
             || option == SRTO_ROBOTWEAX_TAILPROBE
@@ -1384,6 +1383,8 @@ int GroupRegistry::set_io_option(SRTSOCKET group, SRT_SOCKOPT option,
             candidate.public_options = member->public_options;
             candidate.native_options = member->native_options;
             candidate.state = member->state;
+            if (option == SRTO_PAYLOADSIZE)
+                candidate.group_id = member->group_id;
         }
         if (set_socket_option(candidate, option, value, value_size)
             == SRT_ERROR) {

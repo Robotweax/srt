@@ -46,7 +46,8 @@ struct MessageAttemptFixture {
         }
     }
 
-    MessageAttemptFixture()
+    explicit MessageAttemptFixture(
+        CongestionController congestion = CongestionController::live)
     {
         channel->set_send_hook_for_testing(capture, this);
         REQUIRE_EQ(socket.native_options.set(
@@ -59,6 +60,10 @@ struct MessageAttemptFixture {
             socket.native_options.set(SocketOption::receive_buffer_packets, 4),
             Error::none);
         REQUIRE_EQ(socket.native_options.set(SocketOption::tsbpd_mode, 0),
+            Error::none);
+        REQUIRE_EQ(
+            socket.native_options.set(SocketOption::congestion_controller,
+                static_cast<std::int64_t>(congestion)),
             Error::none);
         socket.state = SRTS_CONNECTED;
         socket.public_options.maximum_payload_size = payload_size;
@@ -115,7 +120,9 @@ struct MessageAttemptFixture {
 
 TEST(compat_message_attempt_fragmented_send_is_atomic_and_owns_payload)
 {
-    MessageAttemptFixture fixture;
+    // A two-packet message needs FileCC; LiveCC refuses it, as in
+    // Haivision SRT.
+    MessageAttemptFixture fixture {CongestionController::file};
     std::array<char, 2U * MessageAttemptFixture::payload_size> input;
     input.fill('a');
     SRT_MSGCTRL first = srt_msgctrl_default;
@@ -179,7 +186,7 @@ TEST(compat_message_attempt_fragmented_send_is_atomic_and_owns_payload)
 
 TEST(compat_file_message_short_read_consumes_the_entire_fragmented_message)
 {
-    MessageAttemptFixture fixture;
+    MessageAttemptFixture fixture {CongestionController::file};
     fixture.socket.public_options.transmission_type = SRTT_FILE;
     std::array<char, 2 * MessageAttemptFixture::payload_size> first;
     first.fill('b');
@@ -280,7 +287,9 @@ TEST(compat_message_attempt_receive_timeout_does_not_retain_caller_storage)
 
 TEST(compat_message_attempt_peer_error_precedes_pressure_and_is_consumed_once)
 {
-    MessageAttemptFixture fixture;
+    // A two-packet message needs FileCC; LiveCC refuses it, as in
+    // Haivision SRT.
+    MessageAttemptFixture fixture {CongestionController::file};
     const std::array<char, 2400> input {};
     REQUIRE_EQ(
         send_message(&fixture.socket, input.data(), input.size(), nullptr),
