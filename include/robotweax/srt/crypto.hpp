@@ -752,6 +752,10 @@ public:
 #endif
             ;
     }
+    [[nodiscard]] bool directional_key_pending() const noexcept
+    {
+        return directional_key_pending_;
+    }
     [[nodiscard]] std::size_t key_length() const noexcept;
     [[nodiscard]] CryptoMode configured_mode() const noexcept
     {

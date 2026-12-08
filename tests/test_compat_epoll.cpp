@@ -1820,3 +1820,73 @@ TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ETIMEOUT);
 }
+
+TEST(compat_epoll_et_concurrent_drain_and_refill_never_drops_in_edge)
+{
+    SparseEpollFixture fixture;
+    const int poll = fixture.poll();
+    const SRTSOCKET socket = fixture.socket();
+    const Ipv4Endpoint peer = Ipv4Endpoint::loopback(9'060);
+    const auto runtime = attach_test_runtime(socket, peer, SequenceNumber {1});
+    const int mask = SRT_EPOLL_IN | SRT_EPOLL_ET;
+    REQUIRE_EQ(srt_epoll_add_usock(poll, socket, &mask), 0);
+
+    constexpr std::uint32_t rounds = 400;
+    std::barrier sync(2);
+    const std::array<std::byte, 4> payload {
+        std::byte {0x5a}, std::byte {0x5b}, std::byte {0x5c}, std::byte {0x5d}};
+
+    bool stop = false;
+    MessageIoStatus drain_status = MessageIoStatus::would_block;
+    std::thread drainer([&] {
+        std::array<std::byte, 64> scratch {};
+        for (;;) {
+            sync.arrive_and_wait();
+            if (stop)
+                break;
+            drain_status = runtime->receive_message(scratch, false, -1).status;
+            // Typical ET drain loop polls once more to observe would-block.
+            (void)runtime->receive_message(scratch, false, -1);
+            sync.arrive_and_wait();
+        }
+    });
+
+    std::uint32_t seq = 1;
+    std::array<std::byte, 64> verify_scratch {};
+    bool refill_edge_seen = true;
+    bool refill_drained = true;
+    for (std::uint32_t i = 0; i < rounds; ++i) {
+        runtime->process_packet(
+            single_packet(SequenceNumber {seq}, seq, payload), peer);
+        ++seq;
+
+        // Race epoll refresh/consume against concurrent final-item drain.
+        sync.arrive_and_wait();
+        SRT_EPOLL_EVENT race_event {};
+        (void)srt_epoll_uwait(poll, &race_event, 1, 0);
+        sync.arrive_and_wait();
+        if (drain_status != MessageIoStatus::success)
+            break;
+
+        // A fresh arrival after the drain must always produce a new ET IN edge.
+        runtime->process_packet(
+            single_packet(SequenceNumber {seq}, seq, payload), peer);
+        ++seq;
+
+        SRT_EPOLL_EVENT refill_event {};
+        const int ready = srt_epoll_uwait(poll, &refill_event, 1, 0);
+        refill_edge_seen =
+            ready == 1 && (refill_event.events & SRT_EPOLL_IN) != 0;
+        refill_drained =
+            runtime->receive_message(verify_scratch, false, -1).status
+            == MessageIoStatus::success;
+        if (!refill_edge_seen || !refill_drained)
+            break;
+    }
+    stop = true;
+    sync.arrive_and_wait();
+    drainer.join();
+    REQUIRE_EQ(drain_status, MessageIoStatus::success);
+    REQUIRE(refill_edge_seen);
+    REQUIRE(refill_drained);
+}

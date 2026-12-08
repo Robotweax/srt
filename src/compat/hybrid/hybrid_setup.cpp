@@ -22,6 +22,9 @@ bool valid_options(const StartupOptions& c, bool caller = false) noexcept
                    && c.receiver.confirmation_lifetime_us
                        >= c.receiver.query_interval_us
                            + c.receiver.round_timeout_us
+                   && (!c.receiver.detection
+                       || c.poll_interval_us
+                           < c.receiver.detection->sample_gap_us)
                    && MembershipRecovery::valid_configuration(c.membership)
                    && static_cast<bool>(c.join.owner)
                        == static_cast<bool>(c.join.prepare)))

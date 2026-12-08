@@ -1742,3 +1742,64 @@ TEST(
     REQUIRE_EQ(large_ring.oldest_outstanding_microseconds(),
         std::optional<std::uint64_t> {9'999U});
 }
+
+TEST(
+    send_buffer_group_recovery_skips_abandoned_and_retired_multicast_tombstones)
+{
+    SendBuffer history {SequenceNumber {500}, 8, 64};
+    const std::array<std::byte, 4> payload {
+        std::byte {1}, std::byte {2}, std::byte {3}, std::byte {4}};
+    const auto header_for = [](std::uint32_t seq, std::uint32_t msg) {
+        return DataHeader {
+            .sequence = SequenceNumber {seq},
+            .message_number = msg,
+            .boundary = MessageBoundary::solo,
+            .in_order = true,
+            .encryption_key = EncryptionKey::none,
+            .retransmitted = false,
+            .timestamp = PacketTimestamp {msg * 10U},
+            .destination_socket_id = 0x40000007U,
+        };
+    };
+
+    REQUIRE_EQ(history.import_group_original(header_for(500, 1), payload,
+                   payload.size(), CryptoMode::automatic, 10U, 0U,
+                   GroupOriginalDelivery::multicast),
+        Error::none);
+    REQUIRE_EQ(history.import_group_original(header_for(501, 2), payload,
+                   payload.size(), CryptoMode::automatic, 20U, 0U,
+                   GroupOriginalDelivery::multicast),
+        Error::none);
+    const auto first_token =
+        history.group_original_submission(SequenceNumber {500});
+    const auto second_token =
+        history.group_original_submission(SequenceNumber {501});
+    REQUIRE(first_token.has_value());
+    REQUIRE(second_token.has_value());
+
+    // Before drop_expired_message runs, an abandoned multicast original is
+    // excluded from group_recovery and never resurrected onto unicast.
+    REQUIRE(history.expire_unsubmitted_group_original(*first_token, 100U));
+    const auto pre_drop = history.group_recovery(SequenceNumber {502}, 8U);
+    REQUIRE_EQ(pre_drop.error, Error::none);
+    REQUIRE_EQ(pre_drop.originals, 1U);
+    REQUIRE_EQ(pre_drop.earliest_expiration_microseconds, 0U);
+    const auto recoverable_before = history.first_recoverable_group_original();
+    REQUIRE(recoverable_before.has_value());
+    REQUIRE_EQ(recoverable_before->sequence, SequenceNumber {501});
+
+    // After drop_expired_message turns sequence 500 into a tombstone,
+    // recover_group_prefix still succeeds and promotes only sequence 501.
+    const auto dropped = history.drop_expired_message(101U);
+    REQUIRE_EQ(dropped.packets, 1U);
+    REQUIRE(history.has_retained_drop());
+
+    const auto recovered =
+        history.recover_group_prefix(SequenceNumber {502}, 8U);
+    REQUIRE_EQ(recovered.error, Error::none);
+    REQUIRE_EQ(recovered.originals, 1U);
+    REQUIRE_EQ(recovered.repairs, 0U);
+    const auto pending = history.first_pending_group_unicast();
+    REQUIRE(pending.has_value());
+    REQUIRE_EQ(pending->header.sequence, SequenceNumber {501});
+}

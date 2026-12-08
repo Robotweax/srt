@@ -206,11 +206,16 @@ ConnectCallbackExecutor::snapshot() const noexcept
 }
 
 struct ConnectionBreakCallback::Invocation {
-    explicit Invocation(ConnectCallbackExecutor::Task value)
+    explicit Invocation(ConnectCallbackExecutor::Task value,
+        void (*after)(std::uint32_t) noexcept, std::uint32_t handle)
         : callback(std::move(value))
+        , after_complete(after)
+        , socket_handle(handle)
     {
     }
     ConnectCallbackExecutor::Task callback;
+    void (*after_complete)(std::uint32_t) noexcept = nullptr;
+    std::uint32_t socket_handle = 0;
     lks::Mutex<> mutex;
     lks::ConditionVariable completed;
     std::thread::id thread;
@@ -219,25 +224,30 @@ struct ConnectionBreakCallback::Invocation {
     static void run(void* context, int) noexcept
     {
         auto& self = *static_cast<Invocation*>(context);
+        int error = 0;
         {
             std::lock_guard lock(self.mutex);
             if (self.cancelled)
                 return;
             self.thread = std::this_thread::get_id();
+            error = self.callback.error_code;
         }
-        self.callback.function(
-            self.callback.context.get(), self.callback.error_code);
+        self.callback.function(self.callback.context.get(), error);
         {
             std::lock_guard lock(self.mutex);
             self.thread = {};
         }
         self.completed.notify_all();
+        if (self.after_complete != nullptr)
+            self.after_complete(self.socket_handle);
     }
 };
 
 ConnectionBreakCallback::ConnectionBreakCallback(
-    ConnectCallbackExecutor::Task callback)
-    : invocation_(std::make_shared<Invocation>(std::move(callback)))
+    ConnectCallbackExecutor::Task callback,
+    void (*after_complete)(std::uint32_t) noexcept, std::uint32_t socket_handle)
+    : invocation_(std::make_shared<Invocation>(
+          std::move(callback), after_complete, socket_handle))
     , executor_(acquire_connect_callback_executor())
 {
     if (!executor_)
@@ -251,6 +261,28 @@ void ConnectionBreakCallback::notify() noexcept
     executor_->submit_deferred(prepared_);
 }
 
+void ConnectionBreakCallback::notify_with_error(int error_code) noexcept
+{
+    {
+        std::lock_guard lock(invocation_->mutex);
+        invocation_->callback.error_code = error_code;
+    }
+    executor_->submit_deferred(prepared_);
+}
+
+bool ConnectionBreakCallback::cancel() noexcept
+{
+    std::lock_guard lock(invocation_->mutex);
+    invocation_->cancelled = true;
+    return invocation_->thread != std::thread::id {};
+}
+
+bool ConnectionBreakCallback::running() const noexcept
+{
+    std::lock_guard lock(invocation_->mutex);
+    return invocation_->thread != std::thread::id {};
+}
+
 void ConnectionBreakCallback::cancel_and_wait() noexcept
 {
     std::unique_lock lock(invocation_->mutex);
@@ -259,6 +291,12 @@ void ConnectionBreakCallback::cancel_and_wait() noexcept
         invocation_->completed.wait(lock, [this] {
             return invocation_->thread == std::thread::id {};
         });
+}
+
+bool ConnectionBreakCallback::running_on_current_thread() const noexcept
+{
+    std::lock_guard lock(invocation_->mutex);
+    return invocation_->thread == std::this_thread::get_id();
 }
 
 namespace {

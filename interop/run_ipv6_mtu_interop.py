@@ -27,7 +27,8 @@ from reference_version import compatible_srt_version, parse_srt_version
 
 
 IPV6_SRT_PACKET_OVERHEAD = 64
-PINNED_SRT_VERSION = compatible_srt_version()
+LOCAL_SRT_VERSION = compatible_srt_version()
+PINNED_SRT_VERSION = LOCAL_SRT_VERSION
 SRT_EPOLL_IN = 0x1
 SRT_EPOLL_OUT = 0x4
 SRT_EPOLL_ERR = 0x8
@@ -263,15 +264,21 @@ def validate_completion_readiness(
 
 
 def validate_peer_version(
-    event: dict[str, object], *, peer_name: str
+    event: dict[str, object],
+    *,
+    peer_name: str,
+    expected_version: int | None = None,
 ) -> None:
+    expected = (
+        PINNED_SRT_VERSION if expected_version is None else expected_version
+    )
     peer_version = event.get("peer_version")
     if type(peer_version) is not int:
         raise RuntimeError(f"{peer_name} SRTO_PEERVERSION is unavailable")
-    if peer_version != PINNED_SRT_VERSION:
+    if peer_version != expected:
         raise RuntimeError(
             f"{peer_name} SRTO_PEERVERSION is {peer_version:#x}, "
-            f"expected {PINNED_SRT_VERSION:#x}"
+            f"expected {expected:#x}"
         )
 
 
@@ -469,6 +476,11 @@ def run_scenario(
                     if scenario.caller == robotweax
                     else "Haivision caller"
                 ),
+                expected_version=(
+                    LOCAL_SRT_VERSION
+                    if scenario.listener == robotweax
+                    else PINNED_SRT_VERSION
+                ),
             )
             validate_peer_version(
                 listener_event,
@@ -476,6 +488,11 @@ def run_scenario(
                     "Robotweax listener"
                     if scenario.listener == robotweax
                     else "Haivision listener"
+                ),
+                expected_version=(
+                    LOCAL_SRT_VERSION
+                    if scenario.caller == robotweax
+                    else PINNED_SRT_VERSION
                 ),
             )
             validate_network_options(

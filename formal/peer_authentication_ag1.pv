@@ -3,7 +3,7 @@
 (* Covers:                                                                     *)
 (*  - P-256 ECDHE + canonical ECDSA + reversed two-stage KDF (ECDHE -> PSK)    *)
 (*  - Deferred listener passphrase proof via initial KMREQ/KMRSP (0x7f03/04)   *)
-(*  - Perfect Forward Secrecy (phase 1 compromise of ALL ECDSA keys + PSK)     *)
+(*  - Active-attacker caller-to-listener media secrecy                       *)
 (*  - Full domain separation between PEERAUTH and AG1 (CRYPTO-11)              *)
 (*  - Same-principal verified_key_id enforcement on AG1 JOIN (CRYPTO-03)       *)
 
@@ -83,7 +83,8 @@ reduc forall k: key, iv: bitstring, aad: bitstring, m: bitstring;
 (* Listener GroupRegistry state for committed AG1 Backup groups *)
 table committed_groups(groupid, incarnation, keyid).
 
-(* Secret media payloads tested against phase-1 compromise (PFS) *)
+(* Both private payloads are sent by the caller under the caller's SEK.       *)
+(* The PFS model checks both media directions after phase-1 compromise.       *)
 free secret_ordinary_media: bitstring [private].
 free secret_ag1_media: bitstring [private].
 
@@ -97,16 +98,16 @@ event CallerPublishedAg1(keyid, keyid, groupid, operation, slot, incarnation, bi
 event ListenerCommittedCreate(groupid, incarnation, keyid).
 event ListenerCommittedJoin(groupid, incarnation, keyid).
 
-(* 1. Perfect Forward Secrecy (holds even after phase 1 leaks all sk + PSK) *)
+(* 1. Caller-to-listener media confidentiality under an active Dolev-Yao adversary *)
 query attacker(secret_ordinary_media).
 query attacker(secret_ag1_media).
 
-(* 2. Mutual injective agreement & deferred listener PSK proof (Ordinary) *)
+(* 2. Caller-to-listener injective agreement on 3-flight transcript & listener SEK via deferred PSK proof (Ordinary) *)
 query cid: keyid, lid: keyid, thc: bitstring, sekl: key;
     inj-event(CallerPublishedOrdinary(cid, lid, thc, sekl))
         ==> inj-event(ListenerEstablishedOrdinary(cid, lid, thc, sekl)).
 
-(* 3. Mutual injective agreement, AG1 binding & domain separation (CRYPTO-11) *)
+(* 3. Caller-to-listener injective agreement, AG1 group binding, listener SEK & domain separation (CRYPTO-11) *)
 query cid: keyid, lid: keyid, grp: groupid, op: operation, sl: slot,
       inc: incarnation, ctx: bitstring, thc: bitstring, sekl: key;
     inj-event(CallerPublishedAg1(cid, lid, grp, op, sl, inc, ctx, thc, sekl))
