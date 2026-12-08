@@ -12,6 +12,11 @@ version returned by `srt_getversion()`.
   reporting faster than the local side drained events, or retrying a request
   often enough, filled the queue and closed hybrid control, so later
   multicast failures had no fallback.
+- Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
+  pauses segmented sends to the affected destination for 60 seconds. For
+  `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
+  Other destinations on the same socket retain segmentation, and transient
+  failures such as `ENETUNREACH` leave the cooldown unchanged.
 - Close: after the final ACK, SHUTDOWN is sent straight to the socket, as in
   Haivision SRT. Close drops queued DATA before sending either control. If
   the UDP send buffer is full, close retries SHUTDOWN for up to 10 ms when
