@@ -6,13 +6,25 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
-- Experimental UDP segmentation (`UDP_SEGMENT`): a socket now stops using
-  segmented sends only after errors that mean the kernel or route cannot
-  segment (`EINVAL`, `EIO`, `EOPNOTSUPP`, `ENOPROTOOPT`). Before, any other
-  error, such as `ENETUNREACH` or a firewall's `EPERM` for one peer, turned
-  segmentation off for every connection on that socket until it closed. A
-  refusal now pauses segmentation for 60 seconds instead of for the socket's
-  lifetime, so one peer's smaller path MTU no longer disables it for good.
+- Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
+  pauses segmented sends to the affected destination for 60 seconds. For
+  `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
+  Other destinations on the same socket retain segmentation, and transient
+  failures such as `ENETUNREACH` leave the cooldown unchanged.
+- Close: after the final ACK, SHUTDOWN is sent straight to the socket, as in
+  Haivision SRT. Close drops queued DATA before sending either control. If
+  the UDP send buffer is full, close retries SHUTDOWN for up to 10 ms when
+  running off the scheduler shard. If the executor cannot accept a
+  shard-initiated close, the shard attempts each control once. SHUTDOWN
+  still requires any pending final ACK to reach UDP first.
+- Coordinated multicast: the coordinator snapshot adds one
+  `retired_completions` count per member that retires an expired or
+  retry-exhausted original. `abandoned_completions` includes failed member
+  completions and pending member completions discarded at coordinator close.
+- pkg-config: a static build's `robotweax-srt.pc` now lists the C++ runtime
+  (for example `-lstdc++` or `-lc++`) in `Libs.private`, so a C program can
+  link the static library with `pkg-config --static --libs robotweax-srt`
+  and the C compiler. Before, the link failed with undefined C++ symbols.
 - Haivision SRT 1.5.7 alignment for three API results:
   - `srt_sendmsg2` rejects a non-zero `srctime` earlier than the start time
     that `srt_connection_time` reports with `SRT_EINVALMSGAPI`. Bonding
