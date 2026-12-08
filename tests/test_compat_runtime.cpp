@@ -11508,6 +11508,7 @@ struct LiveLingerFixture {
               .negotiated_options = {.send_tsbpd = peer_delay_ms != 0U,
                   .peer_receive_delay_milliseconds = peer_delay_ms},
               .origin = origin,
+              .handshake_arrival_microseconds = now,
               .now_function = injected_now,
               .now_context = &now})
     {
