@@ -537,6 +537,7 @@ private:
     socket.channel = std::move(channel);
     socket.local_endpoint = local;
     socket.has_local_endpoint = true;
+    socket.open_time_microseconds = srt_time_now();
     socket.state = SRTS_OPENED;
     return 0;
 }
@@ -640,6 +641,7 @@ private:
     socket.channel = std::move(channel);
     socket.local_endpoint = local.endpoint;
     socket.has_local_endpoint = true;
+    socket.open_time_microseconds = srt_time_now();
     socket.state = SRTS_OPENED;
     return 0;
 }

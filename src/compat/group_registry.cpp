@@ -2298,11 +2298,10 @@ void GroupRegistry::mark_opened(
     }
 }
 
-void GroupRegistry::update_member(
-    SRTSOCKET group, std::uint64_t group_generation,
-    SRTSOCKET socket, std::uint64_t member_generation,
-    SRT_SOCKSTATUS state, int result,
-    bool broken_connection) noexcept
+void GroupRegistry::update_member(SRTSOCKET group,
+    std::uint64_t group_generation, SRTSOCKET socket,
+    std::uint64_t member_generation, SRT_SOCKSTATUS state, int result,
+    bool broken_connection, std::int64_t open_time_microseconds) noexcept
 {
     const auto record = find(group);
     if (record == nullptr) {
@@ -2329,6 +2328,8 @@ void GroupRegistry::update_member(
         if (state == SRTS_CONNECTED
             && member->path_data.identifier_length != 0U)
             member->path_data.flags |= ROBOTWEAX_SRT_PATHID_NEGOTIATED;
+        if (state == SRTS_CONNECTED && record->open_time_microseconds == 0)
+            record->open_time_microseconds = open_time_microseconds;
         if (state == SRTS_CONNECTED && !record->statistics.activated) {
             const auto start = record->timestamp_origin.value_or(
                 std::chrono::steady_clock::now());
