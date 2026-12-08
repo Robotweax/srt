@@ -1137,3 +1137,55 @@ TEST(compat_recvfile_preserves_existing_data_before_delivery_and_outside_range)
     REQUIRE_EQ(offset, 0);
     REQUIRE_EQ(contents(), "xy");
 }
+
+TEST(
+    compat_recvfile_drains_buffered_stream_after_peer_shutdown_and_file_cc_options)
+{
+    TemporaryFiles files;
+    RetiringMember member;
+    const auto record = SocketRegistry::instance().find(member.handle);
+    REQUIRE(record != nullptr);
+    // Configure stream FileCC without SRTO_TRANSTYPE == SRTT_FILE.
+    record->public_options.transmission_type = SRTT_LIVE;
+    record->public_options.message_api = false;
+    record->public_options.tsbpd_mode = false;
+    REQUIRE_EQ(record->native_options.set(SocketOption::congestion_controller,
+                   static_cast<std::int64_t>(CongestionController::file)),
+        Error::none);
+
+    const std::array payload {
+        std::byte {'a'}, std::byte {'b'}, std::byte {'c'}, std::byte {'d'}};
+    PacketView data;
+    data.kind = PacketKind::data;
+    data.data.sequence = SequenceNumber {100};
+    data.data.message_number = 1;
+    data.data.boundary = MessageBoundary::solo;
+    data.payload = payload;
+    member.runtime->process_packet(data, Ipv4Endpoint::loopback(19000));
+
+    PacketView shutdown;
+    shutdown.kind = PacketKind::control;
+    shutdown.control.type = ControlType::shutdown;
+    shutdown.control.destination_socket_id = record->protocol_socket_id;
+    const std::array<std::byte, 4> padding {};
+    shutdown.payload = padding;
+    member.runtime->process_packet(shutdown, Ipv4Endpoint::loopback(19000));
+
+    // State refresh transitions SocketRecord::state to SRTS_BROKEN while
+    // retaining runtime so buffered stream bytes can still drain to EOF.
+    REQUIRE_EQ(srt_getsockstate(member.handle), SRTS_BROKEN);
+
+    std::int64_t offset = 0;
+    REQUIRE_EQ(srt_recvfile(member.handle, files.destination_api_path.c_str(),
+                   &offset, 8, 4),
+        4);
+    REQUIRE_EQ(offset, 4);
+    std::ifstream input(files.destination, std::ios::binary);
+    REQUIRE_EQ(std::string(std::istreambuf_iterator<char>(input), {}), "abcd");
+
+    // Clean peer shutdown after draining buffered bytes yields 0 (EOF).
+    REQUIRE_EQ(srt_recvfile(member.handle, files.destination_api_path.c_str(),
+                   &offset, 4, 4),
+        0);
+    REQUIRE_EQ(offset, 4);
+}

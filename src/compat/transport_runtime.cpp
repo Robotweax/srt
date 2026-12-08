@@ -48,12 +48,8 @@ constexpr std::uint64_t maximum_transient_send_retry_microseconds = 5'000'000U;
 // then repaired or dropped like any other.
 [[nodiscard]] bool refused_for_size(const UdpIoResult& sent) noexcept
 {
-#if defined(_WIN32)
-    constexpr int oversize_error = WSAEMSGSIZE;
-#else
-    constexpr int oversize_error = EMSGSIZE;
-#endif
-    return sent.error == Error::io_error && sent.system_error == oversize_error;
+    return sent.error == Error::io_error
+        && UdpSocket::is_datagram_too_large_error(sent.system_error);
 }
 
 [[nodiscard]] bool has_valid_runtime_key_material_payload(
@@ -2324,6 +2320,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
         configuration.has_distinct_peer_initial_sequence
         ? configuration.peer_initial_sequence
         : configuration.initial_sequence;
+    outbound_data_requested_ = configuration.data_sender;
     if (crypto_ != nullptr && crypto_->enabled()) {
         crypto_->note_accepted_receive_sequence(EncryptionKey::none,
             peer_initial_sequence.advanced(SequenceNumber::mask));
@@ -2554,6 +2551,7 @@ MessageIoResult ConnectionRuntime::queue_message(
         const auto result = try_queue_message_locked(
             message, source_time_microseconds, in_order, ttl_milliseconds);
         if (result.status == MessageIoStatus::success) {
+            outbound_data_requested_ = true;
             const bool became_full = session_.send_buffer().available() == 0U;
             const auto updated_retirement = had_unsent
                 ? session_.next_sender_retirement_deadline()
@@ -2739,6 +2737,7 @@ MessageIoResult ConnectionRuntime::queue_group_message(
     if (queued != Error::none) {
         return {.status = MessageIoStatus::invalid_state};
     }
+    outbound_data_requested_ = true;
     statistics_.update_send_duration(now, true);
     sample_sender_buffer_statistics(now);
     const bool became_full = session_.send_buffer().available() == 0U;
@@ -3117,6 +3116,7 @@ MessageIoResult ConnectionRuntime::queue_stream(
         const auto queued = session_.queue_stream(bytes,
             packet_timestamp(0, now), now, live_input_framing_per_packet());
         if (queued) {
+            outbound_data_requested_ = true;
             statistics_.update_send_duration(now, true);
             sample_sender_buffer_statistics(now);
             const bool became_full = session_.send_buffer().available() == 0U;
@@ -3514,7 +3514,8 @@ std::optional<std::chrono::microseconds> ConnectionRuntime::quiet_receive_wait(
     // short poll: its completion depends on work this bound does not model.
     // The cap bounds the wait for anything the list below does not cover.
     constexpr std::uint64_t maximum_quiet_wait_microseconds = 10'000;
-    if (crypto_ != nullptr && !crypto_->pending_key_material().empty()) {
+    if (crypto_ != nullptr && !crypto_->pending_key_material().empty()
+        && !key_exchange_deferred_locked()) {
         return std::nullopt;
     }
     std::uint64_t wait = maximum_quiet_wait_microseconds;
@@ -3559,7 +3560,8 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
     // Fairness/contention polling is bounded; protocol controls, sender TTL,
     // and receive delivery must keep their earlier existing deadlines.
     delay = std::min(delay, std::chrono::microseconds {1'000'000});
-    if (crypto_ && !crypto_->pending_key_material().empty())
+    if (crypto_ && !crypto_->pending_key_material().empty()
+        && !key_exchange_deferred_locked())
         delay = std::min(delay, std::chrono::microseconds {1'000});
     const auto bound = [&](std::uint64_t deadline) {
         delay = std::min(delay,
@@ -4541,6 +4543,18 @@ bool ConnectionRuntime::send_data(
             }
             return complete_datagram(bytes, completion, now);
         }
+        if (refused_for_size(sent)) {
+            record_oversize_send_drop(bytes.size(), sent.system_error);
+            if (repeat_decision.multicast) {
+                completion.unicast_repeat_state = group_data_egress_.transmit;
+                return submit_datagram(bytes, completion, now);
+            }
+            session_.note_packet_submitted(packet.header.sequence);
+            if (packet.header.retransmitted) {
+                session_.note_retransmission_sent(packet.header.sequence, now);
+            }
+            return true;
+        }
         if (!sent && !UdpSocket::is_transient_send_error(sent.system_error)) {
             break_locked(sent.system_error);
             return false;
@@ -4989,6 +5003,15 @@ void ConnectionRuntime::observe_key_sequence_position(
     key_rate_sample_position_ = position;
 }
 
+bool ConnectionRuntime::key_exchange_deferred_locked() const noexcept
+{
+    return crypto_ != nullptr && crypto_->enabled()
+        && crypto_->directional_key_pending()
+        && !crypto_->has_shared_transmit_schedule()
+        && crypto_->session_authentication() == nullptr
+        && !outbound_data_requested_;
+}
+
 bool ConnectionRuntime::service_key_rotation(
     std::uint64_t now) noexcept
 {
@@ -5001,8 +5024,12 @@ bool ConnectionRuntime::service_key_rotation(
     }
     // A data receiver owns a CryptoSession so it can accept KMREQ, but it must
     // never manufacture a transmit key or initiate rotation for the unused
-    // reverse direction.
-    if (crypto_->sender_state() == CryptoState::unsecured) {
+    // reverse direction. Defer sending the initial directional KMREQ until the
+    // socket actually requests outbound DATA (or declares SRTO_SENDER=1), so
+    // receive-only endpoints never emit unsolicited KMREQ to single-key-state
+    // peers.
+    if (crypto_->sender_state() == CryptoState::unsecured
+        || key_exchange_deferred_locked()) {
         return true;
     }
     const auto& rtt = session_.rtt();
@@ -6984,8 +7011,8 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         // retain the short polling path. Sensor retirement still bounds it.
         if (!session_.idle_for_receive_wait()
             || session_.next_receive_delivery_time().has_value()
-            || (crypto_ != nullptr
-                && !crypto_->pending_key_material().empty())) {
+            || (crypto_ != nullptr && !crypto_->pending_key_material().empty()
+                && !key_exchange_deferred_locked())) {
             // A due tail loss probe bounds the wait like a retirement does.
             if (const auto probe_due = session_.next_tail_probe_due()) {
                 const std::chrono::microseconds probe_delay {

@@ -122,7 +122,7 @@ accounted for by applications:
 
 | Boundary | Robotweax SRT | Haivision SRT `v1.5.7` | Operational guidance |
 | --- | --- | --- | --- |
-| `1,328 B` sent to default `1,316 B` RX with `1,316 B` buffer | Returns `SRT_ELARGEMSG` (`5012`), message **unconsumed**; retrying with `1,456 B` recovers intact `1,328 B` | **Silently truncates** to `1,316 B`, consumes packet, returns `1316` with no API error (logs `copied only 1316/1328 bytes`) | Always set explicit `SRTO_PAYLOADSIZE` and pass `>=1,456 B` RX buffers |
+| `1,328 B` sent to default `1,316 B` RX with `1,316 B` buffer | **Truncates** to `1,316 B`, consumes packet, and returns `1316` with no API error (matching `v1.5.7` when buffer `>=` local `SRTO_PAYLOADSIZE`; Live socket and group buffers `<` the selected receiver’s `SRTO_PAYLOADSIZE` fail unconsumed with `SRT_EINVALMSGAPI`) | **Silently truncates** to `1,316 B`, consumes packet, returns `1316` with no API error (logs `copied only 1316/1328 bytes`) | Always set explicit `SRTO_PAYLOADSIZE` on both peers and pass `>=1,456 B` RX buffers |
 | `SRTO_PAYLOADSIZE = 0` | Readback and connected limit = `1,316 B` | `0` pre-connect; `1,456 B` when connected | Never use `0`; always pass an explicit byte size |
 | `SRTO_TRANSTYPE = SRTT_LIVE` after `SRTO_PAYLOADSIZE` | Resets `SRTO_PAYLOADSIZE` to `1,316 B` | Resets `SRTO_PAYLOADSIZE` to `1,316 B` | Always set `SRTO_TRANSTYPE` first |
 | IPv6 `SRTO_PAYLOADSIZE = 1456` (`MSS=1500`) | Clamps to `1,436 B` (64 B overhead) | Leaves readback at `1,456 B`; `hv→hv` IPv6 self-dropped `1,456 B` in `6/6` probes | Cap IPv6 payload at `<= 1,436 B` |

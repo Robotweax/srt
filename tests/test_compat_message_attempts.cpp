@@ -328,3 +328,33 @@ TEST(compat_message_attempt_peer_shutdown_preserves_message_tail)
     REQUIRE_EQ(last_error().code, SRT_ECONNLOST);
     REQUIRE_EQ(control.msgno, 7);
 }
+
+TEST(compat_live_message_without_tsbpd_still_rejects_buffer_below_payload_size)
+{
+    MessageAttemptFixture fixture;
+    fixture.socket.public_options.transmission_type = SRTT_LIVE;
+    fixture.socket.public_options.tsbpd_mode = false;
+    std::array<std::byte, 400> input;
+    input.fill(std::byte {'q'});
+    PacketView packet;
+    packet.kind = PacketKind::data;
+    packet.data.sequence =
+        SequenceNumber {MessageAttemptFixture::first_sequence};
+    packet.data.message_number = 7;
+    packet.data.in_order = true;
+    packet.data.boundary = MessageBoundary::solo;
+    packet.payload = input;
+    fixture.socket.runtime->process_packet(packet, fixture.peer);
+
+    std::array<char, MessageAttemptFixture::payload_size - 1> small {};
+    SRT_MSGCTRL control = srt_msgctrl_default;
+    REQUIRE_EQ(
+        receive_message(&fixture.socket, small.data(), small.size(), &control),
+        SRT_ERROR);
+    REQUIRE_EQ(last_error().code, SRT_EINVALMSGAPI);
+
+    std::array<char, MessageAttemptFixture::payload_size> full {};
+    REQUIRE_EQ(
+        receive_message(&fixture.socket, full.data(), full.size(), &control),
+        400);
+}
