@@ -186,7 +186,7 @@ TEST(compat_message_attempt_fragmented_send_is_atomic_and_owns_payload)
 
 TEST(compat_file_message_short_read_consumes_the_entire_fragmented_message)
 {
-    MessageAttemptFixture fixture;
+    MessageAttemptFixture fixture {CongestionController::file};
     fixture.socket.public_options.transmission_type = SRTT_FILE;
     std::array<char, 2 * MessageAttemptFixture::payload_size> first;
     first.fill('b');

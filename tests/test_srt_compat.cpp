@@ -8873,48 +8873,49 @@ TEST(compat_rtt_metadata_rejects_invalid_buffers_and_handles_without_writes)
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 
+namespace {
+
+// Connect a socket with its configured options to a runtime whose
+// datagrams are accepted locally.
+void attach_livecc_send_test_runtime(SRTSOCKET socket)
+{
+    const auto channel =
+        std::make_shared<robotweax::srt::compat::DatagramChannel>();
+    channel->set_send_hook_for_testing(
+        [](std::span<const std::byte> bytes, robotweax::srt::IpEndpoint,
+            void*) noexcept {
+            return robotweax::srt::UdpIoResult {
+                .bytes_transferred = bytes.size()};
+        },
+        nullptr);
+    const bool blocking = false;
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_SNDSYN, &blocking, sizeof(blocking)), 0);
+    const auto record =
+        robotweax::srt::compat::SocketRegistry::instance().find(socket);
+    REQUIRE(record != nullptr);
+    std::lock_guard lock(record->mutex);
+    auto runtime = std::make_shared<robotweax::srt::compat::ConnectionRuntime>(
+        robotweax::srt::compat::ConnectionRuntime::Configuration {
+            .channel = channel,
+            .peer = robotweax::srt::IpEndpoint::loopback(9'000),
+            .peer_socket_id = 77,
+            .initial_sequence = robotweax::srt::SequenceNumber {1'000},
+            .peer_initial_sequence = robotweax::srt::SequenceNumber {1'000},
+            .has_distinct_peer_initial_sequence = true,
+            .options = record->native_options,
+            .origin = robotweax::srt::compat::ConnectionRuntime::Clock::now(),
+        });
+    record->state = SRTS_CONNECTED;
+    record->channel = channel;
+    record->runtime = std::move(runtime);
+}
+
+} // namespace
+
 TEST(srt_compat_livecc_rejects_oversize_send_with_tsbpd_off)
 {
     REQUIRE_EQ(srt_startup(), 0);
-    // Connect a socket with its configured options to a runtime whose
-    // datagrams are accepted locally.
-    const auto connect = [](SRTSOCKET socket) {
-        const auto channel =
-            std::make_shared<robotweax::srt::compat::DatagramChannel>();
-        channel->set_send_hook_for_testing(
-            [](std::span<const std::byte> bytes, robotweax::srt::IpEndpoint,
-                void*) noexcept {
-                return robotweax::srt::UdpIoResult {
-                    .bytes_transferred = bytes.size()};
-            },
-            nullptr);
-        const bool blocking = false;
-        REQUIRE_EQ(
-            srt_setsockflag(socket, SRTO_SNDSYN, &blocking, sizeof(blocking)),
-            0);
-        const auto record =
-            robotweax::srt::compat::SocketRegistry::instance().find(socket);
-        REQUIRE(record != nullptr);
-        std::lock_guard lock(record->mutex);
-        auto runtime =
-            std::make_shared<robotweax::srt::compat::ConnectionRuntime>(
-                robotweax::srt::compat::ConnectionRuntime::Configuration {
-                    .channel = channel,
-                    .peer = robotweax::srt::IpEndpoint::loopback(9'000),
-                    .peer_socket_id = 77,
-                    .initial_sequence = robotweax::srt::SequenceNumber {1'000},
-                    .peer_initial_sequence =
-                        robotweax::srt::SequenceNumber {1'000},
-                    .has_distinct_peer_initial_sequence = true,
-                    .options = record->native_options,
-                    .origin =
-                        robotweax::srt::compat::ConnectionRuntime::Clock::now(),
-                });
-        record->state = SRTS_CONNECTED;
-        record->channel = channel;
-        record->runtime = runtime;
-        return runtime;
-    };
     std::array<char, SRT_LIVE_DEF_PLSIZE + 1> message {};
 
     // Haivision's LiveCC bounds a message to one packet in either TSBPD mode.
@@ -8923,7 +8924,7 @@ TEST(srt_compat_livecc_rejects_oversize_send_with_tsbpd_off)
         REQUIRE(live != SRT_INVALID_SOCK);
         REQUIRE_EQ(
             srt_setsockflag(live, SRTO_TSBPDMODE, &tsbpd, sizeof(tsbpd)), 0);
-        const auto runtime = connect(live);
+        attach_livecc_send_test_runtime(live);
         REQUIRE_EQ(srt_sendmsg(live, message.data(),
                        static_cast<int>(message.size()), -1, 0),
             SRT_ERROR);
@@ -8945,10 +8946,74 @@ TEST(srt_compat_livecc_rejects_oversize_send_with_tsbpd_off)
     REQUIRE_EQ(srt_setsockflag(
                    file, SRTO_MESSAGEAPI, &message_api, sizeof(message_api)),
         0);
-    const auto file_runtime = connect(file);
+    attach_livecc_send_test_runtime(file);
     REQUIRE_EQ(srt_sendmsg(file, message.data(),
                    static_cast<int>(message.size()), -1, 0),
         static_cast<int>(message.size()));
     REQUIRE_EQ(srt_close(file), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+
+TEST(srt_compat_livecc_zero_payload_size_follows_the_mss)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    const bool tsbpd = false;
+    const int automatic = 0;
+    for (const int mss : {1'500, 1'400}) {
+        const SRTSOCKET socket = srt_create_socket();
+        REQUIRE(socket != SRT_INVALID_SOCK);
+        REQUIRE_EQ(
+            srt_setsockflag(socket, SRTO_TSBPDMODE, &tsbpd, sizeof(tsbpd)), 0);
+        REQUIRE_EQ(srt_setsockflag(
+                       socket, SRTO_PAYLOADSIZE, &automatic, sizeof(automatic)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_MSS, &mss, sizeof(mss)), 0);
+        int payload = -1;
+        int option_size = sizeof(payload);
+        REQUIRE_EQ(
+            srt_getsockflag(socket, SRTO_PAYLOADSIZE, &payload, &option_size),
+            0);
+        REQUIRE_EQ(payload, 0);
+
+        attach_livecc_send_test_runtime(socket);
+        const int limit =
+            mss - static_cast<int>(robotweax::srt::ipv4_srt_packet_overhead);
+        REQUIRE_EQ(
+            srt_getsockflag(socket, SRTO_PAYLOADSIZE, &payload, &option_size),
+            0);
+        REQUIRE_EQ(payload, limit);
+        std::array<char, SRT_LIVE_MAX_PLSIZE + 1> message {};
+        REQUIRE_EQ(
+            srt_sendmsg(socket, message.data(), limit + 1, -1, 0), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
+        REQUIRE_EQ(srt_sendmsg(socket, message.data(), limit, -1, 0), limit);
+        REQUIRE_EQ(srt_close(socket), 0);
+    }
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+
+TEST(srt_compat_explicit_livecc_caps_file_profile_messages)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    const SRTSOCKET socket = srt_create_socket();
+    REQUIRE(socket != SRT_INVALID_SOCK);
+    const int file = SRTT_FILE;
+    const bool message_api = true;
+    const int limit = 1'200;
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_TRANSTYPE, &file, sizeof(file)), 0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_CONGESTION, "live", 4), 0);
+    REQUIRE_EQ(srt_setsockflag(
+                   socket, SRTO_MESSAGEAPI, &message_api, sizeof(message_api)),
+        0);
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_PAYLOADSIZE, &limit, sizeof(limit)), 0);
+
+    attach_livecc_send_test_runtime(socket);
+    std::array<char, limit + 1> message {};
+    REQUIRE_EQ(
+        srt_sendmsg(socket, message.data(), limit + 1, -1, 0), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
+    REQUIRE_EQ(srt_sendmsg(socket, message.data(), limit, -1, 0), limit);
+    REQUIRE_EQ(srt_close(socket), 0);
     REQUIRE_EQ(srt_cleanup(), 0);
 }

@@ -12,9 +12,9 @@ version returned by `srt_getversion()`.
   smaller one keeps connections already waiting for `srt_accept`. On a broken
   or closing socket it now fails with `SRT_ESCLOSED`. With Live congestion
   control and `SRTO_TSBPDMODE=0`, `srt_sendmsg` now rejects a message larger
-  than `SRTO_PAYLOADSIZE` with `SRT_EINVALMSGAPI`, as it already did with TSBPD
-  on. Before, the message was split into several packets, and a receiver
-  reading with a payload-sized buffer lost its tail.
+  than the LiveCC payload limit with `SRT_EINVALMSGAPI`, as it already did
+  with TSBPD on. The limit follows the selected congestion controller.
+  Setting `SRTO_PAYLOADSIZE=0` uses the negotiated packet payload budget.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about
