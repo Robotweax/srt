@@ -270,6 +270,19 @@ void ConnectionBreakCallback::notify_with_error(int error_code) noexcept
     executor_->submit_deferred(prepared_);
 }
 
+bool ConnectionBreakCallback::cancel() noexcept
+{
+    std::lock_guard lock(invocation_->mutex);
+    invocation_->cancelled = true;
+    return invocation_->thread != std::thread::id {};
+}
+
+bool ConnectionBreakCallback::running() const noexcept
+{
+    std::lock_guard lock(invocation_->mutex);
+    return invocation_->thread != std::thread::id {};
+}
+
 void ConnectionBreakCallback::cancel_and_wait() noexcept
 {
     std::unique_lock lock(invocation_->mutex);

@@ -61,8 +61,11 @@ public:
     // connection breaks, or at publication if it already broke.
     void notify() noexcept;
     void notify_with_error(int error_code) noexcept;
-    // External close joins running user code. A queued call can be cancelled.
+    // Cancel a queued invocation and report whether user code is still running.
+    [[nodiscard]] bool cancel() noexcept;
+    // External close joins running user code without holding the socket lock.
     void cancel_and_wait() noexcept;
+    [[nodiscard]] bool running() const noexcept;
     [[nodiscard]] bool running_on_current_thread() const noexcept;
 
 private:

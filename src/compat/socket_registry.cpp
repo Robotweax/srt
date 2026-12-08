@@ -134,6 +134,7 @@ void finish_close(DeferredClose close) noexcept
             retire_now = false;
         } else {
             close.record->break_callback.reset();
+            close.record->retiring_break_callback.reset();
             close.record->connect_handshake_operation.reset();
         }
     }
@@ -456,6 +457,7 @@ void shutdown_record(
     std::shared_ptr<ListenerRuntime> listener_runtime;
     std::shared_ptr<ConnectHandshakeOperation> connect_handshake_operation;
     std::shared_ptr<ConnectionBreakCallback> break_callback;
+    std::shared_ptr<ConnectionBreakCallback> retiring_break_callback;
     std::thread connect_worker;
     std::uint32_t protocol_socket_id = 0;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
@@ -475,6 +477,7 @@ void shutdown_record(
         if (record->state == SRTS_CLOSING
             || record->state == SRTS_CLOSED) {
             break_callback = record->break_callback;
+            retiring_break_callback = record->retiring_break_callback;
             connect_handshake_operation = record->connect_handshake_operation;
             wait_only = true;
         } else {
@@ -538,7 +541,10 @@ void shutdown_record(
             default_crypto_provider().secure_erase(
                 record->listener_cookie_secret);
             break_callback = record->break_callback;
+            retiring_break_callback = record->retiring_break_callback;
             if ((break_callback && break_callback->running_on_current_thread())
+                || (retiring_break_callback
+                    && retiring_break_callback->running_on_current_thread())
                 || (connect_handshake_operation
                     && connect_handshake_operation
                         ->running_on_current_thread())) {
@@ -548,9 +554,14 @@ void shutdown_record(
             record->pending_accepts.store(0U, std::memory_order_release);
         }
     }
-    if (wait_only) {
+    const auto wait_for_break_callbacks = [&] {
         if (break_callback)
             break_callback->cancel_and_wait();
+        if (retiring_break_callback)
+            retiring_break_callback->cancel_and_wait();
+    };
+    if (wait_only) {
+        wait_for_break_callbacks();
         if (connect_handshake_operation != nullptr
             && !connect_handshake_operation->running_on_current_thread()) {
             connect_handshake_operation->wait();
@@ -570,8 +581,7 @@ void shutdown_record(
     if (startup)
         startup->close();
 #endif
-    if (break_callback)
-        break_callback->cancel_and_wait();
+    wait_for_break_callbacks();
     publish_group_state(record, broken_connection);
     // A closed socket is no longer a member, even while its runtime lingers.
     // Publish failure first so UPDATE remains observable for surviving paths.
@@ -950,7 +960,14 @@ void SocketRegistry::complete_deferred_callback_retire(
     bool should_retire = false;
     {
         std::lock_guard lock(record->mutex);
-        if (record->state == SRTS_CLOSED && record->callback_retire_deferred) {
+        if (record->retiring_break_callback
+            && !record->retiring_break_callback->running())
+            record->retiring_break_callback.reset();
+        if (record->state == SRTS_CLOSED && record->callback_retire_deferred
+            && !record->retiring_break_callback
+            && (!record->break_callback || !record->break_callback->running())
+            && (!record->connect_handshake_operation
+                || !record->connect_handshake_operation->callback_running())) {
             record->callback_retire_deferred = false;
             record->break_callback.reset();
             record->connect_handshake_operation.reset();

@@ -1297,17 +1297,17 @@ void complete_callback_retirement(std::uint32_t handle) noexcept
 }
 
 std::shared_ptr<ConnectionBreakCallback> make_break_callback(
-    const SocketRecord& socket, IpEndpoint peer)
+    ConnectCallbackArguments arguments)
 {
-    auto args = std::make_shared<ConnectCallbackArguments>(
-        callback_arguments(socket, peer));
+    auto args = std::make_shared<ConnectCallbackArguments>(arguments);
     return std::make_shared<ConnectionBreakCallback>(
         ConnectCallbackExecutor::Task {
             [](void* context, int error) noexcept {
                 static_cast<ConnectCallbackArguments*>(context)->invoke(error);
             },
             std::move(args), SRT_ECONNLOST},
-        complete_callback_retirement, socket.protocol_socket_id);
+        complete_callback_retirement,
+        static_cast<std::uint32_t>(arguments.handle));
 }
 
 // Replace an unusable KMREQ with the four-byte state the reference
@@ -1344,8 +1344,8 @@ void set_key_material_state_response(
     try {
         std::lock_guard lock(socket.mutex);
         if (socket.connect_callback) {
-            socket.break_callback =
-                make_break_callback(socket, socket.peer_endpoint);
+            socket.break_callback = make_break_callback(
+                callback_arguments(socket, socket.peer_endpoint));
         }
         SocketOptions runtime_options = socket.native_options;
         runtime_options.constrain_to_address_family(
@@ -1898,48 +1898,50 @@ int set_connect_callback(
         return fail(SRT_EINVSOCK);
     }
 
-    std::shared_ptr<ConnectionBreakCallback> old_break;
+    std::shared_ptr<ConnectionBreakCallback> retiring_break;
     std::shared_ptr<ConnectHandshakeOperation> pending_connect;
     try {
         std::lock_guard lock(socket->mutex);
         if (socket->state == SRTS_CLOSING || socket->state == SRTS_CLOSED) {
             return fail(SRT_EINVSOCK);
         }
+        pending_connect = socket->connect_handshake_operation;
+        const bool established =
+            socket->state == SRTS_CONNECTED && socket->runtime != nullptr;
+        std::shared_ptr<ConnectionBreakCallback> next_break;
+        if (callback != nullptr
+            && ((established && !socket->runtime->terminal())
+                || pending_connect)) {
+            auto args = callback_arguments(*socket, socket->peer_endpoint);
+            args.callback = callback;
+            args.opaque = opaque;
+            next_break = make_break_callback(args);
+        }
+
+        // Publish only after all fallible preparation has succeeded. A
+        // connecting runtime gets its break hook at connected publication.
         socket->connect_callback = callback;
         socket->connect_callback_opaque =
             callback == nullptr ? nullptr : opaque;
-        if (socket->runtime != nullptr) {
-            std::shared_ptr<ConnectionBreakCallback> next_break;
-            if (callback != nullptr && !socket->runtime->terminal()) {
-                next_break =
-                    make_break_callback(*socket, socket->peer_endpoint);
-            }
+        if (established)
             socket->runtime->replace_break_callback(next_break);
-            old_break =
-                std::exchange(socket->break_callback, std::move(next_break));
-        } else if (socket->connect_handshake_operation != nullptr) {
-            pending_connect = socket->connect_handshake_operation;
-            std::shared_ptr<ConnectionBreakCallback> next_break;
-            if (callback != nullptr) {
-                next_break =
-                    make_break_callback(*socket, socket->peer_endpoint);
-            }
-            old_break =
-                std::exchange(socket->break_callback, std::move(next_break));
-        } else if (callback == nullptr) {
-            old_break = std::move(socket->break_callback);
+        auto old_break =
+            std::exchange(socket->break_callback, std::move(next_break));
+        if (old_break && old_break->cancel()) {
+            // Setup failure and established break are terminal. A replaced
+            // invocation that is already running remains visible to close.
+            socket->retiring_break_callback = std::move(old_break);
         }
+        retiring_break = socket->retiring_break_callback;
     } catch (const std::bad_alloc&) {
         return fail(SRT_ENOBUF);
     } catch (...) {
         return fail(SRT_ESYSOBJ);
     }
-    if (old_break != nullptr) {
-        old_break->cancel_and_wait();
-    }
-    if (callback == nullptr && pending_connect != nullptr) {
+    if (retiring_break)
+        retiring_break->cancel_and_wait();
+    if (pending_connect)
         pending_connect->wait_callback();
-    }
     return 0;
 }
 
@@ -2881,6 +2883,12 @@ public:
         }
     }
 
+    [[nodiscard]] bool callback_running() const noexcept override
+    {
+        std::lock_guard lock(state_mutex_);
+        return callback_thread_ != std::thread::id {};
+    }
+
     [[nodiscard]] bool running_on_current_thread() const noexcept override
     {
         std::lock_guard lock(state_mutex_);
@@ -3635,7 +3643,7 @@ private:
             std::shared_ptr<ConnectionBreakCallback> deferred;
             {
                 std::lock_guard lock(socket_->mutex);
-                deferred = std::move(socket_->break_callback);
+                deferred = socket_->break_callback;
             }
             if (deferred != nullptr) {
                 deferred->notify_with_error(error_code);
@@ -4872,6 +4880,12 @@ public:
         }
     }
 
+    [[nodiscard]] bool callback_running() const noexcept override
+    {
+        std::lock_guard lock(state_mutex_);
+        return callback_thread_ != std::thread::id {};
+    }
+
     [[nodiscard]] bool running_on_current_thread() const noexcept override
     {
         std::lock_guard lock(state_mutex_);
@@ -5178,7 +5192,7 @@ private:
             std::shared_ptr<ConnectionBreakCallback> deferred;
             {
                 std::lock_guard lock(socket_->mutex);
-                deferred = std::move(socket_->break_callback);
+                deferred = socket_->break_callback;
             }
             if (deferred != nullptr) {
                 deferred->notify_with_error(error_code);

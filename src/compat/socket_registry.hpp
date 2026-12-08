@@ -80,6 +80,8 @@ struct SocketRecord {
     std::shared_ptr<ListenerRuntime> listener_runtime;
     std::shared_ptr<ConnectHandshakeOperation> connect_handshake_operation;
     std::shared_ptr<ConnectionBreakCallback> break_callback;
+    // A replaced terminal invocation can still be executing user code.
+    std::shared_ptr<ConnectionBreakCallback> retiring_break_callback;
     std::thread connect_worker;
     IpEndpoint local_endpoint{};
     IpEndpoint peer_endpoint{};

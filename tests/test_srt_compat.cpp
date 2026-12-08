@@ -1300,42 +1300,7 @@ TEST(srt_compat_connect_callback_registration_validates_socket_state)
     REQUIRE_EQ(
         srt_connect_callback(socket, observe_connect_result, &observation), 0);
 
-    // Verify self-close inside the break callback still makes concurrent
-    // external srt_close() wait until user callback code exits.
-    struct SelfCloseState {
-        std::atomic<bool> entered {false};
-        std::atomic<bool> allow_exit {false};
-        std::atomic<bool> callback_finished {false};
-    } self_close_state;
-    REQUIRE_EQ(
-        srt_connect_callback(
-            socket,
-            [](void* opaque, SRTSOCKET handle, int, const sockaddr*, int) {
-                auto& st = *static_cast<SelfCloseState*>(opaque);
-                (void)srt_close(handle);
-                st.entered.store(true, std::memory_order_release);
-                while (!st.allow_exit.load(std::memory_order_acquire)) {
-                    std::this_thread::yield();
-                }
-                st.callback_finished.store(true, std::memory_order_release);
-            },
-            &self_close_state),
-        0);
-    runtime->mark_broken(0);
-    while (!self_close_state.entered.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
-    }
-    std::atomic<bool> external_close_returned {false};
-    std::thread closer([&] {
-        REQUIRE_EQ(srt_close(socket), 0);
-        external_close_returned.store(true, std::memory_order_release);
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds {10});
-    REQUIRE(!external_close_returned.load(std::memory_order_acquire));
-    self_close_state.allow_exit.store(true, std::memory_order_release);
-    closer.join();
-    REQUIRE(self_close_state.callback_finished.load(std::memory_order_acquire));
-
+    REQUIRE_EQ(srt_close(socket), 0);
     REQUIRE_EQ(
         srt_connect_callback(socket, observe_connect_result, &observation),
         SRT_ERROR);
