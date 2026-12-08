@@ -60,6 +60,8 @@ struct SocketRecord {
     mutable ::robotweax::srt::compat::lks::Mutex<
         ::robotweax::srt::compat::lks::Kind::socket>
         mutex;
+    // A repeated listen waits for any in-progress listener startup.
+    std::mutex listen_mutex;
     SRT_SOCKSTATUS state = SRTS_INIT;
     PublicSocketOptions public_options;
     SocketOptions native_options;
