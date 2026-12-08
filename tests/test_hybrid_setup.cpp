@@ -123,6 +123,32 @@ TEST(
         REQUIRE(!GroupRegistry::instance().find(id)->hybrid_startup_options);
     }
 }
+TEST(hybrid_setup_provisioning_enforces_startup_poll_boundary)
+{
+    ProvisionFixture f;
+    auto options = f.options();
+    constexpr std::uint32_t gap = 2'000;
+    options.receiver.detection =
+        h::DetectionConfiguration {.report_age_us = 10'000,
+            .maximum_transit_us = 1'000,
+            .stall_us = 4'000,
+            .emission_lifetime_us = 10'000,
+            .recovery_us = 6'000,
+            .recovery_gap_us = 3'000,
+            .hold_down_us = 8'000,
+            .sample_gap_us = gap,
+            .recovery_advances = 3};
+    REQUIRE(h::ReceiverBridge::valid_configuration(options.receiver));
+    for (const auto cadence : {gap - 1U, gap, gap + 1U}) {
+        options.poll_interval_us = cadence;
+        const auto id = f.group();
+        REQUIRE_EQ(h::provision_startup(id, options), cadence < gap);
+        REQUIRE_EQ(
+            static_cast<bool>(
+                GroupRegistry::instance().find(id)->hybrid_startup_options),
+            cadence < gap);
+    }
+}
 TEST(hybrid_setup_provisioning_is_immutable_and_inherited_only_before_opening)
 {
     ProvisionFixture f;
