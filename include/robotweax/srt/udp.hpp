@@ -221,6 +221,9 @@ public:
     [[nodiscard]] UdpIntegerOptionResult ip_type_of_service() const noexcept;
     [[nodiscard]] Error set_dont_fragment(bool enabled) noexcept;
     [[nodiscard]] UdpIntegerOptionResult dont_fragment() const noexcept;
+    /** Also reports whether a dual-stack socket enforces DF on just one family. */
+    [[nodiscard]] UdpIntegerOptionResult dont_fragment_policy(
+        bool& mixed) const noexcept;
     [[nodiscard]] static constexpr bool bind_to_device_supported() noexcept
     {
 #if defined(__linux__)
@@ -319,6 +322,9 @@ public:
         int system_error) noexcept;
     /** True when a failed send can be retried without replacing the socket. */
     [[nodiscard]] static bool is_transient_send_error(
+        int system_error) noexcept;
+    /** True when the stack refused a datagram because it exceeds path/link MTU. */
+    [[nodiscard]] static bool is_datagram_too_large_error(
         int system_error) noexcept;
 
 private:

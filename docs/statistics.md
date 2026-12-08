@@ -58,6 +58,13 @@ total sent wire bytes = unique sent wire bytes + retransmitted wire bytes + sent
 The parity terms are zero without FEC. Sent parity packets are exposed as
 `pktSndFilterExtra*`; the public API has no separate parity-byte field.
 
+Received FEC parity counts toward total received traffic and
+`pktRcvFilterExtra*`, even when the parity packet carries the wire
+retransmission flag (`R=1`). Robotweax excludes those packets from the interval
+counter `pktRcvRetrans`. Libsrt 1.5.7 counts the flag before packet filtering
+when the peer advertises retransmission-flag support, so the same traffic can
+produce a higher `pktRcvRetrans` count in libsrt.
+
 Receiver loss is recorded from newly observed gaps relative to the highest
 physical sequence. An open gap is not counted again for each later packet.
 Sender loss is recorded when a NAK newly queues a packet for retransmission.

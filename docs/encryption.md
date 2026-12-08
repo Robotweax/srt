@@ -209,19 +209,26 @@ IPv6/MSS 1280. FEC reserves its recovery header before the tag is subtracted.
 
 Transmit and receive directions own separate even/odd key pairs. The initiator
 creates the initial key; the responder installs and acknowledges it during the
-HSv5 exchange. Before sending DATA, each Robotweax endpoint then generates an
+HSv5 exchange. Before sending DATA, each Robotweax endpoint generates an
 independent transmit key and confirms it using the existing runtime
-KMREQ/KMRSP exchange. The request has the shape of an ordinary refresh: it
-names the selector the handshake key does not use (normally odd) and keeps the
-handshake salt. The shared handshake material is retained only for
-receiving from a legacy peer; it is not used as a bidirectional DATA key.
-Later rotations proceed independently in each direction.
+KMREQ/KMRSP exchange. Unless `SRTO_SENDER=1` is configured (or session
+authentication / a shared multicast transmit schedule is active), a
+receive-only endpoint defers transmitting that initial directional KMREQ until
+its first outbound DATA send. This lets a receive-only connection use the
+peer's handshake key without triggering a key change on a single-key-state
+peer. The request uses the selector the handshake key leaves free (normally
+odd) and keeps the handshake salt. In default mode, the handshake key is
+retained for receiving DATA from a legacy peer. Later rotations proceed
+independently in each direction.
 
-Connection establishment may therefore expose `SRTO_SNDKMSTATE=SECURING` while
-the initial directional key is awaiting confirmation. Queued DATA is not
-released before the matching response. Lost key messages are retried without
-changing the pending key, and stale handshake acknowledgements cannot release
-DATA. After the encrypted handshake succeeds, a key-control error cannot
+After an encrypted connection is established, `SRTO_RCVKMSTATE` can report
+`SECURED` while `SRTO_SNDKMSTATE` reports `SECURING`. With deferred key exchange,
+`SRTO_SNDKMSTATE` stays `SECURING` until the application queues outbound DATA
+and the peer confirms the initial directional key. Applications can start
+receiving with `SRTO_RCVKMSTATE=SECURED` and can queue outbound DATA while the
+send key is still `SECURING`. Queued DATA is released after the matching
+response. Lost key messages are retried without changing the pending key,
+and stale handshake acknowledgements cannot release DATA. After the encrypted handshake succeeds, a key-control error cannot
 downgrade this confirmation phase to plaintext. Wire formats, public options,
 and the C ABI are unchanged; the extra key exchange can add startup latency.
 This initial direction-separation behavior is included in the 0.2.3 source
@@ -236,7 +243,7 @@ implementations shows one key state per connection instead:
 
 | Peer | Reaction to the directional KMREQ | Effect in the default mode |
 | --- | --- | --- |
-| gosrt 0.11.0 | Confirmed, then used for its own DATA under the same selector | DATA is sent to the peer. DATA from the peer is not usable (see below) |
+| gosrt 0.11.0 | Confirmed, then used for its own DATA under the same selector | One-way sending or receive-only operation works without rotation. If Robotweax announces a key, gosrt's subsequent DATA uses that key (see below). |
 | zsiec/srtgo 0.4.0 | Confirmed. Its own DATA stays on the handshake key | Works in both directions |
 
 Robotweax does not install its own transmit key for receiving. DATA that a
@@ -254,8 +261,8 @@ to it depends on the receive slot of the selector it names:
   delivered as wrong bytes, without an error. AES-GCM rejects it.
 
 With the default refresh rate the first rotation comes after about 16.7
-million packets. An application that needs DATA from such a peer uses the
-option below.
+million packets. An application that sends and receives with gosrt needs the
+shared-key option below for AES-CTR transfers without rotation.
 
 The default mode separates the directions only if the peer does. A peer with
 one key state that adopts the announced key and also sends DATA puts the same
@@ -305,10 +312,11 @@ with it either payload once the other is known or guessable.
   callback otherwise admits is rejected with `SRT_REJ_GROUP` if the callback
   enables the shared handshake key.
 
-Use the option only when DATA must also be received from a peer that keeps
-one key state, such as gosrt. Two Robotweax peers never need it. The default
-mode sends to such a peer without it; whether the two directions then stay
-separated depends on the peer, as described above.
+For gosrt, use the option when the connection must receive DATA after it has
+announced its own transmit key, for example when exchanging DATA in both
+directions or when `SRTO_SENDER=1` triggers the announcement. A receive-only
+connection with the default `SRTO_SENDER=0` can receive from gosrt in default
+mode without rotation. Use default mode between Robotweax peers.
 
 Qualified on macOS arm64 loopback with AES-128-CTR. Default mode: 150-message
 echo in both roles against Haivision 1.5.7, a 0.3.6-level Robotweax build and
@@ -322,10 +330,10 @@ Haivision 1.5.7 caller: both stall when the caller rotates and both receive
 wrong bytes when gosrt rotates. Other key lengths and AES-GCM are not
 qualified.
 
-The `gosrt interoperability` workflow repeats part of this on Linux against
-the pinned gosrt 0.11.0, without rotation: with the option a one-way live
-transfer in each handshake orientation and data direction, a gosrt caller
-included, and in the default mode the two transfers in which Robotweax sends.
+The `gosrt interoperability` CI job checks one-way encrypted live transfers
+against the pinned gosrt 0.11.0 on Linux with AES-128-CTR and without rotation.
+It verifies the received bytes in both handshake orientations and data
+directions with both default and shared-key modes.
 See [protocol edge cases](protocol-edge-cases.md).
 
 After initial encrypted key material has been confirmed, a local failure while

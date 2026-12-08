@@ -499,6 +499,23 @@ void GroupRuntimeAdmission::notify_work(const Binding& binding) noexcept
     }
 }
 
+void GroupRuntimeAdmission::record_overlap_refusal(const Ticket& ticket,
+    const GroupMulticastEmitter::Outcome& outcome) noexcept
+{
+    const auto& binding = ticket.binding;
+    if (ticket.delivery != GroupOriginalDelivery::overlap
+        || !UdpSocket::is_datagram_too_large_error(outcome.system_error)
+        || !binding || outcome.group_id != binding->group_id_
+        || outcome.generation != binding->stream_generation_
+        || outcome.sequence != ticket.original.sequence)
+        return;
+    // The refusal already happened on UDP. Counting it does not depend on
+    // whether the unicast copy is pending, submitted, or acknowledged.
+    if (auto runtime = binding->runtime_.lock())
+        runtime->record_oversize_send_drop(
+            outcome.datagram_size, outcome.system_error);
+}
+
 GroupRuntimeAdmission::Application GroupRuntimeAdmission::try_apply(
     const Ticket& ticket,
     const GroupMulticastEmitter::Outcome& outcome) noexcept
@@ -525,6 +542,10 @@ GroupRuntimeAdmission::Application GroupRuntimeAdmission::try_apply(
         || runtime->peer_closed_ || runtime->broken_)
         return Application::stale;
     if (retire) {
+        if (UdpSocket::is_datagram_too_large_error(outcome.system_error)) {
+            runtime->record_oversize_send_drop(
+                outcome.datagram_size, outcome.system_error);
+        }
         if (!runtime->session_.expire_unsubmitted_group_original(
                 ticket.original, runtime->now_microseconds()))
             return Application::duplicate_or_retired;

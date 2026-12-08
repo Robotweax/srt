@@ -6,11 +6,16 @@
 #include "robotweax/srt/handshake_datagram.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <future>
 #include <limits>
 #include <semaphore>
 #include <thread>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#endif
 
 using namespace robotweax::srt;
 using namespace robotweax::srt::compat;
@@ -136,6 +141,7 @@ struct Output {
     std::condition_variable changed;
     std::vector<std::vector<std::byte>> packets;
     Error error = Error::none;
+    int system_error = 0;
     bool partial = false;
     unsigned data_failures = 0;
     static UdpIoResult send(
@@ -151,7 +157,7 @@ struct Output {
             return {.error = Error::would_block};
         }
         if (self.error != Error::none)
-            return {.error = self.error};
+            return {.error = self.error, .system_error = self.system_error};
         return {.bytes_transferred =
                     bytes.size() - static_cast<std::size_t>(self.partial)};
     }
@@ -1844,6 +1850,37 @@ TEST(compat_group_policy_modes_persist_and_preserve_canonical_wire_identity)
         REQUIRE_EQ(a.buffered(), 0U);
         REQUIRE_EQ(f.actor->snapshot().unicast_reservations, 0U);
     }
+}
+
+TEST(compat_group_policy_overlap_records_multicast_pmtu_refusal_once)
+{
+    Fixture f;
+    Receiver overlap(f), multicast(f);
+    REQUIRE_EQ(f.actor->set_delivery(overlap.id, 0, Delivery::overlap).status,
+        Transition::applied);
+    f.output.error = Error::io_error;
+#if defined(_WIN32)
+    f.output.system_error = WSAEMSGSIZE;
+#else
+    f.output.system_error = EMSGSIZE;
+#endif
+    REQUIRE_EQ(f.send(), Status::accepted);
+    overlap.exchange_keys(true);
+    REQUIRE_EQ(overlap.data_attempts.size(), 1U);
+    overlap.ack(initial.next(), true);
+    REQUIRE_EQ(overlap.buffered(), 0U);
+    f.pump();
+    f.pump();
+    for (auto* receiver : {&overlap, &multicast}) {
+        const auto stats = receiver->runtime->pmtu_statistics();
+        REQUIRE_EQ(stats.oversize_send_drops, 1U);
+        REQUIRE_EQ(
+            stats.last_refused_bytes, packet_header_size + payload.size());
+        REQUIRE_EQ(stats.last_system_error,
+            static_cast<std::uint32_t>(f.output.system_error));
+    }
+    REQUIRE_EQ(f.output.size(), 1U);
+    REQUIRE_EQ(f.actor->snapshot().detached_members, 0U);
 }
 
 TEST(

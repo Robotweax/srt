@@ -48,12 +48,8 @@ constexpr std::uint64_t maximum_transient_send_retry_microseconds = 5'000'000U;
 // then repaired or dropped like any other.
 [[nodiscard]] bool refused_for_size(const UdpIoResult& sent) noexcept
 {
-#if defined(_WIN32)
-    constexpr int oversize_error = WSAEMSGSIZE;
-#else
-    constexpr int oversize_error = EMSGSIZE;
-#endif
-    return sent.error == Error::io_error && sent.system_error == oversize_error;
+    return sent.error == Error::io_error
+        && UdpSocket::is_datagram_too_large_error(sent.system_error);
 }
 
 [[nodiscard]] bool has_valid_runtime_key_material_payload(
@@ -2324,6 +2320,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
         configuration.has_distinct_peer_initial_sequence
         ? configuration.peer_initial_sequence
         : configuration.initial_sequence;
+    outbound_data_requested_ = configuration.data_sender;
     if (crypto_ != nullptr && crypto_->enabled()) {
         crypto_->note_accepted_receive_sequence(EncryptionKey::none,
             peer_initial_sequence.advanced(SequenceNumber::mask));
@@ -2554,6 +2551,7 @@ MessageIoResult ConnectionRuntime::queue_message(
         const auto result = try_queue_message_locked(
             message, source_time_microseconds, in_order, ttl_milliseconds);
         if (result.status == MessageIoStatus::success) {
+            outbound_data_requested_ = true;
             const bool became_full = session_.send_buffer().available() == 0U;
             const auto updated_retirement = had_unsent
                 ? session_.next_sender_retirement_deadline()
@@ -2739,6 +2737,7 @@ MessageIoResult ConnectionRuntime::queue_group_message(
     if (queued != Error::none) {
         return {.status = MessageIoStatus::invalid_state};
     }
+    outbound_data_requested_ = true;
     statistics_.update_send_duration(now, true);
     sample_sender_buffer_statistics(now);
     const bool became_full = session_.send_buffer().available() == 0U;
@@ -3117,6 +3116,7 @@ MessageIoResult ConnectionRuntime::queue_stream(
         const auto queued = session_.queue_stream(bytes,
             packet_timestamp(0, now), now, live_input_framing_per_packet());
         if (queued) {
+            outbound_data_requested_ = true;
             statistics_.update_send_duration(now, true);
             sample_sender_buffer_statistics(now);
             const bool became_full = session_.send_buffer().available() == 0U;
@@ -3514,7 +3514,8 @@ std::optional<std::chrono::microseconds> ConnectionRuntime::quiet_receive_wait(
     // short poll: its completion depends on work this bound does not model.
     // The cap bounds the wait for anything the list below does not cover.
     constexpr std::uint64_t maximum_quiet_wait_microseconds = 10'000;
-    if (crypto_ != nullptr && !crypto_->pending_key_material().empty()) {
+    if (crypto_ != nullptr && !crypto_->pending_key_material().empty()
+        && !key_exchange_deferred_locked()) {
         return std::nullopt;
     }
     std::uint64_t wait = maximum_quiet_wait_microseconds;
@@ -3559,7 +3560,8 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
     // Fairness/contention polling is bounded; protocol controls, sender TTL,
     // and receive delivery must keep their earlier existing deadlines.
     delay = std::min(delay, std::chrono::microseconds {1'000'000});
-    if (crypto_ && !crypto_->pending_key_material().empty())
+    if (crypto_ && !crypto_->pending_key_material().empty()
+        && !key_exchange_deferred_locked())
         delay = std::min(delay, std::chrono::microseconds {1'000});
     const auto bound = [&](std::uint64_t deadline) {
         delay = std::min(delay,
@@ -3991,6 +3993,25 @@ bool ConnectionRuntime::complete_datagram(std::span<const std::byte> bytes,
 #endif
         statistics_.note_data_sent(
             completion.payload_size, completion.data.retransmitted);
+        const auto& live = session_.live_options();
+        if (live.send_tsbpd && live.peer_receive_delay_milliseconds != 0U) {
+            // Compare wrapped DATA timestamps with the connection-relative
+            // send time. An earlier source time cannot shorten the grace
+            // window, and a later packet cannot erase a future playout time.
+            const auto future_source_microseconds = std::max<std::int64_t>(0,
+                completion.data.timestamp.distance_from(
+                    PacketTimestamp {static_cast<std::uint32_t>(now)}));
+            // Give the peer's playout thread time to release the tail before
+            // SHUTDOWN. The configured linger deadline still caps the wait.
+            constexpr std::uint64_t peer_playout_grace_microseconds = 20'000U;
+            const auto deadline = deadline_after_relative_microseconds(0U,
+                static_cast<std::uint64_t>(future_source_microseconds)
+                    + live.peer_receive_delay_milliseconds * 1'000ULL
+                    + peer_playout_grace_microseconds);
+            if (!linger_playout_deadline_
+                || deadline > *linger_playout_deadline_)
+                linger_playout_deadline_ = deadline;
+        }
         diagnostics::trace_udp_submit(now, completion.data.sequence.value(),
             completion.data.retransmitted, completion.payload_size,
             session_.send_buffer().size(),
@@ -4541,6 +4562,18 @@ bool ConnectionRuntime::send_data(
             }
             return complete_datagram(bytes, completion, now);
         }
+        if (refused_for_size(sent)) {
+            record_oversize_send_drop(bytes.size(), sent.system_error);
+            if (repeat_decision.multicast) {
+                completion.unicast_repeat_state = group_data_egress_.transmit;
+                return submit_datagram(bytes, completion, now);
+            }
+            session_.note_packet_submitted(packet.header.sequence);
+            if (packet.header.retransmitted) {
+                session_.note_retransmission_sent(packet.header.sequence, now);
+            }
+            return true;
+        }
         if (!sent && !UdpSocket::is_transient_send_error(sent.system_error)) {
             break_locked(sent.system_error);
             return false;
@@ -4989,6 +5022,15 @@ void ConnectionRuntime::observe_key_sequence_position(
     key_rate_sample_position_ = position;
 }
 
+bool ConnectionRuntime::key_exchange_deferred_locked() const noexcept
+{
+    return crypto_ != nullptr && crypto_->enabled()
+        && crypto_->directional_key_pending()
+        && !crypto_->has_shared_transmit_schedule()
+        && crypto_->session_authentication() == nullptr
+        && !outbound_data_requested_;
+}
+
 bool ConnectionRuntime::service_key_rotation(
     std::uint64_t now) noexcept
 {
@@ -5001,8 +5043,12 @@ bool ConnectionRuntime::service_key_rotation(
     }
     // A data receiver owns a CryptoSession so it can accept KMREQ, but it must
     // never manufacture a transmit key or initiate rotation for the unused
-    // reverse direction.
-    if (crypto_->sender_state() == CryptoState::unsecured) {
+    // reverse direction. Defer sending the initial directional KMREQ until the
+    // socket actually requests outbound DATA (or declares SRTO_SENDER=1), so
+    // receive-only endpoints never emit unsolicited KMREQ to single-key-state
+    // peers.
+    if (crypto_->sender_state() == CryptoState::unsecured
+        || key_exchange_deferred_locked()) {
         return true;
     }
     const auto& rtt = session_.rtt();
@@ -5368,11 +5414,15 @@ bool ConnectionRuntime::process_reliability_packet_locked(
 
     if (packet.kind == PacketKind::data) {
         if (wire_received) {
+            // FEC filter control packets (msgno=0) are accounted as filter
+            // extra packets; peers that set R=1 on parity packets must not
+            // inflate retransmitted media statistics.
             statistics_.note_data_received(npd_enabled_
                     ? packet.payload.size()
                     : clear_packet.payload.size(),
                 processed.receiver_packet_accepted_unique,
-                packet.data.retransmitted);
+                packet.data.retransmitted
+                    && !processed.receiver_filter_control_packet);
         }
         if (context.filter_supplied) {
             statistics_.note_receiver_filter_supply(npd_enabled_
@@ -6306,9 +6356,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             } else if (options_.session_authentication()) {
                 session_.observe_idle_control_arrival(now);
             }
-            statistics_.note_data_received(
-                packet.payload.size(), false,
-                packet.data.retransmitted);
+            // FEC filter control packets (msgno=0) are accounted as filter
+            // extra packets; peers that set R=1 on parity packets must not
+            // inflate retransmitted media statistics.
+            statistics_.note_data_received(packet.payload.size(), false, false);
             statistics_.note_receiver_filter_extra();
             if (filtered.reconstructed_packets.empty()) {
                 statistics_.update_send_duration(
@@ -6991,8 +7042,8 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         // retain the short polling path. Sensor retirement still bounds it.
         if (!session_.idle_for_receive_wait()
             || session_.next_receive_delivery_time().has_value()
-            || (crypto_ != nullptr
-                && !crypto_->pending_key_material().empty())) {
+            || (crypto_ != nullptr && !crypto_->pending_key_material().empty()
+                && !key_exchange_deferred_locked())) {
             // A due tail loss probe bounds the wait like a retirement does.
             if (const auto probe_due = session_.next_tail_probe_due()) {
                 const std::chrono::microseconds probe_delay {
@@ -7511,6 +7562,14 @@ void ConnectionRuntime::arm_break_callback(
         break_callback_ = std::move(callback);
 }
 
+void ConnectionRuntime::replace_break_callback(
+    std::shared_ptr<ConnectionBreakCallback> callback) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (!broken_)
+        break_callback_ = std::move(callback);
+}
+
 void ConnectionRuntime::mark_broken(int system_error) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -7893,20 +7952,59 @@ std::size_t ConnectionRuntime::retained_payload_capacity() const noexcept
     return packets * maximum_data_payload_size;
 }
 
+bool ConnectionRuntime::send_drain_complete_locked() const noexcept
+{
+    return session_.send_buffer().size() == 0U && pending_datagram_size_ == 0U
+        && !group_budget_pending_;
+}
+
 bool ConnectionRuntime::wait_for_send_drain(
     std::chrono::milliseconds timeout) noexcept
 {
     std::unique_lock lock(mutex_);
     const auto complete = [this] {
-        return (session_.send_buffer().size() == 0U
-                   && pending_datagram_size_ == 0U && !group_budget_pending_)
-            || locally_closed_ || peer_closed_ || broken_;
+        return send_drain_complete_locked() || locally_closed_ || peer_closed_
+            || broken_;
     };
     if (!complete() && timeout.count() > 0) {
         (void)send_ready_.wait_for(lock, timeout, complete);
     }
-    return session_.send_buffer().size() == 0U && pending_datagram_size_ == 0U
-        && !group_budget_pending_;
+    return send_drain_complete_locked();
+}
+
+bool ConnectionRuntime::linger_drain_ready_locked(
+    Clock::time_point now) const noexcept
+{
+    return locally_closed_ || peer_closed_ || broken_
+        || (send_drain_complete_locked()
+            && (!linger_playout_deadline_ || now >= *linger_playout_deadline_));
+}
+
+bool ConnectionRuntime::linger_drain_ready(Clock::time_point now) const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return linger_drain_ready_locked(now);
+}
+
+bool ConnectionRuntime::wait_for_linger_drain(
+    std::chrono::milliseconds timeout) noexcept
+{
+    std::unique_lock lock(mutex_);
+    const auto overall_deadline = Clock::now() + timeout;
+    for (;;) {
+        const auto now = Clock::now();
+        if (linger_drain_ready_locked(now))
+            return true;
+        if (now >= overall_deadline)
+            return false;
+        const auto wake =
+            send_drain_complete_locked() && linger_playout_deadline_
+            ? std::min(overall_deadline, *linger_playout_deadline_)
+            : overall_deadline;
+        // A send already inside the runtime can refill the buffer or submit
+        // later DATA while this wait releases the mutex.
+        send_ready_.wait_until(lock, wake);
+    }
 }
 
 CryptoState ConnectionRuntime::sender_crypto_state() const noexcept

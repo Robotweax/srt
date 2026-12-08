@@ -344,26 +344,33 @@ void update_report(PollRecord& record, Subscription& subscription) noexcept
 }
 void refresh_subscription(PollRecord& record, Subscription& subscription)
 {
+    // Sample low epochs before subject_readiness() so a concurrent drain that
+    // transitions ready -> not-ready and then increments low_epochs() can never
+    // pair pre-drain readiness with the post-drain low epoch under SRT_EPOLL_ET.
+    const auto bound = subscription.watch->source();
+    const auto low_before =
+        bound == nullptr ? ReadinessSource::LowEpochs {} : bound->low_epochs();
     ++record.readiness_queries;
     auto readiness = subject_readiness(subscription.handle);
     if (subscription.watch->bind(readiness.source)) {
         // Subscribe before the final query: a change between the initial query
         // and attachment must not leave a cached state without a notification.
-        ++record.readiness_queries;
-        readiness = subject_readiness(subscription.handle);
-        subscription.edge_seen = 0;
-        subscription.low_seen = readiness.source == nullptr
-            ? ReadinessSource::LowEpochs {}
-            : readiness.source->low_epochs();
+        do {
+            subscription.edge_seen = 0;
+            subscription.low_seen = readiness.source == nullptr
+                ? ReadinessSource::LowEpochs {}
+                : readiness.source->low_epochs();
+            ++record.readiness_queries;
+            readiness = subject_readiness(subscription.handle);
+        } while (subscription.watch->bind(readiness.source));
     } else if (readiness.source != nullptr) {
-        const auto low = readiness.source->low_epochs();
-        if (low.in != subscription.low_seen.in)
+        if (low_before.in != subscription.low_seen.in)
             subscription.edge_seen &= ~SRT_EPOLL_IN;
-        if (low.out != subscription.low_seen.out)
+        if (low_before.out != subscription.low_seen.out)
             subscription.edge_seen &= ~SRT_EPOLL_OUT;
-        if (low.err != subscription.low_seen.err)
+        if (low_before.err != subscription.low_seen.err)
             subscription.edge_seen &= ~SRT_EPOLL_ERR;
-        subscription.low_seen = low;
+        subscription.low_seen = low_before;
     }
     subscription.cached = std::move(readiness);
     update_report(record, subscription);
