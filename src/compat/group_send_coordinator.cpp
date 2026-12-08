@@ -1121,6 +1121,8 @@ void GroupSendCoordinator::drive() noexcept
                 ++state_.duplicate_completions;
             else if (result == A::applied)
                 ++state_.applied_completions;
+            else if (result == A::expiring_unsubmitted)
+                ++state_.retired_completions;
             else {
                 ++state_.abandoned_completions;
                 if (result == A::busy)
