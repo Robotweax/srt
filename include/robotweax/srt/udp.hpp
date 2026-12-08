@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string_view>
 
@@ -306,8 +307,8 @@ public:
      * With ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION, a run of
      * equal-length datagrams (the last may be shorter) is first offered to
      * the kernel as one segmented datagram, which it takes or refuses as a
-     * whole. A refused run is submitted again without segmentation, and a
-     * socket whose route cannot segment stops trying.
+     * whole. A refused run is submitted again without segmentation. A
+     * cooldown applies to the destination and can be limited by segment size.
      */
     [[nodiscard]] std::size_t send_batch(
         std::span<const std::span<const std::byte>> datagrams,
@@ -327,9 +328,7 @@ public:
     [[nodiscard]] static bool is_datagram_too_large_error(
         int system_error) noexcept;
     /**
-     * True when a segmented (UDP_SEGMENT) send failed because the kernel or
-     * the route cannot segment, so later segmented sends would fail too.
-     * Transient and per-peer errors keep segmentation on.
+     * True when a UDP_SEGMENT error warrants backing off for its destination.
      */
     [[nodiscard]] static bool is_segmentation_refusal(
         int system_error) noexcept;
@@ -341,7 +340,7 @@ private:
     static constexpr std::uintptr_t invalid_native =
         (std::numeric_limits<std::uintptr_t>::max)();
 
-    explicit UdpSocket(UnopenedTag) noexcept {}
+    explicit UdpSocket(UnopenedTag) noexcept;
     void close() noexcept;
 
     std::uintptr_t native_ = invalid_native;
@@ -349,9 +348,18 @@ private:
     int last_system_error_ = 0;
     IpAddressFamily family_ = IpAddressFamily::ipv4;
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-    // Steady-clock time (ns) until which segmented sends stay off after a
-    // refusal; 0 while they are on.
-    std::int64_t segmentation_paused_until_ns_ = 0;
+    struct SegmentationCooldowns;
+    struct SegmentationTestHooks {
+        std::int64_t (*now_ns)(void*) noexcept;
+        int (*send_error)(IpEndpoint, std::size_t, void*) noexcept;
+        void* context;
+    };
+    friend struct UdpSegmentationTestAccess;
+    [[nodiscard]] std::size_t send_batch_impl(
+        std::span<const std::span<const std::byte>> datagrams,
+        IpEndpoint destination, UdpIoResult& rejection,
+        const SegmentationTestHooks* test_hooks) noexcept;
+    std::unique_ptr<SegmentationCooldowns> segmentation_cooldowns_;
 #endif
 };
 

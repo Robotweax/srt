@@ -15,6 +15,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #if defined(_WIN32)
@@ -53,7 +54,7 @@ namespace {
 // UDP_SEGMENT (Linux 4.18). Its defining header, <linux/udp.h>, conflicts
 // with <netinet/udp.h> on some C libraries, so the value is stated here.
 constexpr int udp_segment_option = 103;
-// How long a socket sends unsegmented after a segmentation refusal.
+// How long a destination uses fallback after a segmentation refusal.
 constexpr std::int64_t segmentation_pause_ns = 60'000'000'000;
 
 [[nodiscard]] std::int64_t steady_now_ns() noexcept
@@ -246,6 +247,47 @@ struct SocketAddress {
 
 } // namespace
 
+#if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
+struct UdpSocket::SegmentationCooldowns {
+    struct Entry {
+        IpEndpoint destination {};
+        std::int64_t retry_at_ns = std::numeric_limits<std::int64_t>::min();
+        std::size_t minimum_segment = 0;
+    };
+    // Keep memory independent of how many destinations use the channel.
+    std::array<Entry, 8> entries {};
+
+    [[nodiscard]] bool paused(IpEndpoint destination, std::size_t segment,
+        std::int64_t now_ns) const noexcept
+    {
+        return std::any_of(
+            entries.begin(), entries.end(), [&](const Entry& entry) {
+                return entry.retry_at_ns > now_ns
+                    && entry.destination == destination
+                    && segment >= entry.minimum_segment;
+            });
+    }
+
+    void pause(IpEndpoint destination, std::size_t minimum_segment,
+        std::int64_t now_ns) noexcept
+    {
+        auto entry = std::find_if(
+            entries.begin(), entries.end(), [&](const Entry& candidate) {
+                return candidate.destination == destination;
+            });
+        if (entry == entries.end()) {
+            entry = std::min_element(entries.begin(), entries.end(),
+                [](const Entry& left, const Entry& right) {
+                    return left.retry_at_ns < right.retry_at_ns;
+                });
+        }
+        *entry = {destination, now_ns + segmentation_pause_ns, minimum_segment};
+    }
+};
+#endif
+
+UdpSocket::UdpSocket(UnopenedTag) noexcept { }
+
 UdpSocket::UdpSocket() noexcept
     : UdpSocket(IpAddressFamily::ipv4)
 {
@@ -378,8 +420,7 @@ UdpSocket::UdpSocket(UdpSocket&& other) noexcept
     , last_system_error_(std::exchange(other.last_system_error_, 0))
     , family_(std::exchange(other.family_, IpAddressFamily::ipv4))
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-    , segmentation_paused_until_ns_(
-          std::exchange(other.segmentation_paused_until_ns_, 0))
+    , segmentation_cooldowns_(std::move(other.segmentation_cooldowns_))
 #endif
 {
 }
@@ -394,8 +435,7 @@ UdpSocket& UdpSocket::operator=(UdpSocket&& other) noexcept
         family_ = std::exchange(
             other.family_, IpAddressFamily::ipv4);
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-        segmentation_paused_until_ns_ =
-            std::exchange(other.segmentation_paused_until_ns_, 0);
+        segmentation_cooldowns_ = std::move(other.segmentation_cooldowns_);
 #endif
     }
     return *this;
@@ -1564,6 +1604,16 @@ std::size_t UdpSocket::receive_batch(std::span<std::byte> storage,
 std::size_t UdpSocket::send_batch(
     std::span<const std::span<const std::byte>> datagrams,
     IpEndpoint destination, UdpIoResult& rejection) noexcept
+#if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
+{
+    return send_batch_impl(datagrams, destination, rejection, nullptr);
+}
+
+std::size_t UdpSocket::send_batch_impl(
+    std::span<const std::span<const std::byte>> datagrams,
+    IpEndpoint destination, UdpIoResult& rejection,
+    const SegmentationTestHooks* test_hooks) noexcept
+#endif
 {
     rejection = {};
     if (!valid()) {
@@ -1579,21 +1629,26 @@ std::size_t UdpSocket::send_batch(
         return 0U;
     }
     SocketAddress address = to_sockaddr(destination);
+#if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
+    const auto now_ns = [&]() noexcept {
+        return test_hooks ? test_hooks->now_ns(test_hooks->context)
+                          : steady_now_ns();
+    };
+#endif
     std::size_t accepted = 0;
     while (accepted < datagrams.size()) {
         const std::size_t count =
             std::min(datagrams.size() - accepted, maximum_send_batch);
         std::size_t submitted = 0;
 #if defined(ROBOTWEAX_SRT_EXPERIMENTAL_UDP_SEGMENTATION)
-        if (count > 1U && segmentation_paused_until_ns_ != 0
-            && steady_now_ns() >= segmentation_paused_until_ns_) {
-            segmentation_paused_until_ns_ = 0;
-        }
-        if (count > 1U && segmentation_paused_until_ns_ == 0) {
+        const std::size_t segment = datagrams[accepted].size();
+        if (count > 1U
+            && (!segmentation_cooldowns_
+                || !segmentation_cooldowns_->paused(
+                    destination, segment, now_ns()))) {
             // One segmented datagram: at most 64 segments within one UDP
             // payload, all of the first length except possibly the last.
             constexpr std::size_t maximum_segmented_payload = 65'000;
-            const std::size_t segment = datagrams[accepted].size();
             std::array<iovec, maximum_send_batch> segments;
             std::size_t run = 0;
             std::size_t total = 0;
@@ -1631,8 +1686,14 @@ std::size_t UdpSocket::send_batch(
                 const auto segment_size = static_cast<std::uint16_t>(segment);
                 std::memcpy(
                     CMSG_DATA(option), &segment_size, sizeof(segment_size));
-                const auto sent =
-                    ::sendmsg(to_native(native_), &message, MSG_DONTWAIT);
+                const int injected_error = test_hooks
+                    ? test_hooks->send_error(
+                          destination, segment, test_hooks->context)
+                    : 0;
+                const auto sent = test_hooks
+                    ? (injected_error == 0 ? static_cast<std::ptrdiff_t>(total)
+                                           : -1)
+                    : ::sendmsg(to_native(native_), &message, MSG_DONTWAIT);
                 if (sent >= 0) {
                     if (static_cast<std::size_t>(sent) != total) {
                         rejection = {.bytes_transferred =
@@ -1644,18 +1705,22 @@ std::size_t UdpSocket::send_batch(
                 }
                 // Refused as a whole. Backpressure may still admit a prefix
                 // and any other error needs its class, so the run goes
-                // through the unsegmented path below. A route that cannot
-                // segment (a segment above its MTU, no offload support)
-                // would refuse every later run as well. Unreachable, refused
-                // or filtered sends to one peer must not turn segmentation
-                // off for every connection on this socket. A refusal pauses
-                // it for a while rather than for the socket's lifetime: the
-                // refused route may be one peer's smaller path MTU, which
-                // can recover, while a kernel without support only pays one
-                // failed attempt per pause.
-                if (is_segmentation_refusal(last_socket_error())) {
-                    segmentation_paused_until_ns_ =
-                        steady_now_ns() + segmentation_pause_ns;
+                // through the unsegmented path below.
+                const int error =
+                    test_hooks ? injected_error : last_socket_error();
+                if (is_segmentation_refusal(error)) {
+                    if (!segmentation_cooldowns_) {
+                        segmentation_cooldowns_.reset(
+                            new (std::nothrow) SegmentationCooldowns {});
+                    }
+                    if (segmentation_cooldowns_) {
+                        // Linux has reported both EMSGSIZE and EINVAL for
+                        // segments above the route MTU. Smaller segments may fit.
+                        const bool size_limited =
+                            error == EMSGSIZE || error == EINVAL;
+                        segmentation_cooldowns_->pause(
+                            destination, size_limited ? segment : 0U, now_ns());
+                    }
                 }
             }
         }
@@ -1730,10 +1795,9 @@ bool UdpSocket::is_segmentation_refusal(int system_error) noexcept
     (void)system_error;
     return false;
 #else
-    // Linux reports EINVAL for a segment above the route MTU or a kernel
-    // without UDP_SEGMENT, and EIO when the device cannot checksum segments.
-    return system_error == EINVAL || system_error == EIO
-        || system_error == EOPNOTSUPP || system_error == ENOPROTOOPT;
+    return system_error == EMSGSIZE || system_error == EINVAL
+        || system_error == EIO || system_error == EOPNOTSUPP
+        || system_error == ENOPROTOOPT;
 #endif
 }
 
