@@ -39,6 +39,8 @@ constexpr std::int64_t system_poll_interval_milliseconds = 10;
 struct Subscription {
     int events = default_events;
     int edge_seen = 0;
+    // Legacy wait projects one ERR onto both output directions.
+    int pending_error_directions = 0;
     ReadinessSource::LowEpochs low_seen;
     std::uint64_t update_seen = 0;
     std::uint64_t update_pending = 0;
@@ -328,6 +330,8 @@ void update_report(PollRecord& record, Subscription& subscription) noexcept
         subscription.events & (SRT_EPOLL_IN | SRT_EPOLL_OUT | SRT_EPOLL_ERR);
     const int current =
         (readiness.exists ? readiness.events : SRT_EPOLL_ERR) & watched;
+    if ((current & SRT_EPOLL_ERR) == 0)
+        subscription.pending_error_directions = 0;
     const bool edge = (subscription.events & SRT_EPOLL_ET) != 0;
     subscription.report = edge ? current & ~subscription.edge_seen : current;
     if (edge)
@@ -357,6 +361,8 @@ void refresh_subscription(PollRecord& record, Subscription& subscription)
         // and attachment must not leave a cached state without a notification.
         do {
             subscription.edge_seen = 0;
+            if (!readiness.released)
+                subscription.pending_error_directions = 0;
             subscription.low_seen = readiness.source == nullptr
                 ? ReadinessSource::LowEpochs {}
                 : readiness.source->low_epochs();
@@ -368,8 +374,10 @@ void refresh_subscription(PollRecord& record, Subscription& subscription)
             subscription.edge_seen &= ~SRT_EPOLL_IN;
         if (low_before.out != subscription.low_seen.out)
             subscription.edge_seen &= ~SRT_EPOLL_OUT;
-        if (low_before.err != subscription.low_seen.err)
+        if (low_before.err != subscription.low_seen.err) {
             subscription.edge_seen &= ~SRT_EPOLL_ERR;
+            subscription.pending_error_directions = 0;
+        }
         subscription.low_seen = low_before;
     }
     subscription.cached = std::move(readiness);
@@ -478,6 +486,8 @@ void collect_user_events(PollRecord& record,
 void consume_event(PollRecord& record, Subscription& subscription, int consumed,
     bool consume_updates) noexcept
 {
+    if ((consumed & SRT_EPOLL_ERR) != 0)
+        subscription.pending_error_directions = 0;
     if ((subscription.events & SRT_EPOLL_ET) != 0) {
         subscription.edge_seen |=
             consumed & (SRT_EPOLL_IN | SRT_EPOLL_OUT | SRT_EPOLL_ERR);
@@ -645,7 +655,8 @@ int epoll_add_usock(
     } catch (...) {
         return fail(SRT_ESYSOBJ);
     }
-    if (!initial.exists) {
+    // A closed handle is SRT_EINVSOCK, as in Haivision SRT 1.5.7.
+    if (!initial.exists || initial.released) {
         return fail(SRT_EINVSOCK);
     }
     const int requested = selected_events(events);
@@ -658,7 +669,7 @@ int epoll_add_usock(
             return fail(SRT_EINVPOLLID);
         }
         const SubjectReadiness current = subject_readiness(socket);
-        if (!current.exists) {
+        if (!current.exists || current.released) {
             return fail(SRT_EINVSOCK);
         }
         set_subscription(*record, socket, requested, current.update_version);
@@ -748,7 +759,7 @@ int epoll_update_usock(
             return fail(SRT_EINVPOLLID);
         }
         const SubjectReadiness current = subject_readiness(socket);
-        if (!current.exists) {
+        if (!current.exists || current.released) {
             return fail(SRT_EINVSOCK);
         }
         set_subscription(*record, socket, requested, current.update_version);
@@ -879,64 +890,67 @@ int epoll_wait(
             int total = 0;
             const bool read_requested = readfds != nullptr;
             const bool write_requested = writefds != nullptr;
-            // Count readiness for zero-capacity pairs without consuming unwritten edges.
-            const bool count_reads = read_requested && read_capacity == 0;
-            const bool count_writes = write_requested && write_capacity == 0;
+            const int requested_directions = (read_requested ? SRT_EPOLL_IN : 0)
+                | (write_requested ? SRT_EPOLL_OUT : 0);
             for (const auto& event : user_ready) {
-                const bool read_open = read_requested && read_count != nullptr
-                    && *read_count < read_capacity;
-                const bool write_open = write_requested
-                    && write_count != nullptr && *write_count < write_capacity;
-                if ((read_requested || write_requested) && !read_open
-                    && !write_open && !count_reads && !count_writes) {
-                    break;
-                }
+                const auto found = record->user_sockets.find(event.fd);
+                if (found == record->user_sockets.end())
+                    return fail(SRT_ESYSOBJ);
+                auto& subscription = found->second;
+                const bool read_open =
+                    read_requested && *read_count < read_capacity;
+                const bool write_open =
+                    write_requested && *write_count < write_capacity;
+                const int error_directions = (event.events & SRT_EPOLL_ERR) == 0
+                    ? 0
+                    : subscription.pending_error_directions != 0
+                    ? subscription.pending_error_directions
+                    : requested_directions;
+                const int ready_directions = event.events | error_directions;
                 int consumed = 0;
-                if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0) {
+                int written_directions = 0;
+                if (read_requested && (ready_directions & SRT_EPOLL_IN) != 0) {
+                    ++total;
                     if (read_open) {
-                        consumed |=
-                            event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR);
-                        readfds[*read_count] = event.fd;
-                        ++*read_count;
-                        ++total;
-                    } else if (count_reads) {
-                        ++total;
-                    } else if (!read_requested) {
-                        consumed |= event.events & SRT_EPOLL_IN;
+                        readfds[(*read_count)++] = event.fd;
+                        written_directions |= SRT_EPOLL_IN;
                     }
                 }
-                if ((event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR)) != 0) {
+                if (write_requested
+                    && (ready_directions & SRT_EPOLL_OUT) != 0) {
+                    ++total;
                     if (write_open) {
-                        consumed |=
-                            event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR);
-                        writefds[*write_count] = event.fd;
-                        ++*write_count;
-                        ++total;
-                    } else if (count_writes) {
-                        ++total;
-                    } else if (!write_requested) {
-                        consumed |= event.events & SRT_EPOLL_OUT;
+                        writefds[(*write_count)++] = event.fd;
+                        written_directions |= SRT_EPOLL_OUT;
                     }
                 }
-                if (!read_requested && !write_requested) {
+                consumed |= event.events & written_directions;
+                if (read_open || write_open
+                    || (read_requested && read_capacity == 0)
+                    || (write_requested && write_capacity == 0)
+                    || requested_directions == 0) {
+                    consumed |= event.events & (SRT_EPOLL_IN | SRT_EPOLL_OUT)
+                        & ~requested_directions;
+                }
+                if ((error_directions & written_directions) != 0) {
+                    // Consume the shared ERR only after every pending
+                    // direction has received it.
+                    subscription.pending_error_directions =
+                        error_directions & ~written_directions;
+                    if (subscription.pending_error_directions == 0)
+                        consumed |= SRT_EPOLL_ERR;
+                } else if (requested_directions == 0
+                    && subscription.pending_error_directions == 0) {
                     consumed |= event.events & SRT_EPOLL_ERR;
                 }
-                if (consumed != 0) {
-                    const auto found = record->user_sockets.find(event.fd);
-                    // Collection and consumption hold this mutex; every ready
-                    // event must still have its registered subscription.
-                    if (found == record->user_sockets.end()) {
-                        return fail(SRT_ESYSOBJ);
-                    }
-                    consume_event(*record, found->second, consumed, false);
-                }
+                if (consumed != 0 || written_directions != 0)
+                    consume_event(*record, subscription, consumed, false);
             }
             for (const auto& event : system_ready) {
                 if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0
-                    && system_readfds != nullptr && system_read_count != nullptr
-                    && (system_read_capacity == 0
-                        || *system_read_count < system_read_capacity)) {
-                    if (system_read_capacity != 0) {
+                    && system_readfds != nullptr
+                    && system_read_count != nullptr) {
+                    if (*system_read_count < system_read_capacity) {
                         system_readfds[*system_read_count] = event.socket;
                         ++*system_read_count;
                     }
@@ -944,10 +958,8 @@ int epoll_wait(
                 }
                 if ((event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR)) != 0
                     && system_writefds != nullptr
-                    && system_write_count != nullptr
-                    && (system_write_capacity == 0
-                        || *system_write_count < system_write_capacity)) {
-                    if (system_write_capacity != 0) {
+                    && system_write_count != nullptr) {
+                    if (*system_write_count < system_write_capacity) {
                         system_writefds[*system_write_count] = event.socket;
                         ++*system_write_count;
                     }
