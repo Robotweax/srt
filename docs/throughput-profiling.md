@@ -4,7 +4,7 @@ The historical empty-receive report is stored in a release asset. Its link
 below opens the archive inventory. In an authorized Network Lab checkout, run
 `python scripts/evidence_assets.py fetch results/2026-09-11-empty-receive-ab`
 to restore and verify `report-de.md`; see the
-[archive retrieval guide](https://github.com/Robotweax/srt_network_lab/blob/main/docs/evidence-storage.md).
+archive retrieval guide (private Lab).
 
 This diagnostic branch includes an **experimental empty-receive-buffer
 fast path and Lite-ACK receive-window credit correction**, not a complete transport
@@ -367,7 +367,7 @@ Acceptance requires correct payloads, no regression of the existing contracts,
 repeatable throughput gain beyond host drift, and reduced work in the measured
 receive scan. This experiment does not establish WAN/media-deadline behavior,
 multi-connection scaling, encrypted throughput or superiority to Haivision.
-The completed [Linux ARM64 A/B report](https://github.com/Robotweax/srt_network_lab/blob/main/results/_pointers/2026-09-11-empty-receive-ab.json)
+The completed Linux ARM64 A/B report
 (private lab evidence) confirms the receive-scan and throughput improvement.
 It also records additional candidate retransmissions: 0.51–1.84% relative to
 original packets in the unpaced plain measurements. These are **not measured
@@ -510,7 +510,7 @@ live deadlines and new optimization work remain separate qualification tasks.
 
 ## Lite-ACK window-credit correction: focused follow-up
 
-The [matched-rate lab report](https://github.com/Robotweax/srt_network_lab/blob/b7afe84b4a90835343fba06bf997b837ceb0fb03/results/2026-09-11-matched-rate-retransmissions/report-de.md)
+The matched-rate lab report (private Lab)
 retains all 48 transfers and the failed mixed-direction offered-rate contract.
 Unpaced candidate retransmissions were 650 NAK + 2 tail (self) and 392 NAK +
 3 tail (to Haivision). Timers did not precede their deadlines. Missing sequences
@@ -601,7 +601,7 @@ diagnostic transfers alone.
 
 ## Plain ABBA after the Lite-ACK diagnosis
 
-The [four-transfer diagnostic report from Lab PR #23](https://github.com/Robotweax/srt_network_lab/blob/292dd3c0352f479456b23c21e962276fa9cb6efb/results/2026-09-12-lite-ack-window/report-de.md)
+The four-transfer diagnostic report from Lab PR #23 (private)
 connects the old self-test repeats to 508 originals rejected beyond a full
 16384-packet receive window before the first application drain. The corrected
 sender stopped at exactly 16384 originals before that drain, with no insertion

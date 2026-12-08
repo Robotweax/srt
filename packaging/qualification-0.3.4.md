@@ -70,7 +70,7 @@ validation and cleanup verified, using Haivision
 `899348d8318eb9a3c5a5b6ec43c4a1114288773a`, Telemetry
 `d03ca4527b005be0cfbe542ddaac6c0ede5e7955`, Doctor
 `88f8e33851f4fa975ab1b708e9f707d27505a399` and the telemetry endpoint profile:
-[smoke](https://github.com/Robotweax/srt_network_lab/actions/runs/44698180743), [interop](https://github.com/Robotweax/srt_network_lab/actions/runs/44698184590), [telemetry](https://github.com/Robotweax/srt_network_lab/actions/runs/44698188691).
+smoke run 44698180743, interop run 44698184590, telemetry run 44698188691 (private Lab).
 
 Record commit `cb39772` changes only files under `packaging`.
 [Full CI, 44697891134](https://github.com/Robotweax/srt/actions/runs/44697891134) on it passed on the first attempt:
