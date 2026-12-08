@@ -12,6 +12,16 @@ version returned by `srt_getversion()`.
   reported, and the rejected one is reported as lost too. Before, all three
   were dropped, so with `arq:onreq` or `arq:never` those packets were never
   requested again.
+- Haivision SRT 1.5.7 alignment: `srt_listen` on a socket that is already
+  listening now replaces its backlog and returns 0, instead of failing with
+  `SRT_EDUPLISTEN`; a larger backlog takes effect for new connections, a
+  smaller one keeps connections already waiting for `srt_accept`. On a broken
+  or closing socket it now fails with `SRT_ESCLOSED`. With Live congestion
+  control and `SRTO_TSBPDMODE=0`, `srt_sendmsg` now rejects a message larger
+  than the LiveCC payload limit with `SRT_EINVALMSGAPI`, as it already did
+  with TSBPD on. The limit follows the selected congestion controller.
+  On a point-to-point socket, `SRTO_PAYLOADSIZE=0` uses the negotiated packet
+  payload budget.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

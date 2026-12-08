@@ -37,7 +37,7 @@ struct ListenerAcceptQueueSnapshot {
     bool closed = false;
 };
 
-// Construction-sized completed-accept handoff. Producers never wait for an
+// Bounded completed-accept handoff. Producers never wait for an
 // application accept call: saturation is explicit and therefore cannot block a
 // bounded completion owner or a future affinity-shard owner.
 class ListenerAcceptQueue {
@@ -83,6 +83,9 @@ public:
         std::atomic_size_t* observed_size = nullptr,
         ReadinessSource* readiness = nullptr) noexcept;
     void close(std::atomic_size_t* observed_size = nullptr) noexcept;
+    // Changes the admission bound, as a repeated srt_listen does for the
+    // backlog. Growing may allocate; false leaves the queue unchanged.
+    [[nodiscard]] bool set_capacity(std::size_t capacity) noexcept;
 
     [[nodiscard]] ListenerAcceptQueueSnapshot snapshot() const noexcept;
 

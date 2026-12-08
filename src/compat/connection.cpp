@@ -1684,6 +1684,17 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     if (socket == nullptr) {
         return fail(SRT_EINVSOCK);
     }
+    // The listener's profile was checked when it started listening.
+    const auto update_backlog_locked = [&]() -> int {
+        if (socket->listener_runtime == nullptr)
+            return fail(SRT_ESCLOSED);
+        if (!socket->listener_runtime->set_accept_capacity(
+                std::min<std::size_t>(
+                    static_cast<std::size_t>(backlog), 4'096U)))
+            return fail(SRT_ENOBUF);
+        socket->listen_backlog = backlog;
+        return 0;
+    };
 
     std::shared_ptr<DatagramChannel> channel;
     std::shared_ptr<DatagramChannel> multicast_transmitter;
@@ -1750,12 +1761,13 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
                 return fail(SRT_EUNBOUNDSOCK);
             }
             return 0;
-        case SRTS_LISTENING:
-            return fail(SRT_EDUPLISTEN);
         case SRTS_CONNECTING:
         case SRTS_CONNECTED:
             return fail(SRT_ECONNSOCK);
+        case SRTS_BROKEN:
+        case SRTS_CLOSING:
         case SRTS_CLOSED:
+        case SRTS_NONEXIST:
             return fail(SRT_ESCLOSED);
         default:
             return fail(SRT_EINVOP);
@@ -1764,14 +1776,19 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     PublicSocketOptions public_options;
     SocketOptions native_options;
     IpEndpoint control_endpoint;
+    std::unique_lock listen_lock(socket->listen_mutex);
     {
         std::lock_guard lock(socket->mutex);
+        if (socket->state == SRTS_LISTENING
+            && !socket->public_options.rendezvous)
+            return update_backlog_locked();
         if (validate_locked() == SRT_ERROR)
             return SRT_ERROR;
         public_options = socket->public_options;
         native_options = socket->native_options;
         control_endpoint = socket->local_endpoint;
     }
+    listen_lock.unlock();
     // Native socket setup from the snapshot, without the record mutex. The
     // source, independent and coordinated options are frozen once the socket
     // is bound. The remaining profile inputs (message API, TSBPD, congestion
@@ -1784,8 +1801,12 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
         return SRT_ERROR;
     if (before_commit != nullptr)
         before_commit(context);
+    listen_lock.lock();
     {
         std::lock_guard lock(socket->mutex);
+        if (socket->state == SRTS_LISTENING
+            && !socket->public_options.rendezvous)
+            return update_backlog_locked();
         if (validate_locked() == SRT_ERROR)
             return SRT_ERROR;
         if (validate_multicast_transmit_profile(
