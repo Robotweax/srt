@@ -11812,28 +11812,71 @@ TEST(compat_runtime_close_sends_shutdown_ahead_of_queued_data)
     REQUIRE_EQ(queued.output.attempts.size(), 1U);
     queued.runtime->close();
     REQUIRE_EQ(shutdown_count(queued.output.accepted), 1U);
+}
 
-    // SHUTDOWN itself meets backpressure: close retries it until the socket
-    // accepts it, within its bounded budget.
-    struct BlockThenAccept {
-        int blocked_attempts = 3;
-        CapturedDatagrams accepted;
-        static UdpIoResult send(std::span<const std::byte> bytes,
-            Ipv4Endpoint peer, void* context) noexcept
-        {
-            auto& self = *static_cast<BlockThenAccept*>(context);
-            if (self.blocked_attempts > 0) {
-                --self.blocked_attempts;
-                return {.error = Error::would_block};
-            }
-            return capture_datagram(bytes, peer, &self.accepted);
+TEST(compat_runtime_close_retries_only_shutdown_with_a_frozen_clock)
+{
+    for (const bool recovers : {true, false}) {
+        BackpressureFixture fixture;
+        // Recovery occurs on the immediate retry, regardless of timer
+        // granularity. Permanent backpressure must end with the clock frozen.
+        fixture.output.alternate = recovers;
+        fixture.runtime->close();
+        const auto sent = take_datagrams(fixture.output.accepted);
+        REQUIRE_EQ(sent.size(), recovers ? 1U : 0U);
+        const auto attempts = fixture.output.attempts.size();
+        REQUIRE(attempts >= 2U);
+        if (recovers)
+            REQUIRE_EQ(attempts, 2U);
+        for (const auto& datagram : fixture.output.attempts) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            REQUIRE_EQ(decoded.packet.kind, PacketKind::control);
+            REQUIRE_EQ(decoded.packet.control.type, ControlType::shutdown);
         }
-    } output;
-    BackpressureFixture blocked;
-    blocked.channel->set_send_hook_for_testing(BlockThenAccept::send, &output);
-    blocked.runtime->close();
-    REQUIRE_EQ(output.blocked_attempts, 0);
-    REQUIRE_EQ(shutdown_count(output.accepted), 1U);
+        fixture.output.blocked = false;
+        fixture.runtime->close();
+        fixture.now += 20'000;
+        (void)fixture.runtime->poll();
+        REQUIRE_EQ(fixture.output.attempts.size(), attempts);
+    }
+}
+
+TEST(compat_runtime_close_drops_queued_data_before_final_ack)
+{
+    BackpressureFixture fixture {false, 5'000, false, 64, true};
+    fixture.enqueue();
+    (void)fixture.runtime->poll();
+    REQUIRE_EQ(fixture.output.attempts.size(), 1U);
+    const auto queued = decode_packet(fixture.output.attempts.front());
+    REQUIRE(queued);
+    REQUIRE_EQ(queued.packet.kind, PacketKind::data);
+
+    const std::array payload {std::byte {'x'}};
+    fixture.runtime->process_packet(
+        {.kind = PacketKind::data,
+            .data = {.sequence = SequenceNumber {700},
+                .message_number = 1,
+                .boundary = MessageBoundary::solo},
+            .payload = payload},
+        fixture.peer);
+    REQUIRE_EQ(fixture.output.attempts.size(), 1U);
+    fixture.output.blocked = false;
+    fixture.runtime->close();
+    const auto sent = take_datagrams(fixture.output.accepted);
+    REQUIRE_EQ(fixture.output.attempts.size(), 3U);
+    REQUIRE_EQ(sent.size(), 2U);
+    const auto ack = decode_packet(sent[0]);
+    REQUIRE(ack);
+    REQUIRE_EQ(ack.packet.kind, PacketKind::control);
+    REQUIRE_EQ(ack.packet.control.type, ControlType::acknowledgement);
+    const auto cumulative = decode_acknowledgement(ack.packet);
+    REQUIRE(cumulative);
+    REQUIRE_EQ(cumulative.acknowledgement.next_sequence, SequenceNumber {701});
+    const auto shutdown = decode_packet(sent[1]);
+    REQUIRE(shutdown);
+    REQUIRE_EQ(shutdown.packet.kind, PacketKind::control);
+    REQUIRE_EQ(shutdown.packet.control.type, ControlType::shutdown);
 }
 
 TEST(compat_runtime_backpressure_control_queue_has_a_bounded_failure)
@@ -13794,8 +13837,8 @@ TEST(compat_runtime_close_backpressure_releases_the_scheduler_shard)
 
 TEST(compat_runtime_first_shard_close_hands_off_drain_and_keeps_owners_alive)
 {
-    // Compare the explicit synchronous close contract with the owning
-    // compatibility boundary; no sub-10 ms scheduler timing assumptions.
+    // Both paths must leave the shard available. Only the owning boundary
+    // can hand retries off and retain the channel while they run.
     for (const bool handoff : {false, true}) {
         struct RetryGate {
             std::mutex mutex;
@@ -13886,8 +13929,8 @@ TEST(compat_runtime_first_shard_close_hands_off_drain_and_keeps_owners_alive)
         const auto close_status = scheduler->submit(
             0, {.function = CloseTask::run, .context = close_task});
         close_task.reset();
-        bool entered;
-        {
+        bool entered = false;
+        if (handoff) {
             std::unique_lock lock(gate.mutex);
             entered =
                 gate.changed.wait_for(lock, std::chrono::seconds {2}, [&] {
@@ -13909,13 +13952,13 @@ TEST(compat_runtime_first_shard_close_hands_off_drain_and_keeps_owners_alive)
         auto progressed = healthy_task->completed.get_future();
         const auto healthy_status = scheduler->submit(
             0, {.function = HealthyTask::run, .context = healthy_task});
-        const bool close_returned = closed.wait_for(std::chrono::seconds {0})
-            == std::future_status::ready;
         const bool shard_progress =
-            progressed.wait_for(
-                handoff ? std::chrono::seconds {2} : std::chrono::seconds {0})
+            progressed.wait_for(std::chrono::seconds {2})
             == std::future_status::ready;
-        const auto snapshot = scheduler->snapshot();
+        if (!handoff) {
+            std::lock_guard lock(gate.mutex);
+            entered = gate.entered;
+        }
         const auto before_release = take_datagrams(healthy_output);
         const auto closed_send =
             closing->queue_message(payload, 0, true, false, -1).status;
@@ -13933,18 +13976,12 @@ TEST(compat_runtime_first_shard_close_hands_off_drain_and_keeps_owners_alive)
         gate.changed.notify_all();
         scheduler->stop();
         executor->stop();
-        REQUIRE(entered);
+        REQUIRE_EQ(entered, handoff);
         REQUIRE_EQ(close_status, RuntimeScheduler::SubmitStatus::accepted);
         REQUIRE_EQ(healthy_status, RuntimeScheduler::SubmitStatus::accepted);
-        REQUIRE_EQ(shard_progress, handoff);
-        // Handoff may return immediately after the work worker reaches the
-        // gate; await the healthy task above before relying on its completion.
-        if (!handoff) {
-            REQUIRE(!close_returned);
-            REQUIRE_EQ(snapshot.queued, 1U);
-        }
+        REQUIRE(shard_progress);
         REQUIRE(closed.get());
-        REQUIRE_EQ(before_release.size(), handoff ? 1U : 0U);
+        REQUIRE_EQ(before_release.size(), 1U);
         REQUIRE_EQ(closed_send, MessageIoStatus::local_closed);
         REQUIRE(owners_retained == handoff);
         REQUIRE(weak_runtime.expired());
@@ -13957,9 +13994,11 @@ TEST(compat_runtime_first_shard_close_hands_off_drain_and_keeps_owners_alive)
 TEST(
     compat_runtime_shard_close_preserves_ack_order_and_resource_failure_cleanup)
 {
-    // Available executor; full queue; stopped executor. Accepted work must
-    // drain on a work thread, while rejection must finish synchronously.
-    for (int scenario = 0; scenario < 3; ++scenario) {
+    // Available executor, full queue, stopped executor, and a send-only
+    // close with a full queue. Rejection must finish without retry pauses.
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        const bool send_only = scenario == 3;
+        const bool executor_full = scenario == 1 || send_only;
         auto scheduler = std::make_shared<RuntimeScheduler>(
             RuntimeScheduler::Configuration {1, 8, 8});
         auto executor = std::make_shared<RuntimeWorkExecutor>(
@@ -13983,7 +14022,7 @@ TEST(
             }
         };
         auto work_gate = std::make_shared<WorkGate>();
-        if (scenario == 1) {
+        if (executor_full) {
             REQUIRE_EQ(executor->submit(
                            {.function = WorkGate::run, .context = work_gate}),
                 RuntimeWorkExecutor::SubmitStatus::accepted);
@@ -14038,7 +14077,8 @@ TEST(
                 .message_number = 1,
                 .boundary = MessageBoundary::solo},
             .payload = payload};
-        runtime->process_packet(data, peer);
+        if (!send_only)
+            runtime->process_packet(data, peer);
         struct CloseTask {
             std::shared_ptr<ConnectionRuntime> runtime;
             std::shared_ptr<RuntimeWorkExecutor> executor;
@@ -14069,7 +14109,7 @@ TEST(
         REQUIRE_EQ(submitted, RuntimeScheduler::SubmitStatus::accepted);
         REQUIRE(finished);
         const auto snapshot = executor->snapshot();
-        REQUIRE_EQ(snapshot.rejected_full, scenario == 1 ? 1U : 0U);
+        REQUIRE_EQ(snapshot.rejected_full, executor_full ? 1U : 0U);
         REQUIRE_EQ(snapshot.rejected_stopped, scenario == 2 ? 1U : 0U);
         REQUIRE_EQ(runtime->queue_message(payload, 0, true, false, -1).status,
             MessageIoStatus::local_closed);
@@ -14082,8 +14122,13 @@ TEST(
                 ControlType::shutdown);
         } else {
             REQUIRE(sent.empty());
-            REQUIRE(!output.attempts.empty());
-            REQUIRE(output.attempts.size() <= 12U);
+            REQUIRE_EQ(output.attempts.size(), 1U);
+            const auto packet = decode_packet(output.attempts.front());
+            REQUIRE(packet);
+            REQUIRE_EQ(packet.packet.kind, PacketKind::control);
+            const auto expected = send_only ? ControlType::shutdown
+                                            : ControlType::acknowledgement;
+            REQUIRE_EQ(packet.packet.control.type, expected);
             REQUIRE_EQ(runtime->poll().immediate_work, false);
         }
     }
