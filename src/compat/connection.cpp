@@ -1477,6 +1477,7 @@ void set_key_material_state_response(
                 : *acp1_caller_transcript,
             .crypto = socket.crypto,
             .receiver_key_state = socket.receiver_key_state,
+            .data_sender = socket.public_options.data_sender,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
             .live_ag1 = std::move(live_ag1),
 #endif

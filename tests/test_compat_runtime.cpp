@@ -7029,6 +7029,177 @@ TEST(compat_runtime_confirms_independent_bidirectional_keys_before_data)
     }
 }
 
+TEST(compat_runtime_defers_directional_kmreq_until_first_outbound_data)
+{
+    for (const auto mode : {CryptoMode::aes_ctr, CryptoMode::aes_gcm}) {
+        auto caller_channel = std::make_shared<DatagramChannel>();
+        auto listener_channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams caller_output;
+        CapturedDatagrams listener_output;
+        caller_channel->set_send_hook_for_testing(
+            capture_datagram, &caller_output);
+        listener_channel->set_send_hook_for_testing(
+            capture_datagram, &listener_output);
+        const Ipv4Endpoint caller_endpoint {{192, 0, 2, 82}, 14802};
+        const Ipv4Endpoint listener_endpoint {{192, 0, 2, 83}, 14803};
+        const CryptoConfiguration configuration {
+            .passphrase = "deferred directional listener key",
+            .mode = mode,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+        };
+        auto caller_crypto = std::make_shared<CryptoSession>(configuration);
+        auto listener_crypto = std::make_shared<CryptoSession>(configuration);
+        REQUIRE_EQ(caller_crypto->start_initiator(), Error::none);
+        REQUIRE_EQ(listener_crypto->accept_key_material(
+                       caller_crypto->pending_key_material(), true),
+            Error::none);
+        REQUIRE_EQ(caller_crypto->acknowledge_key_material(
+                       listener_crypto->key_material_response(), true),
+            Error::none);
+
+        SocketOptions options;
+        REQUIRE_EQ(
+            options.set(SocketOption::maximum_payload_size, 64), Error::none);
+        std::uint64_t now = 1'000'000;
+        const auto origin = ConnectionRuntime::Clock::now();
+        ConnectionRuntime caller {{
+            .channel = caller_channel,
+            .peer = listener_endpoint,
+            .peer_socket_id = 83,
+            .initial_sequence = SequenceNumber {900},
+            .flow_window_packets = 256,
+            .options = options,
+            .origin = origin,
+            .crypto = caller_crypto,
+            .now_function = injected_now,
+            .now_context = &now,
+        }};
+        ConnectionRuntime listener {{
+            .channel = listener_channel,
+            .peer = caller_endpoint,
+            .peer_socket_id = 82,
+            .initial_sequence = SequenceNumber {900},
+            .flow_window_packets = 256,
+            .options = options,
+            .origin = origin,
+            .crypto = listener_crypto,
+            .now_function = injected_now,
+            .now_context = &now,
+        }};
+
+        // Polling a receive-only listener without outbound DATA must not emit
+        // an unsolicited directional KMREQ.
+        (void)listener.poll();
+        now += 200'000;
+        (void)listener.poll();
+        for (const auto& datagram : take_datagrams(listener_output)) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            REQUIRE(decoded.packet.kind != PacketKind::control
+                || decoded.packet.control.type != ControlType::user_defined
+                || decoded.packet.control.subtype
+                    != key_material_request_subtype);
+        }
+
+        // Caller sends encrypted DATA; listener answers caller's KMREQ and
+        // decrypts caller DATA without emitting its own directional KMREQ.
+        const std::array<std::byte, 16> inbound {std::byte {0x2a}};
+        REQUIRE_EQ(caller.queue_message(inbound, 0, false, false, -1).status,
+            MessageIoStatus::success);
+        (void)caller.poll();
+        deliver(caller_output, listener, caller_endpoint);
+        (void)listener.poll();
+        bool saw_listener_kmreq = false;
+        for (const auto& datagram : take_datagrams(listener_output)) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            if (decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.type == ControlType::user_defined
+                && decoded.packet.control.subtype
+                    == key_material_request_subtype) {
+                saw_listener_kmreq = true;
+            }
+            caller.process_packet(decoded.packet, listener_endpoint);
+        }
+        REQUIRE(!saw_listener_kmreq);
+        now += 1'000;
+        (void)caller.poll();
+        deliver(caller_output, listener, caller_endpoint);
+        std::array<std::byte, 64> received {};
+        const auto got_inbound = listener.receive_message(received, false, -1);
+        REQUIRE_EQ(got_inbound.status, MessageIoStatus::success);
+        REQUIRE_EQ(got_inbound.bytes, inbound.size());
+        REQUIRE(std::equal(inbound.begin(), inbound.end(), received.begin()));
+
+        // Once the listener actually queues outbound DATA, it announces and
+        // confirms its independent directional transmit key before releasing
+        // DATA.
+        const std::array<std::byte, 16> outbound {std::byte {0x7b}};
+        REQUIRE_EQ(listener.queue_message(outbound, 0, false, false, -1).status,
+            MessageIoStatus::success);
+        (void)listener.poll();
+        const auto listener_requests = take_datagrams(listener_output);
+        bool sent_kmreq = false;
+        for (const auto& datagram : listener_requests) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            REQUIRE(decoded.packet.kind != PacketKind::data);
+            if (decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.type == ControlType::user_defined
+                && decoded.packet.control.subtype
+                    == key_material_request_subtype) {
+                sent_kmreq = true;
+            }
+            caller.process_packet(decoded.packet, listener_endpoint);
+        }
+        REQUIRE(sent_kmreq);
+        (void)caller.poll();
+        deliver(caller_output, listener, caller_endpoint);
+        REQUIRE(listener_crypto->ready_to_send_data());
+        now += 1'000;
+        (void)listener.poll();
+        deliver(listener_output, caller, listener_endpoint);
+        const auto got_outbound = caller.receive_message(received, false, -1);
+        REQUIRE_EQ(got_outbound.status, MessageIoStatus::success);
+        REQUIRE_EQ(got_outbound.bytes, outbound.size());
+        REQUIRE(std::equal(outbound.begin(), outbound.end(), received.begin()));
+
+        // Explicit SRTO_SENDER=1 still initiates directional KMREQ eagerly.
+        auto eager_crypto = std::make_shared<CryptoSession>(configuration);
+        auto peer_init = std::make_shared<CryptoSession>(configuration);
+        REQUIRE_EQ(peer_init->start_initiator(), Error::none);
+        REQUIRE_EQ(eager_crypto->accept_key_material(
+                       peer_init->pending_key_material(), true),
+            Error::none);
+        auto eager_channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams eager_output;
+        eager_channel->set_send_hook_for_testing(
+            capture_datagram, &eager_output);
+        ConnectionRuntime eager_sender {{
+            .channel = eager_channel,
+            .peer = caller_endpoint,
+            .peer_socket_id = 84,
+            .initial_sequence = SequenceNumber {900},
+            .flow_window_packets = 256,
+            .options = options,
+            .origin = origin,
+            .crypto = eager_crypto,
+            .data_sender = true,
+            .now_function = injected_now,
+            .now_context = &now,
+        }};
+        (void)eager_sender.poll();
+        const auto eager_packets = take_datagrams(eager_output);
+        REQUIRE_EQ(eager_packets.size(), 1U);
+        const auto eager_decoded = decode_packet(eager_packets.front());
+        REQUIRE(eager_decoded);
+        REQUIRE_EQ(eager_decoded.packet.kind, PacketKind::control);
+        REQUIRE_EQ(
+            eager_decoded.packet.control.subtype, key_material_request_subtype);
+    }
+}
+
 TEST(compat_runtime_preserves_optional_key_request_failure_state)
 {
     for (const auto setup_state :
