@@ -846,6 +846,7 @@ void publish_group_member_state(SocketRecord& socket) noexcept
     std::uint64_t member_generation = 0;
     SRT_SOCKSTATUS state = SRTS_NONEXIST;
     int result = SRT_SUCCESS;
+    std::int64_t open_time = 0;
     {
         std::lock_guard lock(socket.mutex);
         group = socket.group_id;
@@ -853,6 +854,7 @@ void publish_group_member_state(SocketRecord& socket) noexcept
         member_generation = socket.member_generation;
         handle = static_cast<SRTSOCKET>(socket.protocol_socket_id);
         state = socket.state;
+        open_time = socket.open_time_microseconds;
         result = state == SRTS_CONNECTED
             ? SRT_SUCCESS : socket.connect_error;
     }
@@ -860,9 +862,8 @@ void publish_group_member_state(SocketRecord& socket) noexcept
         || member_generation == 0U) {
         return;
     }
-    GroupRegistry::instance().update_member(
-        group, group_generation, handle, member_generation,
-        state, result);
+    GroupRegistry::instance().update_member(group, group_generation, handle,
+        member_generation, state, result, false, open_time);
 }
 
 // Caller side of a multicast dispatch group, after the runtime is attached:
@@ -1684,6 +1685,17 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     if (socket == nullptr) {
         return fail(SRT_EINVSOCK);
     }
+    // The listener's profile was checked when it started listening.
+    const auto update_backlog_locked = [&]() -> int {
+        if (socket->listener_runtime == nullptr)
+            return fail(SRT_ESCLOSED);
+        if (!socket->listener_runtime->set_accept_capacity(
+                std::min<std::size_t>(
+                    static_cast<std::size_t>(backlog), 4'096U)))
+            return fail(SRT_ENOBUF);
+        socket->listen_backlog = backlog;
+        return 0;
+    };
 
     std::shared_ptr<DatagramChannel> channel;
     std::shared_ptr<DatagramChannel> multicast_transmitter;
@@ -1750,12 +1762,13 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
                 return fail(SRT_EUNBOUNDSOCK);
             }
             return 0;
-        case SRTS_LISTENING:
-            return fail(SRT_EDUPLISTEN);
         case SRTS_CONNECTING:
         case SRTS_CONNECTED:
             return fail(SRT_ECONNSOCK);
+        case SRTS_BROKEN:
+        case SRTS_CLOSING:
         case SRTS_CLOSED:
+        case SRTS_NONEXIST:
             return fail(SRT_ESCLOSED);
         default:
             return fail(SRT_EINVOP);
@@ -1764,14 +1777,19 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     PublicSocketOptions public_options;
     SocketOptions native_options;
     IpEndpoint control_endpoint;
+    std::unique_lock listen_lock(socket->listen_mutex);
     {
         std::lock_guard lock(socket->mutex);
+        if (socket->state == SRTS_LISTENING
+            && !socket->public_options.rendezvous)
+            return update_backlog_locked();
         if (validate_locked() == SRT_ERROR)
             return SRT_ERROR;
         public_options = socket->public_options;
         native_options = socket->native_options;
         control_endpoint = socket->local_endpoint;
     }
+    listen_lock.unlock();
     // Native socket setup from the snapshot, without the record mutex. The
     // source, independent and coordinated options are frozen once the socket
     // is bound. The remaining profile inputs (message API, TSBPD, congestion
@@ -1784,8 +1802,12 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
         return SRT_ERROR;
     if (before_commit != nullptr)
         before_commit(context);
+    listen_lock.lock();
     {
         std::lock_guard lock(socket->mutex);
+        if (socket->state == SRTS_LISTENING
+            && !socket->public_options.rendezvous)
+            return update_backlog_locked();
         if (validate_locked() == SRT_ERROR)
             return SRT_ERROR;
         if (validate_multicast_transmit_profile(
@@ -6101,6 +6123,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             == HandshakeExtensionType::handshake_request;
     {
         std::lock_guard lock(accepted->mutex);
+        accepted->open_time_microseconds = srt_time_now();
         accepted->state = SRTS_CONNECTING;
         accepted->public_options = public_options;
         accepted->public_options.stream_id =

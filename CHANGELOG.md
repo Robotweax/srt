@@ -9,6 +9,31 @@ version returned by `srt_getversion()`.
 - Experimental hybrid control: a membership owner whose recovery budget is
   exhausted now keeps reporting `exhausted` instead of switching to `expired`
   once its last join deadline passes.
+- Haivision SRT 1.5.7 alignment for three API results:
+  - `srt_sendmsg2` rejects a non-zero `srctime` earlier than the start time
+    that `srt_connection_time` reports with `SRT_EINVALMSGAPI`. Bonding
+    groups reject values before their first connected transport opened with
+    `SRT_ECONNLOST` and keep established members available.
+  - `srt_epoll_wait` returns the number of all ready events, also those that
+    did not fit the output arrays; the arrays still receive at most their
+    capacity, and events that did not fit keep their edge for the next wait.
+  - `srt_epoll_add_usock` and `srt_epoll_update_usock` fail with
+    `SRT_EINVSOCK` for a socket that is already closed. A socket closed after
+    it was added still reports `SRT_EPOLL_ERR`. A requested direction that
+    was truncated can receive the error on a later wait.
+- Document that the Live drift tracer deliberately omits Haivision's RTT term
+  ([live timing](docs/live-timing.md#tsbpd-negotiation-and-origin),
+  [limitations](docs/limitations.md#live-drift-correction)).
+- Haivision SRT 1.5.7 alignment: `srt_listen` on a socket that is already
+  listening now replaces its backlog and returns 0, instead of failing with
+  `SRT_EDUPLISTEN`; a larger backlog takes effect for new connections, a
+  smaller one keeps connections already waiting for `srt_accept`. On a broken
+  or closing socket it now fails with `SRT_ESCLOSED`. With Live congestion
+  control and `SRTO_TSBPDMODE=0`, `srt_sendmsg` now rejects a message larger
+  than the LiveCC payload limit with `SRT_EINVALMSGAPI`, as it already did
+  with TSBPD on. The limit follows the selected congestion controller.
+  On a point-to-point socket, `SRTO_PAYLOADSIZE=0` uses the negotiated packet
+  payload budget.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

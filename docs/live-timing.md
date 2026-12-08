@@ -188,11 +188,13 @@ Live congestion controller. Direct Live Stream API interoperability with
 that reference cannot be tested; File/Stream interoperability remains covered
 separately.
 
-The drift tracer takes no RTT input. A live connection's RTT includes the ACK
-processing on both ends, which changes by milliseconds with load and by
-seconds after a stall; half of such a change is not a change of the one-way
-path. A lasting change of the path delay moves the arrival envelope and is
-corrected like drift, within the same bounds. `SRTO_DRIFTTRACER` only gates
+The drift tracer takes no RTT input. This differs on purpose from Haivision
+SRT 1.5.7, which subtracts half of the RTT change since the first sample from
+each drift sample (`CTsbpdTime::addDriftSample`). A live connection's RTT
+includes the ACK processing on both ends, which changes by milliseconds with
+load and by seconds after a stall; half of such a change is not a change of
+the one-way path. A lasting change in path delay moves the arrival envelope
+and is corrected like drift, within the same bounds. `SRTO_DRIFTTRACER` only gates
 sampling; it never resets the clock mapping.
 
 ## Receiver scheduling
