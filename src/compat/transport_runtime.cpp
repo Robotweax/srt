@@ -5720,6 +5720,19 @@ ConnectionRuntime::hybrid_multicast_coverage(
         coverage->route_epoch = multicast_ingress_generation_;
     return coverage;
 }
+void ConnectionRuntime::hybrid_arm_multicast_coverage(
+    const hybrid::NativeService* service, std::uint64_t begin,
+    std::uint64_t origin) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (locally_closed_ || broken_ || peer_closed_ || peer_error_pending_
+        || !service || service->closed() || hybrid_service_.get() != service
+        || hybrid_conclusions_ != service->origin() || !hybrid_receive_)
+        return;
+    hybrid_receive_->sync_floor(
+        session_.receive_buffer().first_stored_sequence());
+    hybrid_receive_->arm_multicast_coverage(begin, origin);
+}
 #endif
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
 std::optional<ConnectionRuntime::Clock::time_point>

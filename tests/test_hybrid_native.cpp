@@ -1243,8 +1243,9 @@ struct AutomaticReturnFixture : ReceiverFixture {
         return {2, 350, 4, 20, 100};
     }
     explicit AutomaticReturnFixture(
-        h::AutomaticReturn::Configuration c = policy())
-        : ReceiverFixture(AutomaticFixture::configuration(), true, true)
+        h::AutomaticReturn::Configuration c = policy(),
+        h::ReceiverBridge::Configuration r = AutomaticFixture::configuration())
+        : ReceiverFixture(r, true, true)
     {
         controller = h::AutomaticReturn::create(receiver, c);
         REQUIRE(controller);
@@ -1393,6 +1394,57 @@ TEST(hybrid_auto_return_recovery_opens_overlap_then_requires_exact_coverage)
     REQUIRE_EQ(s.through, f.boundary + 4);
     REQUIRE_EQ(
         f.receiver->snapshot().fallback, h::ReceiverBridge::RequestState::none);
+}
+TEST(hybrid_auto_return_proves_coverage_when_reception_passes_cache_first)
+{
+    // 1000 pkt/s with a 20 ms transit bound and a 20 ms report period, scaled
+    // 1000x into this clock: one packet per tick, transit and reports at 20.
+    // Admission needs a settled overlap report, so about 40 positions pass B
+    // before the proof of [B,B+32) can be checked; the 32-position exact-copy
+    // cache alone has evicted B by then.
+    auto policy = AutomaticReturnFixture::policy();
+    policy.coverage_packets = 32;
+    auto receiver = AutomaticFixture::configuration();
+    receiver.detection->maximum_transit_us = 20;
+    AutomaticReturnFixture f(policy, receiver);
+    f.open();
+    std::uint64_t admitted_past = 0;
+    for (unsigned i = 0; i < 120
+        && f.controller->snapshot().phase
+            == h::AutomaticReturn::Phase::collecting;
+        ++i) {
+        f.advance(1);
+        const auto sequence = static_cast<std::uint32_t>(42 + f.offset);
+        const auto at = f.p.clock->value.load();
+        compat::HybridAutomaticTestAccess::multicast(
+            f.runtime, f.p.c, sequence, at, false);
+        compat::HybridAutomaticTestAccess::multicast(
+            f.runtime, f.p.c, sequence, at, true);
+        ++f.offset;
+        if (i % 20 == 19)
+            f.progress(h::Mode::overlap, 2);
+        f.controller->pump();
+        if (f.controller->snapshot().phase
+            == h::AutomaticReturn::Phase::multicast_pending) {
+            const auto data = f.receiver->data_progress();
+            REQUIRE(data);
+            admitted_past = data->all.next - f.boundary;
+        }
+    }
+    REQUIRE_EQ(f.controller->snapshot().phase,
+        h::AutomaticReturn::Phase::multicast_pending);
+    REQUIRE(admitted_past > 32U);
+    REQUIRE_EQ(f.controller->snapshot().through, f.boundary + 32);
+    f.step();
+    REQUIRE_EQ(f.requests.back().kind, h::Kind::multicast_ready);
+    REQUIRE_EQ(f.requests.back().multicast_next, f.boundary);
+    REQUIRE_EQ(f.requests.back().next_position, f.boundary + 32);
+    f.deliver(f.response(
+        h::Kind::delivery_commit, 3, h::Mode::multicast, 1234 + f.offset));
+    const auto s = f.controller->snapshot();
+    REQUIRE_EQ(s.result, h::ReceiverBridge::RequestState::confirmed);
+    REQUIRE_EQ(s.operations, 1U);
+    REQUIRE_EQ(s.multicast_admitted, 1U);
 }
 TEST(hybrid_auto_return_sparse_high_water_does_not_prove_contiguous_coverage)
 {

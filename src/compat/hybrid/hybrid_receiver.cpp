@@ -622,8 +622,18 @@ void ReceiverBridge::event(
             std::max(state_.retained_floor, m.retained_floor);
     }
     if (boundary) {
+        const bool moved =
+            !state_.has_commit || state_.commit_position != commit;
         state_.has_commit = true;
         state_.commit_position = commit;
+        // Start recording the overlap proof window [B,B+32) now, while B is
+        // normally still cached, so admission may run after reception has
+        // passed the 32-position exact-copy cache.
+        if (moved && state_.mode == Mode::overlap
+            && (context_.selection.supported & return_control))
+            if (const auto runtime = service_->runtime_.lock())
+                runtime->hybrid_arm_multicast_coverage(service_.get(), commit,
+                    context_.selection.initial_position);
     }
     if (e.received.status == Session::Status::duplicate) {
         ++state_.duplicates;

@@ -1206,8 +1206,21 @@ returns no proof. Each cache entry retains its first MC receive time; same-path
 replays cannot renew it. The proof uses the minimum/maximum actual MC receipt
 times for that interval, with observation origin at the last such receipt and
 deadline bounded by requested lifetime and grant expiry. Zero-span intervals
-return no proof. This adds only fixed entry timestamps, keeping the observer
-below 64 KiB. It retains plaintext/header cache semantics and existing integrity
+return no proof.
+
+When the receiver bridge processes the confirmed overlap boundary B (commit
+reply or reconciling query), it arms one proof window [B,B+32) in the observer.
+Positions the cache still holds are copied, and from then on each validated MC
+copy for a window position records its first receipt time there as it arrives.
+The same exact-copy validation still decides every recorded position; the
+window only stops cache eviction from discarding evidence already validated.
+A proof inside the armed window therefore no longer depends on how far
+reception has advanced past B, so admission may run after more than 32
+positions have arrived beyond B. Positions of the window that left the cache
+before arming, holes and changed/uncached copies still return no proof;
+membership loss clears the window like the cache. A new boundary re-arms it.
+Intervals outside the armed window keep the recent-cache bound. This adds one
+fixed window of 32 timestamps, keeping the observer below 64 KiB. It retains plaintext/header cache semantics and existing integrity
 limits. Larger intervals require a separate trusted host ledger; high waters
 alone cannot substitute for it. No receive/ACK/drop cursor changes are made.
 
@@ -1271,9 +1284,12 @@ A higher confirmed UC revision may consume another remaining allowance.
 The first phase posts overlap through the existing bounded ready/query exchange.
 No MC request is made until a correlated receipt confirms the exact overlap
 revision and boundary B. Missing commit responses are recovered by read-only
-queries. The second phase walks the exact cache for every position in
-[B,B+coverage_packets). A high water, UC-only position, missing entry, stale
-route, cache eviction or same-path replay cannot supply this coverage. A valid
+queries. The second phase checks every position in [B,B+coverage_packets)
+in the proof window armed at B (see above), so it still succeeds when the
+settled overlap report that admission waits for arrives after more than 32
+positions past B, as it does at about 1000 packets/s with a 20 ms transit
+bound and report period. A high water, UC-only position, missing entry, stale
+route, eviction before arming or same-path replay cannot supply this coverage. A valid
 matching late MC copy after UC can fill a hole; its first MC receipt sets its age.
 The span must meet the receiver's minimum and original last receipt must remain
 within the configured proof lifetime. Fresh producing activity at the overlap

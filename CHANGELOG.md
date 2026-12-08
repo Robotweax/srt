@@ -6,6 +6,16 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Experimental hybrid control: automatic return from unicast to multicast
+  now also succeeds on fast streams. Before, the receiver could only prove
+  multicast coverage of the overlap window [B,B+packets) while fewer than 32
+  packets had arrived past B, but admission waits for a settled overlap report,
+  so at about 1000 packets/s with a 20 ms transit bound and report period some
+  40 packets had passed B first; every attempt timed out, the overlap expired
+  back to unicast and an allowance was spent. The receiver now starts recording
+  multicast receipt for [B,B+32) when it learns B, using the same exact-copy
+  validation, so the proof no longer depends on how far reception has advanced.
+  Holes, uncached copies and membership loss still refuse the proof.
 - Haivision SRT 1.5.7 alignment: `srt_listen` on a socket that is already
   listening now replaces its backlog and returns 0, instead of failing with
   `SRT_EDUPLISTEN`; a larger backlog takes effect for new connections, a

@@ -793,6 +793,8 @@ public:
     [[nodiscard]] std::optional<hybrid::MulticastCoverage>
     hybrid_multicast_coverage(const hybrid::NativeService*, std::uint64_t begin,
         std::uint64_t through, std::uint64_t origin) const noexcept;
+    void hybrid_arm_multicast_coverage(const hybrid::NativeService*,
+        std::uint64_t begin, std::uint64_t origin) noexcept;
 #endif
 
     [[nodiscard]] MessageIoResult queue_message(
