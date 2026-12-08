@@ -919,7 +919,7 @@ int send_message(
     std::int32_t timeout_milliseconds = -1;
     std::int32_t maximum_payload_size = 0;
     bool message_api = true;
-    bool tsbpd_mode = true;
+    bool live_message_mode = true;
     bool control_profile = false;
     {
         std::lock_guard lock(socket->mutex);
@@ -941,15 +941,19 @@ int send_message(
             socket->public_options.maximum_payload_size;
         message_api =
             socket->public_options.message_api;
-        tsbpd_mode =
-            socket->public_options.tsbpd_mode;
+        // Haivision's LiveCC bounds every message to one packet, also with
+        // SRTO_TSBPDMODE off; the receive check below uses the same mode.
+        live_message_mode = message_api
+            && (socket->public_options.tsbpd_mode
+                || (socket->public_options.transmission_type == SRTT_LIVE
+                    && socket->native_options.congestion_controller()
+                        == CongestionController::live));
         control_profile = socket->native_options.control_profile();
     }
     if (control_profile && local_control.msgttl >= 0) {
         return fail(SRT_EINVALMSGAPI);
     }
-    if (message_api && tsbpd_mode
-        && length > maximum_payload_size) {
+    if (live_message_mode && length > maximum_payload_size) {
         return fail(SRT_EINVALMSGAPI);
     }
 

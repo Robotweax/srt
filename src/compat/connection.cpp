@@ -1684,6 +1684,29 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
     if (socket == nullptr) {
         return fail(SRT_EINVSOCK);
     }
+    {
+        // Haivision SRT 1.5.7 accepts srt_listen on a listening socket and
+        // only applies the new backlog. The listener's profile was checked
+        // when it started listening.
+        std::shared_ptr<ListenerRuntime> listening;
+        {
+            std::lock_guard lock(socket->mutex);
+            if (socket->state == SRTS_LISTENING
+                && !socket->public_options.rendezvous)
+                listening = socket->listener_runtime;
+        }
+        if (listening != nullptr) {
+            if (!listening->set_accept_capacity(std::min<std::size_t>(
+                    static_cast<std::size_t>(backlog), 4'096U)))
+                return fail(SRT_ENOBUF);
+            std::lock_guard lock(socket->mutex);
+            if (socket->state != SRTS_LISTENING
+                || socket->listener_runtime != listening)
+                return fail(SRT_ESCLOSED);
+            socket->listen_backlog = backlog;
+            return 0;
+        }
+    }
 
     std::shared_ptr<DatagramChannel> channel;
     std::shared_ptr<DatagramChannel> multicast_transmitter;
@@ -1755,7 +1778,10 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
         case SRTS_CONNECTING:
         case SRTS_CONNECTED:
             return fail(SRT_ECONNSOCK);
+        case SRTS_BROKEN:
+        case SRTS_CLOSING:
         case SRTS_CLOSED:
+        case SRTS_NONEXIST:
             return fail(SRT_ESCLOSED);
         default:
             return fail(SRT_EINVOP);

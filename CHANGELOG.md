@@ -6,6 +6,15 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Haivision SRT 1.5.7 alignment: `srt_listen` on a socket that is already
+  listening now replaces its backlog and returns 0, instead of failing with
+  `SRT_EDUPLISTEN`; a larger backlog takes effect for new connections, a
+  smaller one keeps connections already waiting for `srt_accept`. On a broken
+  or closing socket it now fails with `SRT_ESCLOSED`. With Live congestion
+  control and `SRTO_TSBPDMODE=0`, `srt_sendmsg` now rejects a message larger
+  than `SRTO_PAYLOADSIZE` with `SRT_EINVALMSGAPI`, as it already did with TSBPD
+  on. Before, the message was split into several packets, and a receiver
+  reading with a payload-sized buffer lost its tail.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

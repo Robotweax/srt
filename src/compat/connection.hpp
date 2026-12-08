@@ -36,6 +36,10 @@ public:
     void close() noexcept;
     [[nodiscard]] SRTSOCKET pop(
         bool blocking, IpEndpoint& peer) noexcept;
+    [[nodiscard]] bool set_accept_capacity(std::size_t capacity) noexcept
+    {
+        return accepts_.set_capacity(capacity);
+    }
 
 private:
     friend struct ListenerRuntimeTestAccess;

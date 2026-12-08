@@ -10,6 +10,7 @@ namespace robotweax::srt::compat {
 struct ListenerAcceptQueue::State {
     explicit State(std::size_t capacity)
         : entries(std::max<std::size_t>(capacity, 1U))
+        , limit(entries.size())
     {
     }
 
@@ -26,6 +27,9 @@ struct ListenerAcceptQueue::State {
     std::size_t head = 0;
     std::size_t size = 0;
     std::size_t reserved = 0;
+    // Admission bound; never above entries.size(). A lower limit only stops
+    // new reservations, so entries already queued stay acceptable.
+    std::size_t limit = 0;
     bool closed = false;
 };
 
@@ -66,7 +70,7 @@ ListenerAcceptReserveStatus ListenerAcceptQueue::Reservation::acquire() noexcept
         return ListenerAcceptReserveStatus::closed;
     if (reserved_)
         return ListenerAcceptReserveStatus::reserved;
-    if (state_->reserved == state_->entries.size() - state_->size)
+    if (state_->size + state_->reserved >= state_->limit)
         return ListenerAcceptReserveStatus::full;
     ++state_->reserved;
     reserved_ = true;
@@ -160,10 +164,30 @@ void ListenerAcceptQueue::close(std::atomic_size_t* observed_size) noexcept
     state_->changed.notify_all();
 }
 
+bool ListenerAcceptQueue::set_capacity(std::size_t capacity) noexcept
+{
+    capacity = std::max<std::size_t>(capacity, 1U);
+    std::lock_guard lock(state_->mutex);
+    if (capacity > state_->entries.size()) {
+        try {
+            std::vector<ListenerAcceptedConnection> entries(capacity);
+            for (std::size_t index = 0; index < state_->size; ++index)
+                entries[index] = state_->entries[(state_->head + index)
+                    % state_->entries.size()];
+            state_->entries.swap(entries);
+            state_->head = 0;
+        } catch (...) {
+            return false;
+        }
+    }
+    state_->limit = capacity;
+    return true;
+}
+
 ListenerAcceptQueueSnapshot ListenerAcceptQueue::snapshot() const noexcept
 {
     std::lock_guard lock(state_->mutex);
-    return {.capacity = state_->entries.size(),
+    return {.capacity = state_->limit,
         .size = state_->size,
         .reserved = state_->reserved,
         .closed = state_->closed};
