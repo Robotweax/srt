@@ -122,6 +122,7 @@ struct GroupIoMember {
     bool tsbpd_mode = true;
     bool terminal = false;
     RuntimeResponseHealth response_health {};
+    std::optional<SequenceNumber> backup_replay_join_sequence {};
 };
 
 struct FailedGroupIoMember {
@@ -217,6 +218,8 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
                 continue;
             }
             member.runtime = socket->runtime;
+            member.backup_replay_join_sequence =
+                socket->backup_replay_join_sequence;
             if (socket->group_minimum_stability_timeout_milliseconds != 0) {
                 member.minimum_stability_timeout_milliseconds =
                     socket->group_minimum_stability_timeout_milliseconds;
@@ -440,9 +443,13 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
     acknowledged = acknowledged.advanced(
         static_cast<std::uint32_t>(common_progress));
     group->replay_history.acknowledge_before(acknowledged);
+    const auto replay_first = group->replay_history.first_sequence();
     {
         std::lock_guard lock(group->mutex);
         group->replay_acknowledged_sequence = acknowledged.value();
+        group->replay_first_sequence = replay_first
+            ? std::optional<std::uint32_t> {replay_first->value()}
+            : std::nullopt;
     }
 }
 
@@ -461,11 +468,17 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
     }
 
     SequenceNumber cursor = health.next_send_sequence;
+    if (member.backup_replay_join_sequence == cursor) {
+        const auto first = group->replay_history.first_sequence();
+        // A join can spend long enough in the handshake for its original
+        // replay start to be evicted. Announce that gap on the new path before
+        // replay. Established paths still fail if their history is missing.
+        if (first && first->distance_from(acknowledged) > 0)
+            acknowledged = *first;
+    }
     if (cursor.distance_from(acknowledged) < 0) {
-        // Another group path has advanced group retirement past every packet
-        // retained by this inactive member. Retire only that prefix, then
-        // replay the still-unacknowledged group history. The ordered DROPREQ
-        // covers the old tail as well as the gap before fresh DATA resumes.
+        // Retire the acknowledged or evicted prefix before replay. The ordered
+        // DROPREQ covers the old tail and any unsent gap before DATA resumes.
         const auto retired = member.runtime->retire_group_prefix(acknowledged);
         if (retired.status != MessageIoStatus::success) {
             return retired;
@@ -547,6 +560,21 @@ void clear_backup_probe(GroupRecord& group) noexcept
     group.probe_send_generation = 0;
     group.probe_send_since_microseconds = 0;
     group.probe_send_start_sequence = 0;
+}
+
+void set_backup_authority_locked(
+    GroupRecord& group, const GroupIoMember& member, std::uint64_t now) noexcept
+{
+    if (group.active_send_member == member.id
+        && group.active_send_generation == member.generation)
+        return;
+    group.active_send_member = member.id;
+    group.active_send_generation = member.generation;
+    group.active_send_since_microseconds = now;
+    group.active_send_observed_since_microseconds =
+        group_statistics_now_microseconds();
+    ++group.send_authority_revision;
+    clear_backup_probe(group);
 }
 
 [[nodiscard]] BackupSendPlan order_backup_members(
@@ -958,6 +986,7 @@ int receive_message(
     std::int32_t maximum_payload_size = 0;
     bool message_api = true;
     bool tsbpd_mode = true;
+    bool live_message_mode = true;
     {
         std::lock_guard lock(socket->mutex);
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -985,12 +1014,17 @@ int receive_message(
         maximum_payload_size = socket->public_options.maximum_payload_size;
         message_api = socket->public_options.message_api;
         tsbpd_mode = socket->public_options.tsbpd_mode;
+        live_message_mode = message_api
+            && (tsbpd_mode
+                || (socket->public_options.transmission_type == SRTT_LIVE
+                    && socket->native_options.congestion_controller()
+                        == CongestionController::live));
     }
-    // Haivision's Live Message API validates the application buffer against
-    // the configured maximum payload before inspecting the receive queue.
+    // Haivision's LiveCC validates the application buffer against the
+    // configured maximum payload before inspecting the receive queue.
     // Reject without consuming the due message so a correctly sized retry
     // can still drain it, including after peer shutdown.
-    if (message_api && tsbpd_mode && length < maximum_payload_size) {
+    if (live_message_mode && length < maximum_payload_size) {
         return fail(SRT_EINVALMSGAPI);
     }
 
@@ -1045,33 +1079,49 @@ namespace {
         : 0U;
 }
 
-void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
-    std::uint64_t delay_microseconds) noexcept;
+constexpr std::uint64_t backup_join_retry_microseconds = 5'000U;
+enum class BackupRecheck { response_deadline, join };
 
-} // namespace
+bool& backup_recheck_pending(GroupRecord& group, BackupRecheck reason) noexcept
+{
+    return reason == BackupRecheck::join ? group.backup_join_recheck_scheduled
+                                         : group.backup_recheck_scheduled;
+}
+
+void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
+    std::uint64_t delay_microseconds,
+    BackupRecheck reason = BackupRecheck::response_deadline) noexcept;
 
 // Runs the Backup failover decision without new application data. When the
 // active member has missed its response deadline, the parallel probe starts
 // now and receives the retained, still unacknowledged messages, instead of
 // waiting for the next group send. A concurrent send already performs the
 // same decision, so a busy send lock skips this turn.
-void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
+void recheck_backup_group_impl(
+    const std::shared_ptr<GroupRecord>& group, BackupRecheck reason) noexcept
 {
     if (group == nullptr) {
         return;
     }
     std::unique_lock io_lock(group->send_mutex, std::try_to_lock);
+    bool may_need_cold_replay = false;
     {
         std::lock_guard lock(group->mutex);
-        group->backup_recheck_scheduled = false;
+        backup_recheck_pending(*group, reason) = false;
         if (group->closed || group->type != SRT_GTYPE_BACKUP
             || group->dispatch != nullptr) {
             return;
         }
+        may_need_cold_replay = group->replay_first_sequence.has_value()
+            && group->active_send_member == SRT_INVALID_SOCK;
     }
     if (!io_lock.owns_lock()) {
+        if (may_need_cold_replay)
+            schedule_backup_recheck(
+                group, backup_join_retry_microseconds, BackupRecheck::join);
         return;
     }
+    bool retry_cold_replay = false;
     std::uint64_t delay = 0U;
     try {
         GroupIoSnapshotBuffer<GroupIoMember> members = group_members(group);
@@ -1111,32 +1161,67 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
                 }
             }
         }
-        delay = backup_recheck_delay(members.view(), group);
+        if (may_need_cold_replay) {
+            // No old authority remains to qualify a probe. Catch up the best
+            // newly joined path, and retry after its ACKs free queue capacity.
+            for (const auto& member : members) {
+                if (member.terminal || !member.backup_replay_join_sequence)
+                    continue;
+                const auto result =
+                    prepare_backup_member(member, group, target);
+                if (result.status == MessageIoStatus::would_block) {
+                    retry_cold_replay = true;
+                    break;
+                }
+                if (result.status != MessageIoStatus::success)
+                    continue;
+                const auto now =
+                    member.runtime->response_health().now_microseconds;
+                std::lock_guard lock(group->mutex);
+                const auto current = std::find_if(group->members.begin(),
+                    group->members.end(), [&member](const auto& entry) {
+                        return entry.public_data.id == member.id
+                            && entry.generation == member.generation
+                            && entry.public_data.sockstate == SRTS_CONNECTED;
+                    });
+                if (!group->closed
+                    && group->active_send_member == SRT_INVALID_SOCK
+                    && current != group->members.end()) {
+                    set_backup_authority_locked(*group, member, now);
+                }
+                break;
+            }
+        }
+        if (!retry_cold_replay)
+            delay = backup_recheck_delay(members.view(), group);
     } catch (...) {
         return;
     }
     io_lock.unlock();
-    if (delay != 0U) {
+    if (retry_cold_replay)
+        schedule_backup_recheck(
+            group, backup_join_retry_microseconds, BackupRecheck::join);
+    else if (delay != 0U)
         schedule_backup_recheck(group, delay);
-    }
 }
-
-namespace {
 
 struct BackupRecheckContext
     : std::enable_shared_from_this<BackupRecheckContext> {
-    explicit BackupRecheckContext(std::weak_ptr<GroupRecord> target) noexcept
+    BackupRecheckContext(
+        std::weak_ptr<GroupRecord> target, BackupRecheck why) noexcept
         : group(std::move(target))
+        , reason(why)
     {
     }
 
     std::weak_ptr<GroupRecord> group;
+    BackupRecheck reason;
 };
 
 void run_backup_recheck(void* context) noexcept
 {
     const auto* recheck = static_cast<BackupRecheckContext*>(context);
-    recheck_backup_group(recheck->group.lock());
+    recheck_backup_group_impl(recheck->group.lock(), recheck->reason);
 }
 
 void dispatch_backup_recheck(void* context) noexcept
@@ -1163,26 +1248,28 @@ void dispatch_backup_recheck(void* context) noexcept
     }
     if (!submitted) {
         std::lock_guard lock(group->mutex);
-        group->backup_recheck_scheduled = false;
+        backup_recheck_pending(*group, recheck->reason) = false;
     }
 }
 
 void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
-    std::uint64_t delay_microseconds) noexcept
+    std::uint64_t delay_microseconds, BackupRecheck reason) noexcept
 {
     {
         std::lock_guard lock(group->mutex);
-        if (group->closed || group->backup_recheck_scheduled) {
+        auto& pending = backup_recheck_pending(*group, reason);
+        if (group->closed || pending) {
             return;
         }
-        group->backup_recheck_scheduled = true;
+        pending = true;
     }
     bool scheduled = false;
     try {
         const auto scheduler = acquire_runtime_scheduler();
         const auto executor = acquire_runtime_work_executor();
         if (scheduler != nullptr && executor != nullptr) {
-            auto context = std::make_shared<BackupRecheckContext>(group);
+            auto context =
+                std::make_shared<BackupRecheckContext>(group, reason);
             const auto deadline = std::chrono::steady_clock::now()
                 + std::chrono::microseconds {delay_microseconds};
             scheduled =
@@ -1200,11 +1287,22 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
     if (!scheduled) {
         // Fail open to the send-driven decision.
         std::lock_guard lock(group->mutex);
-        group->backup_recheck_scheduled = false;
+        backup_recheck_pending(*group, reason) = false;
     }
 }
 
 } // namespace
+
+void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
+{
+    recheck_backup_group_impl(group, BackupRecheck::response_deadline);
+}
+
+void schedule_backup_join_recheck(
+    const std::shared_ptr<GroupRecord>& group) noexcept
+{
+    schedule_backup_recheck(group, 0U, BackupRecheck::join);
+}
 
 int send_group_message_implementation(
     const std::shared_ptr<GroupRecord>& group,
@@ -1617,7 +1715,6 @@ int send_group_message_implementation(
             group->readiness_source->note_not_ready(SRT_EPOLL_OUT);
         }
         if (succeeded) {
-            bool committed = false;
             {
                 std::lock_guard lock(group->mutex);
                 if (!group->closed && group->generation == generation
@@ -1629,27 +1726,33 @@ int send_group_message_implementation(
                     if (group->next_send_message == 0U) {
                         group->next_send_message = 1U;
                     }
-                    committed = true;
-                }
-            }
-            if (committed && group_type == SRT_GTYPE_BACKUP) {
-                const auto appended = group->replay_history.append(
-                    bytes,
-                    {
-                        .first_sequence =
-                            SequenceNumber{first_sequence},
-                        .next_sequence = next_sequence,
-                        .message_number = message_number,
-                        .source_time_microseconds =
-                            local_control.srctime,
-                        .ttl_milliseconds = local_control.msgttl,
-                        .in_order = local_control.inorder != 0,
-                    });
-                if (appended != GroupReplayBuffer::AppendResult::success) {
-                    // The message has already been accepted by a member. Keep
-                    // normal delivery intact, but make future failover fail
-                    // closed if this missing range is still required.
-                    group->replay_history.clear();
+                    if (group_type == SRT_GTYPE_BACKUP) {
+                        const auto appended =
+                            group->replay_history.append(bytes,
+                                {
+                                    .first_sequence =
+                                        SequenceNumber {first_sequence},
+                                    .next_sequence = next_sequence,
+                                    .message_number = message_number,
+                                    .source_time_microseconds =
+                                        local_control.srctime,
+                                    .ttl_milliseconds = local_control.msgttl,
+                                    .in_order = local_control.inorder != 0,
+                                });
+                        if (appended
+                            != GroupReplayBuffer::AppendResult::success) {
+                            // The message has already been accepted by a member. Keep
+                            // normal delivery intact, but make future failover fail
+                            // closed if this missing range is still required.
+                            group->replay_history.clear();
+                        }
+                        const auto replay_first =
+                            group->replay_history.first_sequence();
+                        group->replay_first_sequence = replay_first
+                            ? std::optional<std::uint32_t> {replay_first
+                                      ->value()}
+                            : std::nullopt;
+                    }
                 }
             }
             for (const auto& failure : failed_members) {
@@ -1709,20 +1812,8 @@ int send_group_message_implementation(
                         selected->runtime->response_health().now_microseconds;
                     std::lock_guard lock(group->mutex);
                     if (!group->closed && group->generation == generation) {
-                        const bool changed =
-                            group->active_send_member != successful_member
-                            || group->active_send_generation
-                                != successful_generation;
-                        group->active_send_member = successful_member;
-                        group->active_send_generation = successful_generation;
-                        if (changed) {
-                            ++group->send_authority_revision;
-                            group->active_send_observed_since_microseconds =
-                                group_statistics_now_microseconds();
-                            group->active_send_since_microseconds =
-                                selected_now;
-                            clear_backup_probe(*group);
-                        }
+                        set_backup_authority_locked(
+                            *group, *selected, selected_now);
                     }
                 }
                 for (const auto& member : members) {
@@ -1931,10 +2022,17 @@ int receive_group_message_implementation(
                     continue;
             }
 #endif
+            // LiveCC validates against the selected member's payload limit
+            // even when the queued message would fit the caller's buffer.
+            if (selected->retained == nullptr
+                && length < selected->maximum_payload_size) {
+                return fail(SRT_EINVALMSGAPI);
+            }
             const auto result = selected->retained != nullptr
                 ? selected->retained->receive_message(
                       bytes, SequenceNumber {expected})
-                : selected->runtime->receive_message(bytes, false, -1);
+                : selected->runtime->receive_message(
+                      bytes, false, -1, ShortMessageBuffer::truncate_message);
             if (result.status == MessageIoStatus::success) {
                 {
                     std::lock_guard lock(group->mutex);
@@ -2022,7 +2120,7 @@ int receive_group_message_implementation(
                 return static_cast<int>(result.bytes);
             }
             if (result.status == MessageIoStatus::buffer_too_small) {
-                return fail(SRT_ELARGEMSG);
+                return fail(SRT_EINVALMSGAPI);
             }
         }
         {

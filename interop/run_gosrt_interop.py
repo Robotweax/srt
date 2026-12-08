@@ -4,14 +4,11 @@
 gosrt is an independent Go implementation of SRT. Its handshake differs from
 libsrt in two observable ways that Robotweax accepts: as caller it announces
 initial sequence 0 in INDUCTION and its real value in CONCLUSION, and as
-listener it answers CONCLUSION with SYN cookie 0. This matrix runs one
-unencrypted live transfer for each handshake orientation and data direction.
-
-gosrt keeps one key state per connection. The encrypted scenarios cover what
-works with it: all four combinations with the Robotweax shared handshake key,
-and the two in which Robotweax sends in its default mode. DATA from gosrt to a
-default-mode Robotweax peer is not delivered once gosrt adopts the announced
-key, by design, and is not part of the matrix.
+listener it answers CONCLUSION with SYN cookie 0. This matrix runs a
+one-way live transfer for each handshake orientation and data direction in
+plain, default encrypted, and shared-handshake-key modes. In default mode,
+Robotweax receivers defer the directional key announcement that would change
+the transmit key on gosrt's single key state.
 """
 
 from __future__ import annotations
@@ -90,6 +87,20 @@ def scenario_matrix() -> list[Scenario]:
         ),
         Scenario(
             "default-key-robotweax-caller-sends", "caller", True, 81_021, "default"
+        ),
+        Scenario(
+            "default-key-robotweax-caller-receives",
+            "caller",
+            False,
+            81_023,
+            "default",
+        ),
+        Scenario(
+            "default-key-robotweax-listener-receives",
+            "listener",
+            False,
+            81_024,
+            "default",
         ),
         Scenario(
             "default-key-robotweax-listener-sends",

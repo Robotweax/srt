@@ -518,7 +518,8 @@ struct DiagnosticSender {
     DiagnosticSender& operator=(const DiagnosticSender&) = delete;
 };
 void report_unexpected_message(SRTSOCKET receiver, int index, int first,
-    int count, int received, const std::array<char, 256>& buffer,
+    int count, int received,
+    const std::array<char, SRT_LIVE_MAX_PLSIZE>& buffer,
     const SRT_MSGCTRL& control)
 {
     const int error = received == SRT_ERROR ? srt_getlasterror(nullptr) : 0;
@@ -638,7 +639,7 @@ void report_unexpected_message(SRTSOCKET receiver, int index, int first,
 
 void expect_messages(SRTSOCKET receiver, int first, int count)
 {
-    std::array<char, 256> buffer {};
+    std::array<char, SRT_LIVE_MAX_PLSIZE> buffer {};
     SRT_MSGCTRL control = srt_msgctrl_default;
     for (int index = first; index < first + count; ++index) {
         const std::string expected = message(index);
@@ -1905,7 +1906,7 @@ void investigate_hybrid_wire(bool encrypted, bool gcm, bool isolated = false)
     REQUIRE_EQ(srt_setsockflag(
                    receiver, SRTO_RCVSYN, &nonblocking, sizeof(nonblocking)),
         0);
-    std::array<char, 256> output {};
+    std::array<char, SRT_LIVE_MAX_PLSIZE> output {};
     REQUIRE_EQ(srt_recvmsg(receiver, output.data(), output.size()), SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EASYNCRCV);
 }
@@ -4790,7 +4791,7 @@ TEST(
 
     // The detached receiver observes the loss within a bounded wait.
     REQUIRE(wait_until_not_connected(f.receiver));
-    std::array<char, 256> buffer {};
+    std::array<char, SRT_LIVE_MAX_PLSIZE> buffer {};
     int drained = 0;
     int received = 0;
     while (drained <= sent
@@ -6451,7 +6452,7 @@ TEST(
         const auto read = [&](int first, unsigned n) {
             for (int index = first; index < first + static_cast<int>(n);
                 ++index) {
-                std::array<char, 256> bytes {};
+                std::array<char, SRT_LIVE_MAX_PLSIZE> bytes {};
                 const auto expected = message(index);
                 const int received =
                     srt_recvmsg(f.receiver, bytes.data(), bytes.size());
@@ -6850,7 +6851,7 @@ struct HybridMultiScenario {
     {
         for (auto& p : peers) {
             while (p.read_next < static_cast<std::uint64_t>(next)) {
-                std::array<char, 256> data {};
+                std::array<char, SRT_LIVE_MAX_PLSIZE> data {};
                 const auto expected = message(static_cast<int>(p.read_next));
                 const auto n = srt_recvmsg(p.id, data.data(), data.size());
                 if (n != static_cast<int>(expected.size())
@@ -7778,11 +7779,12 @@ void hybrid_load_matrix(unsigned mode)
                 while (peer.read_next < static_cast<std::uint64_t>(f.next)) {
                     const auto expected =
                         hybrid_load_message(static_cast<int>(peer.read_next));
-                    std::array<char, 1316> actual {};
+                    std::array<char, SRT_LIVE_MAX_PLSIZE> actual {};
                     const auto n =
                         srt_recvmsg(peer.id, actual.data(), actual.size());
-                    if (n != static_cast<int>(actual.size())
-                        || actual != expected)
+                    if (n != static_cast<int>(expected.size())
+                        || !std::equal(
+                            expected.begin(), expected.end(), actual.begin()))
                         throw std::runtime_error(
                             "load DATA row=" + std::to_string(row)
                             + " crypto=" + std::to_string(mode)
@@ -8070,11 +8072,13 @@ void hybrid_upper_soak(unsigned mode,
                                 std::chrono::milliseconds {1});
                             continue;
                         }
-                        std::array<char, 1316> actual {};
+                        const auto expected = hybrid_load_message(next);
+                        std::array<char, SRT_LIVE_MAX_PLSIZE> actual {};
                         const auto n = srt_recvmsg(
                             f.peers[peer].id, actual.data(), actual.size());
-                        if (n != static_cast<int>(actual.size())
-                            || actual != hybrid_load_message(next)) {
+                        if (n != static_cast<int>(expected.size())
+                            || !std::equal(expected.begin(), expected.end(),
+                                actual.begin())) {
                             std::uint64_t identity = 0;
                             for (unsigned i = 0; i < sizeof(identity); ++i)
                                 identity |=
@@ -8091,6 +8095,8 @@ void hybrid_upper_soak(unsigned mode,
                                 f.peers[peer].owner->receiver()->snapshot();
                             const auto sent =
                                 senders[peer]->statistics(false, false).total;
+                            const auto canonical =
+                                hybrid_load_message(identity);
                             std::fprintf(stderr,
                                 "[HYBRID_SOAK_FAILURE] crypto=%u peer=%u "
                                 "expected=%d "
@@ -8103,7 +8109,8 @@ void hybrid_upper_soak(unsigned mode,
                                 mode, peer, next,
                                 static_cast<unsigned long long>(identity), n,
                                 static_cast<unsigned>(
-                                    actual == hybrid_load_message(identity)),
+                                    std::equal(canonical.begin(),
+                                        canonical.end(), actual.begin())),
                                 offered.load(),
                                 static_cast<unsigned long long>(
                                     received.received_unique.packets),
