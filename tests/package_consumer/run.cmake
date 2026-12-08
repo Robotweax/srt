@@ -422,6 +422,10 @@ if((ROBOTWEAX_SRT_SYSTEM_NAME STREQUAL "Linux" OR
         "${CMAKE_COMMAND}" -E env "${pkgconfig_runtime_environment}"
         "${c_executable}")
 
+    if(NOT ROBOTWEAX_SRT_BUILD_SHARED_LIBS)
+        include("${ROBOTWEAX_SRT_CONSUMER_SOURCE_DIR}/static_pkgconfig/run.cmake")
+    endif()
+
     if(ROBOTWEAX_SRT_INSTALL_LIBSRT_PKGCONFIG_COMPAT)
         run_checked("libsrt compatibility metadata validation"
             "${CMAKE_COMMAND}" -E env "${pkgconfig_environment}"
