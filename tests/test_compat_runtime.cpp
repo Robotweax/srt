@@ -4042,6 +4042,171 @@ TEST(compat_runtime_oversized_source_cannot_poison_fec_recovery)
     check_row_fec_recovery(true);
 }
 
+TEST(compat_runtime_fec_parity_with_retransmit_flag_is_not_counted_as_retrans)
+{
+    const auto caller_channel = std::make_shared<DatagramChannel>();
+    const auto listener_channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams caller_output;
+    CapturedDatagrams listener_output;
+    caller_channel->set_send_hook_for_testing(capture_datagram, &caller_output);
+    listener_channel->set_send_hook_for_testing(
+        capture_datagram, &listener_output);
+    const Ipv4Endpoint caller_endpoint {
+        .address = {192, 0, 2, 33},
+        .port = 14'103,
+    };
+    const Ipv4Endpoint listener_endpoint {
+        .address = {192, 0, 2, 34},
+        .port = 14'104,
+    };
+
+    SocketOptions options;
+    REQUIRE_EQ(
+        options.set_packet_filter("fec,cols:2,rows:1,arq:never"), Error::none);
+    std::uint64_t caller_now = 100'000;
+    std::uint64_t listener_now = 100'000;
+    const auto origin = ConnectionRuntime::Clock::now();
+    ConnectionRuntime caller {{
+        .channel = caller_channel,
+        .peer = listener_endpoint,
+        .peer_socket_id = 322,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 256,
+        .options = options,
+        .origin = origin,
+        .now_function = injected_now,
+        .now_context = &caller_now,
+    }};
+    ConnectionRuntime listener {{
+        .channel = listener_channel,
+        .peer = caller_endpoint,
+        .peer_socket_id = 312,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 256,
+        .options = options,
+        .origin = origin,
+        .now_function = injected_now,
+        .now_context = &listener_now,
+    }};
+
+    const std::array first {std::byte {'A'}};
+    const std::array second {std::byte {'B'}};
+    REQUIRE_EQ(caller.queue_message(first, 0, false, false, -1).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(caller.queue_message(second, 0, false, false, -1).status,
+        MessageIoStatus::success);
+
+    for (int step = 0; step < 3; ++step) {
+        (void)caller.poll();
+        caller_now += 10U;
+    }
+    const auto outgoing = take_datagrams(caller_output);
+    REQUIRE_EQ(outgoing.size(), 3U);
+
+    std::vector<std::byte> surviving_datagram;
+    bool delivered_parity = false;
+    for (const auto& datagram : outgoing) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        if (decoded.packet.data.message_number == 0U) {
+            auto parity = decoded.packet;
+            parity.data.retransmitted = true;
+            listener.process_packet(parity, caller_endpoint);
+            delivered_parity = true;
+        } else if (decoded.packet.data.sequence != SequenceNumber {500}) {
+            listener.process_packet(decoded.packet, caller_endpoint);
+            surviving_datagram = datagram;
+        }
+    }
+    REQUIRE(delivered_parity);
+    REQUIRE(!surviving_datagram.empty());
+
+    std::array<std::byte, 8> received_bytes {};
+    const auto recovered = listener.receive_message(received_bytes, false, -1);
+    REQUIRE_EQ(recovered.status, MessageIoStatus::success);
+    REQUIRE_EQ(recovered.first_sequence, SequenceNumber {500});
+    REQUIRE_EQ(received_bytes[0], std::byte {'A'});
+    const auto following = listener.receive_message(received_bytes, false, -1);
+    REQUIRE_EQ(following.status, MessageIoStatus::success);
+    REQUIRE_EQ(following.first_sequence, SequenceNumber {501});
+    REQUIRE_EQ(received_bytes[0], std::byte {'B'});
+
+    const auto after_fec = listener.statistics(false, true);
+    REQUIRE_EQ(after_fec.total.receiver_filter_extra, 1U);
+    REQUIRE_EQ(after_fec.total.receiver_filter_supply, 1U);
+    REQUIRE_EQ(after_fec.total.received_retransmitted.packets, 0U);
+
+    // Genuine retransmitted media packets still increment pktRcvRetrans.
+    const auto retrans_decoded = decode_packet(surviving_datagram);
+    REQUIRE(retrans_decoded);
+    auto retrans_packet = retrans_decoded.packet;
+    retrans_packet.data.retransmitted = true;
+    listener.process_packet(retrans_packet, caller_endpoint);
+    const auto after_retrans = listener.statistics(false, true);
+    REQUIRE_EQ(after_retrans.total.receiver_filter_extra, 1U);
+    REQUIRE_EQ(after_retrans.total.received_retransmitted.packets, 1U);
+}
+
+TEST(compat_runtime_fec_parity_without_decoder_is_not_counted_as_retrans)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const Ipv4Endpoint peer {.address = {192, 0, 2, 35}, .port = 14'105};
+    SocketOptions options;
+    REQUIRE_EQ(
+        options.set_packet_filter("fec,cols:2,rows:1,arq:never"), Error::none);
+    ConnectionRuntime runtime {{
+        .channel = channel,
+        .peer = peer,
+        .peer_socket_id = 350,
+        .initial_sequence = SequenceNumber {800},
+        // One receive slot cannot hold a two-packet FEC row. The session
+        // consumes filter control packets without a runtime decoder.
+        .flow_window_packets = 1,
+        .options = options,
+        .negotiated_options = {.retransmit_flag = true},
+        .origin = ConnectionRuntime::Clock::now(),
+    }};
+
+    std::array<std::byte, 8> recovery_payload {};
+    REQUIRE_EQ(encode_fec_control_header({}, recovery_payload), Error::none);
+    const PacketView parity {
+        .kind = PacketKind::data,
+        .data = {.sequence = SequenceNumber {801},
+            .message_number = 0,
+            .boundary = MessageBoundary::solo,
+            .retransmitted = true},
+        .payload = recovery_payload,
+    };
+    runtime.process_packet(parity, peer);
+
+    const auto snapshot = runtime.statistics(false, true);
+    REQUIRE_EQ(snapshot.total.received.packets, 1U);
+    REQUIRE_EQ(snapshot.total.received_unique.packets, 0U);
+    REQUIRE_EQ(snapshot.total.receiver_filter_extra, 1U);
+    REQUIRE_EQ(snapshot.total.receiver_filter_supply, 0U);
+    REQUIRE_EQ(snapshot.total.received_retransmitted.packets, 0U);
+    SRT_TRACEBSTATS stats {};
+    populate_trace_statistics(snapshot, stats);
+    REQUIRE_EQ(stats.pktRcvFilterExtra, 1);
+    REQUIRE_EQ(stats.pktRcvRetrans, 0);
+
+    const std::array media_payload {std::byte {'A'}};
+    const PacketView retransmission {
+        .kind = PacketKind::data,
+        .data = {.sequence = SequenceNumber {800},
+            .message_number = 1,
+            .boundary = MessageBoundary::solo,
+            .retransmitted = true},
+        .payload = media_payload,
+    };
+    runtime.process_packet(retransmission, peer);
+    populate_trace_statistics(runtime.statistics(false, true), stats);
+    REQUIRE_EQ(stats.pktRcvFilterExtra, 1);
+    REQUIRE_EQ(stats.pktRcvRetrans, 1);
+}
+
 TEST(compat_runtime_onreq_fec_reports_only_expired_row_losses)
 {
     const auto channel =
