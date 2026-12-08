@@ -16,6 +16,29 @@ template <class Value> class GroupIoSnapshotBuffer {
 public:
     static constexpr std::size_t inline_capacity = 16;
 
+    GroupIoSnapshotBuffer() = default;
+    GroupIoSnapshotBuffer(const GroupIoSnapshotBuffer&) = delete;
+    GroupIoSnapshotBuffer& operator=(const GroupIoSnapshotBuffer&) = delete;
+
+    GroupIoSnapshotBuffer(GroupIoSnapshotBuffer&& other) noexcept
+        : inline_(std::move(other.inline_))
+        , overflow_(std::move(other.overflow_))
+        , size_(std::exchange(other.size_, 0U))
+        , deferred_capacity_(std::exchange(other.deferred_capacity_, 0U))
+    {
+    }
+
+    GroupIoSnapshotBuffer& operator=(GroupIoSnapshotBuffer&& other) noexcept
+    {
+        if (this != &other) {
+            inline_ = std::move(other.inline_);
+            overflow_ = std::move(other.overflow_);
+            size_ = std::exchange(other.size_, 0U);
+            deferred_capacity_ = std::exchange(other.deferred_capacity_, 0U);
+        }
+        return *this;
+    }
+
     void reserve(std::size_t capacity)
     {
         if (overflow_.capacity() != 0U) {
@@ -53,6 +76,7 @@ public:
 
     void truncate(std::size_t size) noexcept
     {
+        size = std::min(size, size_);
         if (overflow_.capacity() != 0U) {
             overflow_.resize(size);
         } else {

@@ -1271,18 +1271,38 @@ TEST(srt_compat_connect_callback_registration_validates_socket_state)
     const auto record =
         robotweax::srt::compat::SocketRegistry::instance().find(socket);
     REQUIRE(record != nullptr);
+    auto channel = std::make_shared<robotweax::srt::compat::DatagramChannel>();
+    channel->set_send_hook_for_testing(
+        [](std::span<const std::byte> bytes, robotweax::srt::Ipv4Endpoint,
+            void*) noexcept -> robotweax::srt::UdpIoResult {
+            return {.bytes_transferred = bytes.size()};
+        },
+        nullptr);
+    auto runtime = std::make_shared<robotweax::srt::compat::ConnectionRuntime>(
+        robotweax::srt::compat::ConnectionRuntime::Configuration {
+            .channel = channel,
+            .peer = robotweax::srt::Ipv4Endpoint::loopback(9'100),
+            .peer_socket_id = 42,
+            .initial_sequence = robotweax::srt::SequenceNumber {1},
+            .flow_window_packets = 64,
+            .options = record->native_options,
+        });
     {
         std::lock_guard lock(record->mutex);
         record->state = SRTS_CONNECTED;
+        record->peer_endpoint = robotweax::srt::Ipv4Endpoint::loopback(9'100);
+        record->runtime = runtime;
     }
-    REQUIRE_EQ(srt_connect_callback(socket,
-                   observe_connect_result, &observation),
-        SRT_ERROR);
-    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ECONNSOCK);
+    // Live connected sockets accept installation and clearing (matching 1.5.7).
+    REQUIRE_EQ(
+        srt_connect_callback(socket, observe_connect_result, &observation), 0);
+    REQUIRE_EQ(srt_connect_callback(socket, nullptr, nullptr), 0);
+    REQUIRE_EQ(
+        srt_connect_callback(socket, observe_connect_result, &observation), 0);
 
     REQUIRE_EQ(srt_close(socket), 0);
-    REQUIRE_EQ(srt_connect_callback(socket,
-                   observe_connect_result, &observation),
+    REQUIRE_EQ(
+        srt_connect_callback(socket, observe_connect_result, &observation),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
     REQUIRE_EQ(srt_cleanup(), 0);
@@ -5951,6 +5971,116 @@ TEST(srt_compat_blocking_caller_and_listener_complete_an_ipv4_handshake)
     REQUIRE_EQ(srt_cleanup(), 0);
 }
 
+TEST(srt_compat_live_listener_replies_with_requested_tsbpd_directions)
+{
+    using namespace robotweax::srt;
+    ScopedSrtRuntime startup;
+    REQUIRE_EQ(startup.startup_result, 0);
+    constexpr auto send =
+        static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_send);
+    constexpr auto receive =
+        static_cast<std::uint32_t>(HandshakeExtensionFlag::tsbpd_receive);
+
+    constexpr std::array cases {
+        std::array {0U, 0U, 0U},
+        std::array {send, 0U, receive},
+        std::array {receive, send, send},
+        std::array {send | receive, send, send | receive},
+    };
+
+    for (const bool listener_tsbpd : {false, true}) {
+        const auto listener = srt_create_socket();
+        REQUIRE(listener != SRT_INVALID_SOCK);
+        constexpr int receive_timeout = 2'000;
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_RCVTIMEO, &receive_timeout,
+                       sizeof(receive_timeout)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(listener, SRTO_TSBPDMODE, &listener_tsbpd,
+                       sizeof(listener_tsbpd)),
+            0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int size = sizeof(address);
+        REQUIRE_EQ(
+            srt_bind(listener, reinterpret_cast<sockaddr*>(&address), size), 0);
+        REQUIRE_EQ(srt_getsockname(
+                       listener, reinterpret_cast<sockaddr*>(&address), &size),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 2), 0);
+        const auto endpoint = IpEndpoint::loopback(ntohs(address.sin_port));
+
+        for (const auto& [caller_flags, response_disabled, response_enabled] :
+            cases) {
+            UdpSocket peer;
+            REQUIRE(peer.valid());
+            REQUIRE_EQ(peer.bind(IpEndpoint::loopback()), Error::none);
+            SocketOptions options;
+            const bool caller_tsbpd = caller_flags != 0U;
+            REQUIRE_EQ(options.set(SocketOption::tsbpd_mode, caller_tsbpd),
+                Error::none);
+            REQUIRE_EQ(
+                options.set(SocketOption::receiver_latency_milliseconds, 200),
+                Error::none);
+            HandshakeMachine caller {{.role = ConnectionRole::caller,
+                .local_socket_id = 100U,
+                .initial_sequence = SequenceNumber {123U},
+                .extension_parameters = options.handshake_parameters()}};
+            std::array<std::byte, 1'500> datagram {};
+            const auto exchange = [&](const HandshakeAction& action,
+                                      std::uint32_t destination) {
+                const auto encoded = encode_handshake_datagram(
+                    action, PacketTimestamp {1U}, destination, datagram);
+                REQUIRE(encoded);
+                REQUIRE(peer.send_to(
+                    std::span {datagram}.first(encoded.bytes_written),
+                    endpoint));
+                const auto ready = peer.wait_readable(receive_timeout);
+                REQUIRE(ready);
+                REQUIRE(ready.ready);
+                const auto received = peer.receive_from(datagram);
+                REQUIRE(received);
+                const auto decoded = decode_handshake_datagram(
+                    std::span {datagram}.first(received.bytes_transferred));
+                REQUIRE(decoded);
+                return decoded.message;
+            };
+            const auto induction = exchange(caller.start().values[0], 0U);
+            auto request = caller.receive(induction).values[0];
+            REQUIRE_EQ(request.extension_type,
+                HandshakeExtensionType::handshake_request);
+            REQUIRE_EQ(request.extension_parameters.flags & (send | receive),
+                caller_tsbpd ? (send | receive) : 0U);
+            // Exercise peers that request only one direction as well.
+            request.extension_parameters.flags &= ~(send | receive);
+            request.extension_parameters.flags |= caller_flags;
+            const auto response = exchange(request, induction.packet.socket_id);
+            REQUIRE(response.has_handshake_extension);
+            REQUIRE_EQ(response.extension_type,
+                HandshakeExtensionType::handshake_response);
+            const auto expected =
+                listener_tsbpd ? response_enabled : response_disabled;
+            REQUIRE_EQ(response.extension_parameters.flags & (send | receive),
+                expected);
+            if ((expected & send) != 0U) {
+                REQUIRE_EQ(response.extension_parameters
+                               .sender_tsbpd_delay_milliseconds,
+                    200U);
+            }
+            const auto accepted = srt_accept(listener, nullptr, nullptr);
+            REQUIRE(accepted != SRT_INVALID_SOCK);
+            SRT_TRACEBSTATS stats {};
+            REQUIRE_EQ(srt_bstats(accepted, &stats, 0), 0);
+            REQUIRE_EQ(
+                stats.msSndTsbPdDelay, (expected & send) != 0U ? 200 : 0);
+            REQUIRE_EQ(
+                stats.msRcvTsbPdDelay, (expected & receive) != 0U ? 120 : 0);
+            REQUIRE_EQ(srt_close(accepted), 0);
+        }
+        REQUIRE_EQ(srt_close(listener), 0);
+    }
+}
+
 TEST(srt_compat_caller_receives_from_the_conclusion_peer_initial_sequence)
 {
     ScopedSrtRuntime startup;
@@ -6045,7 +6175,7 @@ TEST(srt_compat_caller_receives_from_the_conclusion_peer_initial_sequence)
     packet.payload = payload;
     caller_runtime->process_packet(packet,
         robotweax::srt::IpEndpoint::loopback(ntohs(listener_name.sin_port)));
-    std::array<char, payload.size()> received {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(
         srt_recv(caller, received.data(), static_cast<int>(received.size())),
         static_cast<int>(payload.size()));
@@ -8035,7 +8165,7 @@ TEST(srt_compat_receive_control_is_output_only)
     runtime->process_packet(packet, peer);
     SRT_MSGCTRL control;
     std::memset(&control, 0xa5, sizeof(control));
-    std::array<char, 8> output {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> output {};
     REQUIRE_EQ(srt_sendmsg2(socket, output.data(), 1, &control), SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
     REQUIRE_EQ(srt_recvmsg2(socket, output.data(), output.size(), &control), 2);
@@ -8627,7 +8757,7 @@ void exercise_duplicate_handoff(bool late_duplicate)
     REQUIRE_EQ(
         srt_sendmsg(cleanup.caller, payload.data(), payload.size(), -1, 1),
         static_cast<int>(payload.size()));
-    std::array<char, 32> received {};
+    std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(srt_recvmsg(cleanup.accepted, received.data(), received.size()),
         static_cast<int>(payload.size()));
     REQUIRE(std::equal(payload.begin(), payload.end(), received.begin()));

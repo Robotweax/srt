@@ -95,6 +95,11 @@ public:
     ReadinessWatch(const ReadinessWatch&) = delete;
     ReadinessWatch& operator=(const ReadinessWatch&) = delete;
     [[nodiscard]] bool bind(std::shared_ptr<ReadinessSource> source) noexcept;
+    [[nodiscard]] const std::shared_ptr<ReadinessSource>&
+    source() const noexcept
+    {
+        return source_;
+    }
 
 private:
     friend class ReadinessObserver;

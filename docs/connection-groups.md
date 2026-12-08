@@ -475,8 +475,12 @@ Replay is limited to:
 - 8,192 packets; and
 - 11,927,552 payload bytes.
 
-If a required gap has left retained history, sender-side failover fails
-explicitly instead of replaying a discontinuous logical stream. On receive,
+A newly connected Backup member joins at the oldest retained, unacknowledged
+sequence and catches up without waiting for another application send when the
+old authority is gone. If the replay buffer evicts that starting sequence before
+the new member starts replay, it sends a sequence-only drop request for the evicted
+prefix before replaying the surviving suffix. Other gaps outside retained
+history still fail sender-side failover explicitly. On receive,
 negotiated TLPKTDROP may retire an unrecoverable gap. The group advances past
 it only after no member can deliver the expected sequence, including complete
 messages buffered on a terminal member until their TSBPD deadline. This also

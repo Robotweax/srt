@@ -58,6 +58,13 @@ total sent wire bytes = unique sent wire bytes + retransmitted wire bytes + sent
 The parity terms are zero without FEC. Sent parity packets are exposed as
 `pktSndFilterExtra*`; the public API has no separate parity-byte field.
 
+Received FEC parity counts toward total received traffic and
+`pktRcvFilterExtra*`, even when the parity packet carries the wire
+retransmission flag (`R=1`). Robotweax excludes those packets from the interval
+counter `pktRcvRetrans`. Libsrt 1.5.7 counts the flag before packet filtering
+when the peer advertises retransmission-flag support, so the same traffic can
+produce a higher `pktRcvRetrans` count in libsrt.
+
 Receiver loss is recorded from newly observed gaps relative to the highest
 physical sequence. An open gap is not counted again for each later packet.
 Sender loss is recorded when a NAK newly queues a packet for retransmission.
@@ -107,8 +114,11 @@ Sender and receiver queue state use fixed-size samplers. Moving averages are
 time-weighted over a one-second window; a long sampling gap restarts the
 average from current state.
 
-- `srt_bstats` and `srt_bistats(..., instantaneous = 0)` report moving values.
-- `srt_bistats(..., instantaneous = 1)` reports current queue state.
+- `srt_bstats` and `srt_bistats(..., instantaneous = 0)` report moving values,
+  except `byteAvailSndBuf`, which always reports instantaneous usable
+  send-buffer capacity (`send_buffer.available() * byteMSS`) so unacknowledged
+  sender drop tombstones are reflected accurately;
+- `srt_bistats(..., instantaneous = 1)` reports current queue state;
 - sender buffer bytes include DATA wire overhead;
 - receiver buffer bytes report retained application payload; and
 - a nonempty one-packet send buffer reports at least 1 ms of buffered time.

@@ -468,7 +468,16 @@ int get_socket_option(
             const UdpIntegerOptionResult actual =
                 socket.channel->socket.dont_fragment();
             if (actual && actual.value != 0) {
-                snapshot.dontfrag_active = 1U;
+                bool transmit_active = true;
+                if (socket.multicast_transmit_channel != nullptr) {
+                    const UdpIntegerOptionResult transmit =
+                        socket.multicast_transmit_channel->socket
+                            .dont_fragment();
+                    transmit_active = transmit && transmit.value != 0;
+                }
+                if (transmit_active) {
+                    snapshot.dontfrag_active = 1U;
+                }
             }
         }
         return write_value(value, value_size, snapshot);

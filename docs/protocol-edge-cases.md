@@ -341,8 +341,8 @@ validated. Every other handshake request still needs both.
 
 Both gosrt observations are exercised by a live transfer against the pinned
 gosrt 0.11.0 in each handshake orientation and data direction. The
-`gosrt interoperability` workflow runs it; it is informational and not part
-of the required CI gate. To run it locally with Go 1.25 or later:
+`gosrt interoperability` CI job runs it when selected by the change classifier.
+To run it locally with Go 1.25 or later:
 
 ```sh
 (cd interop/gosrt && GOFLAGS=-mod=readonly go build -o /path/to/gosrt_peer .)
@@ -358,9 +358,9 @@ works with a peer that keeps one key state (see
 | Robotweax mode | Scenarios |
 | --- | --- |
 | `SRTO_ROBOTWEAX_SHARED_HANDSHAKE_KEY` | Each handshake orientation and data direction |
-| Default mode | Robotweax sends, in each handshake orientation |
+| Default mode | Each handshake orientation and data direction |
 
-DATA from gosrt to a default-mode Robotweax peer is not in the matrix. The
-peer delivers what gosrt sends on the handshake key and nothing after gosrt
-adopts the announced key, so such a transfer stops short without wrong bytes.
-Key rotation, other key lengths and AES-GCM are not covered.
+In the default-mode receive cases, Robotweax keeps its initial directional
+KMREQ deferred and gosrt sends with the handshake key. The harness verifies
+that the received payload matches the input byte for byte. Qualification is
+limited to AES-128-CTR without rotation.

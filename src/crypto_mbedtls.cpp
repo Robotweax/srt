@@ -316,10 +316,12 @@ public:
         std::size_t& written) noexcept override
     {
         written = 0;
-        if (!valid_key(key) || input.size() < 16 || input.size() % 8 != 0
+        if (!valid_key(key) || input.empty() || input.size() % 8 != 0
             || input.size() > static_cast<std::size_t>(INT_MAX)
             || output.size() < input.size() + 8)
             return Error::invalid_key_material;
+        if (input.size() < 16)
+            return Error::cryptographic_failure;
         KeyWrapContext context;
         if (mbedtls_nist_kw_setkey(&context.value, MBEDTLS_CIPHER_ID_AES,
                 data(key), static_cast<unsigned>(key.size() * 8), 1)
@@ -341,10 +343,12 @@ public:
         std::size_t& written) noexcept override
     {
         written = 0;
-        if (!valid_key(key) || input.size() < 24 || input.size() % 8 != 0
+        if (!valid_key(key) || input.size() < 16 || input.size() % 8 != 0
             || input.size() > static_cast<std::size_t>(INT_MAX)
             || output.size() < input.size() - 8)
             return Error::invalid_key_material;
+        if (input.size() < 24)
+            return Error::cryptographic_failure;
         KeyWrapContext context;
         if (mbedtls_nist_kw_setkey(&context.value, MBEDTLS_CIPHER_ID_AES,
                 data(key), static_cast<unsigned>(key.size() * 8), 0)

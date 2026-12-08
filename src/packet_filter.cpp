@@ -424,11 +424,12 @@ parse_packet_filter_configuration(
             return {.error = Error::invalid_state};
         }
     }
-    if (configuration.columns_specified
-        && configuration.rows_specified
-        && !valid_fec_geometry(
-            configuration.columns,
-            configuration.rows)) {
+    const std::uint32_t minimum_columns =
+        configuration.columns_specified ? configuration.columns : 2U;
+    const std::int32_t effective_rows =
+        configuration.rows_specified ? configuration.rows : 1;
+    if ((configuration.columns_specified || configuration.rows_specified)
+        && !valid_fec_geometry(minimum_columns, effective_rows)) {
         return {.error = Error::invalid_state};
     }
     if (sensor_profile

@@ -222,6 +222,8 @@ public:
     // retain/retry the captured ticket in bounded coordinator storage; do not
     // resolve a replacement ticket by sequence. Non-submitted outcomes require
     // explicit policy and never authorize receiver progress here.
+    static void record_overlap_refusal(
+        const Ticket&, const GroupMulticastEmitter::Outcome&) noexcept;
     [[nodiscard]] static Application try_apply(
         const Ticket&, const GroupMulticastEmitter::Outcome&) noexcept;
 

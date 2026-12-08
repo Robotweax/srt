@@ -540,10 +540,11 @@ reliable ordered-message profile with FileCC, no TSBPD, and a distinct
 `SRTO_MESSAGEAPI` may select message
 extraction before connection; the STREAM handshake flag is derived from that
 same value. `SRTO_LINGER` accepts `struct linger`: live mode defaults to
-`{0, 0}`, file mode to `{1, 180}`, and synchronous close waits for send-buffer
-drain up to that deadline. With `SRTO_SNDSYN=false`, close returns in
-`SRTS_CLOSING` and a shared lifecycle worker completes the close after drain or
-deadline. `SRTO_LOSSMAXTTL` is a nonnegative, runtime-mutable `int32_t`.
+`{0, 0}` and file mode to `{1, 180}`. Synchronous close waits for send-buffer
+drain within that deadline. With linger enabled, a Live TSBPD sender also
+allows time for peer playout within the same deadline. With `SRTO_SNDSYN=false`,
+close returns in `SRTS_CLOSING` and a shared lifecycle worker waits for the
+same conditions. `SRTO_LOSSMAXTTL` is a nonnegative, runtime-mutable `int32_t`.
 Its default of zero reports new gaps immediately. A positive value enables
 packet-count-based Fresh-Loss aging and bounds the adaptive receive reorder
 tolerance; it does not initialize the current tolerance to the bound.
@@ -578,6 +579,11 @@ supports NAK and flight-tail RTO recovery, dynamic bandwidth limits, and
 Caller/Listener or Rendezvous within the combinations documented in
 [File/Stream mode](file-mode.md). Large-BDP and long-duration deployment
 behavior must be validated for the intended network.
+
+On a standard Live connection, `SRTO_TSBPDMODE=false` disables local
+receive-side playout delay. A caller with the option disabled omits both TSBPD
+flags in its handshake request. A listener can honor the caller's requested
+playout delay even when its own receive-side delay is disabled.
 
 `SRTO_SENDER` is a pre-connection boolean and defaults to `false`. It remains a
 compatible directional hint for role-sensitive packet-filter peers and is not
@@ -977,3 +983,7 @@ These options occupy a separate namespace and do not alter the upstream
 | TAILPROBE | 0x01000017 | bool / false | R/W, PRE; only together with FECPOLICY = ARQFIRST; sender-local | Group sockets and members reject true |
 | DONTFRAG | 0x01000024 | int32 / 0 | R/W, PRE-BIND; 0 (OS default) or 1 (force Don't-Fragment: `IP_PMTUDISC_DO` / `IPV6_PMTUDISC_DO` on Linux, `IP_DONTFRAG` / `IPV6_DONTFRAG` on BSD/macOS, `IP_DONTFRAGMENT` / `IPV6_DONTFRAG` on Windows); fails `SRT_EINVOP` if unsupported | Rejected on group handles (`SRT_EINVOP`) |
 | PMTU_STATS | 0x01000025 | `ROBOTWEAX_SRT_PMTU_STATS_V1` | Read-only cumulative snapshot (`abi_version=1`, `dontfrag_active`, `oversize_send_drops`, `last_refused_bytes`, `last_system_error`); no clear-on-read | Rejected on group handles (`SRT_EINVOP`) |
+
+On macOS before 15, `IPV6_DONTFRAG` protects native IPv6 traffic only.
+On a socket that can send to IPv4-mapped addresses, `DONTFRAG` readback and
+`PMTU_STATS.dontfrag_active` report 0 unless both families enforce the policy.

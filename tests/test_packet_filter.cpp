@@ -373,4 +373,13 @@ TEST(row_only_fec_enforces_column_limit_in_parser_and_negotiation)
     REQUIRE(!negotiate_packet_filter_configuration(
         boundary.configuration, oversized));
     REQUIRE(!apply_packet_filter_response(boundary.configuration, oversized));
+
+    // Single-dimension filter configs must also enforce geometry bounds upfront.
+    REQUIRE(parse_packet_filter_configuration("fec,cols:128"));
+    REQUIRE(!parse_packet_filter_configuration("fec,cols:129"));
+    REQUIRE(!parse_packet_filter_configuration("fec,cols:200"));
+    REQUIRE(parse_packet_filter_configuration("fec,rows:536870911"));
+    REQUIRE(!parse_packet_filter_configuration("fec,rows:536870912"));
+    REQUIRE(!parse_packet_filter_configuration("fec,rows:-536870912"));
+    REQUIRE(!parse_packet_filter_configuration("fec,rows:1073741824"));
 }
