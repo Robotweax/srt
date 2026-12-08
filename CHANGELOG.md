@@ -6,6 +6,16 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Live: the TSBPD drift tracer no longer corrects clock drift that is not
+  there. It averaged arrival samples that include the receive path's dispatch
+  delay, so on one host every connection moved its delivery clock by about
+  0.15 to 0.85 ms some 1000 packets in, and a receiver stall of a few seconds
+  moved it by up to 5 ms. Relays forwarding `srctime` passed each move on.
+  The tracer now uses each window's lower envelope, learns its reference from
+  two startup windows, and requires two windows to confirm a rise. It ignores
+  changes up to 250 µs and omits the RTT term, which a stall can inflate for
+  seconds. Real drift and lasting path changes are still corrected within
+  the existing 5 ms per window and 1000 ppm bounds.
 - **Breaking change — `srt_connect_callback` contract aligned with Haivision SRT
   1.5.7 ([#551](https://github.com/Robotweax/srt/pull/551)):** the callback now
   fires only on asynchronous connection setup failure and when an established

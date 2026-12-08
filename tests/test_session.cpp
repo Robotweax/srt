@@ -2154,11 +2154,11 @@ TEST(session_default_buffer_holds_a_tsbpd_burst_beyond_1024_packets)
 
 TEST(session_tsbpd_drift_ignores_retransmitted_duplicate_and_late_arrivals)
 {
-    ReliabilitySession receiver{{
-        .local_initial_sequence = SequenceNumber{1},
-        .peer_initial_sequence = SequenceNumber{10},
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {10},
         .send_capacity_packets = 8,
-        .receive_capacity_packets = 2'048,
+        .receive_capacity_packets = 4'096,
     }};
     receiver.configure_live({
         .receive_tsbpd = true,
@@ -2177,38 +2177,40 @@ TEST(session_tsbpd_drift_ignores_retransmitted_duplicate_and_late_arrivals)
         packet.data.message_number = sequence_offset + 1U;
         packet.data.timestamp = PacketTimestamp{offset * 1'400U};
         return receiver.receive(packet,
-            1'008'000U + static_cast<std::uint64_t>(offset) * 1'400U
-                + extra_delay);
+            1'000'000U + static_cast<std::uint64_t>(offset) * 1'400U
+                + (offset >= 2'000U ? 8'000U : 0U) + extra_delay);
     };
 
-    for (std::uint32_t offset = 0; offset < 998U; ++offset) {
+    // Two windows establish the reference; the next two arrive 8 ms later.
+    for (std::uint32_t offset = 0; offset < 3'998U; ++offset) {
         REQUIRE(receive(offset, offset));
     }
+    REQUIRE_EQ(receiver.drift_correction_count(), 0U);
 
     packet.data.retransmitted = true;
-    const auto duplicate = receive(997U, 997U, 1'000'000U);
+    const auto duplicate = receive(3'997U, 3'997U, 1'000'000U);
     REQUIRE(duplicate);
     REQUIRE(!duplicate.receiver_packet_accepted_unique);
     packet.data.retransmitted = false;
 
     // The forward packet is a valid clock sample. The subsequently filled
     // gap is a unique original packet, but its late arrival is not.
-    REQUIRE(receive(999U, 999U));
-    REQUIRE(receive(998U, 998U, 1'000'000U));
+    REQUIRE(receive(3'999U, 3'999U));
+    REQUIRE(receive(3'998U, 3'998U, 1'000'000U));
     REQUIRE_EQ(receiver.drift_correction_count(), 0U);
 
-    REQUIRE(receive(1'000U, 1'000U));
+    REQUIRE(receive(4'000U, 4'000U));
     REQUIRE_EQ(receiver.drift_correction_count(), 1U);
     REQUIRE_EQ(receiver.total_drift_correction_microseconds(), 5'000);
 }
 
 TEST(session_drift_tracer_can_be_disabled_and_reenabled_dynamically)
 {
-    ReliabilitySession receiver{{
-        .local_initial_sequence = SequenceNumber{1},
-        .peer_initial_sequence = SequenceNumber{10},
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {10},
         .send_capacity_packets = 8,
-        .receive_capacity_packets = 2'048,
+        .receive_capacity_packets = 8'192,
     }};
     receiver.configure_live({.receive_tsbpd = true},
         1'000'000, PacketTimestamp{0});
@@ -2222,25 +2224,45 @@ TEST(session_drift_tracer_can_be_disabled_and_reenabled_dynamically)
     packet.kind = PacketKind::data;
     packet.data.boundary = MessageBoundary::solo;
     packet.payload = payload;
-    const auto receive = [&](std::uint32_t offset) {
+    const auto receive = [&](std::uint32_t offset, std::uint64_t delay) {
         packet.data.sequence = SequenceNumber{10U + offset};
         packet.data.message_number = offset + 1U;
         packet.data.timestamp = PacketTimestamp{offset * 1'400U};
         return receiver.receive(packet,
-            1'008'000U + static_cast<std::uint64_t>(offset) * 1'400U);
+            1'000'000U + static_cast<std::uint64_t>(offset) * 1'400U + delay);
     };
 
     for (std::uint32_t offset = 0; offset < 1'000U; ++offset) {
-        REQUIRE(receive(offset));
+        REQUIRE(receive(offset, 8'000U));
     }
     REQUIRE_EQ(receiver.drift_correction_count(), 0U);
 
     REQUIRE_EQ(options.set(SocketOption::drift_tracer, 1), Error::none);
     REQUIRE_EQ(receiver.apply_dynamic_options(options), Error::none);
-    for (std::uint32_t offset = 1'000U; offset < 2'000U; ++offset) {
-        REQUIRE(receive(offset));
+    // The first two enabled windows establish the constant 8 ms reference.
+    for (std::uint32_t offset = 1'000U; offset < 3'000U; ++offset) {
+        REQUIRE(receive(offset, 8'000U));
+    }
+    REQUIRE_EQ(receiver.drift_correction_count(), 0U);
+    REQUIRE_EQ(options.set(SocketOption::drift_tracer, 0), Error::none);
+    REQUIRE_EQ(receiver.apply_dynamic_options(options), Error::none);
+    for (std::uint32_t offset = 3'000U; offset < 4'000U; ++offset) {
+        REQUIRE(receive(offset, 16'000U));
+    }
+    REQUIRE_EQ(receiver.drift_correction_count(), 0U);
+    REQUIRE_EQ(options.set(SocketOption::drift_tracer, 1), Error::none);
+    REQUIRE_EQ(receiver.apply_dynamic_options(options), Error::none);
+    // Disabled arrivals did not contribute a window. The first enabled
+    // window after the pause proposes the rise and the second confirms it.
+    for (std::uint32_t offset = 4'000U; offset < 5'000U; ++offset) {
+        REQUIRE(receive(offset, 16'000U));
+    }
+    REQUIRE_EQ(receiver.drift_correction_count(), 0U);
+    for (std::uint32_t offset = 5'000U; offset < 6'000U; ++offset) {
+        REQUIRE(receive(offset, 16'000U));
     }
     REQUIRE_EQ(receiver.drift_correction_count(), 1U);
+    REQUIRE_EQ(receiver.total_drift_correction_microseconds(), 5'000);
 }
 
 TEST(session_drift_tracer_samples_keepalive_timestamps)
@@ -2257,10 +2279,10 @@ TEST(session_drift_tracer_samples_keepalive_timestamps)
     keepalive.control.type = ControlType::keepalive;
     const std::array<std::byte, 4> padding {};
     keepalive.payload = padding;
-    for (std::uint32_t offset = 0; offset < 1'000U; ++offset) {
+    for (std::uint32_t offset = 0; offset < 4'000U; ++offset) {
         keepalive.control.timestamp = PacketTimestamp{offset * 1'400U};
         REQUIRE(receiver.receive(keepalive,
-            1'008'000U
+            1'000'000U + (offset >= 2'000U ? 8'000U : 0U)
                 + static_cast<std::uint64_t>(offset) * 1'400U));
     }
     REQUIRE_EQ(receiver.drift_correction_count(), 1U);

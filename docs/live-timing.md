@@ -188,13 +188,12 @@ Live congestion controller. Direct Live Stream API interoperability with
 that reference cannot be tested; File/Stream interoperability remains covered
 separately.
 
-The drift tracer uses a measured or accepted peer RTT estimate as its RTT
-reference. An estimator's startup default cannot establish that reference.
-Before a valid RTT estimate exists, physical arrival samples still contribute
-to clock-drift correction, with no RTT-change term. This also applies to an
-unmeasured member using a shared group clock; a measured RTT of 100 ms remains
-a valid reference. Enabling or disabling `SRTO_DRIFTTRACER` retains its existing
-effect on drift sampling.
+The drift tracer takes no RTT input. A live connection's RTT includes the ACK
+processing on both ends, which changes by milliseconds with load and by
+seconds after a stall; half of such a change is not a change of the one-way
+path. A lasting change of the path delay moves the arrival envelope and is
+corrected like drift, within the same bounds. `SRTO_DRIFTTRACER` only gates
+sampling; it never resets the clock mapping.
 
 ## Receiver scheduling
 
@@ -238,10 +237,34 @@ clock mapping. These sources differ from the reference ACKACK-based tracer. Retr
 and FEC reconstructions retain their timestamps for delivery but do not steer
 the receive clock with delayed or synthetic arrival times.
 
+A sample is the local arrival time minus the arrival that the handshake
+mapping expects. Besides clock drift it contains how late the receiver saw
+the packet: path queueing, the sender's scheduling, and the time a datagram
+waits before the receive path dispatches it. On one host that dispatch delay
+alone spreads samples over about 0 to 2 ms, and a backlog read after a
+process stall arrives seconds late. None of it is drift, so the estimator:
+
+- summarises each window of 1000 samples by its lower envelope (about the
+  first percentile), which late samples cannot raise while the window still
+  holds punctual packets;
+- takes the lower envelope of the first two completed windows as its reference.
+  A delay confined to one startup window leaves the reference unchanged;
+- uses the lower of two consecutive window envelopes to estimate changes.
+  A rise must persist across two windows before it can steer the clock; and
+- corrects changes relative to the reference once the remaining error exceeds
+  250 µs. A smaller error is withheld, not discarded.
+
 A completed estimator window changes the target phase by at most 5 ms, and the
 delivery clock approaches the target at no more than 1000 ppm. This bounded
 slew prevents a correction from moving queued deadlines backwards or
 collapsing correctly spaced messages into an artificial catch-up burst.
+
+With stable clocks and a stable path, a constant dispatch offset or an
+isolated delayed window leaves the sender's timeline and the forwarded
+`srctime` in phase. A lasting path delay change can still move the timeline
+within the same bounds. Earlier versions averaged the samples from the handshake mapping:
+the first window moved the clock by the mean dispatch delay (about 0.15 to
+0.85 ms per relay hop on one Linux host) and a 3 s stall by up to 5 ms.
 
 ## Connection Group time base
 
