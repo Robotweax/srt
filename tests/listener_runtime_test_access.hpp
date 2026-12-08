@@ -19,6 +19,11 @@ namespace robotweax::srt::compat {
 // explicitly, so admission budgets and ordering races can be tested
 // deterministically.
 struct ListenerRuntimeTestAccess {
+    static std::size_t accept_capacity(ListenerRuntime& runtime)
+    {
+        return runtime.accepts_.snapshot().capacity;
+    }
+
     static bool pause_results(ListenerRuntime& runtime)
     {
         std::lock_guard lock(runtime.mutex_);

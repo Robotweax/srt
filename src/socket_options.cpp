@@ -246,16 +246,20 @@ Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
             requested_maximum_payload_size_,
             maximum_payload_size_limit());
         return Error::none;
-    case SocketOption::maximum_payload_size:
-        if (value <= 0
-            || value > static_cast<std::int64_t>(
-                maximum_payload_size_limit())) {
+    case SocketOption::maximum_payload_size: {
+        const auto limit = maximum_payload_size_limit();
+        if (value < 0 || limit == 0U
+            || value > static_cast<std::int64_t>(limit)) {
             return Error::invalid_state;
         }
-        requested_maximum_payload_size_ =
-            static_cast<std::size_t>(value);
-        maximum_payload_size_ = requested_maximum_payload_size_;
+        // Zero follows the packet budget after MSS and address negotiation.
+        requested_maximum_payload_size_ = value == 0
+            ? automatic_payload_size_limit
+            : static_cast<std::size_t>(value);
+        maximum_payload_size_ =
+            std::min(requested_maximum_payload_size_, limit);
         return Error::none;
+    }
     case SocketOption::encryption_key_length:
         if (value != 0 && value != 16 && value != 24 && value != 32) {
             return Error::invalid_state;
