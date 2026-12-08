@@ -932,6 +932,7 @@ int send_message(
     bool message_api = true;
     bool live_message_mode = true;
     bool control_profile = false;
+    std::int64_t open_time = 0;
     {
         std::lock_guard lock(socket->mutex);
         if (socket->state == SRTS_CLOSED) {
@@ -945,6 +946,7 @@ int send_message(
             return fail(SRT_ENOCONN);
         }
         runtime = socket->runtime;
+        open_time = socket->open_time_microseconds;
         blocking = socket->public_options.send_synchronous;
         timeout_milliseconds =
             socket->public_options.send_timeout_milliseconds;
@@ -959,6 +961,12 @@ int send_message(
         return fail(SRT_EINVALMSGAPI);
     }
     if (live_message_mode && length > maximum_payload_size) {
+        return fail(SRT_EINVALMSGAPI);
+    }
+    // Haivision SRT 1.5.7 rejects a source time before the start time that
+    // srt_connection_time reports. A later one before the timestamp origin
+    // (connection start, or the group's origin) is still sent as timestamp 0.
+    if (local_control.srctime != 0 && local_control.srctime < open_time) {
         return fail(SRT_EINVALMSGAPI);
     }
 
@@ -1324,7 +1332,8 @@ int send_group_message_implementation(
         || local_control.srctime < 0) {
         return fail(SRT_EINVALMSGAPI);
     }
-    if (local_control.srctime == 0) {
+    const bool explicit_source_time = local_control.srctime != 0;
+    if (!explicit_source_time) {
         local_control.srctime =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
@@ -1363,6 +1372,12 @@ int send_group_message_implementation(
             // A dispatch receiver has nothing to send on; its control link
             // is not a data channel.
             return fail(SRT_EINVOP);
+        }
+        if (group->category == GroupCategory::bonding && explicit_source_time
+            && local_control.srctime < group->open_time_microseconds) {
+            // The reference reports ECONNLOST when all member sends reject
+            // this timestamp. Reject before touching the members or replay.
+            return fail(SRT_ECONNLOST);
         }
         group_type = group->type;
         blocking = group->send_synchronous;
