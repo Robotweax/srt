@@ -846,6 +846,7 @@ void publish_group_member_state(SocketRecord& socket) noexcept
     std::uint64_t member_generation = 0;
     SRT_SOCKSTATUS state = SRTS_NONEXIST;
     int result = SRT_SUCCESS;
+    std::int64_t open_time = 0;
     {
         std::lock_guard lock(socket.mutex);
         group = socket.group_id;
@@ -853,6 +854,7 @@ void publish_group_member_state(SocketRecord& socket) noexcept
         member_generation = socket.member_generation;
         handle = static_cast<SRTSOCKET>(socket.protocol_socket_id);
         state = socket.state;
+        open_time = socket.open_time_microseconds;
         result = state == SRTS_CONNECTED
             ? SRT_SUCCESS : socket.connect_error;
     }
@@ -860,9 +862,8 @@ void publish_group_member_state(SocketRecord& socket) noexcept
         || member_generation == 0U) {
         return;
     }
-    GroupRegistry::instance().update_member(
-        group, group_generation, handle, member_generation,
-        state, result);
+    GroupRegistry::instance().update_member(group, group_generation, handle,
+        member_generation, state, result, false, open_time);
 }
 
 // Caller side of a multicast dispatch group, after the runtime is attached:
@@ -6122,6 +6123,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             == HandshakeExtensionType::handshake_request;
     {
         std::lock_guard lock(accepted->mutex);
+        accepted->open_time_microseconds = srt_time_now();
         accepted->state = SRTS_CONNECTING;
         accepted->public_options = public_options;
         accepted->public_options.stream_id =
