@@ -381,6 +381,13 @@ void GroupMulticastEmitter::drive() noexcept
                 retired_count, now_locked());
             break;
         }
+        if (sent.error == Error::io_error
+            && UdpSocket::is_datagram_too_large_error(sent.system_error)) {
+            ++state_.retry_exhausted_packets;
+            pop_locked(retired, retired_count, Disposition::retry_exhausted,
+                now_locked(), Failure::none, sent.system_error);
+            continue;
+        }
         if (sent.error == Error::would_block
             || (sent.error == Error::io_error
                 && UdpSocket::is_transient_send_error(sent.system_error))) {

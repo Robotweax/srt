@@ -48,12 +48,8 @@ constexpr std::uint64_t maximum_transient_send_retry_microseconds = 5'000'000U;
 // then repaired or dropped like any other.
 [[nodiscard]] bool refused_for_size(const UdpIoResult& sent) noexcept
 {
-#if defined(_WIN32)
-    constexpr int oversize_error = WSAEMSGSIZE;
-#else
-    constexpr int oversize_error = EMSGSIZE;
-#endif
-    return sent.error == Error::io_error && sent.system_error == oversize_error;
+    return sent.error == Error::io_error
+        && UdpSocket::is_datagram_too_large_error(sent.system_error);
 }
 
 [[nodiscard]] bool has_valid_runtime_key_material_payload(
@@ -4546,6 +4542,18 @@ bool ConnectionRuntime::send_data(
                     bytes.size(), packet.header.retransmitted);
             }
             return complete_datagram(bytes, completion, now);
+        }
+        if (refused_for_size(sent)) {
+            record_oversize_send_drop(bytes.size(), sent.system_error);
+            if (repeat_decision.multicast) {
+                completion.unicast_repeat_state = group_data_egress_.transmit;
+                return submit_datagram(bytes, completion, now);
+            }
+            session_.note_packet_submitted(packet.header.sequence);
+            if (packet.header.retransmitted) {
+                session_.note_retransmission_sent(packet.header.sequence, now);
+            }
+            return true;
         }
         if (!sent && !UdpSocket::is_transient_send_error(sent.system_error)) {
             break_locked(sent.system_error);
