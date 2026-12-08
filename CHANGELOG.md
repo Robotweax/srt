@@ -6,6 +6,11 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- FEC: when the receiver rejects a source or reconstructed packet and the
+  connection remains open, it continues processing the other reconstructions.
+  With `arq:onreq`, the receiver can request retransmission of the rejected
+  packet and of losses the decoder reports as irrecoverable. With
+  `arq:never`, the receiver still suppresses retransmission requests.
 - Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
   pauses segmented sends to the affected destination for 60 seconds. For
   `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
