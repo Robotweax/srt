@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 
 namespace robotweax::srt {
@@ -302,6 +303,10 @@ public:
     {
         return maximum_payload_size_;
     }
+    [[nodiscard]] bool automatic_payload_size() const noexcept
+    {
+        return requested_maximum_payload_size_ == automatic_payload_size_limit;
+    }
     [[nodiscard]] std::size_t maximum_segment_size() const noexcept
     {
         return maximum_segment_size_;
@@ -418,6 +423,8 @@ private:
     std::uint32_t flow_window_packets_ = 25'600;
     std::size_t maximum_segment_size_ =
         default_maximum_segment_size;
+    static constexpr std::size_t automatic_payload_size_limit =
+        std::numeric_limits<std::size_t>::max();
     std::size_t requested_maximum_payload_size_ =
         maximum_data_payload_size;
     std::size_t maximum_payload_size_ = maximum_data_payload_size;
