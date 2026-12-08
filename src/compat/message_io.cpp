@@ -1293,6 +1293,11 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
 
 } // namespace
 
+void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept
+{
+    recheck_backup_group_impl(group, BackupRecheck::response_deadline);
+}
+
 void schedule_backup_join_recheck(
     const std::shared_ptr<GroupRecord>& group) noexcept
 {
