@@ -104,6 +104,17 @@ namespace {
         && control.grpdata_size == 0U;
 }
 
+// Keep the Sensor profile's own message checks and error mapping.
+[[nodiscard]] bool uses_live_message_size(const SocketRecord& socket) noexcept
+{
+    const auto& options = socket.public_options;
+    return options.message_api
+        && (options.tsbpd_mode
+            || (options.transmission_type != SRTT_SENSOR
+                && socket.native_options.congestion_controller()
+                    == CongestionController::live));
+}
+
 [[nodiscard]] bool valid_group_control(
     const SRT_MSGCTRL& control) noexcept
 {
@@ -919,7 +930,7 @@ int send_message(
     std::int32_t timeout_milliseconds = -1;
     std::int32_t maximum_payload_size = 0;
     bool message_api = true;
-    bool tsbpd_mode = true;
+    bool live_message_mode = true;
     bool control_profile = false;
     std::int64_t open_time = 0;
     {
@@ -943,15 +954,13 @@ int send_message(
             socket->public_options.maximum_payload_size;
         message_api =
             socket->public_options.message_api;
-        tsbpd_mode =
-            socket->public_options.tsbpd_mode;
+        live_message_mode = uses_live_message_size(*socket);
         control_profile = socket->native_options.control_profile();
     }
     if (control_profile && local_control.msgttl >= 0) {
         return fail(SRT_EINVALMSGAPI);
     }
-    if (message_api && tsbpd_mode
-        && length > maximum_payload_size) {
+    if (live_message_mode && length > maximum_payload_size) {
         return fail(SRT_EINVALMSGAPI);
     }
     // Haivision SRT 1.5.7 rejects a source time before the start time that
@@ -993,7 +1002,6 @@ int receive_message(
     std::int32_t timeout_milliseconds = -1;
     std::int32_t maximum_payload_size = 0;
     bool message_api = true;
-    bool tsbpd_mode = true;
     bool live_message_mode = true;
     {
         std::lock_guard lock(socket->mutex);
@@ -1021,12 +1029,7 @@ int receive_message(
             socket->public_options.receive_timeout_milliseconds;
         maximum_payload_size = socket->public_options.maximum_payload_size;
         message_api = socket->public_options.message_api;
-        tsbpd_mode = socket->public_options.tsbpd_mode;
-        live_message_mode = message_api
-            && (tsbpd_mode
-                || (socket->public_options.transmission_type == SRTT_LIVE
-                    && socket->native_options.congestion_controller()
-                        == CongestionController::live));
+        live_message_mode = uses_live_message_size(*socket);
     }
     // Haivision's LiveCC validates the application buffer against the
     // configured maximum payload before inspecting the receive queue.

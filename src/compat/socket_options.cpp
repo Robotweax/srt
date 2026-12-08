@@ -539,7 +539,12 @@ int get_socket_option(
                           .peer_receive_delay_milliseconds)
                 : options.peer_latency_milliseconds);
     case SRTO_PAYLOADSIZE:
-        return write_value(value, value_size, options.maximum_payload_size);
+        return write_value(value, value_size,
+            socket.native_options.automatic_payload_size()
+                    && socket.state != SRTS_CONNECTED
+                    && socket.state != SRTS_BROKEN
+                ? std::int32_t {0}
+                : options.maximum_payload_size);
     case SRTO_MESSAGEAPI:
         return write_value(value, value_size, options.message_api);
     case SRTO_SENDER:
@@ -1260,20 +1265,21 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             || parsed < 0 || parsed > SRT_LIVE_MAX_PLSIZE) {
             return invalid_parameter();
         }
-        const std::int32_t effective =
-            parsed == 0
-            ? std::min<std::int32_t>(
-                  SRT_LIVE_DEF_PLSIZE,
+        // Bonding groups use a common configured payload size across paths.
+        // On a group, zero resets that size to the Live default.
+        const auto requested =
+            parsed == 0 && socket.group_id != SRT_INVALID_SOCK
+            ? std::min<std::int32_t>(SRT_LIVE_DEF_PLSIZE,
                   static_cast<std::int32_t>(
-                      socket.native_options
-                          .maximum_payload_size_limit()))
+                      socket.native_options.maximum_payload_size_limit()))
             : parsed;
         if (set_native(socket.native_options,
-                SocketOption::maximum_payload_size, effective)
+                SocketOption::maximum_payload_size, requested)
             == SRT_ERROR) {
             return SRT_ERROR;
         }
-        options.maximum_payload_size = effective;
+        options.maximum_payload_size = static_cast<std::int32_t>(
+            socket.native_options.maximum_payload_size());
         return 0;
     }
     case SRTO_MESSAGEAPI: {
