@@ -1192,3 +1192,20 @@ TEST(udp_socket_send_batch_delivers_whole_datagrams_in_order)
     REQUIRE_EQ(receiver.receive_from(none).error, Error::would_block);
 }
 #endif
+
+TEST(udp_segmentation_is_refused_only_for_segmentation_errors)
+{
+#if defined(_WIN32)
+    REQUIRE(!robotweax::srt::UdpSocket::is_segmentation_refusal(0));
+#else
+    using robotweax::srt::UdpSocket;
+    for (const int error : {EINVAL, EIO, EOPNOTSUPP, ENOPROTOOPT})
+        REQUIRE(UdpSocket::is_segmentation_refusal(error));
+    // Backpressure, interrupted calls and errors about one peer or route
+    // leave segmentation on for the socket's other connections.
+    for (const int error :
+        {EAGAIN, EWOULDBLOCK, ENOBUFS, ENOMEM, EINTR, EHOSTUNREACH, ENETUNREACH,
+            ENETDOWN, ECONNREFUSED, EPERM, EADDRNOTAVAIL, EMSGSIZE})
+        REQUIRE(!UdpSocket::is_segmentation_refusal(error));
+#endif
+}

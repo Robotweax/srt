@@ -1631,10 +1631,10 @@ std::size_t UdpSocket::send_batch(
                 // and any other error needs its class, so the run goes
                 // through the unsegmented path below. A route that cannot
                 // segment (a segment above its MTU, no offload support)
-                // would refuse every later run as well.
-                if (const int error = last_socket_error();
-                    !is_would_block(error) && error != ENOBUFS
-                    && error != ENOMEM && error != EINTR) {
+                // would refuse every later run as well. Unreachable, refused
+                // or filtered sends to one peer must not turn segmentation
+                // off for every connection on this socket.
+                if (is_segmentation_refusal(last_socket_error())) {
                     segmentation_refused_ = true;
                 }
             }
@@ -1701,6 +1701,19 @@ bool UdpSocket::is_datagram_too_large_error(int system_error) noexcept
     return system_error == WSAEMSGSIZE;
 #else
     return system_error == EMSGSIZE;
+#endif
+}
+
+bool UdpSocket::is_segmentation_refusal(int system_error) noexcept
+{
+#if defined(_WIN32)
+    (void)system_error;
+    return false;
+#else
+    // Linux reports EINVAL for a segment above the route MTU or a kernel
+    // without UDP_SEGMENT, and EIO when the device cannot checksum segments.
+    return system_error == EINVAL || system_error == EIO
+        || system_error == EOPNOTSUPP || system_error == ENOPROTOOPT;
 #endif
 }
 

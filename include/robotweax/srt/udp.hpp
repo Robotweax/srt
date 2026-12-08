@@ -326,6 +326,13 @@ public:
     /** True when the stack refused a datagram because it exceeds path/link MTU. */
     [[nodiscard]] static bool is_datagram_too_large_error(
         int system_error) noexcept;
+    /**
+     * True when a segmented (UDP_SEGMENT) send failed because the kernel or
+     * the route cannot segment, so later segmented sends would fail too.
+     * Transient and per-peer errors keep segmentation on.
+     */
+    [[nodiscard]] static bool is_segmentation_refusal(
+        int system_error) noexcept;
 
 private:
     struct UnopenedTag {
