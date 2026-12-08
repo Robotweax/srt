@@ -295,7 +295,6 @@ public:
     void observe_idle_arrival(std::uint64_t arrival_microseconds) noexcept;
     [[nodiscard]] DriftUpdate observe_arrival(PacketTimestamp timestamp,
         std::uint64_t arrival_microseconds,
-        std::optional<std::uint32_t> round_trip_time_microseconds,
         bool advance_epoch = true) noexcept;
 
 private:
@@ -318,7 +317,6 @@ private:
     std::int64_t applied_drift_microseconds_ = 0;
     std::uint64_t slew_remainder_ = 0;
     DriftSampler drift_sampler_{};
-    std::optional<std::uint32_t> first_round_trip_time_microseconds_;
 };
 
 } // namespace robotweax::srt

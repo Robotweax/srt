@@ -189,30 +189,57 @@ std::uint64_t LiveRateController::packet_interval_microseconds() const noexcept
 }
 
 DriftSampler::DriftSampler(std::size_t samples_per_window,
-    std::int64_t maximum_correction_microseconds) noexcept
+    std::int64_t maximum_correction_microseconds,
+    std::int64_t deadband_microseconds) noexcept
     : samples_per_window_(std::max<std::size_t>(samples_per_window, 1U))
-    , maximum_correction_microseconds_(std::max<std::int64_t>(
-          maximum_correction_microseconds, 1))
+    , maximum_correction_microseconds_(
+          std::max<std::int64_t>(maximum_correction_microseconds, 1))
+    , deadband_microseconds_(std::max<std::int64_t>(deadband_microseconds, 0))
+    // About the first percentile: robust to a few early outliers, yet still
+    // on the lower envelope that queueing and dispatch delay cannot lower.
+    , reference_rank_(std::clamp<std::size_t>(
+          samples_per_window_ / 100U, 1U, maximum_reference_rank))
 {
 }
 
 DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds) noexcept
 {
-    sum_microseconds_ += drift_microseconds;
+    if (lowest_count_ < reference_rank_
+        || drift_microseconds < lowest_[lowest_count_ - 1U]) {
+        std::size_t position = lowest_count_ < reference_rank_
+            ? lowest_count_++
+            : lowest_count_ - 1U;
+        while (position > 0U && lowest_[position - 1U] > drift_microseconds) {
+            lowest_[position] = lowest_[position - 1U];
+            --position;
+        }
+        lowest_[position] = drift_microseconds;
+    }
     ++samples_;
     if (samples_ < samples_per_window_) {
         return {.residual_drift_microseconds = residual_drift_microseconds_};
     }
 
-    const std::int64_t observed_drift = sum_microseconds_
-        / static_cast<std::int64_t>(samples_);
+    const std::int64_t observed = lowest_[lowest_count_ - 1U];
     samples_ = 0;
-    sum_microseconds_ = 0;
+    lowest_count_ = 0;
 
+    if (!has_reference_) {
+        has_reference_ = true;
+        reference_microseconds_ = observed;
+        residual_drift_microseconds_ = 0;
+        return {.window_complete = true};
+    }
+
+    const std::int64_t observed_drift = observed - reference_microseconds_;
     const std::int64_t estimation_error =
         observed_drift - estimated_drift_microseconds_;
-    const auto correction = std::clamp(estimation_error,
-        -maximum_correction_microseconds_, maximum_correction_microseconds_);
+    const std::int64_t magnitude =
+        estimation_error < 0 ? -estimation_error : estimation_error;
+    const auto correction = magnitude <= deadband_microseconds_
+        ? std::int64_t {0}
+        : std::clamp(estimation_error, -maximum_correction_microseconds_,
+              maximum_correction_microseconds_);
     estimated_drift_microseconds_ += correction;
     residual_drift_microseconds_ =
         observed_drift - estimated_drift_microseconds_;

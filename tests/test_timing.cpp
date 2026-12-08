@@ -494,15 +494,20 @@ TEST(tsbpd_clock_slews_bounded_drift_without_a_deadline_step)
 {
     TsbpdClock clock{1'000'000, PacketTimestamp{100'000}, 120'000};
     DriftUpdate update;
-    for (std::uint32_t index = 0; index < 1'000; ++index) {
-        update = clock.observe_arrival(PacketTimestamp{100'000U + index},
-            1'008'000U + index, 20'000);
+    // The first window is the reference; the second arrives 8 ms later.
+    for (std::uint32_t index = 0; index < 2'000; ++index) {
+        update = clock.observe_arrival(PacketTimestamp {100'000U + index},
+            1'000'000U + index + (index >= 1'000U ? 8'000U : 0U));
+        if (index == 999U) {
+            REQUIRE(update.window_complete);
+            REQUIRE_EQ(update.correction_microseconds, 0);
+        }
     }
     REQUIRE(update.window_complete);
     REQUIRE_EQ(update.correction_microseconds, 5'000);
     REQUIRE_EQ(update.residual_drift_microseconds, 3'000);
-    REQUIRE_EQ(clock.delivery_time(PacketTimestamp{101'000}), 1'121'001U);
     REQUIRE_EQ(clock.delivery_time(PacketTimestamp{102'000}), 1'122'002U);
+    REQUIRE_EQ(clock.delivery_time(PacketTimestamp {103'000}), 1'123'003U);
 }
 
 TEST(tsbpd_clock_deadlines_stay_monotonic_across_drift_and_timestamp_wrap)
@@ -523,7 +528,7 @@ TEST(tsbpd_clock_deadlines_stay_monotonic_across_drift_and_timestamp_wrap)
             start_timestamp + static_cast<std::uint32_t>(source_offset)};
         const auto arrival = static_cast<std::uint64_t>(
             5'000'000 + source_offset + physical_drift);
-        update = clock.observe_arrival(timestamp, arrival, 20'000);
+        update = clock.observe_arrival(timestamp, arrival);
         if (update.window_complete) {
             ++completed_windows;
             REQUIRE(update.correction_microseconds <= 5'000);
@@ -542,9 +547,11 @@ TEST(tsbpd_clock_deadlines_stay_monotonic_across_drift_and_timestamp_wrap)
         }
         previous_delivery = delivery;
     }
+    // The first window's 8 ms is the reference; the 15 ms step is corrected
+    // in three bounded windows.
     REQUIRE_EQ(completed_windows, 20U);
-    REQUIRE_EQ(correction_windows, 5U);
-    REQUIRE_EQ(total_correction, -7'000);
+    REQUIRE_EQ(correction_windows, 3U);
+    REQUIRE_EQ(total_correction, -15'000);
 }
 
 TEST(tsbpd_clock_sustained_source_rate_is_preserved_while_phase_converges)
@@ -560,8 +567,8 @@ TEST(tsbpd_clock_sustained_source_rate_is_preserved_while_phase_converges)
             static_cast<std::uint64_t>(index) * timestamp_step;
         const auto timestamp = PacketTimestamp{
             static_cast<std::uint32_t>(source_offset)};
-        static_cast<void>(clock.observe_arrival(timestamp,
-            4'960'000U + source_offset, 20'000));
+        static_cast<void>(
+            clock.observe_arrival(timestamp, 4'960'000U + source_offset));
         const auto delivery = clock.delivery_time(timestamp);
         if (index == 0U) {
             first_delivery = delivery;
@@ -632,8 +639,7 @@ TEST(tsbpd_control_projection_cannot_advance_data_epoch)
     TsbpdClock clock {1'000'000, PacketTimestamp {0}, 100'000};
     for (const auto stamp : {0x7fffffffU, 0xfffffffeU}) {
         (void)clock.control_delivery_time(PacketTimestamp {stamp});
-        (void)clock.observe_arrival(
-            PacketTimestamp {stamp}, 6'000'000, 100'000, false);
+        (void)clock.observe_arrival(PacketTimestamp {stamp}, 6'000'000, false);
     }
     REQUIRE_EQ(clock.delivery_time(PacketTimestamp {5'000'000}), 6'100'000U);
 }
@@ -646,7 +652,7 @@ TEST(tsbpd_keepalive_uses_local_epoch_after_long_idle_and_multiple_wraps)
         // A forged control timestamp during the idle interval cannot choose
         // the epoch. Genuine DATA at the local elapsed time still unwraps.
         (void)clock.observe_arrival(
-            PacketTimestamp {0x7fffffffU}, 1'000'000 + elapsed, 100'000, false);
+            PacketTimestamp {0x7fffffffU}, 1'000'000 + elapsed, false);
         REQUIRE_EQ(clock.delivery_time(
                        PacketTimestamp {static_cast<std::uint32_t>(elapsed)}),
             1'100'000 + elapsed);

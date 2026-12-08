@@ -125,25 +125,129 @@ TEST(live_rate_controller_framed_estimate_preserves_explicit_bandwidth)
 TEST(drift_sampler_bounds_each_timebase_correction)
 {
     DriftSampler sampler{4, 5'000};
+    // The first window is the reference and is never corrected.
     for (int index = 0; index < 3; ++index) {
-        REQUIRE(!sampler.observe(8'000).window_complete);
+        REQUIRE(!sampler.observe(1'000).window_complete);
     }
-    const auto positive = sampler.observe(8'000);
+    const auto reference = sampler.observe(1'000);
+    REQUIRE(reference.window_complete);
+    REQUIRE_EQ(reference.correction_microseconds, 0);
+    REQUIRE(sampler.has_reference());
+
+    for (int index = 0; index < 3; ++index) {
+        REQUIRE(!sampler.observe(9'000).window_complete);
+    }
+    const auto positive = sampler.observe(9'000);
     REQUIRE(positive.window_complete);
     REQUIRE_EQ(positive.correction_microseconds, 5'000);
     REQUIRE_EQ(positive.residual_drift_microseconds, 3'000);
 
     for (int index = 0; index < 3; ++index) {
-        static_cast<void>(sampler.observe(-7'000));
+        static_cast<void>(sampler.observe(-6'000));
     }
-    const auto negative = sampler.observe(-7'000);
+    const auto negative = sampler.observe(-6'000);
     REQUIRE_EQ(negative.correction_microseconds, -5'000);
     REQUIRE_EQ(negative.residual_drift_microseconds, -7'000);
 
     for (int index = 0; index < 3; ++index) {
-        static_cast<void>(sampler.observe(-7'000));
+        static_cast<void>(sampler.observe(-6'000));
     }
-    const auto converging = sampler.observe(-7'000);
+    const auto converging = sampler.observe(-6'000);
     REQUIRE_EQ(converging.correction_microseconds, -5'000);
     REQUIRE_EQ(converging.residual_drift_microseconds, -2'000);
+}
+
+TEST(drift_sampler_does_not_correct_a_constant_offset_or_late_samples)
+{
+    // Robotweax relays on one host (D-013 S1): the receive path observes
+    // DATA 0..2 ms after it reached the socket, so the samples sit about
+    // 0.9 ms above the handshake mapping on average. That is dispatch delay,
+    // not drift. A 3 s receiver stall then adds a backlog that is observed
+    // seconds late (D-013 S2b).
+    DriftSampler sampler;
+    std::uint32_t state = 12'345;
+    const auto dispatch_delay = [&state] {
+        state = state * 1'103'515'245U + 12'345U;
+        return static_cast<std::int64_t>((state >> 8) % 2'000U);
+    };
+    std::size_t windows = 0;
+    for (int window = 0; window < 12; ++window) {
+        for (int index = 0; index < 1'000; ++index) {
+            std::int64_t sample = 850 + dispatch_delay();
+            if (window == 4 && index < 600) {
+                sample += 3'000'000 - index * 5'000;
+            }
+            const auto update = sampler.observe(sample);
+            REQUIRE_EQ(update.correction_microseconds, 0);
+            if (update.window_complete) {
+                ++windows;
+            }
+        }
+    }
+    REQUIRE_EQ(windows, 12U);
+}
+
+TEST(drift_sampler_tracks_real_drift_from_the_lower_envelope)
+{
+    // A 40 ppm drift at 2.2 ms spacing moves the envelope by 88 us per
+    // window. Late samples on top of it do not change the estimate.
+    DriftSampler sampler;
+    std::int64_t corrected = 0;
+    std::size_t corrections = 0;
+    for (int window = 0; window < 30; ++window) {
+        for (int index = 0; index < 1'000; ++index) {
+            const std::int64_t drift = (window * 1'000 + index) * 88 / 1'000;
+            const std::int64_t late = (index * 7'919) % 1'500;
+            const auto update = sampler.observe(400 + drift + late);
+            if (update.window_complete && update.correction_microseconds != 0) {
+                ++corrections;
+                corrected += update.correction_microseconds;
+                // The deadband only delays a correction; it never loses one.
+                REQUIRE(update.correction_microseconds > 250);
+                REQUIRE(update.correction_microseconds < 350);
+            }
+        }
+    }
+    // 29 windows after the reference, 88 us each: 2.55 ms, corrected in
+    // steps just above the deadband, with less than one step outstanding.
+    REQUIRE(corrections >= 7U);
+    REQUIRE(corrected <= 29 * 88 + 50);
+    REQUIRE(corrected > 29 * 88 - 350);
+}
+
+TEST(drift_sampler_deadband_withholds_but_retains_small_errors)
+{
+    DriftSampler sampler {2, 5'000, 250};
+    const auto window = [&sampler](std::int64_t value) {
+        static_cast<void>(sampler.observe(value));
+        return sampler.observe(value);
+    };
+    REQUIRE_EQ(window(0).correction_microseconds, 0);
+    REQUIRE_EQ(window(100).correction_microseconds, 0);
+    REQUIRE_EQ(window(200).residual_drift_microseconds, 200);
+    const auto due = window(300);
+    REQUIRE_EQ(due.correction_microseconds, 300);
+    REQUIRE_EQ(due.residual_drift_microseconds, 0);
+    REQUIRE_EQ(window(-200).correction_microseconds, -500);
+}
+
+TEST(drift_sampler_corrects_a_lasting_path_delay_change_once)
+{
+    // There is no RTT term: a lasting 3 ms rise of the one-way delay moves
+    // the lower envelope and is corrected once, like drift, within bounds.
+    DriftSampler sampler;
+    std::int64_t total = 0;
+    std::size_t corrections = 0;
+    for (int window = 0; window < 8; ++window) {
+        const std::int64_t path = window >= 3 ? 3'400 : 400;
+        for (int index = 0; index < 1'000; ++index) {
+            const auto update = sampler.observe(path + (index * 7'919) % 1'500);
+            if (update.correction_microseconds != 0) {
+                ++corrections;
+                total += update.correction_microseconds;
+            }
+        }
+    }
+    REQUIRE_EQ(corrections, 1U);
+    REQUIRE_EQ(total, 3'000);
 }
