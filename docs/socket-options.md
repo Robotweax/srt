@@ -579,6 +579,11 @@ Caller/Listener or Rendezvous within the combinations documented in
 [File/Stream mode](file-mode.md). Large-BDP and long-duration deployment
 behavior must be validated for the intended network.
 
+On a standard Live connection, `SRTO_TSBPDMODE=false` disables local
+receive-side playout delay. A caller with the option disabled omits both TSBPD
+flags in its handshake request. A listener can honor the caller's requested
+playout delay even when its own receive-side delay is disabled.
+
 `SRTO_SENDER` is a pre-connection boolean and defaults to `false`. It remains a
 compatible directional hint for role-sensitive packet-filter peers and is not
 a handshake-generation selector. It supports round-trip get/set behavior until
