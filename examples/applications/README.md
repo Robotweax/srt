@@ -368,14 +368,14 @@ checks byte-identical MPEG-TS delivery and decoding for Backup and Broadcast
 with explicit member closure and replacement. FFmpeg encodes and decodes over
 UDP here; these checks do not exercise FFmpeg's SRT protocol implementation.
 
-A separate [Linux two-host contribution baseline](https://github.com/Robotweax/srt_network_lab/actions/runs/39920332950)
+A separate Linux two-host contribution baseline run 39920332950 (private Lab)
 at SRT revision
 `f3b1e22b95b26e2f88632b32aee82be2922d74c2` delivered all 10,998 datagrams
 across six Backup/Broadcast cases. Each received recording decoded to the same
 600 video and 1,126 audio frames as its source. The largest receiver-local gap
 was 13.993090 ms.
 
-At the same revision, a separate [path-outage run](https://github.com/Robotweax/srt_network_lab/actions/runs/39936957533)
+At the same revision, a separate path-outage run 39936957533 (private Lab)
 measured one baseline and each path interrupted/restored under each policy.
 The four faults each dropped both directions for approximately three seconds;
 queue readbacks and captures established the interruption and restoration.

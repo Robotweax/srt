@@ -460,15 +460,15 @@ assertions are unchanged.
 ### SRT Network Lab integration assessment
 
 The Lab was reviewed at `127001108e35b1d9cdc4da14c9d85d09143043ab`.
-Its [contribution-media profile](https://github.com/Robotweax/srt_network_lab/blob/127001108e35b1d9cdc4da14c9d85d09143043ab/docs/contribution-media-lab.md)
+Its contribution-media profile (private Lab)
 provides isolated kernel-netem routers, source/receiver/observer recordings,
 packet captures, per-datagram timing, source pins and independent validation.
 Those mechanisms are suitable foundations for a separate NPD profile.
 
 The existing profile cannot qualify NPD unchanged. Its
-[endpoint adapter](https://github.com/Robotweax/srt_network_lab/blob/127001108e35b1d9cdc4da14c9d85d09143043ab/srt_network_lab/contribution_media.py)
+endpoint adapter (private Lab)
 uses Backup/Broadcast groups, which this NPD contract rejects. Its
-[source generator](https://github.com/Robotweax/srt_network_lab/blob/127001108e35b1d9cdc4da14c9d85d09143043ab/scripts/run_docker_contribution_media.py)
+source generator (private Lab)
 creates a synthetic H.264/AAC test pattern without an explicit constant mux
 rate. The reviewed tracked tree contains no MPEG-TS media file or NPD profile;
 the documented media fixtures are generated, not deployed broadcast captures.
@@ -490,7 +490,7 @@ the existing frozen group matrix and its validators:
   receiver timing. Declare measurement thresholds before executing the matrix;
   an internally valid archive alone is not an NPD acceptance result.
 
-The Lab's [two-host executor](https://github.com/Robotweax/srt_network_lab/blob/127001108e35b1d9cdc4da14c9d85d09143043ab/docs/contribution-two-host-baseline.md)
+The Lab's two-host executor (private Lab)
 is also group-based and needs supplied endpoint configuration; it is not a
 ready-made NPD physical-network test. This assessment changed no Lab code and
 launched no Lab or cloud workload. Docker logical-path evidence and a genuine
@@ -498,9 +498,9 @@ deployed-stream corpus remain distinct qualification requirements.
 
 ### Subsequent local Lab qualification
 
-[Lab PR #387](https://github.com/Robotweax/srt_network_lab/pull/387) implements
+Lab PR #387 (private) implements
 that separate profile on `srt/npd-qualification`; it remains a draft and is not
-merged. The [retained results](https://github.com/Robotweax/srt_network_lab/blob/cf9321fdf3d575ae37b1e23f688d2761e7cfd14a/results/2026-11-06-npd-qualification/README.md)
+merged. The retained results (private Lab)
 qualify SRT commit `b06cde38704e21d2c4a152343ca972fe5b1dda9a` in a fixed,
 unencrypted 16-case Docker kernel-netem matrix: both Caller/Listener data
 directions, OFF versus negotiated NPD, no FEC versus row FEC, and baseline
@@ -522,7 +522,7 @@ acceptance remains unset; deployed-stream captures, physical hosts and the
 other qualification requirements below remain separate. No main branch was
 merged and no cloud resources were provisioned.
 
-A [subsequent run with stronger capture and netem validation](https://github.com/Robotweax/srt_network_lab/blob/45cdeb24feba81277fa1b7ebb722e3b5c56a1675/results/2026-11-06-npd-qualification/README.md#stronger-validator-and-attempt-003)
+A subsequent run with stronger capture and netem validation (private Lab)
 is incomplete: 14/16 cases and 6/8 comparisons passed. One case did not
 exercise reordering. In another, the final source packet was absent from the
 receiver-side capture, was not retransmitted, and only 801/802 messages were
@@ -531,7 +531,7 @@ a deterministic final-packet-loss comparison with NPD OFF and ON is needed.
 The failed run is retained, no cases were replaced, and the Lab PR remains
 draft. The earlier successful run does not close this later qualification gap.
 
-The subsequent [32-case deterministic tail-loss diagnosis](https://github.com/Robotweax/srt_network_lab/blob/cea13e0ffe1282d7a787b2c4a3d7dc6c31b87721/results/2026-11-06-npd-tail-diagnostic/README.md)
+The subsequent 32-case deterministic tail-loss diagnosis (private Lab)
 found matching completion and delivered-message counts in all 16 OFF/ON pairs,
 in both data directions. Interior loss recovered through ARQ; an uncovered
 lost final packet remained missing with either NPD policy; a complete final
@@ -543,7 +543,7 @@ controls completed and 12 deliberately uncovered tails remained incomplete.
 The original kernel-netem qualification remains incomplete, and any revised
 finite-stream completion workload must have its own declared contract.
 
-A separate [bounded application-completion experiment](https://github.com/Robotweax/srt_network_lab/blob/3f92fbc8d2683f2d7d9ef59065796cd7cecdd6e2/docs/npd-completion.md)
+A separate bounded application-completion experiment (private Lab)
 now has its own source-built peer and 48-case contract. Repeated end markers
 and length/SHA256 receipts recovered all 32 declared positive cases, including
 last-media, end-marker and receipt loss. All 16 negative controls prevented
@@ -553,7 +553,7 @@ understand this application protocol; it does not change raw MPEG-TS behavior,
 SRT defaults, or the original peer and failed matrix. Deployed captures and release acceptance remain separate work.
 
 
-The subsequent [separate media-completion v2 qualification](https://github.com/Robotweax/srt_network_lab/blob/7b3fcbc3147ef9816887d4f4fa61cea5bb4cee83/results/2026-11-06-npd-media-v2/README.md)
+The subsequent separate media-completion v2 qualification (private Lab)
 passed all 16 kernel-netem cases and eight OFF/ON pairs with generated media.
 Every stream was bit-exact and decoded successfully, and every impaired case
 observed loss and reordering. Content receipts arrived within 667 ms of the
@@ -566,7 +566,7 @@ physical WANs, encryption or arbitrary raw-TS receivers. The original v1
 incomplete results remain unchanged, and neither main branch was merged.
 
 
-A subsequent [full-file broadcast capture preservation experiment](https://github.com/Robotweax/srt_network_lab/blob/f20c49b233143f7a8db8e8be50a0a2fc89a069db/results/2026-11-06-npd-capture-replay/README.md)
+A subsequent full-file broadcast capture preservation experiment (private Lab)
 passed 32 cases and 16 OFF/ON pairs across two unchanged public captures.
 Original media SRT DATA savings were 68.1962% for the high-stuffing Italian
 capture and 0.0349% for the low-stuffing Freeview capture, excluding
@@ -582,7 +582,7 @@ individual cases were replaced. A clean real-source fixture, live encoder
 integration and release acceptance remain separate requirements.
 
 
-A separately labelled [capture-derived fixture](https://github.com/Robotweax/srt_network_lab/blob/71b01e269aec81fbbc87418fb42afb18ba1739bc/results/2026-11-06-npd-derived-fixture/README.md)
+A separately labelled capture-derived fixture (private Lab)
 now passes strict source admission: 245 MPEG-2 video frames and 451 MP2 audio
 frames decode without diagnostics. Its compressed packet hashes match ordered
 selections from the Italian source, while remultiplexing regenerates TS tables,
@@ -591,7 +591,7 @@ bytes. This admission stage preceded the separate replay matrix below;
 unchanged-capture/live-encoder qualification is not claimed. Earlier failed
 source admissions remain unchanged.
 
-The subsequent [separate derived-fixture replay](https://github.com/Robotweax/srt_network_lab/blob/a076a26f93cd746e1b60b1a03b7a067ccda6a6b8/results/2026-11-06-npd-derived-replay/README.md)
+The subsequent separate derived-fixture replay (private Lab)
 passed 16/16 cases and eight OFF/ON pairs. Every received file was bit-exact,
 including its 940-byte final message, and strictly decoded all 245 video frames
 and 451 audio frames without diagnostics, matching the pinned decoded hashes.

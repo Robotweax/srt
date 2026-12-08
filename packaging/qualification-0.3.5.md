@@ -42,9 +42,9 @@ is `telemetry`.
 
 | Profile | Run |
 | --- | --- |
-| Smoke | [45240806073](https://github.com/Robotweax/srt_network_lab/actions/runs/45240806073) |
-| Interop | [45240808065](https://github.com/Robotweax/srt_network_lab/actions/runs/45240808065) |
-| Telemetry and Doctor | [45240805710](https://github.com/Robotweax/srt_network_lab/actions/runs/45240805710) |
+| Smoke | 45240806073 (private Lab) |
+| Interop | 45240808065 (private Lab) |
+| Telemetry and Doctor | 45240805710 (private Lab) |
 
 All eight release workflows and all three downstream Lab requests passed on
 attempt 1. The Lab artifacts identify the frozen product and report PASS with

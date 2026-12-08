@@ -47,7 +47,7 @@ Downstream Lab requests on the product commit all succeeded, with Haivision
 `899348d8318eb9a3c5a5b6ec43c4a1114288773a`, Telemetry
 `7a6b8eff65c686ccafa36a0adace148a8b87d3ca`, Doctor
 `88f8e33851f4fa975ab1b708e9f707d27505a399` and the telemetry endpoint profile:
-[smoke](https://github.com/Robotweax/srt_network_lab/actions/runs/43383123557), [interop](https://github.com/Robotweax/srt_network_lab/actions/runs/43383127211), [telemetry](https://github.com/Robotweax/srt_network_lab/actions/runs/43383130965).
+smoke run 43383123557, interop run 43383127211, telemetry run 43383130965 (private Lab).
 
 [Local macOS hybrid soak](soak-0.3.3-macos.json): passed on a clean checkout of
 the product commit, Release/OpenSSL, CTR and GCM at 30 seconds each.
@@ -138,7 +138,7 @@ Downstream Lab requests on the product commit all succeeded, with Haivision
 `899348d8318eb9a3c5a5b6ec43c4a1114288773a`, Telemetry
 `7a6b8eff65c686ccafa36a0adace148a8b87d3ca`, Doctor
 `88f8e33851f4fa975ab1b708e9f707d27505a399` and the telemetry endpoint profile:
-[smoke](https://github.com/Robotweax/srt_network_lab/actions/runs/43299579908), [interop](https://github.com/Robotweax/srt_network_lab/actions/runs/43299584730), [telemetry](https://github.com/Robotweax/srt_network_lab/actions/runs/43299591832).
+smoke run 43299579908, interop run 43299584730, telemetry run 43299591832 (private Lab).
 
 [Local macOS hybrid soak](soak-0.3.3-macos.json): passed on a clean checkout of
 the product commit, Release/OpenSSL, CTR and GCM at 30 seconds each.
@@ -226,7 +226,7 @@ Downstream Lab requests on the product commit all succeeded, with Haivision
 `899348d8318eb9a3c5a5b6ec43c4a1114288773a`, Telemetry
 `7a6b8eff65c686ccafa36a0adace148a8b87d3ca`, Doctor
 `88f8e33851f4fa975ab1b708e9f707d27505a399` and the telemetry endpoint profile:
-[smoke](https://github.com/Robotweax/srt_network_lab/actions/runs/43249759212), [interop](https://github.com/Robotweax/srt_network_lab/actions/runs/43249767080), [telemetry](https://github.com/Robotweax/srt_network_lab/actions/runs/43249775098).
+smoke run 43249759212, interop run 43249767080, telemetry run 43249775098 (private Lab).
 
 [Local macOS hybrid soak](soak-0.3.3-macos.json): passed on a clean checkout of
 the product commit, Release/OpenSSL, CTR and GCM at 30 seconds each.
@@ -309,7 +309,7 @@ Downstream Lab requests on the product commit all succeeded, with Haivision
 `899348d8318eb9a3c5a5b6ec43c4a1114288773a`, Telemetry
 `7a6b8eff65c686ccafa36a0adace148a8b87d3ca`, Doctor
 `88f8e33851f4fa975ab1b708e9f707d27505a399` and the telemetry endpoint profile:
-[smoke](https://github.com/Robotweax/srt_network_lab/actions/runs/43232147838), [interop](https://github.com/Robotweax/srt_network_lab/actions/runs/43232152822), [telemetry](https://github.com/Robotweax/srt_network_lab/actions/runs/43232158722).
+smoke run 43232147838, interop run 43232152822, telemetry run 43232158722 (private Lab).
 
 [Local macOS hybrid soak](soak-0.3.3-macos.json): passed on a clean checkout of
 the product commit, Release/OpenSSL, CTR and GCM at 30 seconds each.
@@ -491,9 +491,9 @@ not directly advertised by a branch or tag. The recipe branch had advanced.
 `dev/release-0.3.3-product` now advertises the unchanged product commit. The
 corrected requests retain the same exact SHA and companion inputs:
 
-- [Smoke 43011513334](https://github.com/Robotweax/srt_network_lab/actions/runs/43011513334).
-- [Interop 43011518069](https://github.com/Robotweax/srt_network_lab/actions/runs/43011518069).
-- [Telemetry 43011522479](https://github.com/Robotweax/srt_network_lab/actions/runs/43011522479).
+- Smoke 43011513334 (private Lab).
+- Interop 43011518069 (private Lab).
+- Telemetry 43011522479 (private Lab).
 
 Inputs: Haivision `899348d8318eb9a3c5a5b6ec43c4a1114288773a`,
 Telemetry `7a6b8eff65c686ccafa36a0adace148a8b87d3ca`,
