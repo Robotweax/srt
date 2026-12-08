@@ -6,6 +6,19 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Haivision SRT 1.5.7 alignment for three API results:
+  - `srt_sendmsg2` rejects a non-zero `srctime` earlier than the start time
+    that `srt_connection_time` reports with `SRT_EINVALMSGAPI`, instead of
+    sending the message with timestamp 0.
+  - `srt_epoll_wait` returns the number of all ready events, also those that
+    did not fit the output arrays; the arrays still receive at most their
+    capacity, and events that did not fit keep their edge for the next wait.
+  - `srt_epoll_add_usock` and `srt_epoll_update_usock` fail with
+    `SRT_EINVSOCK` for a socket that is already closed. A socket closed after
+    it was added still reports `SRT_EPOLL_ERR` once.
+- Document that the Live drift tracer deliberately omits Haivision's RTT term
+  ([live timing](docs/live-timing.md#tsbpd-negotiation-and-origin),
+  [limitations](docs/limitations.md#live-drift-correction)).
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

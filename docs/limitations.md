@@ -197,6 +197,16 @@ Packet filtering reduces payload capacity and changes statistics. Applications
 must validate expected loss bursts and overhead rather than enabling a filter
 without a traffic-specific geometry. See [Packet-filter FEC](packet-filter.md).
 
+## Live drift correction
+
+The receiver drift tracer deliberately omits Haivision SRT v1.5.7's RTT term
+(half of the RTT change since the first sample). Robotweax corrects from the
+lower envelope of arrival samples instead, so receive-path dispatch delay and
+stalls do not move the delivery clock. Relays between Haivision 1.5.7 peers
+showed no added spacing error, but the two implementations can correct a
+lasting path change in different steps. See
+[Live timing](live-timing.md#tsbpd-negotiation-and-origin).
+
 ## Live recovery with periodic NAKs
 
 A Live sender does not schedule timer-based DATA retransmissions when its peer

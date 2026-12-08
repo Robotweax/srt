@@ -5169,9 +5169,10 @@ TEST(srt_compat_nonblocking_rendezvous_actor_closes_while_pending)
 
 TEST(srt_compat_early_source_time_does_not_stall_delivery)
 {
-    // A source time at or before the connection origin (a passthrough gateway
-    // forwarding a cached frame, for example) must not wrap to a large 32-bit
-    // timestamp and stall every later packet on the receiver.
+    // A source time before srt_connection_time is rejected, as in Haivision
+    // SRT 1.5.7. One at that time precedes the timestamp origin (connection
+    // start); it must not wrap to a large 32-bit timestamp and stall every
+    // later packet on the receiver.
     ScopedSrtRuntime runtime;
     REQUIRE_EQ(runtime.startup_result, 0);
 
@@ -5235,10 +5236,18 @@ TEST(srt_compat_early_source_time_does_not_stall_delivery)
     const std::int64_t connection_time = srt_connection_time(caller);
     REQUIRE(connection_time > 0);
 
-    // First message: source time 1 ms before the connection origin.
+    // A source time 1 ms before the reported start time is rejected.
     SRT_MSGCTRL early_control = srt_msgctrl_default;
     early_control.srctime = connection_time - 1'000;
     constexpr char first_payload[] = "cached-frame";
+    REQUIRE_EQ(srt_sendmsg2(caller, first_payload,
+                   static_cast<int>(sizeof(first_payload)), &early_control),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVALMSGAPI);
+
+    // First message: the reported start time, before the timestamp origin.
+    early_control = srt_msgctrl_default;
+    early_control.srctime = connection_time;
     REQUIRE_EQ(srt_sendmsg2(caller, first_payload,
                    static_cast<int>(sizeof(first_payload)), &early_control),
         static_cast<int>(sizeof(first_payload)));

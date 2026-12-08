@@ -1247,10 +1247,12 @@ TEST(compat_epoll_small_outputs_rotate_levels_and_preserve_pending_edges)
                     if (legacy) {
                         SRTSOCKET socket = SRT_INVALID_SOCK;
                         int count = 1;
+                        // Like Haivision SRT 1.5.7, srt_epoll_wait counts
+                        // every ready socket, also those beyond the array.
                         REQUIRE_EQ(
                             srt_epoll_wait(poll, &socket, &count, nullptr,
                                 nullptr, 0, nullptr, nullptr, nullptr, nullptr),
-                            1);
+                            static_cast<int>(3U - index));
                         REQUIRE_EQ(count, 1);
                         seen.insert(socket);
                     } else {
@@ -1747,9 +1749,11 @@ TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)
 
     SRTSOCKET read_fd = SRT_INVALID_SOCK;
     int read_count = 1;
+    // The result counts both ready IN events (as Haivision SRT 1.5.7 does);
+    // only the written one is consumed.
     REQUIRE_EQ(srt_epoll_wait(poll, &read_fd, &read_count, nullptr, nullptr, 0,
                    nullptr, nullptr, nullptr, nullptr),
-        1);
+        2);
     REQUIRE_EQ(read_count, 1);
     const SRTSOCKET first_delivered = read_fd;
     const SRTSOCKET remaining = first_delivered == first ? second : first;
@@ -1795,9 +1799,10 @@ TEST(compat_epoll_wait_preserves_undelivered_edges_across_directions_and_caps)
     std::array<SRTSOCKET, 2> writes {SRT_INVALID_SOCK, SRT_INVALID_SOCK};
     read_count = 1;
     write_count = 2;
+    // Three entries are written; the truncated IN still counts.
     REQUIRE_EQ(srt_epoll_wait(poll, reads.data(), &read_count, writes.data(),
                    &write_count, 0, nullptr, nullptr, nullptr, nullptr),
-        3);
+        4);
     REQUIRE_EQ(read_count, 1);
     REQUIRE_EQ(write_count, 2);
     REQUIRE_EQ((std::set<SRTSOCKET> {writes[0], writes[1]}),
@@ -1889,4 +1894,22 @@ TEST(compat_epoll_et_concurrent_drain_and_refill_never_drops_in_edge)
     REQUIRE_EQ(drain_status, MessageIoStatus::success);
     REQUIRE(refill_edge_seen);
     REQUIRE(refill_drained);
+}
+
+TEST(compat_epoll_add_and_update_reject_a_closed_socket)
+{
+    SparseEpollFixture fixture;
+    const auto poll = fixture.poll();
+    const int mask = SRT_EPOLL_IN | SRT_EPOLL_ERR;
+    const auto closed = fixture.socket();
+    REQUIRE_EQ(srt_close(closed), 0);
+    // Haivision SRT 1.5.7 does not find a closed socket: SRT_EINVSOCK.
+    REQUIRE_EQ(srt_epoll_add_usock(poll, closed, &mask), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
+    REQUIRE_EQ(srt_epoll_update_usock(poll, closed, &mask), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
+
+    const auto open = fixture.socket();
+    REQUIRE_EQ(srt_epoll_add_usock(poll, open, &mask), 0);
+    REQUIRE_EQ(srt_epoll_update_usock(poll, open, &mask), 0);
 }

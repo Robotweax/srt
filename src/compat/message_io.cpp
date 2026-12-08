@@ -921,6 +921,7 @@ int send_message(
     bool message_api = true;
     bool tsbpd_mode = true;
     bool control_profile = false;
+    std::int64_t open_time = 0;
     {
         std::lock_guard lock(socket->mutex);
         if (socket->state == SRTS_CLOSED) {
@@ -929,6 +930,7 @@ int send_message(
         if (socket->state == SRTS_BROKEN) {
             return fail(SRT_ECONNLOST);
         }
+        open_time = socket->open_time_microseconds;
         if (socket->state != SRTS_CONNECTED
             || socket->runtime == nullptr) {
             return fail(SRT_ENOCONN);
@@ -950,6 +952,12 @@ int send_message(
     }
     if (message_api && tsbpd_mode
         && length > maximum_payload_size) {
+        return fail(SRT_EINVALMSGAPI);
+    }
+    // Haivision SRT 1.5.7 rejects a source time before the start time that
+    // srt_connection_time reports. A later one before the timestamp origin
+    // (connection start, or the group's origin) is still sent as timestamp 0.
+    if (local_control.srctime != 0 && local_control.srctime < open_time) {
         return fail(SRT_EINVALMSGAPI);
     }
 

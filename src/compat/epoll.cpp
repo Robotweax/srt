@@ -645,7 +645,8 @@ int epoll_add_usock(
     } catch (...) {
         return fail(SRT_ESYSOBJ);
     }
-    if (!initial.exists) {
+    // A closed handle is SRT_EINVSOCK, as in Haivision SRT 1.5.7.
+    if (!initial.exists || initial.released) {
         return fail(SRT_EINVSOCK);
     }
     const int requested = selected_events(events);
@@ -658,7 +659,7 @@ int epoll_add_usock(
             return fail(SRT_EINVPOLLID);
         }
         const SubjectReadiness current = subject_readiness(socket);
-        if (!current.exists) {
+        if (!current.exists || current.released) {
             return fail(SRT_EINVSOCK);
         }
         set_subscription(*record, socket, requested, current.update_version);
@@ -748,7 +749,7 @@ int epoll_update_usock(
             return fail(SRT_EINVPOLLID);
         }
         const SubjectReadiness current = subject_readiness(socket);
-        if (!current.exists) {
+        if (!current.exists || current.released) {
             return fail(SRT_EINVSOCK);
         }
         set_subscription(*record, socket, requested, current.update_version);
@@ -889,7 +890,17 @@ int epoll_wait(
                     && write_count != nullptr && *write_count < write_capacity;
                 if ((read_requested || write_requested) && !read_open
                     && !write_open && !count_reads && !count_writes) {
-                    break;
+                    // Like Haivision SRT 1.5.7, the result also counts ready
+                    // events that no longer fit the arrays. They keep their
+                    // edges for a later wait.
+                    if (read_requested
+                        && (event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0)
+                        ++total;
+                    if (write_requested
+                        && (event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR))
+                            != 0)
+                        ++total;
+                    continue;
                 }
                 int consumed = 0;
                 if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0) {
@@ -899,7 +910,8 @@ int epoll_wait(
                         readfds[*read_count] = event.fd;
                         ++*read_count;
                         ++total;
-                    } else if (count_reads) {
+                    } else if (read_requested) {
+                        // Full array or zero capacity: count, keep the edge.
                         ++total;
                     } else if (!read_requested) {
                         consumed |= event.events & SRT_EPOLL_IN;
@@ -912,7 +924,8 @@ int epoll_wait(
                         writefds[*write_count] = event.fd;
                         ++*write_count;
                         ++total;
-                    } else if (count_writes) {
+                    } else if (write_requested) {
+                        // Full array or zero capacity: count, keep the edge.
                         ++total;
                     } else if (!write_requested) {
                         consumed |= event.events & SRT_EPOLL_OUT;
@@ -933,10 +946,9 @@ int epoll_wait(
             }
             for (const auto& event : system_ready) {
                 if ((event.events & (SRT_EPOLL_IN | SRT_EPOLL_ERR)) != 0
-                    && system_readfds != nullptr && system_read_count != nullptr
-                    && (system_read_capacity == 0
-                        || *system_read_count < system_read_capacity)) {
-                    if (system_read_capacity != 0) {
+                    && system_readfds != nullptr
+                    && system_read_count != nullptr) {
+                    if (*system_read_count < system_read_capacity) {
                         system_readfds[*system_read_count] = event.socket;
                         ++*system_read_count;
                     }
@@ -944,10 +956,8 @@ int epoll_wait(
                 }
                 if ((event.events & (SRT_EPOLL_OUT | SRT_EPOLL_ERR)) != 0
                     && system_writefds != nullptr
-                    && system_write_count != nullptr
-                    && (system_write_capacity == 0
-                        || *system_write_count < system_write_capacity)) {
-                    if (system_write_capacity != 0) {
+                    && system_write_count != nullptr) {
+                    if (*system_write_count < system_write_capacity) {
                         system_writefds[*system_write_count] = event.socket;
                         ++*system_write_count;
                     }
