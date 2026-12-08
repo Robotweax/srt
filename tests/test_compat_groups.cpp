@@ -2159,6 +2159,7 @@ TEST(compat_group_handshakes_keep_one_origin_without_reusing_timeout_budget)
         } while (ConnectionRuntime::Clock::now() < deadline);
         return runtime;
     };
+    std::int64_t first_open = 0;
     for (int index = 0; index < 2; ++index) {
         auto endpoint = srt_prepare_endpoint(nullptr,
             reinterpret_cast<const sockaddr*>(&address), sizeof(address));
@@ -2166,6 +2167,10 @@ TEST(compat_group_handshakes_keep_one_origin_without_reusing_timeout_budget)
         const auto runtime = wait_runtime(endpoint.id);
         REQUIRE(runtime != nullptr);
         REQUIRE_EQ(runtime->timestamp_origin_microseconds(), expected_origin);
+        if (index == 0) {
+            first_open = srt_connection_time(endpoint.id);
+            REQUIRE(first_open > 0);
+        }
     }
     const auto mirror = srt_accept(listener, nullptr, nullptr);
     cleanup.mirror = mirror;
@@ -2192,8 +2197,14 @@ TEST(compat_group_handshakes_keep_one_origin_without_reusing_timeout_budget)
             member->runtime->timestamp_origin_microseconds(), receiver_origin);
     }
     constexpr char payload[] = "shared group origin";
+    SRT_MSGCTRL control = srt_msgctrl_default;
+    control.srctime = first_open - 1;
     REQUIRE_EQ(
-        srt_sendmsg(group, payload, sizeof(payload), -1, 1), sizeof(payload));
+        srt_sendmsg2(group, payload, sizeof(payload), &control), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ECONNLOST);
+    control.srctime = first_open;
+    REQUIRE_EQ(srt_sendmsg2(group, payload, sizeof(payload), &control),
+        sizeof(payload));
     std::array<char, SRT_LIVE_DEF_PLSIZE> received {};
     REQUIRE_EQ(
         srt_recvmsg(mirror, received.data(), received.size()), sizeof(payload));

@@ -705,9 +705,6 @@ SocketRecord::SocketRecord(Purpose purpose)
               ? std::make_shared<ReadinessSource>()
               : nullptr)
 {
-    open_time_microseconds =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
     (void)native_options.set(
         SocketOption::maximum_payload_size, SRT_LIVE_DEF_PLSIZE);
 }
