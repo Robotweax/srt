@@ -1408,6 +1408,9 @@ TEST(compat_group_coordinator_retires_expired_or_retry_exhausted_originals)
         REQUIRE_EQ(f.output.size(), retry_exhausted ? 2U : 1U);
         REQUIRE_EQ(f.actor->snapshot().inflight_frames, 0U);
         REQUIRE_EQ(f.actor->snapshot().applied_completions, 0U);
+        // A retirement on healthy members is not an abandoned completion.
+        REQUIRE_EQ(f.actor->snapshot().retired_completions, 2U);
+        REQUIRE_EQ(f.actor->snapshot().abandoned_completions, 0U);
         REQUIRE_EQ(f.actor->snapshot().active_members, 2U);
         REQUIRE_EQ(f.actor->snapshot().detached_members, 0U);
 
