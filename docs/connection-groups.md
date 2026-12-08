@@ -544,19 +544,29 @@ listener:
   peer group preserve logical sequence continuity, shared TSBPD timing, and
   retained Backup replay history.
 
-If the remote listener restarts, closes its mirror group, or retires it after
-a total outage exceeding `SRTO_PEERIDLETIMEO`, the listener allocates a new
-mirror group ID. Subsequent `srt_connect_group` calls on the already-confirmed
-caller group handle reject the recreated peer group with `SRT_REJ_GROUP`
-rather than silently splicing unrelated sequence spaces, clocks,
-authentication domains, or Backup replay buffers (and subsequent sends on a
-group with no remaining live members report `SRT_ENOCONN`). Buffered
-unacknowledged Backup history from the old peer group is never replayed to a
-recreated peer group.
+`SRTO_PEERIDLETIMEO` applies to individual member connections. A Robotweax
+listener can retain an opened mirror even after every member is gone. Add a
+replacement to the existing caller group while the listener retains that
+mirror, so Backup can replay any unacknowledged history still retained.
 
-To reconnect after a receiver restart or a total outage that may have retired
-the remote mirror group, close the dead caller group handle (`srt_close`) and
-create a fresh group (`srt_create_group`).
+When the listener presents a different mirror group ID, for example after a
+receiver restart or explicit mirror closure, the confirmed caller group
+rejects the new member and sends it none of the old group's Backup history.
+On an already-open caller group, `srt_connect_group` can return a member
+socket before its handshake completes. Use `srt_getsockstate` to check the
+replacement member's state. If it becomes `SRTS_BROKEN` during setup,
+call `srt_getrejectreason` on that member socket (the endpoint's `id`), where
+a peer-group pin mismatch is reported as `SRT_REJ_GROUP`.
+
+If the original mirror is gone and the listener has recreated it, close the
+caller group with `srt_close` and create a fresh group with `srt_create_group`.
+The fresh group starts a new stream and cannot replay history from the closed
+caller group.
+
+A send can report `SRT_ECONNLOST` while a failed member is still present.
+When the group has no member available to its send path, it can report
+`SRT_ENOCONN`. These errors describe local send availability. Use the
+replacement handshake to identify a peer-group mismatch.
 
 ## Source time and TSBPD
 
