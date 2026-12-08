@@ -6,6 +6,10 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- pkg-config: a static build's `robotweax-srt.pc` now lists the C++ runtime
+  (for example `-lstdc++` or `-lc++`) in `Libs.private`, so a C program can
+  link the static library with `pkg-config --static --libs robotweax-srt`
+  and the C compiler. Before, the link failed with undefined C++ symbols.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

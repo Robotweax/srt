@@ -2948,6 +2948,23 @@ set(ROBOTWEAX_SRT_PC_PRIVATE_LIBS "${CMAKE_THREAD_LIBS_INIT}")
 if(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "bcrypt")
     string(APPEND ROBOTWEAX_SRT_PC_PRIVATE_LIBS " -lbcrypt")
 endif()
+# A static archive needs the C++ runtime when a C program links it, as
+# Haivision's srt.pc also lists. Keep only what the C driver does not add.
+if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
+    set(ROBOTWEAX_SRT_PC_CXX_RUNTIME "")
+    foreach(library IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+        if(library IN_LIST CMAKE_C_IMPLICIT_LINK_LIBRARIES
+                OR library IN_LIST ROBOTWEAX_SRT_PC_CXX_RUNTIME)
+            continue()
+        endif()
+        list(APPEND ROBOTWEAX_SRT_PC_CXX_RUNTIME "${library}")
+        if(IS_ABSOLUTE "${library}" OR library MATCHES "^-")
+            string(APPEND ROBOTWEAX_SRT_PC_PRIVATE_LIBS " ${library}")
+        else()
+            string(APPEND ROBOTWEAX_SRT_PC_PRIVATE_LIBS " -l${library}")
+        endif()
+    endforeach()
+endif()
 set(ROBOTWEAX_SRT_PC_LINK_OPTIONS "")
 if(ROBOTWEAX_SRT_BUILD_FUZZERS)
     # pkg-config consumers need the same runtimes as CMake consumers, including

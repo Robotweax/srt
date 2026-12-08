@@ -378,13 +378,13 @@ if((ROBOTWEAX_SRT_SYSTEM_NAME STREQUAL "Linux" OR
     if(NOT cflags_result EQUAL 0)
         message(FATAL_ERROR "pkg-config C flags failed: ${cflags_error}")
     endif()
+    # The C driver links the static archive too: Libs.private names the C++
+    # runtime it needs.
     set(c_link_options --libs)
     set(c_link_driver "${ROBOTWEAX_SRT_C_COMPILER}")
     set(c_link_driver_flags "${ROBOTWEAX_SRT_C_FLAGS}")
     if(NOT ROBOTWEAX_SRT_BUILD_SHARED_LIBS)
         list(PREPEND c_link_options --static)
-        set(c_link_driver "${ROBOTWEAX_SRT_CXX_COMPILER}")
-        set(c_link_driver_flags "${ROBOTWEAX_SRT_CXX_FLAGS}")
     endif()
     execute_process(
         COMMAND "${CMAKE_COMMAND}" -E env "${pkgconfig_environment}"
