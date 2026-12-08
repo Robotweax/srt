@@ -5219,6 +5219,116 @@ TEST(compat_backup_group_replays_across_sequence_rollover)
     REQUIRE_EQ(srt_close(group), 0);
 }
 
+namespace {
+
+struct BackupReplayJoinFixture {
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BACKUP);
+    const SRTSOCKET first = srt_create_socket();
+    const std::shared_ptr<robotweax::srt::compat::GroupRecord> record =
+        GroupRegistry::instance().find(group);
+    TestClock clock;
+    std::shared_ptr<ConnectionRuntime> active;
+
+    explicit BackupReplayJoinFixture(std::size_t replay_capacity = 8)
+    {
+        REQUIRE(record);
+        constexpr std::uint32_t initial = 1'000U;
+        {
+            std::lock_guard lock(record->mutex);
+            record->initial_sequence = initial;
+            record->next_send_sequence = initial;
+            record->replay_acknowledged_sequence = initial;
+            record->next_receive_sequence = initial;
+            record->replay_history = GroupReplayBuffer(1'024U, replay_capacity);
+        }
+        clock.channel =
+            std::make_shared<robotweax::srt::compat::DatagramChannel>();
+        clock.channel->set_send_hook_for_testing(accept_test_datagram, nullptr);
+        active = attach_group_runtime(group, first, initial, 20, &clock);
+    }
+
+    ~BackupReplayJoinFixture()
+    {
+        (void)srt_close(group);
+    }
+
+    [[nodiscard]] GroupRegistry::ConnectDescription describe() const
+    {
+        GroupRegistry::ConnectDescription result;
+        REQUIRE(GroupRegistry::instance().describe_connect(group, result));
+        return result;
+    }
+
+    [[nodiscard]] std::shared_ptr<ConnectionRuntime> attach(
+        const GroupRegistry::ConnectDescription& description)
+    {
+        const auto replacement = srt_create_socket();
+        const auto socket = SocketRegistry::instance().find(replacement);
+        REQUIRE(socket);
+        REQUIRE(description.starts_backup_replay);
+        {
+            std::lock_guard lock(socket->mutex);
+            socket->backup_replay_join_sequence =
+                SequenceNumber {description.initial_sequence};
+        }
+        return attach_group_runtime(
+            group, replacement, description.initial_sequence, 20, &clock);
+    }
+};
+
+} // namespace
+
+TEST(compat_backup_group_join_replays_suffix_after_eviction_during_handshake)
+{
+    BackupReplayJoinFixture f(2);
+    REQUIRE_EQ(srt_send(f.group, "a", 1), 1);
+    REQUIRE_EQ(srt_send(f.group, "b", 1), 1);
+    const auto joining = f.describe();
+    REQUIRE_EQ(joining.initial_sequence, 1000U);
+    REQUIRE_EQ(srt_send(f.group, "c", 1), 1);
+    REQUIRE_EQ(f.describe().initial_sequence, 1001U);
+    REQUIRE_EQ(srt_close(f.first), 0);
+    const auto replacement = f.attach(joining);
+    REQUIRE_EQ(srt_send(f.group, "d", 1), 1);
+    REQUIRE_EQ(replacement->sender_buffer_status().packets, 3U);
+    REQUIRE_EQ(replacement->response_health().next_send_sequence,
+        SequenceNumber {1004U});
+}
+
+TEST(compat_backup_group_cold_join_replays_without_an_application_send)
+{
+    BackupReplayJoinFixture f;
+    REQUIRE_EQ(srt_send(f.group, "a", 1), 1);
+    REQUIRE_EQ(srt_send(f.group, "b", 1), 1);
+    REQUIRE_EQ(srt_close(f.first), 0);
+    const auto replacement = f.attach(f.describe());
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds {2};
+    while (replacement->sender_buffer_status().packets != 2U
+        && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    }
+    REQUIRE_EQ(replacement->sender_buffer_status().packets, 2U);
+    REQUIRE_EQ(replacement->response_health().next_send_sequence,
+        SequenceNumber {1002U});
+}
+
+TEST(compat_backup_group_join_after_final_ack_uses_current_send_sequence)
+{
+    BackupReplayJoinFixture f;
+    REQUIRE_EQ(srt_send(f.group, "a", 1), 1);
+    REQUIRE_EQ(srt_send(f.group, "b", 1), 1);
+    // Prevent the periodic recheck from publishing the ACK first. Calling
+    // describe_connect must still see the runtime's already accepted ACK.
+    std::lock_guard send_lock(f.record->send_mutex);
+    deliver_lite_ack(f.active, SequenceNumber {1002U});
+    REQUIRE_EQ(f.active->response_health().acknowledged_sequence,
+        SequenceNumber {1002U});
+    const auto joining = f.describe();
+    REQUIRE_EQ(joining.initial_sequence, 1002U);
+    REQUIRE(!joining.starts_backup_replay);
+}
+
 TEST(compat_backup_group_cold_replacement_replays_unacknowledged_history)
 {
     TestClock clock;

@@ -294,6 +294,7 @@ public:
         SRT_GROUP_TYPE type = SRT_GTYPE_UNDEFINED;
         std::uint64_t generation = 0;
         std::uint32_t initial_sequence = 0;
+        bool starts_backup_replay = false;
         srt_connect_callback_fn* connect_callback = nullptr;
         void* connect_callback_opaque = nullptr;
         bool block_until_connected = false;

@@ -176,6 +176,8 @@ struct SocketRecord {
     std::atomic<std::uint64_t> receive_activity_reported_generation {0};
     SRT_GROUP_TYPE group_type = SRT_GTYPE_UNDEFINED;
     std::uint16_t group_weight = 0;
+    // A joining Backup member can skip a prefix evicted before replay starts.
+    std::optional<SequenceNumber> backup_replay_join_sequence;
     // Endpoint-only Backup override; zero inherits the group's minimum.
     std::int32_t group_minimum_stability_timeout_milliseconds = 0;
     bool group_accept_result = false;

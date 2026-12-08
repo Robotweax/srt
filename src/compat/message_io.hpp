@@ -39,6 +39,8 @@ struct GroupReceiveReadiness {
 // Backup failover decision without new application data; normally run from
 // the process scheduler at the active member's response deadline.
 void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept;
+void schedule_backup_join_recheck(
+    const std::shared_ptr<GroupRecord>& group) noexcept;
 
 [[nodiscard]] int send_group_message(
     const std::shared_ptr<GroupRecord>& group,

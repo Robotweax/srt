@@ -3,6 +3,7 @@
 #include "compat/process_owned.hpp"
 #include "compat/random_identity.hpp"
 #include "compat/group_send_coordinator.hpp"
+#include "compat/message_io.hpp"
 #include "compat/runtime_scheduler_service.hpp"
 
 #include "compat/error_state.hpp"
@@ -847,7 +848,46 @@ bool GroupRegistry::describe_connect(
     if (record == nullptr) {
         return false;
     }
-    std::lock_guard lock(record->mutex);
+    std::unique_lock lock(record->mutex);
+    using Path = std::pair<SRTSOCKET, std::uint64_t>;
+    const auto active_path = [&] {
+        return Path {
+            record->active_send_member, record->active_send_generation};
+    };
+    const auto probe_path = [&] {
+        return Path {record->probe_send_member, record->probe_send_generation};
+    };
+    const Path active = active_path();
+    const Path probe = probe_path();
+    std::optional<SequenceNumber> active_ack;
+    std::optional<SequenceNumber> probe_ack;
+    if (!record->closed && record->type == SRT_GTYPE_BACKUP
+        && record->replay_first_sequence && active.first != SRT_INVALID_SOCK) {
+        const auto group_generation = record->generation;
+        lock.unlock();
+        const auto member_ack =
+            [&](Path path) -> std::optional<SequenceNumber> {
+            const auto socket = SocketRegistry::instance().find(path.first);
+            if (!socket)
+                return std::nullopt;
+            std::shared_ptr<ConnectionRuntime> runtime;
+            {
+                std::lock_guard socket_lock(socket->mutex);
+                if (socket->group_id != group
+                    || socket->group_generation != group_generation
+                    || socket->member_generation != path.second)
+                    return std::nullopt;
+                runtime = socket->runtime;
+            }
+            return runtime ? std::optional {runtime->response_health()
+                                     .acknowledged_sequence}
+                           : std::nullopt;
+        };
+        active_ack = member_ack(active);
+        if (probe.first != SRT_INVALID_SOCK)
+            probe_ack = member_ack(probe);
+        lock.lock();
+    }
     if (record->closed) {
         return false;
     }
@@ -858,19 +898,31 @@ bool GroupRegistry::describe_connect(
     // groups with buffered unacknowledged replay history, join at the oldest
     // replayable unacknowledged sequence so a cold replacement can recover
     // in-flight packets still within the latency window.
+    output.initial_sequence = record->next_send_sequence;
+    output.starts_backup_replay = false;
     if (record->type == SRT_GTYPE_BACKUP
         && record->replay_first_sequence.has_value()) {
         const SequenceNumber first {*record->replay_first_sequence};
-        const SequenceNumber acknowledged {
-            record->replay_acknowledged_sequence};
+        SequenceNumber acknowledged {record->replay_acknowledged_sequence};
+        // Sample without the group mutex. Use the same common ACK boundary
+        // as the send path once the authority and probe identities revalidate.
+        if (active_ack && active_path() == active && probe_path() == probe
+            && (probe.first == SRT_INVALID_SOCK || probe_ack)) {
+            auto progress = active_ack->distance_from(acknowledged);
+            if (probe_ack)
+                progress =
+                    std::min(progress, probe_ack->distance_from(acknowledged));
+            if (progress > 0)
+                acknowledged =
+                    acknowledged.advanced(static_cast<std::uint32_t>(progress));
+        }
         const SequenceNumber next {record->next_send_sequence};
         const SequenceNumber replay_start =
             first.distance_from(acknowledged) >= 0 ? first : acknowledged;
-        output.initial_sequence = next.distance_from(replay_start) > 0
-            ? replay_start.value()
-            : record->next_send_sequence;
-    } else {
-        output.initial_sequence = record->next_send_sequence;
+        if (next.distance_from(replay_start) > 0) {
+            output.initial_sequence = replay_start.value();
+            output.starts_backup_replay = true;
+        }
     }
     output.connect_callback = record->connect_callback;
     output.connect_callback_opaque = record->connect_callback_opaque;
@@ -2256,6 +2308,7 @@ void GroupRegistry::update_member(
         return;
     }
     bool changed = false;
+    bool replay_on_connect = false;
     {
         std::lock_guard lock(record->mutex);
         if (record->closed || record->generation != group_generation) {
@@ -2266,6 +2319,10 @@ void GroupRegistry::update_member(
             return;
         }
         const SRT_SOCKSTATUS previous_state = member->public_data.sockstate;
+        replay_on_connect = previous_state != SRTS_CONNECTED
+            && state == SRTS_CONNECTED && record->type == SRT_GTYPE_BACKUP
+            && record->active_send_member == SRT_INVALID_SOCK
+            && record->replay_first_sequence.has_value();
         if (member->coordinator_detached && state == SRTS_CONNECTED)
             result = member->public_data.result;
         if (state == SRTS_CONNECTED
@@ -2318,6 +2375,8 @@ void GroupRegistry::update_member(
     if (changed) {
         ReadinessSignal::notify(*record->readiness_source);
     }
+    if (replay_on_connect)
+        schedule_backup_join_recheck(record);
 }
 
 void GroupRegistry::retain_member_receive(SRTSOCKET group,
@@ -2384,6 +2443,7 @@ void GroupRegistry::remove_member(SRTSOCKET group,
         return;
     }
     bool changed = false;
+    bool replay_after_removal = false;
     std::shared_ptr<GroupSendCoordinator> coordinator;
     std::uint64_t coordinator_member = 0;
     {
@@ -2421,6 +2481,9 @@ void GroupRegistry::remove_member(SRTSOCKET group,
                 record->active_send_member = SRT_INVALID_SOCK;
                 record->active_send_generation = 0;
                 record->active_send_since_microseconds = 0;
+                replay_after_removal = record->type == SRT_GTYPE_BACKUP
+                    && record->replay_first_sequence.has_value()
+                    && !record->members.empty();
             }
             if (record->probe_send_member == socket
                 && record->probe_send_generation
@@ -2437,6 +2500,8 @@ void GroupRegistry::remove_member(SRTSOCKET group,
     if (changed) {
         ReadinessSignal::notify(*record->readiness_source);
     }
+    if (replay_after_removal)
+        schedule_backup_join_recheck(record);
     if (coordinator_member)
         coordinator->remove_member(coordinator_member);
 }
