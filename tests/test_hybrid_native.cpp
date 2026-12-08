@@ -2684,6 +2684,10 @@ TEST(hybrid_rejoin_cycle_attempts_backoff_and_lifetime_loss_budget_are_bounded)
     REQUIRE_EQ(f.membership->snapshot().phase,
         h::MembershipRecovery::Phase::exhausted);
     REQUIRE(f.membership->snapshot().budget_exhausted);
+    // Passing the last join deadline does not turn exhaustion into expiry.
+    f.p.clock->value = f.membership->snapshot().not_after_us + 1U;
+    REQUIRE_EQ(f.membership->snapshot().phase,
+        h::MembershipRecovery::Phase::exhausted);
     for (unsigned i = 0; i < 20; ++i)
         f.membership->pump();
     REQUIRE_EQ(f.provider->calls, 4U);

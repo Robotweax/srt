@@ -6,6 +6,9 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Experimental hybrid control: a membership owner whose recovery budget is
+  exhausted now keeps reporting `exhausted` instead of switching to `expired`
+  once its last join deadline passes.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

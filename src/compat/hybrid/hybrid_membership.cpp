@@ -189,7 +189,10 @@ MembershipRecovery::Snapshot MembershipRecovery::snapshot() const noexcept
                 expiry);
         }
     }
-    if (!s.closed && !s.joined && now >= s.not_after_us)
+    // An exhausted owner keeps that phase: its last join deadline no
+    // longer applies, so passing it does not make the owner expired.
+    if (!s.closed && !s.joined && s.phase != Phase::exhausted
+        && now >= s.not_after_us)
         s.phase = Phase::expired;
     s.budget_exhausted = s.cycle_attempts >= configuration_.maximum_attempts
         || (!s.joined && s.losses > s.recoveries
