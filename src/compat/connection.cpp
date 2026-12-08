@@ -5307,6 +5307,11 @@ int connect_socket(
                     ? SRT_ESCLOSED
                     : SRT_ERDVUNBOUND);
             }
+            const auto rendezvous_cookie = make_rendezvous_cookie(
+                socket->protocol_socket_id, socket->local_endpoint, peer);
+            if (!rendezvous_cookie) {
+                return fail(SRT_ESYSOBJ);
+            }
             if (reserve_caller_channel(*socket) == SRT_ERROR) {
                 return SRT_ERROR;
             }
@@ -5329,11 +5334,6 @@ int connect_socket(
                         expanded_timeout,
                         std::numeric_limits<
                             std::int32_t>::max()));
-            const auto rendezvous_cookie = make_rendezvous_cookie(
-                socket->protocol_socket_id, socket->local_endpoint, peer);
-            if (!rendezvous_cookie) {
-                return fail(SRT_ESYSOBJ);
-            }
             setup.configuration = {
                 .local_socket_id = socket->protocol_socket_id,
                 .local_cookie = *rendezvous_cookie,
