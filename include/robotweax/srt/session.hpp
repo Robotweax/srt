@@ -348,6 +348,8 @@ public:
     [[nodiscard]] SendBuffer::GroupRecovery group_recovery(
         SequenceNumber next, bool apply) noexcept
     {
+        if (compacted_group_gap_)
+            return {.error = Error::invalid_state};
         return apply ? send_buffer_.recover_group_prefix(next)
                      : send_buffer_.group_recovery(next);
     }
@@ -1031,6 +1033,8 @@ private:
     PacketFilterPolicy packet_filter_policy_{};
     std::uint64_t next_sensor_retirement_repeat_microseconds_ = 0;
     std::optional<DropRequest> file_retired_prefix_;
+    // The last compacted group gap blocks replay until a real peer ACK.
+    std::optional<SequenceNumber> compacted_group_gap_;
     // Expired contiguous prefix detached from the payload ring. Constant
     // storage, bounded sequence distance, single-sequence wire retirements.
     std::optional<SequenceRange> sensor_retired_prefix_;

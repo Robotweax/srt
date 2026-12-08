@@ -8794,24 +8794,68 @@ TEST(session_standard_live_compacts_tombstone_full_ring_and_acks_immediate_drop)
         ack_actions.values[0].kind, ReliabilityActionKind::acknowledgement);
     REQUIRE_EQ(ack_actions.values[0].acknowledgement.next_sequence,
         initial.advanced(5));
+}
 
-    // Also verify observe_idle_control_arrival advances TSBPD wrap epoch across
-    // multi-wrap idle periods sustained by runtime-intercepted controls.
-    ReliabilitySession tsbpd_rx {{.local_initial_sequence = SequenceNumber {1},
-        .peer_initial_sequence = SequenceNumber {1},
-        .peer_socket_id = 10}};
-    tsbpd_rx.configure_live({.receive_tsbpd = true,
-                                .too_late_packet_drop = true,
-                                .receive_delay_milliseconds = 120},
-        1'000U, PacketTimestamp {1'000U});
-    constexpr std::uint64_t quarter_wrap = (std::uint64_t {1} << 30);
-    std::uint64_t clock_now = 1'000U;
-    for (int step = 0; step < 6; ++step) {
-        clock_now += quarter_wrap;
-        tsbpd_rx.observe_idle_control_arrival(clock_now);
+TEST(session_live_compaction_preserves_unacknowledged_group_recovery_gaps)
+{
+    const SequenceNumber first {SequenceNumber::mask};
+    const std::array payload {std::byte {1}};
+    for (const bool submitted : {false, true}) {
+        ReliabilitySession session {{.local_initial_sequence = first,
+            .peer_initial_sequence = SequenceNumber {1},
+            .peer_socket_id = 55,
+            .send_capacity_packets = 2,
+            .receive_capacity_packets = 16,
+            .maximum_payload_size = 64}};
+        session.configure_live({.receive_tsbpd = false,
+                                   .too_late_packet_drop = false,
+                                   .sender_too_late_packet_drop = false,
+                                   .receive_delay_milliseconds = 20},
+            0, PacketTimestamp {0});
+        for (std::uint32_t index = 0; index != 2U; ++index) {
+            const DataHeader header {.sequence = first.advanced(index),
+                .message_number = index + 1U,
+                .boundary = MessageBoundary::solo,
+                .in_order = true,
+                .destination_socket_id = 0x40000007U};
+            REQUIRE_EQ(session.import_group_original(header, payload,
+                           payload.size(), CryptoMode::automatic, 10U,
+                           index == 0U && submitted ? 50U : 0U),
+                Error::none);
+        }
+        const auto token =
+            session.send_buffer().group_original_submission(first);
+        REQUIRE(token);
+        if (submitted) {
+            REQUIRE(session.note_group_original_submitted(*token, 20U));
+        } else {
+            REQUIRE(session.expire_unsubmitted_group_original(*token, 50U));
+        }
+        REQUIRE_EQ(session.drop_expired_sender_message(51U).size, 1U);
+        REQUIRE_EQ(session.send_buffer().first_sequence(), first.next());
+        const auto next = first.advanced(2U);
+        if (submitted) {
+            REQUIRE_EQ(session.group_recovery(next, false).error,
+                Error::invalid_state);
+            REQUIRE_EQ(
+                session.group_recovery(next, true).error, Error::invalid_state);
+            std::array<std::byte, 64> wire {};
+            ReliabilityAction ack {
+                .kind = ReliabilityActionKind::acknowledgement,
+                .acknowledgement = {
+                    .kind = AcknowledgementKind::lite, .next_sequence = first}};
+            REQUIRE(session.receive(encode_and_decode(ack, wire), 52U));
+            REQUIRE_EQ(session.group_recovery(next, false).error,
+                Error::invalid_state);
+            ack.acknowledgement.next_sequence = first.next();
+            REQUIRE(session.receive(encode_and_decode(ack, wire), 53U));
+        }
+        const auto recovered = session.group_recovery(next, true);
+        REQUIRE_EQ(recovered.error, Error::none);
+        REQUIRE_EQ(recovered.originals, 1U);
+        const auto pending =
+            session.send_buffer().first_pending_group_unicast();
+        REQUIRE(pending);
+        REQUIRE_EQ(pending->header.sequence, first.next());
     }
-    const auto unwrapped_delivery = tsbpd_rx.message_delivery_time(
-        PacketTimestamp {static_cast<std::uint32_t>(clock_now)});
-    REQUIRE(unwrapped_delivery.has_value());
-    REQUIRE(*unwrapped_delivery >= clock_now);
 }

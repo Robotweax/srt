@@ -290,6 +290,8 @@ public:
     // bounded retirement state, freeing payload slots for fresh DATA.
     [[nodiscard]] std::optional<SequenceRange> retired_prefix(
         std::uint32_t* first_message_number = nullptr) const noexcept;
+    [[nodiscard]] std::optional<SequenceNumber>
+    last_retired_group_gap() const noexcept;
     void release_retired_prefix() noexcept;
     // Conservative wakeup bound; acknowledgement can leave an earlier bound
     // until the next expiry scan refines it. Never later than an active TTL.
@@ -361,6 +363,7 @@ private:
         bool unicast_selected : 1 = false;
         bool multicast_pending : 1 = false; // Multicast report still expected.
         bool group_abandoned : 1 = false;
+        bool group_recovery_gap : 1 = false;
         bool retransmission_queued : 1 = false;
         bool has_retransmission_send_time : 1 = false;
     };

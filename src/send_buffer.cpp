@@ -134,6 +134,7 @@ Error SendBuffer::enqueue_message(
         slot.unicast_selected = false;
         slot.multicast_pending = false;
         slot.group_abandoned = false;
+        slot.group_recovery_gap = false;
         slot.has_retransmission_send_time = false;
         slot.metadata.live.last_retransmission_send_microseconds = 0;
         slot.retransmission_queued = false;
@@ -326,6 +327,9 @@ void SendBuffer::discard_slot(
     slot.drop_request_queued = false;
     slot.sent = false;
     slot.submitted = false;
+    slot.group_recovery_gap = retain_drop_marker
+        && (slot.group_recovery_gap
+            || (slot.external_original && !slot.group_abandoned));
     slot.external_original = false;
     slot.unicast_pending = slot.unicast_selected = false;
     slot.multicast_pending = false;
@@ -1243,6 +1247,17 @@ std::optional<SequenceRange> SendBuffer::retired_prefix(
         *first_message_number = slots_[head_].header.message_number;
     return SequenceRange {first_sequence_,
         first_sequence_.advanced(static_cast<std::uint32_t>(count - 1U))};
+}
+
+std::optional<SequenceNumber>
+SendBuffer::last_retired_group_gap() const noexcept
+{
+    for (auto offset = first_occupied_offset(); offset != 0U; --offset) {
+        const auto& slot = slots_[wrap(head_, offset - 1U)];
+        if (slot.group_recovery_gap)
+            return slot.header.sequence;
+    }
+    return std::nullopt;
 }
 
 void SendBuffer::release_retired_prefix() noexcept

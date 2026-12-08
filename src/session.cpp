@@ -823,9 +823,12 @@ void ReliabilitySession::compact_file_retired_prefix(bool force_live) noexcept
     // the named contiguous range for recovery if the DROPREQ is lost.
     const bool file_message_mode =
         reliability_mode_ == ReliabilityMode::file && message_api_;
+    // Once pressure starts Live compaction, keep reclaiming the contiguous
+    // prefix until it is acknowledged, even after the first slot opens.
     const bool standard_live_mode = reliability_mode_ == ReliabilityMode::live
         && !is_sensor_profile_
-        && (force_live || send_buffer_.available() == 0U);
+        && (force_live || send_buffer_.available() == 0U
+            || file_retired_prefix_.has_value());
     if ((!file_message_mode && !standard_live_mode)
         || !send_buffer_.has_retained_drop())
         return;
@@ -842,6 +845,10 @@ void ReliabilitySession::compact_file_retired_prefix(bool force_live) noexcept
         file_retired_prefix_->sequences.last = prefix->last;
     } else {
         file_retired_prefix_ = DropRequest {message_number, *prefix};
+    }
+    if (standard_live_mode) {
+        if (const auto gap = send_buffer_.last_retired_group_gap())
+            compacted_group_gap_ = gap;
     }
     send_buffer_.release_retired_prefix();
     // Keep the last actual peer window and its ACK number for ordered updates.
@@ -1674,6 +1681,9 @@ ReliabilityProcessResult ReliabilitySession::receive(
             && acknowledged.distance_from(file_retired_prefix_->sequences.last)
                 > 0)
             file_retired_prefix_.reset();
+        if (compacted_group_gap_
+            && acknowledged.distance_from(*compacted_group_gap_) > 0)
+            compacted_group_gap_.reset();
         if (sensor_retired_prefix_.has_value()) {
             const auto boundary = acknowledged;
             if (boundary.distance_from(sensor_retired_prefix_->last) > 0) {
