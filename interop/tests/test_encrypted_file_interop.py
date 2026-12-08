@@ -1741,14 +1741,14 @@ class EncryptedFileInteropTests(unittest.TestCase):
             )
         )
         complete = {
-            "srt_version": run_file_interop.PINNED_REFERENCE_SRT_VERSION,
+            "srt_version": run_file_interop.LOCAL_SRT_VERSION,
             "stats": {
                 "pktSndLossTotal": 1,
                 "pktRetransTotal": 2,
             },
         }
         receiver = {
-            "srt_version": run_file_interop.PINNED_REFERENCE_SRT_VERSION,
+            "srt_version": run_file_interop.LOCAL_SRT_VERSION,
             "stats": {
                 "pktRcvUndecryptTotal": 0,
                 "pktRcvLossTotal": 1,
@@ -1997,14 +1997,14 @@ class EncryptedFileInteropTests(unittest.TestCase):
             )
         )
         complete = {
-            "srt_version": run_file_interop.PINNED_REFERENCE_SRT_VERSION,
+            "srt_version": run_file_interop.LOCAL_SRT_VERSION,
             "stats": {
                 "pktSndLossTotal": 0,
                 "pktRetransTotal": 3,
             },
         }
         receiver = {
-            "srt_version": run_file_interop.PINNED_REFERENCE_SRT_VERSION,
+            "srt_version": run_file_interop.LOCAL_SRT_VERSION,
             "stats": {
                 "pktRcvUndecryptTotal": 0,
                 "pktRcvLossTotal": 0,
