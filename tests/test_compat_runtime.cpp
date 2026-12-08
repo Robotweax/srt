@@ -11495,6 +11495,139 @@ TEST(compat_runtime_backpressure_controls_preserve_fifo_and_drain)
     REQUIRE(!fixture.runtime->broken());
 }
 
+namespace {
+struct LiveLingerFixture {
+    explicit LiveLingerFixture(
+        std::uint16_t peer_delay_ms, std::uint64_t initial_time = 100'000U)
+        : now(initial_time)
+        , runtime({.channel = channel,
+              .peer = peer,
+              .peer_socket_id = 911U,
+              .initial_sequence = SequenceNumber {700},
+              .flow_window_packets = 256,
+              .negotiated_options = {.send_tsbpd = peer_delay_ms != 0U,
+                  .peer_receive_delay_milliseconds = peer_delay_ms},
+              .origin = origin,
+              .handshake_arrival_microseconds = now,
+              .now_function = injected_now,
+              .now_context = &now})
+    {
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+    }
+
+    void send(std::int64_t source_time = 0)
+    {
+        const std::array payload {
+            std::byte {'t'}, std::byte {'a'}, std::byte {'i'}, std::byte {'l'}};
+        REQUIRE_EQ(
+            runtime.queue_message(payload, source_time, true, false, -1).status,
+            MessageIoStatus::success);
+        (void)runtime.poll();
+        const auto sent = take_datagrams(output);
+        REQUIRE(std::any_of(sent.begin(), sent.end(), [](const auto& datagram) {
+            const auto decoded = decode_packet(datagram);
+            return decoded && decoded.packet.kind == PacketKind::data;
+        }));
+    }
+
+    void acknowledge(SequenceNumber next)
+    {
+        std::array<std::byte, 4> payload {};
+        REQUIRE(encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::lite, .next_sequence = next},
+            payload));
+        runtime.process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload = payload},
+            peer);
+    }
+
+    const std::shared_ptr<DatagramChannel> channel =
+        std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    const Ipv4Endpoint peer {{192, 0, 2, 91}, 14'901};
+    const ConnectionRuntime::Clock::time_point origin =
+        ConnectionRuntime::Clock::now();
+    std::uint64_t now;
+    ConnectionRuntime runtime;
+};
+} // namespace
+
+TEST(compat_runtime_live_linger_waits_for_peer_tsbpd_window_after_final_ack)
+{
+    using namespace std::chrono_literals;
+    LiveLingerFixture live {150U};
+    REQUIRE(live.runtime.linger_drain_ready(ConnectionRuntime::Clock::now()));
+    live.send();
+    REQUIRE(!live.runtime.wait_for_send_drain(0ms));
+    live.acknowledge(SequenceNumber {701});
+    const auto after_ack = ConnectionRuntime::Clock::now();
+    REQUIRE(live.runtime.wait_for_send_drain(0ms));
+    REQUIRE(!live.runtime.linger_drain_ready(after_ack + 100ms));
+    REQUIRE(live.runtime.linger_drain_ready(after_ack + 200ms));
+
+    const std::array<std::byte, 4> shutdown_payload {};
+    live.runtime.process_packet({.kind = PacketKind::control,
+                                    .control = {.type = ControlType::shutdown},
+                                    .payload = shutdown_payload},
+        live.peer);
+    REQUIRE(live.runtime.linger_drain_ready(after_ack));
+
+    LiveLingerFixture plain {0U};
+    plain.send();
+    plain.acknowledge(SequenceNumber {701});
+    REQUIRE(plain.runtime.wait_for_send_drain(0ms));
+    REQUIRE(plain.runtime.linger_drain_ready(ConnectionRuntime::Clock::now()));
+}
+
+TEST(compat_runtime_live_linger_preserves_future_playout_across_timestamp_wrap)
+{
+    using namespace std::chrono_literals;
+    LiveLingerFixture fixture {150U, 0xffff'0000ULL};
+    const auto origin_microseconds =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            fixture.origin.time_since_epoch())
+            .count();
+    fixture.send(origin_microseconds
+        + static_cast<std::int64_t>(fixture.now + 450'000U));
+    // The later wire submission carries an earlier source timestamp.
+    fixture.now += 10'000U;
+    fixture.send();
+    fixture.acknowledge(SequenceNumber {702});
+    const auto after_ack = ConnectionRuntime::Clock::now();
+    REQUIRE(fixture.runtime.wait_for_send_drain(0ms));
+    REQUIRE(!fixture.runtime.wait_for_linger_drain(0ms));
+    REQUIRE(!fixture.runtime.linger_drain_ready(after_ack + 350ms));
+    REQUIRE(fixture.runtime.linger_drain_ready(after_ack + 750ms));
+}
+
+TEST(compat_runtime_live_linger_rechecks_send_buffer_after_concurrent_send)
+{
+    using namespace std::chrono_literals;
+    LiveLingerFixture fixture {250U};
+    fixture.send();
+    fixture.acknowledge(SequenceNumber {701});
+    REQUIRE(fixture.runtime.wait_for_send_drain(0ms));
+
+    std::promise<void> starting_wait;
+    auto linger = std::async(std::launch::async, [&] {
+        starting_wait.set_value();
+        return fixture.runtime.wait_for_linger_drain(2s);
+    });
+    starting_wait.get_future().wait();
+    REQUIRE_EQ(linger.wait_for(40ms), std::future_status::timeout);
+    fixture.now += 40'000U;
+    fixture.send();
+    // Let the first packet's playout window expire while the second packet
+    // is still unacknowledged. The close must remain pending.
+    const auto while_unacknowledged = linger.wait_for(500ms);
+    fixture.acknowledge(SequenceNumber {702});
+    REQUIRE(linger.get());
+    REQUIRE_EQ(while_unacknowledged, std::future_status::timeout);
+    REQUIRE(fixture.runtime.wait_for_send_drain(0ms));
+}
+
 TEST(compat_runtime_backpressure_close_cancels_and_permanent_errors_still_break)
 {
     BackpressureFixture fixture;

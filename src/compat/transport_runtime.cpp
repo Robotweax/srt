@@ -3993,6 +3993,25 @@ bool ConnectionRuntime::complete_datagram(std::span<const std::byte> bytes,
 #endif
         statistics_.note_data_sent(
             completion.payload_size, completion.data.retransmitted);
+        const auto& live = session_.live_options();
+        if (live.send_tsbpd && live.peer_receive_delay_milliseconds != 0U) {
+            // Compare wrapped DATA timestamps with the connection-relative
+            // send time. An earlier source time cannot shorten the grace
+            // window, and a later packet cannot erase a future playout time.
+            const auto future_source_microseconds = std::max<std::int64_t>(0,
+                completion.data.timestamp.distance_from(
+                    PacketTimestamp {static_cast<std::uint32_t>(now)}));
+            // Give the peer's playout thread time to release the tail before
+            // SHUTDOWN. The configured linger deadline still caps the wait.
+            constexpr std::uint64_t peer_playout_grace_microseconds = 20'000U;
+            const auto deadline = deadline_after_relative_microseconds(0U,
+                static_cast<std::uint64_t>(future_source_microseconds)
+                    + live.peer_receive_delay_milliseconds * 1'000ULL
+                    + peer_playout_grace_microseconds);
+            if (!linger_playout_deadline_
+                || deadline > *linger_playout_deadline_)
+                linger_playout_deadline_ = deadline;
+        }
         diagnostics::trace_udp_submit(now, completion.data.sequence.value(),
             completion.data.retransmitted, completion.payload_size,
             session_.send_buffer().size(),
@@ -7918,20 +7937,59 @@ std::size_t ConnectionRuntime::retained_payload_capacity() const noexcept
     return packets * maximum_data_payload_size;
 }
 
+bool ConnectionRuntime::send_drain_complete_locked() const noexcept
+{
+    return session_.send_buffer().size() == 0U && pending_datagram_size_ == 0U
+        && !group_budget_pending_;
+}
+
 bool ConnectionRuntime::wait_for_send_drain(
     std::chrono::milliseconds timeout) noexcept
 {
     std::unique_lock lock(mutex_);
     const auto complete = [this] {
-        return (session_.send_buffer().size() == 0U
-                   && pending_datagram_size_ == 0U && !group_budget_pending_)
-            || locally_closed_ || peer_closed_ || broken_;
+        return send_drain_complete_locked() || locally_closed_ || peer_closed_
+            || broken_;
     };
     if (!complete() && timeout.count() > 0) {
         (void)send_ready_.wait_for(lock, timeout, complete);
     }
-    return session_.send_buffer().size() == 0U && pending_datagram_size_ == 0U
-        && !group_budget_pending_;
+    return send_drain_complete_locked();
+}
+
+bool ConnectionRuntime::linger_drain_ready_locked(
+    Clock::time_point now) const noexcept
+{
+    return locally_closed_ || peer_closed_ || broken_
+        || (send_drain_complete_locked()
+            && (!linger_playout_deadline_ || now >= *linger_playout_deadline_));
+}
+
+bool ConnectionRuntime::linger_drain_ready(Clock::time_point now) const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return linger_drain_ready_locked(now);
+}
+
+bool ConnectionRuntime::wait_for_linger_drain(
+    std::chrono::milliseconds timeout) noexcept
+{
+    std::unique_lock lock(mutex_);
+    const auto overall_deadline = Clock::now() + timeout;
+    for (;;) {
+        const auto now = Clock::now();
+        if (linger_drain_ready_locked(now))
+            return true;
+        if (now >= overall_deadline)
+            return false;
+        const auto wake =
+            send_drain_complete_locked() && linger_playout_deadline_
+            ? std::min(overall_deadline, *linger_playout_deadline_)
+            : overall_deadline;
+        // A send already inside the runtime can refill the buffer or submit
+        // later DATA while this wait releases the mutex.
+        send_ready_.wait_until(lock, wake);
+    }
 }
 
 CryptoState ConnectionRuntime::sender_crypto_state() const noexcept

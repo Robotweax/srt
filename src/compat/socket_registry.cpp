@@ -250,8 +250,7 @@ public:
                      entry != closes_.end(); ++entry) {
                     if (now >= entry->deadline || entry->runtime == nullptr
                         || entry->runtime->terminal()
-                        || entry->runtime->wait_for_send_drain(
-                            std::chrono::milliseconds {0})) {
+                        || entry->runtime->linger_drain_ready(now)) {
                         payload_capacity_ -= entry->payload_capacity;
                         close = std::move(*entry);
                         closes_.erase(entry);
@@ -620,12 +619,12 @@ void shutdown_record(
     if (honor_linger
         && runtime != nullptr && synchronous_linger
         && linger_seconds > 0) {
-        (void)runtime->wait_for_send_drain(
-            std::chrono::seconds{linger_seconds});
+        (void)runtime->wait_for_linger_drain(
+            std::chrono::seconds {linger_seconds});
     }
     if (honor_linger && runtime != nullptr && asynchronous_linger
         && !runtime->terminal() && linger_seconds > 0
-        && !runtime->wait_for_send_drain(std::chrono::milliseconds {0})) {
+        && !runtime->linger_drain_ready(std::chrono::steady_clock::now())) {
         DeferredClose close {
             .record = record,
             .channel = channel,
