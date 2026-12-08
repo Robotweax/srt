@@ -6,6 +6,17 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- AG1 live members (private): a receiving member no longer ends before the
+  tail of its stream arrives. It started its end as soon as DATA at the last
+  key lifetime position authenticated, even when that packet lay beyond the
+  receive window and was not stored; with nothing buffered the member then
+  ended at once and lost the packets still in flight up to the limit. The
+  end now starts only once the receive window has taken that packet.
+- AG1 live members (private): a member committed after a long pending phase
+  is no longer shut down as idle. Peer packets before the commit are dropped
+  unread and did not count as activity, so a pending phase longer than the
+  peer idle expiry (at least 5.1 s) made the first poll after the commit send
+  SHUTDOWN. The idle clock now starts at the commit.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

@@ -7371,13 +7371,18 @@ struct LiveAg1Listener {
 
     int group_poll = -1;
 
-    explicit LiveAg1Listener(
-        int listener_connect_timeout_ms = 0, int max_setup_per_ip = 0)
+    explicit LiveAg1Listener(int listener_connect_timeout_ms = 0,
+        int max_setup_per_ip = 0, int receive_buffer_bytes = 0)
     {
         const int async = 0;
         REQUIRE_EQ(srt_setsockflag(
                        sockets.listener, SRTO_RCVSYN, &async, sizeof(async)),
             0);
+        if (receive_buffer_bytes > 0) {
+            REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_RCVBUF,
+                           &receive_buffer_bytes, sizeof(receive_buffer_bytes)),
+                0);
+        }
         if (listener_connect_timeout_ms > 0) {
             REQUIRE_EQ(srt_setsockflag(sockets.listener, SRTO_CONNTIMEO,
                            &listener_connect_timeout_ms,
@@ -11829,6 +11834,200 @@ TEST(ag1_precommit_keepalive_prevents_caller_idle_drop)
     REQUIRE_EQ(lifetime_receive(listener, group, std::chrono::milliseconds(600))
                    .size(),
         3U);
+    (void)srt_close(group);
+}
+
+TEST(ag1_commit_after_a_long_pending_phase_is_not_idle)
+{
+    // Before the commit the member drops every peer packet unread, so its
+    // peer activity is not refreshed. A pending phase longer than the idle
+    // expiry (at least 17 x 300 ms = 5.1 s) must not make the first poll
+    // after the commit shut the member down as idle.
+    const KeyLifetimeSeam seam;
+    LiveAg1Listener listener(30'000);
+    {
+        std::lock_guard lock(listener.selection_mutex);
+        listener.ticket_lifetime_ns = 30'000'000'000ULL;
+    }
+    auto member = connect_lifetime_member(
+        listener, listener.sockets.caller, true, {}, /*commit=*/false);
+    const auto group = member.snapshot.listener_group_socket;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5'600));
+    REQUIRE_EQ(srt_getsockstate(member.caller), SRTS_CONNECTED);
+    REQUIRE_EQ(robotweax_srt_private_ag1_commit_v1(member.prepared.get()),
+        ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    // Give the member's runtime more than one pending keepalive interval
+    // (at most 1 s) to run its first poll after the commit.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1'300));
+    const auto member_reason = lifetime_member_reason(member);
+    const auto caller_state = srt_getsockstate(member.caller);
+    const auto sent = lifetime_send(member.caller, 3);
+    const auto delivered =
+        lifetime_receive(listener, group, std::chrono::milliseconds(600));
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"commit_idle\",\"member_reason\":%d,"
+        "\"caller_state\":%d,\"sent\":%u,\"delivered\":%zu}\n",
+        member_reason, static_cast<int>(caller_state), sent, delivered.size());
+    REQUIRE_EQ(member_reason, ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+    REQUIRE_EQ(caller_state, SRTS_CONNECTED);
+    REQUIRE_EQ(sent, 3U);
+    REQUIRE_EQ(delivered.size(), std::size_t {3});
+    (void)srt_close(group);
+}
+
+namespace {
+// Shapes the caller's DATA by message index (0 = position 1). Indices in
+// [lost_first, held_first) never arrive, nor does any DROPREQ before
+// release_drop_requests(). Indices in [held_first, last) are held back until
+// release_data(). The last index passes at once, so it reaches the receiver
+// beyond its window with the buffer empty; release_data() sends it again.
+struct LifetimeTailHold {
+    std::shared_ptr<compat::DatagramChannel> channel;
+    unsigned lost_first = 0, held_first = 0, last = 0;
+    std::mutex mutex;
+    std::optional<std::uint32_t> first_sequence;
+    std::vector<std::vector<std::byte>> held;
+    std::vector<std::byte> last_copy;
+    IpEndpoint peer {};
+    bool holding = true;
+    std::atomic<bool> last_sent {false};
+
+    LifetimeTailHold(
+        SRTSOCKET socket, unsigned lost, unsigned hold, unsigned final_index)
+        : lost_first(lost)
+        , held_first(hold)
+        , last(final_index)
+    {
+        const auto record = compat::SocketRegistry::instance().find(socket);
+        REQUIRE(record);
+        {
+            std::lock_guard lock(record->mutex);
+            channel = record->channel;
+        }
+        REQUIRE(channel);
+        channel->set_send_hook_for_testing(send, this);
+    }
+    ~LifetimeTailHold()
+    {
+        channel->set_send_hook_for_testing(nullptr, nullptr);
+    }
+    static UdpIoResult send(std::span<const std::byte> bytes, IpEndpoint peer,
+        void* opaque) noexcept
+    {
+        auto& test = *static_cast<LifetimeTailHold*>(opaque);
+        const auto packet = decode_packet(bytes);
+        std::lock_guard lock(test.mutex);
+        test.peer = peer;
+        if (packet && packet.packet.kind == PacketKind::data) {
+            const auto sequence = packet.packet.data.sequence.value();
+            if (!test.first_sequence)
+                test.first_sequence = sequence;
+            const auto index = (sequence - *test.first_sequence) & 0x7fff'ffffU;
+            if (index >= test.lost_first && index < test.held_first)
+                return {.bytes_transferred = bytes.size()};
+            if (index >= test.held_first && index < test.last && test.holding) {
+                test.held.emplace_back(bytes.begin(), bytes.end());
+                return {.bytes_transferred = bytes.size()};
+            }
+            if (index == test.last && test.last_copy.empty()) {
+                test.last_copy.assign(bytes.begin(), bytes.end());
+                test.last_sent.store(true);
+            }
+        } else if (packet && packet.packet.kind == PacketKind::control
+            && packet.packet.control.type == ControlType::drop_request
+            && test.holding) {
+            return {.bytes_transferred = bytes.size()};
+        }
+        return test.channel->socket.send_to(bytes, peer);
+    }
+    // Lets the caller's next DROPREQ (its answer to a NAK) through.
+    void release_drop_requests()
+    {
+        std::lock_guard lock(mutex);
+        holding = false;
+    }
+    // Sends the held DATA, in order, then the last packet once more.
+    void release_data()
+    {
+        std::lock_guard lock(mutex);
+        for (const auto& bytes : held)
+            (void)channel->socket.send_to(bytes, peer);
+        if (!last_copy.empty())
+            (void)channel->socket.send_to(last_copy, peer);
+    }
+};
+} // namespace
+
+TEST(ag1_key_lifetime_receiver_waits_for_the_tail_beyond_its_window)
+{
+    // The receiver keeps 32 packets. The caller's packets 11 to 42 are lost
+    // and dropped by the caller as too late, and its DROPREQs are lost too,
+    // so the receiver's window still starts at 11. Packets 43 to 47 are held
+    // back and the last one, 48, passes: it authenticates but lies beyond
+    // the window and is not stored. The receiver must not start its end
+    // then: with nothing buffered that would end it at once, and 43 to 48,
+    // which arrive after the next DROPREQ, would be lost.
+    constexpr unsigned before = 10;
+    constexpr unsigned window = 32;
+    constexpr unsigned last = test_lifetime_positions - 1;
+    const KeyLifetimeSeam seam(KeyLifetimeMutant::none, test_lifetime_positions,
+        test_lifetime_window, 1'000'000);
+    LiveAg1Listener listener(0, 0, 1);
+    auto member =
+        connect_lifetime_member(listener, listener.sockets.caller, true, {});
+    const auto group = member.snapshot.listener_group_socket;
+    LifetimeTailHold hold(member.caller, before, before + window, last);
+    REQUIRE_EQ(lifetime_send(member.caller, before), before);
+    auto delivered =
+        lifetime_receive(listener, group, std::chrono::milliseconds(400));
+    REQUIRE_EQ(delivered.size(), std::size_t {before});
+    REQUIRE_EQ(lifetime_send(member.caller, window, before), window);
+    // The caller drops them as too late (after at least 1.02 s) once new
+    // DATA waits behind them: the tail.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1'300));
+    constexpr unsigned tail = last + 1 - before - window;
+    REQUIRE_EQ(lifetime_send(member.caller, tail, before + window), tail);
+    REQUIRE(lifetime_wait(
+        [&] {
+            return hold.last_sent.load();
+        },
+        std::chrono::milliseconds(2'000)));
+    SRT_TRACEBSTATS stats {};
+    REQUIRE_EQ(srt_bstats(member.caller, &stats, 0), 0);
+    REQUIRE(stats.pktSndDropTotal >= static_cast<int>(window));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto reason_before_release = lifetime_member_reason(member);
+    // The receiver NAKs 11 to 42; the caller answers with a DROPREQ, which
+    // now passes and moves the window to 43. Then 43 to 48 arrive.
+    hold.release_drop_requests();
+    (void)lifetime_wait(
+        [&] {
+            SRT_TRACEBSTATS r {};
+            return srt_bstats(member.snapshot.member_socket, &r, 0) == 0
+                && r.pktRcvDropTotal >= static_cast<int>(window);
+        },
+        std::chrono::milliseconds(1'000));
+    hold.release_data();
+    const auto rest =
+        lifetime_receive(listener, group, std::chrono::milliseconds(700));
+    delivered.insert(delivered.end(), rest.begin(), rest.end());
+    const auto events =
+        lifetime_take_ended(listener, std::chrono::milliseconds(2'500));
+    std::fprintf(stderr,
+        "[KEY_LIFETIME] {\"run\":\"tail_beyond_window\","
+        "\"reason_before_release\":%d,\"delivered\":%zu,\"events\":%zu,"
+        "\"event_reason\":%d}\n",
+        reason_before_release, delivered.size(), events.size(),
+        events.empty() ? -1 : events[0].reason);
+    REQUIRE_EQ(reason_before_release, ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+    std::vector<unsigned> expected;
+    for (unsigned i = 0; i < before; ++i)
+        expected.push_back(i);
+    for (unsigned i = before + window; i <= last; ++i)
+        expected.push_back(i);
+    REQUIRE(delivered == expected);
+    REQUIRE_EQ(events.size(), std::size_t {1});
+    REQUIRE_EQ(events[0].reason, ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
     (void)srt_close(group);
 }
 

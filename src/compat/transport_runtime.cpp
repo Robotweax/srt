@@ -5344,6 +5344,16 @@ bool ConnectionRuntime::process_reliability_packet_locked(
                 observation_arrival_us);
     }
 #endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (packet.kind == PacketKind::data && !consume_filter_control
+        && !processed.receiver_filter_control_packet && crypto_ != nullptr
+        && crypto_->authenticated_data_enabled())
+        note_ag1_received_position_locked(packet.data.sequence,
+            processed.receiver_packet_accepted_unique
+                || processed.receiver_packet_belated
+                || processed.receiver_member_copy_behind_group,
+            now);
+#endif
     if (packet.kind == PacketKind::data
         && processed.receiver_packet_accepted_unique && !context.discard_payload
         && !processed.receiver_filter_control_packet) {
@@ -6635,6 +6645,16 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         return {.immediate_work = true};
     }
     const std::uint64_t now = now_microseconds();
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_ && live_ag1_->member && !ag1_commit_observed_) {
+        // Before the commit every peer packet was dropped unread, so the
+        // pending phase, which may outlast the idle expiry, must not count
+        // as peer silence. The idle clock starts at the commit.
+        ag1_commit_observed_ = true;
+        last_peer_activity_microseconds_ =
+            std::max(last_peer_activity_microseconds_, now);
+    }
+#endif
     // Extension failures are local terminal errors, not malformed peer packets.
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
     if (session_.poll_experimental_controller(now) != Error::none) {
@@ -7252,12 +7272,26 @@ bool ConnectionRuntime::note_ag1_authenticated_position_locked(
         if (live_ag1_->end)
             live_ag1_->end->position.store(position, std::memory_order_release);
     }
-    if (position >= limits.positions) {
-        // The last position arrived. The member ends once its buffer has
-        // released everything up to it, without waiting for SHUTDOWN.
-        begin_ag1_receive_end_locked(now_microseconds());
-    }
+    // The receive end starts in note_ag1_received_position_locked, once the
+    // receive window has taken this packet. Authentication alone is not
+    // enough: DATA beyond the window is not stored, and an empty buffer
+    // would then end the member while the tail is still in flight.
     return true;
+}
+
+void ConnectionRuntime::note_ag1_received_position_locked(
+    SequenceNumber sequence, bool within_window, std::uint64_t now) noexcept
+{
+    if (!within_window || !live_ag1_ || !live_ag1_->member)
+        return;
+    const auto position =
+        ag1::key_lifetime_position(sequence.value(), ag1_receive_base_);
+    if (position >= ag1::key_lifetime_limits().positions) {
+        // The last position is in the buffer, or already released through
+        // the group. The member ends once its buffer has released
+        // everything up to it, without waiting for SHUTDOWN.
+        begin_ag1_receive_end_locked(now);
+    }
 }
 
 void ConnectionRuntime::note_ag1_terminal_locked(bool by_peer_shutdown) noexcept
