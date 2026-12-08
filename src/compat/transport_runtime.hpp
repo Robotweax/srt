@@ -757,6 +757,7 @@ public:
         // local session exists, e.g. NOSECRET after answering the peer's KMREQ
         // without a passphrase under optional encryption.
         CryptoState receiver_key_state = CryptoState::unsecured;
+        bool data_sender = false;
         NowFunction now_function = nullptr;
         void* now_context = nullptr;
         // Bounded Live pacing coalescing in microseconds; zero disables it.
@@ -1222,6 +1223,7 @@ private:
         SequenceNumber next_sequence) noexcept;
     [[nodiscard]] bool service_key_rotation(
         std::uint64_t now_microseconds) noexcept;
+    [[nodiscard]] bool key_exchange_deferred_locked() const noexcept;
     [[nodiscard]] bool service_receiver_tlpktdrop_locked(
         std::uint64_t now_microseconds) noexcept;
     [[nodiscard]] std::optional<Clock::time_point>
@@ -1389,6 +1391,7 @@ private:
 #endif
     std::shared_ptr<CryptoSession> crypto_;
     CryptoState receiver_key_state_ = CryptoState::unsecured;
+    bool outbound_data_requested_ = false;
     bool sent_data_packet_ = false;
     Clock::time_point last_data_sent_steady_ {};
     // Non-null only during poll(), while mutex_ is held. Counts actual UDP

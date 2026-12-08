@@ -19,6 +19,7 @@ struct RetainedGroupReceiveBatch {
     std::uint64_t retired_at_microseconds = 0;
     ConnectionRuntime::NowFunction now_function = nullptr;
     void* now_context = nullptr;
+    std::size_t maximum_payload_size = 0;
     std::size_t head = 0;
 };
 

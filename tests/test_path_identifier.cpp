@@ -438,7 +438,7 @@ TEST(srt_compat_group_pathid_real_connections_and_replacement_overlap)
                        labels[1].data(), 4),
             SRT_ERROR);
         REQUIRE_EQ(srt_sendmsg(sockets.caller, "payload", 7, -1, 1), 7);
-        std::array<char, 16> payload {};
+        std::array<char, SRT_LIVE_MAX_PLSIZE> payload {};
         REQUIRE_EQ(
             srt_recvmsg(sockets.accepted, payload.data(), payload.size()), 7);
         REQUIRE_EQ(std::memcmp(payload.data(), "payload", 7), 0);

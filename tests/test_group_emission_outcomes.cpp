@@ -10,11 +10,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <future>
 #include <mutex>
 #include <vector>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#endif
 
 using namespace robotweax::srt;
 using namespace robotweax::srt::compat;
@@ -72,6 +77,7 @@ struct Capture {
     std::condition_variable changed;
     std::vector<std::vector<std::byte>> attempts;
     unsigned failures = 0;
+    unsigned oversize_failures = 0;
     bool fatal = false;
     bool partial = false;
     Emitter::TimePoint* clock = nullptr;
@@ -90,6 +96,14 @@ UdpIoResult capture(
         return {.error = Error::io_error, .system_error = 22};
     if (c.partial)
         return {.bytes_transferred = bytes.size() - 1};
+    if (c.oversize_failures != 0) {
+        --c.oversize_failures;
+#if defined(_WIN32)
+        return {.error = Error::io_error, .system_error = WSAEMSGSIZE};
+#else
+        return {.error = Error::io_error, .system_error = EMSGSIZE};
+#endif
+    }
     if (c.failures != 0) {
         --c.failures;
         return {.error = Error::would_block, .system_error = 7};
@@ -226,6 +240,35 @@ TEST(compat_group_outcome_retry_has_one_terminal_report_and_does_not_hide_a_gap)
     REQUIRE_EQ(reports[1].disposition, Disposition::submitted);
     REQUIRE_EQ(reports[1].context, second);
     REQUIRE_EQ(f.emitter->take_outcomes(reports), 0U);
+}
+
+TEST(
+    compat_group_outcome_oversize_send_retires_in_one_attempt_without_transport_failure)
+{
+#if defined(_WIN32)
+    constexpr int expected_error = WSAEMSGSIZE;
+#else
+    constexpr int expected_error = EMSGSIZE;
+#endif
+    Fixture f;
+    f.config.maximum_attempts = 8;
+    f.recreate();
+    auto first = std::make_shared<int>(1);
+    auto second = std::make_shared<int>(2);
+    f.output.oversize_failures = 1;
+    REQUIRE_EQ(f.enqueue(1, first), Admission::accepted);
+    REQUIRE_EQ(f.enqueue(2, second), Admission::accepted);
+    f.emitter->pump_for_testing();
+    std::array<Emitter::Outcome, 2> reports;
+    REQUIRE_EQ(f.emitter->take_outcomes(reports), 2U);
+    REQUIRE_EQ(reports[0].sequence, SequenceNumber {1});
+    REQUIRE_EQ(reports[0].disposition, Disposition::retry_exhausted);
+    REQUIRE_EQ(reports[0].failure, Emitter::Failure::none);
+    REQUIRE_EQ(reports[0].attempts, 1U);
+    REQUIRE_EQ(reports[0].system_error, expected_error);
+    REQUIRE_EQ(reports[1].sequence, SequenceNumber {2});
+    REQUIRE_EQ(reports[1].disposition, Disposition::submitted);
+    REQUIRE_EQ(f.emitter->snapshot().failure, Emitter::Failure::none);
 }
 
 TEST(compat_group_outcome_expiry_and_submission_after_deadline_are_distinct)
