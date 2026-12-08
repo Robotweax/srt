@@ -1821,9 +1821,16 @@ TEST(srt_compat_connection_time_uses_the_public_monotonic_epoch)
 {
     ScopedSrtRuntime runtime;
     REQUIRE_EQ(runtime.startup_result, 0);
-    const auto before = srt_time_now();
     const SRTSOCKET socket = srt_create_socket();
     REQUIRE(socket != SRT_INVALID_SOCK);
+    REQUIRE_EQ(srt_connection_time(socket), 0);
+    sockaddr_in local {};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto before = srt_time_now();
+    REQUIRE_EQ(srt_bind(socket, reinterpret_cast<const sockaddr*>(&local),
+                   sizeof(local)),
+        0);
     const auto opened = srt_connection_time(socket);
     const auto after = srt_time_now();
     REQUIRE(opened >= before);
@@ -5204,6 +5211,9 @@ TEST(srt_compat_early_source_time_does_not_stall_delivery)
                    &connection_timeout_milliseconds,
                    static_cast<int>(sizeof(connection_timeout_milliseconds))),
         0);
+    const auto before_connect = srt_time_now();
+    while (srt_time_now() <= before_connect)
+        std::this_thread::yield();
     // Start the accept thread only after all fallible setup assertions.
     std::atomic<SRTSOCKET> accepted {SRT_INVALID_SOCK};
     std::thread accept_thread([&] {
@@ -5234,11 +5244,11 @@ TEST(srt_compat_early_source_time_does_not_stall_delivery)
         0);
 
     const std::int64_t connection_time = srt_connection_time(caller);
-    REQUIRE(connection_time > 0);
+    REQUIRE(connection_time > before_connect);
 
-    // A source time 1 ms before the reported start time is rejected.
+    // A source time captured after creation and before implicit bind fails.
     SRT_MSGCTRL early_control = srt_msgctrl_default;
-    early_control.srctime = connection_time - 1'000;
+    early_control.srctime = before_connect;
     constexpr char first_payload[] = "cached-frame";
     REQUIRE_EQ(srt_sendmsg2(caller, first_payload,
                    static_cast<int>(sizeof(first_payload)), &early_control),

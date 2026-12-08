@@ -941,12 +941,12 @@ int send_message(
         if (socket->state == SRTS_BROKEN) {
             return fail(SRT_ECONNLOST);
         }
-        open_time = socket->open_time_microseconds;
         if (socket->state != SRTS_CONNECTED
             || socket->runtime == nullptr) {
             return fail(SRT_ENOCONN);
         }
         runtime = socket->runtime;
+        open_time = socket->open_time_microseconds;
         blocking = socket->public_options.send_synchronous;
         timeout_milliseconds =
             socket->public_options.send_timeout_milliseconds;
@@ -1332,7 +1332,8 @@ int send_group_message_implementation(
         || local_control.srctime < 0) {
         return fail(SRT_EINVALMSGAPI);
     }
-    if (local_control.srctime == 0) {
+    const bool explicit_source_time = local_control.srctime != 0;
+    if (!explicit_source_time) {
         local_control.srctime =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
@@ -1371,6 +1372,12 @@ int send_group_message_implementation(
             // A dispatch receiver has nothing to send on; its control link
             // is not a data channel.
             return fail(SRT_EINVOP);
+        }
+        if (group->category == GroupCategory::bonding && explicit_source_time
+            && local_control.srctime < group->open_time_microseconds) {
+            // The reference reports ECONNLOST when all member sends reject
+            // this timestamp. Reject before touching the members or replay.
+            return fail(SRT_ECONNLOST);
         }
         group_type = group->type;
         blocking = group->send_synchronous;

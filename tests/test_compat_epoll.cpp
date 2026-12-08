@@ -1913,3 +1913,40 @@ TEST(compat_epoll_add_and_update_reject_a_closed_socket)
     REQUIRE_EQ(srt_epoll_add_usock(poll, open, &mask), 0);
     REQUIRE_EQ(srt_epoll_update_usock(poll, open, &mask), 0);
 }
+
+TEST(compat_epoll_wait_retains_the_truncated_error_direction)
+{
+    SparseEpollFixture fixture;
+    for (const bool read_first : {true, false}) {
+        const auto poll = fixture.poll();
+        const auto socket = fixture.socket();
+        const int mask = SRT_EPOLL_ERR | static_cast<int>(SRT_EPOLL_ET);
+        REQUIRE_EQ(srt_epoll_add_usock(poll, socket, &mask), 0);
+        REQUIRE_EQ(srt_close(socket), 0);
+
+        SRTSOCKET read = SRT_INVALID_SOCK;
+        SRTSOCKET write = SRT_INVALID_SOCK;
+        int reads = read_first ? 1 : 0;
+        int writes = read_first ? 0 : 1;
+        REQUIRE_EQ(srt_epoll_wait(poll, &read, &reads, &write, &writes, 0,
+                       nullptr, nullptr, nullptr, nullptr),
+            2);
+        REQUIRE_EQ(reads, read_first ? 1 : 0);
+        REQUIRE_EQ(writes, read_first ? 0 : 1);
+        REQUIRE_EQ(read_first ? read : write, socket);
+        REQUIRE_EQ(read_first ? write : read, SRT_INVALID_SOCK);
+
+        reads = 1;
+        writes = 1;
+        REQUIRE_EQ(srt_epoll_wait(poll, &read, &reads, &write, &writes, 0,
+                       nullptr, nullptr, nullptr, nullptr),
+            1);
+        REQUIRE_EQ(reads, read_first ? 0 : 1);
+        REQUIRE_EQ(writes, read_first ? 1 : 0);
+        REQUIRE_EQ(read_first ? write : read, socket);
+        REQUIRE_EQ(srt_epoll_wait(poll, &read, &reads, &write, &writes, 0,
+                       nullptr, nullptr, nullptr, nullptr),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EPOLLEMPTY);
+    }
+}

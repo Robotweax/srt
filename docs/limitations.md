@@ -201,10 +201,10 @@ without a traffic-specific geometry. See [Packet-filter FEC](packet-filter.md).
 
 The receiver drift tracer deliberately omits Haivision SRT v1.5.7's RTT term
 (half of the RTT change since the first sample). Robotweax corrects from the
-lower envelope of arrival samples instead, so receive-path dispatch delay and
-stalls do not move the delivery clock. Relays between Haivision 1.5.7 peers
-showed no added spacing error, but the two implementations can correct a
-lasting path change in different steps. See
+lower envelope of arrival samples instead. A constant dispatch offset or
+delay confined to one sampling window leaves the delivery clock unchanged.
+A rise across consecutive windows can trigger a bounded correction, including
+during a sustained receive stall. See
 [Live timing](live-timing.md#tsbpd-negotiation-and-origin).
 
 ## Live recovery with periodic NAKs

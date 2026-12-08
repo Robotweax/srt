@@ -8,14 +8,16 @@ version returned by `srt_getversion()`.
 
 - Haivision SRT 1.5.7 alignment for three API results:
   - `srt_sendmsg2` rejects a non-zero `srctime` earlier than the start time
-    that `srt_connection_time` reports with `SRT_EINVALMSGAPI`, instead of
-    sending the message with timestamp 0.
+    that `srt_connection_time` reports with `SRT_EINVALMSGAPI`. Bonding
+    groups reject values before their first connected transport opened with
+    `SRT_ECONNLOST` and keep established members available.
   - `srt_epoll_wait` returns the number of all ready events, also those that
     did not fit the output arrays; the arrays still receive at most their
     capacity, and events that did not fit keep their edge for the next wait.
   - `srt_epoll_add_usock` and `srt_epoll_update_usock` fail with
     `SRT_EINVSOCK` for a socket that is already closed. A socket closed after
-    it was added still reports `SRT_EPOLL_ERR` once.
+    it was added still reports `SRT_EPOLL_ERR`. A requested direction that
+    was truncated can receive the error on a later wait.
 - Document that the Live drift tracer deliberately omits Haivision's RTT term
   ([live timing](docs/live-timing.md#tsbpd-negotiation-and-origin),
   [limitations](docs/limitations.md#live-drift-correction)).
