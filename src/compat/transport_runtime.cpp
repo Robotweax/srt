@@ -7732,52 +7732,63 @@ void close_connection_runtime(const std::shared_ptr<ConnectionRuntime>& runtime,
 void ConnectionRuntime::finish_close() noexcept
 {
     std::unique_lock lock(mutex_);
-    // This caller owns the final FIFO drain. Polls, queued receives, new
-    // sends and duplicate close calls must stay quiescent while its retry
-    // pauses let other runtimes on the channel's shard make progress.
+    // Executor rejection can leave close on the scheduler shard. Send the
+    // close controls once there so other runtimes can keep making progress.
+    const bool retry = !RuntimeScheduler::on_worker_thread();
     const std::uint64_t now = now_microseconds();
     if (!peer_closed_ && !broken_) {
-        // A final cumulative ACK must reach UDP before shutdown. Retry local
-        // backpressure for at most one ACK interval, using the real clock so
-        // an injected/frozen protocol clock cannot stall close indefinitely.
-        const auto final_ack = session_.flush_acknowledgement(now);
-        bool pending_ack = final_ack.size != 0U;
-        for (auto* entry = pending_datagram_head_.get(); entry != nullptr;
-            entry = entry->next.get()) {
-            pending_ack |= entry->completion.kind == DatagramKind::control
-                && entry->completion.control == ControlType::acknowledgement;
+        // Keep a queued cumulative ACK for flush_acknowledgement() to
+        // supersede. DATA and other controls must not delay it or SHUTDOWN.
+        while (pending_datagram_head_
+            && (pending_datagram_head_->completion.kind != DatagramKind::control
+                || pending_datagram_head_->completion.control
+                    != ControlType::acknowledgement)) {
+            auto discarded = std::move(pending_datagram_head_);
+            pending_datagram_head_ = std::move(discarded->next);
         }
-        const auto deadline = Clock::now() + std::chrono::milliseconds {10};
+        const bool queued_ack = pending_datagram_head_ != nullptr;
+        if (queued_ack)
+            pending_datagram_head_->next.reset();
+        pending_datagram_tail_ = pending_datagram_head_.get();
+        pending_datagram_size_ = queued_ack ? 1U : 0U;
+        next_datagram_retry_microseconds_ = 0U;
+        transient_send_failure_since_.reset();
+        transient_send_system_error_ = 0;
+
+        // A final cumulative ACK must reach UDP before shutdown. Retry local
+        // backpressure against a real deadline, even with a frozen protocol
+        // clock. Make one immediate attempt before sleeping.
         const auto drain = [&]() {
-            while (!broken_ && pending_datagram_size_ != 0U
-                && Clock::now() < deadline) {
-                // Try once before sleeping: a coarse OS timer can consume
-                // the whole budget in a nominal 1 ms sleep. Subsequent blocked
-                // attempts remain paced using real time, not the test clock.
+            const auto deadline = Clock::now() + std::chrono::milliseconds {10};
+            do {
                 next_datagram_retry_microseconds_ = 0U;
-                if (!flush_pending_datagrams(now_microseconds())) {
+                if (!flush_pending_datagrams(now_microseconds()))
                     return false;
+                if (pending_datagram_size_ == 0U)
+                    return true;
+                if (!retry || Clock::now() >= deadline)
+                    return false;
+                lock.unlock();
+                if (close_retry_hook_for_testing_ != nullptr) {
+                    close_retry_hook_for_testing_(
+                        close_retry_context_for_testing_);
                 }
-                if (pending_datagram_size_ != 0U) {
-                    lock.unlock();
-                    if (close_retry_hook_for_testing_ != nullptr) {
-                        close_retry_hook_for_testing_(
-                            close_retry_context_for_testing_);
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds {1});
-                    lock.lock();
-                }
-            }
-            return !broken_ && pending_datagram_size_ == 0U;
+                std::this_thread::sleep_for(std::chrono::milliseconds {1});
+                lock.lock();
+            } while (Clock::now() < deadline);
+            return false;
         };
-        const bool ack_submitted =
-            send_actions(final_ack, now) && (!pending_ack || drain());
-        if (ack_submitted && !broken_) {
+        const auto final_ack = session_.flush_acknowledgement(now);
+        if (send_actions(final_ack, now)
+            && (pending_datagram_size_ == 0U
+                || ((queued_ack || retry) && drain()))
+            && !broken_) {
+            // SHUTDOWN goes straight to the socket, with its own retry budget.
             ReliabilityActions shutdown;
             shutdown.push({.kind = ReliabilityActionKind::shutdown});
-            if (send_actions(shutdown, now_microseconds()) && pending_ack) {
+            if (send_actions(shutdown, now_microseconds())
+                && pending_datagram_size_ != 0U && retry)
                 (void)drain();
-            }
         }
     }
     statistics_.update_send_duration(
@@ -7800,8 +7811,8 @@ void ConnectionRuntime::finish_close() noexcept
     send_ready_.notify_all();
     notify_readiness();
     lock.unlock();
-    // No group lock is nested with the runtime mutex. The final FIFO drain
-    // cannot submit DATA after this point, including deferred close retries.
+    // No group lock is nested with the runtime mutex. Closing has already
+    // dropped any queued DATA and finished sending its final controls.
     if (retirement.group != SRT_INVALID_SOCK)
         GroupRegistry::instance().note_retired_member_retransmitted(
             retirement, total);

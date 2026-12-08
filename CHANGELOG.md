@@ -6,12 +6,30 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
-- FEC: when the runtime rejects one packet the filter rebuilt (for example
-  under a key that is not installed yet), the other rebuilt packets of that
-  batch are still delivered, the batch's unrecoverable losses are still
-  reported, and the rejected one is reported as lost too. Before, all three
-  were dropped, so with `arq:onreq` or `arq:never` those packets were never
-  requested again.
+- FEC: when the receiver rejects a source or reconstructed packet and the
+  connection remains open, it continues processing the other reconstructions.
+  With `arq:onreq`, the receiver can request retransmission of the rejected
+  packet and of losses the decoder reports as irrecoverable. With
+  `arq:never`, the receiver still suppresses retransmission requests.
+- Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
+  pauses segmented sends to the affected destination for 60 seconds. For
+  `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
+  Other destinations on the same socket retain segmentation, and transient
+  failures such as `ENETUNREACH` leave the cooldown unchanged.
+- Close: after the final ACK, SHUTDOWN is sent straight to the socket, as in
+  Haivision SRT. Close drops queued DATA before sending either control. If
+  the UDP send buffer is full, close retries SHUTDOWN for up to 10 ms when
+  running off the scheduler shard. If the executor cannot accept a
+  shard-initiated close, the shard attempts each control once. SHUTDOWN
+  still requires any pending final ACK to reach UDP first.
+- Coordinated multicast: the coordinator snapshot adds one
+  `retired_completions` count per member that retires an expired or
+  retry-exhausted original. `abandoned_completions` includes failed member
+  completions and pending member completions discarded at coordinator close.
+- pkg-config: a static build's `robotweax-srt.pc` now lists the C++ runtime
+  (for example `-lstdc++` or `-lc++`) in `Libs.private`, so a C program can
+  link the static library with `pkg-config --static --libs robotweax-srt`
+  and the C compiler. Before, the link failed with undefined C++ symbols.
 - Haivision SRT 1.5.7 alignment for three API results:
   - `srt_sendmsg2` rejects a non-zero `srctime` earlier than the start time
     that `srt_connection_time` reports with `SRT_EINVALMSGAPI`. Bonding

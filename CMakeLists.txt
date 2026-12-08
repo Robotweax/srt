@@ -2948,6 +2948,13 @@ set(ROBOTWEAX_SRT_PC_PRIVATE_LIBS "${CMAKE_THREAD_LIBS_INIT}")
 if(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "bcrypt")
     string(APPEND ROBOTWEAX_SRT_PC_PRIVATE_LIBS " -lbcrypt")
 endif()
+if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
+    set(ROBOTWEAX_SRT_PKGCONFIG_CXX_LIBS "" CACHE STRING
+        "Override the static pkg-config C++ runtime flags (space-separated)")
+    include(cmake/StaticPkgConfigRuntime.cmake)
+    robotweax_srt_static_pkgconfig_runtime(ROBOTWEAX_SRT_PC_CXX_RUNTIME)
+    string(APPEND ROBOTWEAX_SRT_PC_PRIVATE_LIBS " ${ROBOTWEAX_SRT_PC_CXX_RUNTIME}")
+endif()
 set(ROBOTWEAX_SRT_PC_LINK_OPTIONS "")
 if(ROBOTWEAX_SRT_BUILD_FUZZERS)
     # pkg-config consumers need the same runtimes as CMake consumers, including
