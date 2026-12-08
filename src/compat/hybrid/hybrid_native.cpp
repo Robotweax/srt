@@ -722,6 +722,15 @@ std::shared_ptr<NativeService> attach_native_control(
         c.peer_socket = runtime->peer_socket_id_;
         c.conclusions = runtime->hybrid_conclusions_;
         c.exchange.established_peer = runtime->peer_;
+        if (c.exchange.established_peer.is_ipv4_mapped_ipv6()) {
+            const auto& addr = c.exchange.established_peer.address;
+            c.exchange.established_peer = {
+                .address = {addr[12], addr[13], addr[14], addr[15]},
+                .port = c.exchange.established_peer.port,
+                .scope_id = 0,
+                .family = IpAddressFamily::ipv4,
+            };
+        }
         c.timestamp_origin_us =
             static_cast<std::uint64_t>(std::max<std::int64_t>(0,
                 std::chrono::duration_cast<std::chrono::microseconds>(

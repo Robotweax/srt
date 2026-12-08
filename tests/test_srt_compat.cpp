@@ -1271,18 +1271,38 @@ TEST(srt_compat_connect_callback_registration_validates_socket_state)
     const auto record =
         robotweax::srt::compat::SocketRegistry::instance().find(socket);
     REQUIRE(record != nullptr);
+    auto channel = std::make_shared<robotweax::srt::compat::DatagramChannel>();
+    channel->set_send_hook_for_testing(
+        [](std::span<const std::byte> bytes, robotweax::srt::Ipv4Endpoint,
+            void*) noexcept -> robotweax::srt::UdpIoResult {
+            return {.bytes_transferred = bytes.size()};
+        },
+        nullptr);
+    auto runtime = std::make_shared<robotweax::srt::compat::ConnectionRuntime>(
+        robotweax::srt::compat::ConnectionRuntime::Configuration {
+            .channel = channel,
+            .peer = robotweax::srt::Ipv4Endpoint::loopback(9'100),
+            .peer_socket_id = 42,
+            .initial_sequence = robotweax::srt::SequenceNumber {1},
+            .flow_window_packets = 64,
+            .options = record->native_options,
+        });
     {
         std::lock_guard lock(record->mutex);
         record->state = SRTS_CONNECTED;
+        record->peer_endpoint = robotweax::srt::Ipv4Endpoint::loopback(9'100);
+        record->runtime = runtime;
     }
-    REQUIRE_EQ(srt_connect_callback(socket,
-                   observe_connect_result, &observation),
-        SRT_ERROR);
-    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ECONNSOCK);
+    // Live connected sockets accept installation and clearing (matching 1.5.7).
+    REQUIRE_EQ(
+        srt_connect_callback(socket, observe_connect_result, &observation), 0);
+    REQUIRE_EQ(srt_connect_callback(socket, nullptr, nullptr), 0);
+    REQUIRE_EQ(
+        srt_connect_callback(socket, observe_connect_result, &observation), 0);
 
     REQUIRE_EQ(srt_close(socket), 0);
-    REQUIRE_EQ(srt_connect_callback(socket,
-                   observe_connect_result, &observation),
+    REQUIRE_EQ(
+        srt_connect_callback(socket, observe_connect_result, &observation),
         SRT_ERROR);
     REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVSOCK);
     REQUIRE_EQ(srt_cleanup(), 0);

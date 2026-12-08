@@ -1115,8 +1115,8 @@ typedef void srt_connect_callback_fn(
     int token);
 
 /**
- * @brief Registers or clears an outgoing connection callback.
- * @param caller Unconnected socket or group handle.
+ * @brief Registers or clears a connection setup-failure and break callback.
+ * @param caller Live socket or group handle.
  * @param callback Callback, or null to clear it.
  * @param opaque Application context passed unchanged to `callback`.
  * @return 0 on success, or `SRT_ERROR` on failure.

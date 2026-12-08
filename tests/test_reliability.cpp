@@ -917,3 +917,34 @@ TEST(receive_loss_list_single_report_uses_the_supplied_clock_for_retry)
     losses.mark_periodic_reports(1'100'000, 100'000);
     REQUIRE(losses.take_pending_report(1'100'000).has_value());
 }
+
+TEST(
+    receive_loss_list_remove_through_preserves_later_cycle_after_point_removals)
+{
+    ReceiveLossList losses {8};
+    const SequenceNumber origin {100};
+    constexpr std::uint32_t quarter = SequenceNumber::half_range / 2U;
+    const SequenceNumber step1 = origin.advanced(quarter);
+    const SequenceNumber step2 = step1.advanced(quarter);
+    const SequenceNumber step3 = step2.advanced(quarter);
+    // One full 31-bit cycle + 5 past origin (wire value 105, cycle 1).
+    const SequenceNumber cycle1 = step3.advanced(quarter + 5U);
+    REQUIRE_EQ(cycle1, SequenceNumber {105});
+
+    REQUIRE(losses.add({origin, origin}, 0));
+    REQUIRE(losses.add({step1, step1}, 0));
+    REQUIRE(losses.add({step2, step2}, 0));
+    REQUIRE(losses.add({step3, step3}, 0));
+    REQUIRE(losses.add({cycle1, cycle1}, 0));
+
+    // Removing the intermediate half-cycle anchors must not collapse cycle1's
+    // unwrapped position into cycle 0.
+    REQUIRE(losses.remove(step1).removed);
+    REQUIRE(losses.remove(step2).removed);
+    REQUIRE(losses.remove(step3).removed);
+    REQUIRE_EQ(losses.size(), 2U);
+
+    losses.remove_through(SequenceNumber {110});
+    REQUIRE_EQ(losses.size(), 1U);
+    REQUIRE(losses.contains(cycle1));
+}

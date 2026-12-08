@@ -393,7 +393,12 @@ def _describe_extension(
         "name": EXTENSION_NAMES.get(extension_type, "UNKNOWN"),
         "length_words": length_words,
     }
-    if extension_type in (1, 2) and len(content) == 12:
+    # SRT 1.6 appends an instance ID to the version, flags and latency
+    # words. The trace needs only those first three words.
+    if extension_type in (1, 2) and (
+        len(content) == 12
+        or (len(content) == 20 and _u32(content, 0) >= 0x010600)
+    ):
         result["handshake"] = {
             "srt_version": f"0x{_u32(content, 0):06x}",
             "flags": f"0x{_u32(content, 4):08x}",

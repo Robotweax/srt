@@ -63,11 +63,10 @@ MULTICAST_TOOLING_FILES = {
 }
 HYBRID_TOOLING_FILES = {
     "tools/qualify_hybrid_soak.py",
-    "tools/tests/test_qualify_hybrid_soak.py",
+    "interop/tests/test_hybrid_soak_qualification.py",
 }
 PEERAUTH_COMPAT_FILES = {
     "interop/run_peer_authentication_compat.py",
-    "interop/tests/test_peer_authentication_compat.py",
 }
 GOSRT_TOOLING_FILES = {
     "interop/run_gosrt_interop.py",
@@ -127,9 +126,11 @@ THREAD_TOKENS = {
     "group_multicast_emitter",
     "group_packet_encoder",
     "group_send_coordinator",
+    "group_unicast_budget",
     "lifecycle",
     "listener",
     "message_io",
+    "process_exit",
     "readiness",
     "registry",
     "runtime",
@@ -156,6 +157,7 @@ FUZZ_TOKENS = {
     "peer_authentication",
     "peerauth",
     "session_authentication",
+    "socket_options",
     "standby_rtt",
 }
 CRYPTO_TOKENS = (
@@ -606,6 +608,8 @@ def enable_mbedtls(change_set: ChangeSet, path: str) -> None:
         change_set.mbedtls = True
         change_set.mbedtls_macos = True
         change_set.bcrypt = True
+    elif "fork_probe" in normalized:
+        change_set.mbedtls = True
     elif any(token in normalized for token in CRYPTO_TOKENS):
         if "mbedtls" in normalized and "bcrypt" not in normalized:
             change_set.mbedtls = True

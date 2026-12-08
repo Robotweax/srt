@@ -9107,7 +9107,8 @@ TEST(compat_runtime_data_packet_publishes_elapsed_delivery_readiness_once)
     exercise_elapsed_delivery_readiness(true);
 }
 
-TEST(compat_runtime_ack_of_only_tombstones_publishes_send_capacity)
+TEST(
+    compat_runtime_live_tombstone_compaction_publishes_send_capacity_before_ack)
 {
     const auto channel = std::make_shared<DatagramChannel>();
     CapturedDatagrams output;
@@ -9137,16 +9138,24 @@ TEST(compat_runtime_ack_of_only_tombstones_publishes_send_capacity)
     for (int i = 0; i < 4; ++i)
         REQUIRE_EQ(runtime.queue_message(payload, 0, true, false, -1, 1).status,
             MessageIoStatus::success);
-    now += 2000;
-    for (int i = 0; i < 4; ++i)
-        (void)runtime.poll();
     REQUIRE(!runtime.writable());
-    REQUIRE_EQ(runtime.buffer_packet_counts().unacknowledged_send, 0U);
     assert_available_slots(0);
     ReadinessObserver observer;
     ReadinessWatch watch {observer, 42, false};
     REQUIRE(watch.bind(runtime.readiness_source()));
     const auto before = observer.arm_wait();
+    now += 1000; // At the expiry time, slots are still occupied.
+    (void)runtime.poll();
+    REQUIRE(!runtime.writable());
+    assert_available_slots(0);
+    ++now;
+    for (int i = 0; i < 4; ++i) {
+        (void)runtime.poll();
+        REQUIRE(runtime.writable());
+        assert_available_slots(i + 1);
+    }
+    REQUIRE_EQ(runtime.buffer_packet_counts().unacknowledged_send, 0U);
+    REQUIRE(observer.generation() != before);
     std::array<std::byte, 32> bytes {};
     const auto encoded = encode_acknowledgement_payload(
         {.kind = AcknowledgementKind::lite,
@@ -9161,7 +9170,9 @@ TEST(compat_runtime_ack_of_only_tombstones_publishes_send_capacity)
         peer);
     REQUIRE(runtime.writable());
     assert_available_slots(4);
-    REQUIRE(observer.generation() != before);
+    REQUIRE_EQ(runtime.queue_message(payload, 0, true, false, -1).status,
+        MessageIoStatus::success);
+    assert_available_slots(3);
 }
 
 TEST(compat_runtime_draining_group_skip_publishes_readiness_once)
@@ -10321,6 +10332,121 @@ TEST(compat_runtime_replays_the_final_listener_handshake)
     duplicate.packet.syn_cookie = 1;
     REQUIRE(!runtime.process_handshake(duplicate, peer));
     REQUIRE(take_datagrams(output).empty());
+}
+
+TEST(compat_runtime_intercepted_controls_preserve_tsbpd_wrap_epoch)
+{
+    enum class Control { conclusion, fec, key_request };
+    for (const auto control :
+        {Control::conclusion, Control::fec, Control::key_request}) {
+        const auto channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams output;
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+        const auto peer = Ipv4Endpoint::loopback(13'005);
+        const SequenceNumber first {4'000};
+        const auto origin = ConnectionRuntime::Clock::now();
+        std::uint64_t now = 1'000U;
+        SocketOptions options;
+        if (control == Control::fec) {
+            REQUIRE_EQ(options.set_packet_filter("fec,cols:2,rows:1,arq:never"),
+                Error::none);
+        }
+        const CryptoConfiguration crypto_options {
+            .passphrase = "TSBPD wrap control fixture", .key_length = 16};
+        std::shared_ptr<CryptoSession> crypto;
+        CryptoSession sender {crypto_options};
+        if (control == Control::key_request) {
+            crypto = std::make_shared<CryptoSession>(crypto_options);
+            REQUIRE_EQ(sender.start_initiator(), Error::none);
+        }
+        HandshakeAction response {.kind = HandshakeActionKind::send,
+            .packet = {.version = handshake_version_5,
+                .request = HandshakeRequest::conclusion,
+                .socket_id = 700,
+                .syn_cookie = 123U}};
+        ConnectionRuntime runtime {{.channel = channel,
+            .peer = peer,
+            .peer_socket_id = 600,
+            .initial_sequence = first,
+            .options = options,
+            .negotiated_options = {.receive_tsbpd = true,
+                .receive_delay_milliseconds = 120},
+            .origin = origin,
+            .handshake_arrival_microseconds = now,
+            .peer_handshake_timestamp = PacketTimestamp {1'000U},
+            .handshake_replay_response = response,
+            .handshake_replay_enabled = control == Control::conclusion,
+            .crypto = crypto,
+            .now_function = injected_now,
+            .now_context = &now}};
+
+        HandshakeMessage replay;
+        replay.packet = response.packet;
+        replay.packet.socket_id = 600;
+        std::array<std::byte, fec_filter_header_size + 1U> parity {};
+        REQUIRE_EQ(encode_fec_control_header({.group_index = -1}, parity),
+            Error::none);
+        constexpr std::uint64_t quarter_wrap = std::uint64_t {1} << 30U;
+        for (int step = 0; step < 9; ++step) {
+            now += quarter_wrap;
+            switch (control) {
+            case Control::conclusion:
+                REQUIRE(runtime.process_handshake(replay, peer));
+                REQUIRE_EQ(take_datagrams(output).size(), 1U);
+                break;
+            case Control::fec:
+                runtime.process_packet(
+                    {.kind = PacketKind::data,
+                        .data = {.sequence = first.next(),
+                            .message_number = 0,
+                            .boundary = MessageBoundary::solo},
+                        .payload = parity},
+                    peer);
+                break;
+            case Control::key_request:
+                runtime.process_packet(
+                    {.kind = PacketKind::control,
+                        .control = {.type = ControlType::user_defined,
+                            .subtype = key_material_request_subtype},
+                        .payload = sender.pending_key_material()},
+                    peer);
+                REQUIRE_EQ(take_datagrams(output).size(), 1U);
+                break;
+            }
+        }
+        if (control == Control::fec) {
+            REQUIRE_EQ(
+                runtime.statistics(false, true).total.receiver_filter_extra,
+                9U);
+        }
+        const std::array payload {std::byte {'w'}};
+        PacketView data {.kind = PacketKind::data,
+            .data = {.sequence = first,
+                .message_number = 1,
+                .boundary = MessageBoundary::solo,
+                .timestamp = PacketTimestamp {static_cast<std::uint32_t>(now)}},
+            .payload = payload};
+        std::array<std::byte, payload.size()> encrypted {};
+        if (control == Control::key_request) {
+            REQUIRE_EQ(sender.acknowledge_key_material(
+                           crypto->key_material_response(), false),
+                Error::none);
+            REQUIRE_EQ(sender.encrypt(
+                           first, payload, encrypted, data.data.encryption_key),
+                Error::none);
+            data.payload = encrypted;
+        }
+        runtime.process_packet(data, peer);
+        const auto due = now + 120'000U;
+        REQUIRE(runtime.next_readable_deadline());
+        now = due - 1U;
+        REQUIRE(!runtime.readable());
+        now = due;
+        std::array<std::byte, payload.size()> received {};
+        REQUIRE_EQ(runtime.receive_message(received, false, -1).status,
+            MessageIoStatus::success);
+        REQUIRE_EQ(received, payload);
+    }
 }
 
 TEST(compat_channel_reroutes_a_queued_duplicate_listener_conclusion)
@@ -11493,6 +11619,139 @@ TEST(compat_runtime_backpressure_controls_preserve_fifo_and_drain)
     REQUIRE(
         fixture.runtime->wait_for_send_drain(std::chrono::milliseconds {0}));
     REQUIRE(!fixture.runtime->broken());
+}
+
+namespace {
+struct LiveLingerFixture {
+    explicit LiveLingerFixture(
+        std::uint16_t peer_delay_ms, std::uint64_t initial_time = 100'000U)
+        : now(initial_time)
+        , runtime({.channel = channel,
+              .peer = peer,
+              .peer_socket_id = 911U,
+              .initial_sequence = SequenceNumber {700},
+              .flow_window_packets = 256,
+              .negotiated_options = {.send_tsbpd = peer_delay_ms != 0U,
+                  .peer_receive_delay_milliseconds = peer_delay_ms},
+              .origin = origin,
+              .handshake_arrival_microseconds = now,
+              .now_function = injected_now,
+              .now_context = &now})
+    {
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+    }
+
+    void send(std::int64_t source_time = 0)
+    {
+        const std::array payload {
+            std::byte {'t'}, std::byte {'a'}, std::byte {'i'}, std::byte {'l'}};
+        REQUIRE_EQ(
+            runtime.queue_message(payload, source_time, true, false, -1).status,
+            MessageIoStatus::success);
+        (void)runtime.poll();
+        const auto sent = take_datagrams(output);
+        REQUIRE(std::any_of(sent.begin(), sent.end(), [](const auto& datagram) {
+            const auto decoded = decode_packet(datagram);
+            return decoded && decoded.packet.kind == PacketKind::data;
+        }));
+    }
+
+    void acknowledge(SequenceNumber next)
+    {
+        std::array<std::byte, 4> payload {};
+        REQUIRE(encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::lite, .next_sequence = next},
+            payload));
+        runtime.process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload = payload},
+            peer);
+    }
+
+    const std::shared_ptr<DatagramChannel> channel =
+        std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    const Ipv4Endpoint peer {{192, 0, 2, 91}, 14'901};
+    const ConnectionRuntime::Clock::time_point origin =
+        ConnectionRuntime::Clock::now();
+    std::uint64_t now;
+    ConnectionRuntime runtime;
+};
+} // namespace
+
+TEST(compat_runtime_live_linger_waits_for_peer_tsbpd_window_after_final_ack)
+{
+    using namespace std::chrono_literals;
+    LiveLingerFixture live {150U};
+    REQUIRE(live.runtime.linger_drain_ready(ConnectionRuntime::Clock::now()));
+    live.send();
+    REQUIRE(!live.runtime.wait_for_send_drain(0ms));
+    live.acknowledge(SequenceNumber {701});
+    const auto after_ack = ConnectionRuntime::Clock::now();
+    REQUIRE(live.runtime.wait_for_send_drain(0ms));
+    REQUIRE(!live.runtime.linger_drain_ready(after_ack + 100ms));
+    REQUIRE(live.runtime.linger_drain_ready(after_ack + 200ms));
+
+    const std::array<std::byte, 4> shutdown_payload {};
+    live.runtime.process_packet({.kind = PacketKind::control,
+                                    .control = {.type = ControlType::shutdown},
+                                    .payload = shutdown_payload},
+        live.peer);
+    REQUIRE(live.runtime.linger_drain_ready(after_ack));
+
+    LiveLingerFixture plain {0U};
+    plain.send();
+    plain.acknowledge(SequenceNumber {701});
+    REQUIRE(plain.runtime.wait_for_send_drain(0ms));
+    REQUIRE(plain.runtime.linger_drain_ready(ConnectionRuntime::Clock::now()));
+}
+
+TEST(compat_runtime_live_linger_preserves_future_playout_across_timestamp_wrap)
+{
+    using namespace std::chrono_literals;
+    LiveLingerFixture fixture {150U, 0xffff'0000ULL};
+    const auto origin_microseconds =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            fixture.origin.time_since_epoch())
+            .count();
+    fixture.send(origin_microseconds
+        + static_cast<std::int64_t>(fixture.now + 450'000U));
+    // The later wire submission carries an earlier source timestamp.
+    fixture.now += 10'000U;
+    fixture.send();
+    fixture.acknowledge(SequenceNumber {702});
+    const auto after_ack = ConnectionRuntime::Clock::now();
+    REQUIRE(fixture.runtime.wait_for_send_drain(0ms));
+    REQUIRE(!fixture.runtime.wait_for_linger_drain(0ms));
+    REQUIRE(!fixture.runtime.linger_drain_ready(after_ack + 350ms));
+    REQUIRE(fixture.runtime.linger_drain_ready(after_ack + 750ms));
+}
+
+TEST(compat_runtime_live_linger_rechecks_send_buffer_after_concurrent_send)
+{
+    using namespace std::chrono_literals;
+    LiveLingerFixture fixture {250U};
+    fixture.send();
+    fixture.acknowledge(SequenceNumber {701});
+    REQUIRE(fixture.runtime.wait_for_send_drain(0ms));
+
+    std::promise<void> starting_wait;
+    auto linger = std::async(std::launch::async, [&] {
+        starting_wait.set_value();
+        return fixture.runtime.wait_for_linger_drain(2s);
+    });
+    starting_wait.get_future().wait();
+    REQUIRE_EQ(linger.wait_for(40ms), std::future_status::timeout);
+    fixture.now += 40'000U;
+    fixture.send();
+    // Let the first packet's playout window expire while the second packet
+    // is still unacknowledged. The close must remain pending.
+    const auto while_unacknowledged = linger.wait_for(500ms);
+    fixture.acknowledge(SequenceNumber {702});
+    REQUIRE(linger.get());
+    REQUIRE_EQ(while_unacknowledged, std::future_status::timeout);
+    REQUIRE(fixture.runtime.wait_for_send_drain(0ms));
 }
 
 TEST(compat_runtime_backpressure_close_cancels_and_permanent_errors_still_break)

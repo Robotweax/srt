@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       qualify_rebuild:
-        description: 'Run the expensive unsigned rebuild recipe explicitly (not needed before the final tag rebuild)'
+        description: 'Qualify the unsigned rebuild and run its consumers on native ARM64'
         type: boolean
         default: false
   push:
@@ -138,7 +138,7 @@ jobs:
             Write-Host "Passed $exe on native ARM64 ($env:SDK_CRYPTO_BACKEND, $env:SDK_CONFIGURATION, $($build.source))"
           }
   installer:
-    needs: build
+    needs: [build, arm64-runtime]
     runs-on: windows-latest
     timeout-minutes: 10
     strategy:
@@ -239,14 +239,16 @@ jobs:
           $record = Get-SdkInstallerProvenance installers $env:SDK_VERSION $env:GITHUB_SHA $env:GITHUB_RUN_ID
           "json=$($record | ConvertTo-Json -Compress -Depth 5)" >> $env:GITHUB_OUTPUT
   rebuild-qualification:
-    # Optional recipe diagnostics. Release qualification uses the one protected
-    # rebuild below on the final tag, after source and documentation are frozen.
+    # Unsigned qualification exercises the same rebuild and ARM64 probes as
+    # the protected release path, using artifacts from this separate producer.
     if: github.event_name == 'workflow_dispatch' && inputs.qualify_rebuild && !inputs.sign
     needs: validate
     runs-on: windows-latest
     timeout-minutes: 180
     permissions:
       contents: read
+    outputs:
+      arm64-runtime-artifact-id: ${{ steps.upload_arm64_probes.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -261,10 +263,18 @@ jobs:
         shell: pwsh
         env:
           SDK_VERSION: ${{ needs.validate.outputs.version }}
-        run: ./packaging/windows/rebuild-installers.ps1 -Revision $env:GITHUB_SHA -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild"
+        run: ./packaging/windows/rebuild-installers.ps1 -Revision $env:GITHUB_SHA -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"
       - name: Test independently rebuilt installers
         shell: pwsh
         run: ./packaging/windows/test-installers.ps1 -Installers rebuilt-installers
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_arm64_probes
+        with:
+          name: windows-sdk-qualification-arm64-probes
+          path: rebuilt-arm64-probes/
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 7
   rebuild:
     # An ordinary producer's bytes must never become signing inputs. Rebuild
     # from the exact source on a fresh protected runner with no OIDC authority.
@@ -279,6 +289,7 @@ jobs:
       contents: read
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      arm64-runtime-artifact-id: ${{ steps.upload_arm64_probes.outputs.artifact-id }}
       installer-provenance: ${{ steps.provenance.outputs.json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -299,7 +310,7 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Rebuild requires a commit on main history' }
-          ./packaging/windows/rebuild-installers.ps1 -Revision $env:GITHUB_SHA -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild"
+          ./packaging/windows/rebuild-installers.ps1 -Revision $env:GITHUB_SHA -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"
       - name: Test the rebuilt unsigned pair
         shell: pwsh
         run: ./packaging/windows/test-installers.ps1 -Installers rebuilt-installers
@@ -320,11 +331,19 @@ jobs:
           overwrite: false
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_arm64_probes
+        with:
+          name: windows-sdk-rebuilt-arm64-probes
+          path: rebuilt-arm64-probes/
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 7
   sign:
     if: >-
       (github.event_name == 'push' && github.ref_type == 'tag') ||
       (github.event_name == 'workflow_dispatch' && inputs.sign && github.ref == 'refs/heads/main')
-    needs: [validate, rebuild]
+    needs: [validate, rebuild, rebuild-arm64-runtime]
     runs-on: windows-latest
     timeout-minutes: 20
     environment: windows-release-signing
@@ -468,3 +487,47 @@ jobs:
           fi
           python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --object "$tag_object" > tag-provenance.json
           python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "$openssl" "$bcrypt" SHA256SUMS tag-provenance.json
+  rebuild-arm64-runtime:
+    name: Native ARM64 rebuilt SDK consumers
+    if: >-
+      !cancelled() &&
+      (needs.rebuild.result == 'success' || needs.rebuild-qualification.result == 'success')
+    needs: [rebuild, rebuild-qualification]
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Require independently rebuilt ARM64 probe artifact identity
+        id: probes
+        shell: pwsh
+        env:
+          ARM64_PROBE_ARTIFACT_ID: ${{ needs.rebuild.outputs.arm64-runtime-artifact-id || needs.rebuild-qualification.outputs.arm64-runtime-artifact-id }}
+        run: |
+          if ($env:ARM64_PROBE_ARTIFACT_ID -notmatch '^[1-9][0-9]*$') { throw 'Missing rebuilt ARM64 probe artifact ID' }
+          "artifact-id=$env:ARM64_PROBE_ARTIFACT_ID" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.probes.outputs.artifact-id }}
+          path: rebuilt-probes
+          merge-multiple: true
+      - name: Execute all independently rebuilt ARM64 SDK consumers
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Native ARM64 runner required' }
+          foreach ($backend in @('openssl', 'bcrypt')) {
+            foreach ($configuration in @('Debug', 'Release')) {
+              $probeDir = Join-Path $PWD "rebuilt-probes/$backend-$configuration"
+              $build = Get-Content -Raw (Join-Path $probeDir 'build.json') | ConvertFrom-Json
+              if ($build.source -ne $env:GITHUB_SHA -or $build.platform -ne 'Arm64' -or
+                  $build.configuration -ne $configuration -or
+                  $build.crypto_backend -ne $backend) {
+                throw "Unexpected rebuilt SDK probe provenance for $backend-$configuration"
+              }
+              foreach ($exe in @('consumer.exe', 'sdk-consumer.exe')) {
+                & (Join-Path $probeDir $exe)
+                if ($LASTEXITCODE -ne 0) { throw "Rebuilt $exe failed ($backend, $configuration): $LASTEXITCODE" }
+                Write-Host "Passed rebuilt $exe on native ARM64 ($backend, $configuration, $($build.source))"
+              }
+            }
+          }

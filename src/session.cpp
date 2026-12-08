@@ -243,9 +243,17 @@ Error ReliabilitySession::queue_message(std::span<const std::byte> message,
     }
     compact_sensor_retired_prefix();
     const auto initial_position = send_buffer_.next_sequence_position();
-    const auto error = send_buffer_.enqueue_message(queued,
-        next_message_number_, timestamp, peer_socket_id_, in_order,
-        enqueue_microseconds, expiration_microseconds);
+    auto error = send_buffer_.enqueue_message(queued, next_message_number_,
+        timestamp, peer_socket_id_, in_order, enqueue_microseconds,
+        expiration_microseconds);
+    if (error == Error::buffer_too_small
+        && reliability_mode_ == ReliabilityMode::live && !is_sensor_profile_
+        && send_buffer_.has_retained_drop()) {
+        compact_file_retired_prefix(true);
+        error = send_buffer_.enqueue_message(queued, next_message_number_,
+            timestamp, peer_socket_id_, in_order, enqueue_microseconds,
+            expiration_microseconds);
+    }
     if (error == Error::none) {
         npd_deleted_units_ += encoded.null_units;
         if (live_rate_controller_.has_value()) {
@@ -290,9 +298,17 @@ Error ReliabilitySession::queue_group_message(
         return Error::invalid_state;
     }
     const auto initial_position = send_buffer_.next_sequence_position();
-    const Error error = send_buffer_.enqueue_message(message,
-        normalized_message, timestamp, peer_socket_id_, in_order,
-        enqueue_microseconds, expiration_microseconds);
+    Error error = send_buffer_.enqueue_message(message, normalized_message,
+        timestamp, peer_socket_id_, in_order, enqueue_microseconds,
+        expiration_microseconds);
+    if (error == Error::buffer_too_small
+        && reliability_mode_ == ReliabilityMode::live && !is_sensor_profile_
+        && send_buffer_.has_retained_drop()) {
+        compact_file_retired_prefix(true);
+        error = send_buffer_.enqueue_message(message, normalized_message,
+            timestamp, peer_socket_id_, in_order, enqueue_microseconds,
+            expiration_microseconds);
+    }
     if (error == Error::none) {
         if (live_rate_controller_.has_value()) {
             const auto packets =
@@ -800,12 +816,20 @@ void ReliabilitySession::append_pending_loss_report(ReliabilityActions& actions,
     }
 }
 
-void ReliabilitySession::compact_file_retired_prefix() noexcept
+void ReliabilitySession::compact_file_retired_prefix(bool force_live) noexcept
 {
-    // A File peer cannot ACK an expired, never-transmitted tail until later
-    // DATA establishes its send horizon. Free the slots for that DATA and
-    // retain the named contiguous range for recovery if the DROPREQ is lost.
-    if (reliability_mode_ != ReliabilityMode::file || !message_api_
+    // A peer cannot ACK an expired, never-transmitted tail until later DATA
+    // establishes its send horizon. Free the slots for that DATA and retain
+    // the named contiguous range for recovery if the DROPREQ is lost.
+    const bool file_message_mode =
+        reliability_mode_ == ReliabilityMode::file && message_api_;
+    // Once pressure starts Live compaction, keep reclaiming the contiguous
+    // prefix until it is acknowledged, even after the first slot opens.
+    const bool standard_live_mode = reliability_mode_ == ReliabilityMode::live
+        && !is_sensor_profile_
+        && (force_live || send_buffer_.available() == 0U
+            || file_retired_prefix_.has_value());
+    if ((!file_message_mode && !standard_live_mode)
         || !send_buffer_.has_retained_drop())
         return;
     std::uint32_t message_number = 0;
@@ -821,6 +845,10 @@ void ReliabilitySession::compact_file_retired_prefix() noexcept
         file_retired_prefix_->sequences.last = prefix->last;
     } else {
         file_retired_prefix_ = DropRequest {message_number, *prefix};
+    }
+    if (standard_live_mode) {
+        if (const auto gap = send_buffer_.last_retired_group_gap())
+            compacted_group_gap_ = gap;
     }
     send_buffer_.release_retired_prefix();
     // Keep the last actual peer window and its ACK number for ordered updates.
@@ -1653,6 +1681,9 @@ ReliabilityProcessResult ReliabilitySession::receive(
             && acknowledged.distance_from(file_retired_prefix_->sequences.last)
                 > 0)
             file_retired_prefix_.reset();
+        if (compacted_group_gap_
+            && acknowledged.distance_from(*compacted_group_gap_) > 0)
+            compacted_group_gap_.reset();
         if (sensor_retired_prefix_.has_value()) {
             const auto boundary = acknowledged;
             if (boundary.distance_from(sensor_retired_prefix_->last) > 0) {
@@ -2060,6 +2091,10 @@ ReliabilitySession::next_sender_retirement_deadline() const noexcept
 {
     std::optional<std::uint64_t> deadline =
         send_buffer_.next_expiration_microseconds();
+    if (deadline.has_value()
+        && *deadline < (std::numeric_limits<std::uint64_t>::max)()) {
+        *deadline += 1U;
+    }
     if (is_sensor_profile_
         && (send_buffer_.has_retained_drop()
             || sensor_retired_prefix_.has_value())
@@ -2085,6 +2120,14 @@ void ReliabilitySession::enable_tsbpd(
 {
     tsbpd_clock_.emplace(handshake_arrival_microseconds,
         handshake_timestamp, delay_microseconds);
+}
+
+void ReliabilitySession::observe_idle_control_arrival(
+    std::uint64_t now_microseconds) noexcept
+{
+    if (tsbpd_clock_.has_value()) {
+        tsbpd_clock_->observe_idle_arrival(now_microseconds);
+    }
 }
 
 namespace {
@@ -2280,9 +2323,9 @@ Error ReliabilitySession::apply_peer_drop_range(SequenceRange range,
             return error;
         }
         result.receiver_drop_packets += newly_dropped;
-        if (reliability_mode_ == ReliabilityMode::file && message_api_
-            && receive_buffer_.next_ack_sequence() != ack_before)
-            timer_scheduler_.on_receive_buffer_released(now_microseconds, true);
+        if (receive_buffer_.next_ack_sequence() != ack_before)
+            timer_scheduler_.on_receive_buffer_released(now_microseconds,
+                reliability_mode_ == ReliabilityMode::file && message_api_);
     }
     // Retire losses in the applied range, including any identified prefix.
     if (!receive_loss_list_.remove_range(range)

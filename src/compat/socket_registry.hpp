@@ -80,6 +80,8 @@ struct SocketRecord {
     std::shared_ptr<ListenerRuntime> listener_runtime;
     std::shared_ptr<ConnectHandshakeOperation> connect_handshake_operation;
     std::shared_ptr<ConnectionBreakCallback> break_callback;
+    // A replaced terminal invocation can still be executing user code.
+    std::shared_ptr<ConnectionBreakCallback> retiring_break_callback;
     std::thread connect_worker;
     IpEndpoint local_endpoint{};
     IpEndpoint peer_endpoint{};
@@ -120,6 +122,7 @@ struct SocketRecord {
     bool has_connected_local_endpoint = false;
     bool has_peer_endpoint = false;
     bool listen_callback_active = false;
+    bool callback_retire_deferred = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     // Explicit private AG1 registration only; ordinary children reserve no slots.
     std::shared_ptr<ag1::ListenerObserver> ag1_observer;
@@ -205,6 +208,7 @@ public:
     // keep the object alive without retaining it in the public registry.
     void retire_closed(const std::shared_ptr<SocketRecord>& record) noexcept;
     void clear() noexcept;
+    void complete_deferred_callback_retire(SRTSOCKET socket) noexcept;
 
 private:
     friend class ProcessOwned<SocketRegistry>;

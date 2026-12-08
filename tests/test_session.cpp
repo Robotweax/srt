@@ -8741,3 +8741,148 @@ TEST(reliability_actions_lazy_storage_copies_and_assigns_cleanly)
     REQUIRE_EQ(single_copy.size, 0U);
     REQUIRE_EQ(single_copy.loss_range_storage_size, 0U);
 }
+
+TEST(session_standard_live_compacts_tombstone_full_ring_and_acks_immediate_drop)
+{
+    const SequenceNumber initial {400};
+    ReliabilitySession sender {{.local_initial_sequence = initial,
+        .peer_initial_sequence = SequenceNumber {1},
+        .peer_socket_id = 55,
+        .send_capacity_packets = 4,
+        .receive_capacity_packets = 16,
+        .maximum_payload_size = 4}};
+    ReliabilitySession receiver {{.local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = initial,
+        .peer_socket_id = 44,
+        .send_capacity_packets = 16,
+        .receive_capacity_packets = 16,
+        .maximum_payload_size = 4}};
+    sender.configure_live({.receive_tsbpd = false,
+                              .too_late_packet_drop = false,
+                              .sender_too_late_packet_drop = false,
+                              .receive_delay_milliseconds = 20},
+        0, PacketTimestamp {0});
+    receiver.configure_live({.receive_tsbpd = false,
+                                .too_late_packet_drop = false,
+                                .sender_too_late_packet_drop = false,
+                                .receive_delay_milliseconds = 20},
+        0, PacketTimestamp {0});
+
+    const std::array<std::byte, 2> msg {std::byte {0x11}, std::byte {0x22}};
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        REQUIRE_EQ(sender.queue_message(
+                       msg, PacketTimestamp {10U + i}, true, 10U, 50U),
+            Error::none);
+    }
+    REQUIRE_EQ(sender.send_buffer().available(), 0U);
+    REQUIRE_EQ(*sender.next_sender_retirement_deadline(), 51U);
+
+    // Expiring all four never-transmitted messages must compact the tombstone
+    // prefix so standard SRTT_LIVE does not deadlock at available() == 0.
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        REQUIRE_EQ(sender.drop_expired_sender_message(51U).size, 1U);
+    }
+    REQUIRE_EQ(sender.send_buffer().available(), 4U);
+
+    // Enqueue and deliver fresh DATA past the compacted prefix; receiver NAKs
+    // the missing prefix, receives the retained DROPREQ, and schedules an ACK.
+    REQUIRE_EQ(sender.queue_message(msg, PacketTimestamp {99U}, true, 60U),
+        Error::none);
+    const auto fresh = sender.next_data_packet(60U);
+    REQUIRE(fresh.has_value());
+    REQUIRE_EQ(fresh->header.sequence, initial.advanced(4));
+
+    // Clear initial periodic ACK dirtiness before gap + immediate DROPREQ.
+    (void)receiver.poll_timers(10'000U);
+    const auto gap = receiver.receive(view_of(*fresh), 10'100U);
+    REQUIRE(gap);
+    REQUIRE_EQ(gap.actions.size, 1U);
+    REQUIRE_EQ(gap.actions.values[0].kind, ReliabilityActionKind::loss_report);
+
+    std::array<std::byte, 64> wire {};
+    const auto nak_reply =
+        sender.receive(encode_and_decode(gap.actions.values[0], wire), 10'200U);
+    REQUIRE(nak_reply);
+    REQUIRE_EQ(nak_reply.actions.size, 1U);
+    REQUIRE_EQ(
+        nak_reply.actions.values[0].kind, ReliabilityActionKind::drop_request);
+    REQUIRE_EQ(nak_reply.actions.values[0].drop.sequences.first, initial);
+    REQUIRE_EQ(
+        nak_reply.actions.values[0].drop.sequences.last, initial.advanced(3));
+
+    // Consume periodic ACK before applying the immediate DROPREQ so only
+    // apply_peer_drop_range advancing next_ack_sequence can dirty the ACK timer.
+    (void)receiver.poll_timers(20'200U);
+    REQUIRE(receiver.receive(
+        encode_and_decode(nak_reply.actions.values[0], wire), 20'300U));
+    const auto ack_actions = receiver.poll_timers(30'300U);
+    REQUIRE(ack_actions.size > 0U);
+    REQUIRE_EQ(
+        ack_actions.values[0].kind, ReliabilityActionKind::acknowledgement);
+    REQUIRE_EQ(ack_actions.values[0].acknowledgement.next_sequence,
+        initial.advanced(5));
+}
+
+TEST(session_live_compaction_preserves_unacknowledged_group_recovery_gaps)
+{
+    const SequenceNumber first {SequenceNumber::mask};
+    const std::array payload {std::byte {1}};
+    for (const bool submitted : {false, true}) {
+        ReliabilitySession session {{.local_initial_sequence = first,
+            .peer_initial_sequence = SequenceNumber {1},
+            .peer_socket_id = 55,
+            .send_capacity_packets = 2,
+            .receive_capacity_packets = 16,
+            .maximum_payload_size = 64}};
+        session.configure_live({.receive_tsbpd = false,
+                                   .too_late_packet_drop = false,
+                                   .sender_too_late_packet_drop = false,
+                                   .receive_delay_milliseconds = 20},
+            0, PacketTimestamp {0});
+        for (std::uint32_t index = 0; index != 2U; ++index) {
+            const DataHeader header {.sequence = first.advanced(index),
+                .message_number = index + 1U,
+                .boundary = MessageBoundary::solo,
+                .in_order = true,
+                .destination_socket_id = 0x40000007U};
+            REQUIRE_EQ(session.import_group_original(header, payload,
+                           payload.size(), CryptoMode::automatic, 10U,
+                           index == 0U && submitted ? 50U : 0U),
+                Error::none);
+        }
+        const auto token =
+            session.send_buffer().group_original_submission(first);
+        REQUIRE(token);
+        if (submitted) {
+            REQUIRE(session.note_group_original_submitted(*token, 20U));
+        } else {
+            REQUIRE(session.expire_unsubmitted_group_original(*token, 50U));
+        }
+        REQUIRE_EQ(session.drop_expired_sender_message(51U).size, 1U);
+        REQUIRE_EQ(session.send_buffer().first_sequence(), first.next());
+        const auto next = first.advanced(2U);
+        if (submitted) {
+            REQUIRE_EQ(session.group_recovery(next, false).error,
+                Error::invalid_state);
+            REQUIRE_EQ(
+                session.group_recovery(next, true).error, Error::invalid_state);
+            std::array<std::byte, 64> wire {};
+            ReliabilityAction ack {
+                .kind = ReliabilityActionKind::acknowledgement,
+                .acknowledgement = {
+                    .kind = AcknowledgementKind::lite, .next_sequence = first}};
+            REQUIRE(session.receive(encode_and_decode(ack, wire), 52U));
+            REQUIRE_EQ(session.group_recovery(next, false).error,
+                Error::invalid_state);
+            ack.acknowledgement.next_sequence = first.next();
+            REQUIRE(session.receive(encode_and_decode(ack, wire), 53U));
+        }
+        const auto recovered = session.group_recovery(next, true);
+        REQUIRE_EQ(recovered.error, Error::none);
+        REQUIRE_EQ(recovered.originals, 1U);
+        const auto pending =
+            session.send_buffer().first_pending_group_unicast();
+        REQUIRE(pending);
+        REQUIRE_EQ(pending->header.sequence, first.next());
+    }
+}

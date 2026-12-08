@@ -11,19 +11,50 @@ version returned by `srt_getversion()`.
   delay, so on one host every connection moved its delivery clock by about
   0.15 to 0.85 ms some 1000 packets in, and a receiver stall of a few seconds
   moved it by up to 5 ms. Relays forwarding `srctime` passed each move on.
-  The tracer now uses each window's lower envelope, takes the first window as
-  its reference, ignores changes up to 250 µs, and takes no RTT term, whose
-  smoothed value a stall inflates for seconds. Real drift and lasting path
+  The tracer now uses each window's lower envelope, learns its reference from
+  two startup windows, and requires two windows to confirm a rise. It ignores
+  changes up to 250 µs and omits the RTT term, which a stall can inflate for
+  seconds. Real drift and lasting path
   changes are still corrected within the existing 5 ms per window and
   1000 ppm bounds.
-
-- Session authentication: fix wrong HMAC-SHA256 tags with early OpenSSL 3.0
-  releases (3.0.2, as shipped by Ubuntu 22.04). The reusable keyed HMAC
-  context added by the hot-path optimizations is restarted with a null key,
-  which those releases accept without restarting the HMAC; every tag after
-  the first was wrong, so authenticated FEC parity and ACP1 control packets
-  were refused. The OpenSSL backend now probes this once and uses the
-  one-shot HMAC where the restart does not work.
+- **Breaking change — `srt_connect_callback` contract aligned with Haivision SRT
+  1.5.7 ([#551](https://github.com/Robotweax/srt/pull/551)):** the callback now
+  fires only on asynchronous connection setup failure and when an established
+  connection breaks (`SRT_ECONNLOST`), and no longer fires on non-blocking
+  connect `SRT_SUCCESS` or local `srt_close` cancellation. Applications that
+  previously awaited non-blocking connect completion through
+  `srt_connect_callback` should watch for `SRT_EPOLL_OUT | SRT_EPOLL_ERR` and
+  use `srt_getsockstate` to confirm `SRTS_CONNECTED` before proceeding. A failed
+  connection can also report `SRT_EPOLL_OUT`.
+- Path MTU / Don't-Fragment options and RTP-over-SRT tooling
+  ([#562](https://github.com/Robotweax/srt/pull/562)): add
+  `SRTO_ROBOTWEAX_DONTFRAG` (`0x01000024`), read-only `SRTO_ROBOTWEAX_PMTU_STATS`
+  (`0x01000025`) returning `ROBOTWEAX_SRT_PMTU_STATS_V1`,
+  RTP validation in `robotweax_srt_udp_bridge` with `--payload-format rtp`
+  (RFC 3550 and RFC 2250 MPEG-TS framing), and the
+  [RTP-over-SRT guide](docs/rtp-over-srt.md).
+- Hot-path, sharded-registry, and coordinated-multicast optimizations
+  ([#535](https://github.com/Robotweax/srt/pull/535),
+  [#547](https://github.com/Robotweax/srt/pull/547),
+  [#552](https://github.com/Robotweax/srt/pull/552),
+  [#559](https://github.com/Robotweax/srt/pull/559),
+  [#563](https://github.com/Robotweax/srt/pull/563),
+  [#565](https://github.com/Robotweax/srt/pull/565),
+  [#567](https://github.com/Robotweax/srt/pull/567)): shard `SocketRegistry`
+  into 32 lock stripes with atomic cross-shard `srt_cleanup` detachment, pair
+  `ReadinessWatch` registration and `ReadinessSignal::notify` with `seq_cst`
+  fences, preserve loss-list ranges across 31-bit sequence cycles, preserve
+  inline entries when `GroupIoSnapshotBuffer` spills to heap, and reuse the
+  lowest idle `GroupPacketEncoder` slot while zeroizing unencrypted staging
+  bytes after `commit()`.
+- Session authentication ([#540](https://github.com/Robotweax/srt/pull/540)):
+  fix wrong HMAC-SHA256 tags with early OpenSSL 3.0 releases (3.0.2, as shipped
+  by Ubuntu 22.04). The reusable keyed HMAC context added by the hot-path
+  optimizations is restarted with a null key, which those releases accept
+  without restarting the HMAC; every tag after the first was wrong, so
+  authenticated FEC parity and ACP1 control packets were refused. The OpenSSL
+  backend now probes this once and uses the one-shot HMAC where the restart does
+  not work.
 - Epoll: a closed socket or group no longer reports `SRT_EPOLL_ERR` on every
   wait for ever. Its subscription reports the error once, if it watches for
   errors, and is then removed, close to Haivision SRT 1.5.7, which removes it
@@ -65,12 +96,14 @@ version returned by `srt_getversion()`.
   retries do not reset this timer. Before the caller's proof the listener
   sends at most three times the bytes it received. A `PEERAUTH=OPTIONAL` listener can
   admit unauthenticated setups beside pending authenticated ones.
-- Transport ([#497](https://github.com/Robotweax/srt/pull/497)): DATA packets
-  with an empty payload are rejected. A receiver that reopens a zero flow
-  window repeats its Full ACK until the sender has seen it. A File sender
-  limited by its congestion window sleeps instead of polling. In File stream
-  mode an in-window DROPREQ for missing data breaks the connection, because
-  the stream cannot continue; see [File mode](docs/file-mode.md).
+- Transport ([#497](https://github.com/Robotweax/srt/pull/497),
+  [#527](https://github.com/Robotweax/srt/pull/527)): DATA packets with an empty
+  payload are rejected. A receiver repeats its unacknowledged Full ACK whenever
+  the sender's usable flow window may be spent, not only after an explicit
+  zero-window advertisement. A File sender limited by its congestion window
+  sleeps instead of polling. In File stream mode an in-window DROPREQ for
+  missing data breaks the connection, because the stream cannot continue; see
+  [File mode](docs/file-mode.md).
 - Encryption ([#498](https://github.com/Robotweax/srt/pull/498)): an AES-GCM
   receiver no longer moves its replay position for a packet outside the
   receive window. A standby Backup member keeps its key position in step with
@@ -113,6 +146,69 @@ version returned by `srt_getversion()`.
 - File stream mode: when a DROPREQ for missing data breaks the connection,
   the receiver makes one best-effort attempt to send SHUTDOWN. A peer that
   receives it can detect the break before its idle timeout ([#523](https://github.com/Robotweax/srt/pull/523)).
+- Epoll, setup, and shared-library packaging
+  ([#522](https://github.com/Robotweax/srt/pull/522),
+  [#524](https://github.com/Robotweax/srt/pull/524),
+  [#525](https://github.com/Robotweax/srt/pull/525),
+  [#528](https://github.com/Robotweax/srt/pull/528),
+  [#529](https://github.com/Robotweax/srt/pull/529)): match `1.5.7`
+  `srt_epoll_wait` argument handling when an output array or count is omitted or
+  negative; make `noexcept` setup candidate lists safe under allocation failure;
+  avoid requiring transitive crypto CMake packages when consuming the shared
+  library; preserve group I/O waiter deadlines across spurious wakes; and hold
+  the receive lock across scheduled receive slices.
+- Handshake negotiation and authenticated setup
+  ([#542](https://github.com/Robotweax/srt/pull/542),
+  [#548](https://github.com/Robotweax/srt/pull/548)): negotiate HSv5 listener
+  `CONCLUSION` MSS as `min(local_mss, caller_mss)`, and preserve negotiated
+  `CONCLUSION` parameters through authenticated `AGREEMENT` across
+  `SESSIONAUTH`, experimental `ACP1`, and Rendezvous.
+- Short message reads ([#550](https://github.com/Robotweax/srt/pull/550),
+  [#573](https://github.com/Robotweax/srt/pull/573)): in File Message mode
+  with TSBPD disabled, a short buffer receives the prefix that fits and consumes
+  the entire message. LiveCC message receives and TSBPD-enabled message
+  receives require a buffer at least as large as the configured maximum
+  payload. Group receives use the selected member's limit, including for
+  messages retained after that member closes.
+  A buffer below the limit returns `SRT_EINVALMSGAPI` and leaves the message
+  queued. Once the buffer meets the limit, an oversized message is truncated
+  to the buffer and consumed.
+- Reliability, timing, and statistics
+  ([#541](https://github.com/Robotweax/srt/pull/541),
+  [#543](https://github.com/Robotweax/srt/pull/543),
+  [#545](https://github.com/Robotweax/srt/pull/545),
+  [#546](https://github.com/Robotweax/srt/pull/546),
+  [#549](https://github.com/Robotweax/srt/pull/549),
+  [#553](https://github.com/Robotweax/srt/pull/553),
+  [#558](https://github.com/Robotweax/srt/pull/558)): drive receiver periodic NAKs
+  from local `SRTO_NAKREPORT` and sender fast-retransmit RTO from the peer flag;
+  compact expired File Message tombstone prefixes and wake blocked senders across
+  31-bit wrap; sample monotonic protocol packet time under
+  `ConnectionRuntime::mutex_`; advance TSBPD wrap epochs on control-only
+  arrivals without drift poisoning; enforce the `1.5.7` response-expiration
+  floor on `SRTO_PEERIDLETIMEO` and guard zero peer-idle horizons during key
+  rotation; and report `byteAvailSndBuf` from usable `send_buffer.available() *
+  byteMSS`.
+- Platform, crypto, groups, Hybrid, AG1, and release qualification
+  ([#544](https://github.com/Robotweax/srt/pull/544),
+  [#554](https://github.com/Robotweax/srt/pull/554),
+  [#555](https://github.com/Robotweax/srt/pull/555),
+  [#556](https://github.com/Robotweax/srt/pull/556),
+  [#557](https://github.com/Robotweax/srt/pull/557),
+  [#560](https://github.com/Robotweax/srt/pull/560),
+  [#561](https://github.com/Robotweax/srt/pull/561),
+  [#564](https://github.com/Robotweax/srt/pull/564),
+  [#566](https://github.com/Robotweax/srt/pull/566),
+  [#570](https://github.com/Robotweax/srt/pull/570),
+  [#571](https://github.com/Robotweax/srt/pull/571)): treat recoverable Winsock
+  UDP receive errors (`WSAECONNRESET`, `WSAENETRESET`) as transient on shared
+  channels; reject inherited Mbed TLS DRBG state after `fork`; map
+  `GroupPacketEncoder` allocation failures to `SRT_ENOBUF` and retire
+  expired/retry-exhausted coordinated-multicast originals via `DROPREQ` without
+  detaching healthy members; serialize concurrent `ag1::PreparedWatch::close()`,
+  `hybrid::NativeService` cleanup, AG1 incumbent slot revalidation, and AG1
+  runtime edge cases; verify tag-matched packaging source manifests; and add
+  Win32 and native ARM64 Windows SDK consumer probes.
 
 ## 0.3.7 — Supported opt-ins and transport fixes
 

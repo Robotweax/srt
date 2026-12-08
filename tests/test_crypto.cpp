@@ -494,6 +494,53 @@ TEST(crypto_provider_matches_pbkdf2_rfc6070_and_rfc3394)
         Error::none);
     REQUIRE_EQ(unwrapped_size, plaintext.size());
     REQUIRE_EQ(unwrapped, plaintext);
+
+    // One-register (8B wrap / 16B unwrap) inputs fail with cryptographic_failure
+    // across all backends; empty wrap / <16B unwrap fail with invalid_key_material.
+    std::array<std::byte, 8> single_register {};
+    std::array<std::byte, 16> short_wrapped {};
+    std::size_t short_written = 0;
+    REQUIRE_EQ(
+        provider.wrap_key(kek, single_register, short_wrapped, short_written),
+        Error::cryptographic_failure);
+    REQUIRE_EQ(
+        provider.unwrap_key(kek, short_wrapped, single_register, short_written),
+        Error::cryptographic_failure);
+    REQUIRE_EQ(provider.unwrap_key(
+                   kek, single_register, single_register, short_written),
+        Error::invalid_key_material);
+}
+
+TEST(crypto_session_clear_passthrough_supports_overlapping_spans)
+{
+    CryptoSession clear_session {CryptoConfiguration {}};
+    const std::array original {std::byte {1}, std::byte {2}, std::byte {3},
+        std::byte {4}, std::byte {5}, std::byte {6}, std::byte {7},
+        std::byte {8}};
+    constexpr std::size_t count = 6;
+    for (const std::size_t source_offset : {0U, 2U}) {
+        for (const std::size_t destination_offset : {0U, 2U}) {
+            auto expected = original;
+            std::copy_n(original.begin() + source_offset, count,
+                expected.begin() + destination_offset);
+            auto bytes = original;
+            auto source = std::span {bytes}.subspan(source_offset, count);
+            auto destination =
+                std::span {bytes}.subspan(destination_offset, count);
+            EncryptionKey key = EncryptionKey::even;
+            REQUIRE_EQ(clear_session.encrypt(
+                           SequenceNumber {1}, source, destination, key),
+                Error::none);
+            REQUIRE_EQ(key, EncryptionKey::none);
+            REQUIRE_EQ(bytes, expected);
+
+            bytes = original;
+            REQUIRE_EQ(clear_session.decrypt(EncryptionKey::none,
+                           SequenceNumber {1}, source, destination),
+                Error::none);
+            REQUIRE_EQ(bytes, expected);
+        }
+    }
 }
 
 TEST(crypto_provider_matches_the_nist_aes_ctr_vector)

@@ -540,10 +540,11 @@ reliable ordered-message profile with FileCC, no TSBPD, and a distinct
 `SRTO_MESSAGEAPI` may select message
 extraction before connection; the STREAM handshake flag is derived from that
 same value. `SRTO_LINGER` accepts `struct linger`: live mode defaults to
-`{0, 0}`, file mode to `{1, 180}`, and synchronous close waits for send-buffer
-drain up to that deadline. With `SRTO_SNDSYN=false`, close returns in
-`SRTS_CLOSING` and a shared lifecycle worker completes the close after drain or
-deadline. `SRTO_LOSSMAXTTL` is a nonnegative, runtime-mutable `int32_t`.
+`{0, 0}` and file mode to `{1, 180}`. Synchronous close waits for send-buffer
+drain within that deadline. With linger enabled, a Live TSBPD sender also
+allows time for peer playout within the same deadline. With `SRTO_SNDSYN=false`,
+close returns in `SRTS_CLOSING` and a shared lifecycle worker waits for the
+same conditions. `SRTO_LOSSMAXTTL` is a nonnegative, runtime-mutable `int32_t`.
 Its default of zero reports new gaps immediately. A positive value enables
 packet-count-based Fresh-Loss aging and bounds the adaptive receive reorder
 tolerance; it does not initialize the current tolerance to the bound.

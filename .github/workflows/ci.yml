@@ -548,6 +548,26 @@ jobs:
                 -o "$RUNNER_TEMP/srt-timing-$sdk-$pacing.o"
             done
           done
+      - name: Compile Win32 and ARM64 library targets with warnings as errors
+        if: runner.os == 'Windows' && needs.changes.outputs.cpp == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($arch in 'Win32', 'ARM64') {
+            $buildDir = "portable-$arch"
+            cmake -S . -B $buildDir -A $arch `
+              -DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt `
+              -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON `
+              -DROBOTWEAX_SRT_WARNINGS_AS_ERRORS=ON `
+              -DENABLE_AEAD_API_PREVIEW=ON `
+              -DROBOTWEAX_SRT_BUILD_TESTS=OFF `
+              -DROBOTWEAX_SRT_BUILD_TOOLS=OFF `
+              -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF `
+              -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
+            if ($LASTEXITCODE -ne 0) { throw "Configure failed for $arch" }
+            cmake --build $buildDir --config Release --parallel 4 --target robotweax_srt
+            if ($LASTEXITCODE -ne 0) { throw "Build failed for $arch" }
+          }
       - name: Configure
         run: >-
           cmake -S . -B build
@@ -2181,7 +2201,7 @@ jobs:
           c++ -std=c++17 -O2
           -DROBOTWEAX_SRT_REFERENCE_DIAGNOSTICS=1
           interop/api_peer.cpp
-          -Ireference-srt/srtcore -Ireference-build
+          -Ireference-srt/srtcore -Ireference-srt/logging -Ireference-build
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-api-peer
       - name: Build reference many-socket scalability peer locally
@@ -2189,14 +2209,14 @@ jobs:
         run: >-
           c++ -std=c++17 -O2
           benchmarks/scalability_peer.cpp
-          -Ireference-srt/srtcore -Ireference-build
+          -Ireference-srt/srtcore -Ireference-srt/logging -Ireference-build
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-scalability-peer
       - name: Build public reference shared-binding peer locally
         if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           c++ -std=c++17 -O2 interop/binding_peer.cpp
-          -Ireference-srt/srtcore -Ireference-build
+          -Ireference-srt/srtcore -Ireference-srt/logging -Ireference-build
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-binding-peer
       - name: Build Haivision v1.5.6 security-profile peer locally
@@ -2231,7 +2251,7 @@ jobs:
         if: contains(format(' {0} ', matrix.profiles), ' handshake ')
         run: >-
           c++ -std=c++17 -O2 -DROBOTWEAX_SRT_REFERENCE_GROUP_RECEIVE=1 interop/group_peer.cpp
-          -Ireference-srt/srtcore -Ireference-build
+          -Ireference-srt/srtcore -Ireference-srt/logging -Ireference-build
           reference-build/libsrt.a -lcrypto -lpthread -ldl
           -o reference-group-peer
       - name: Run bidirectional HSv5 interoperability test
