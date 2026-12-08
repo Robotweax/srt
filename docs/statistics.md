@@ -114,8 +114,11 @@ Sender and receiver queue state use fixed-size samplers. Moving averages are
 time-weighted over a one-second window; a long sampling gap restarts the
 average from current state.
 
-- `srt_bstats` and `srt_bistats(..., instantaneous = 0)` report moving values.
-- `srt_bistats(..., instantaneous = 1)` reports current queue state.
+- `srt_bstats` and `srt_bistats(..., instantaneous = 0)` report moving values,
+  except `byteAvailSndBuf`, which always reports instantaneous usable
+  send-buffer capacity (`send_buffer.available() * byteMSS`) so unacknowledged
+  sender drop tombstones are reflected accurately;
+- `srt_bistats(..., instantaneous = 1)` reports current queue state;
 - sender buffer bytes include DATA wire overhead;
 - receiver buffer bytes report retained application payload; and
 - a nonempty one-packet send buffer reports at least 1 ms of buffered time.

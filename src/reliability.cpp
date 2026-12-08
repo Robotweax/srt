@@ -108,6 +108,13 @@ std::size_t ReceiveLossList::lower_bound(SequenceNumber sequence) const noexcept
 
 namespace {
 
+constexpr std::uint64_t initial_loss_position = std::uint64_t {1} << 62;
+
+[[nodiscard]] std::uint64_t range_span(SequenceRange range) noexcept
+{
+    return static_cast<std::uint64_t>(range.last.distance_from(range.first));
+}
+
 [[nodiscard]] bool range_contains(
     SequenceRange range, SequenceNumber value) noexcept
 {
@@ -212,13 +219,21 @@ bool ReceiveLossList::add_all(
     }
 
     for (const auto& range : ranges) {
-        if (size_ != 0U && single_epoch_) {
-            SequenceNumber origin {};
-            single_epoch_ = shares_single_sequence_origin(entries_[0].range,
-                entries_[size_ - 1U].range, range, range, origin);
+        std::uint64_t position = initial_loss_position;
+        if (size_ != 0U) {
+            const auto& previous = entries_[size_ - 1U];
+            position = previous.position + range_span(previous.range)
+                + static_cast<std::uint64_t>(
+                    range.first.distance_from(previous.range.last));
+            if (single_epoch_) {
+                SequenceNumber origin {};
+                single_epoch_ = shares_single_sequence_origin(
+                    entries_[0].range, previous.range, range, range, origin);
+            }
         }
         entries_[size_] = {
             .range = range,
+            .position = position,
             .ttl = initial_ttl,
             .fresh = initial_ttl != 0U,
             .initial_report_pending = initial_ttl == 0U,
@@ -277,12 +292,30 @@ void ReceiveLossList::insert_disjoint(
             ++position;
         }
     }
+    std::uint64_t unwrapped = initial_loss_position;
+    if (size_ != 0U) {
+        if (keep_single_epoch) {
+            unwrapped = static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(entries_[0].position)
+                + range.first.distance_from(entries_[0].range.first));
+        } else if (position < size_) {
+            unwrapped = entries_[position].position
+                - static_cast<std::uint64_t>(
+                    entries_[position].range.first.distance_from(range.first));
+        } else {
+            const auto& previous = entries_[size_ - 1U];
+            unwrapped = previous.position + range_span(previous.range)
+                + static_cast<std::uint64_t>(
+                    range.first.distance_from(previous.range.last));
+        }
+    }
     single_epoch_ = keep_single_epoch;
     for (std::size_t source = size_; source > position; --source) {
         entries_[source] = entries_[source - 1U];
     }
     entries_[position] = {
         .range = range,
+        .position = unwrapped,
         .ttl = initial_ttl,
         .fresh = initial_ttl != 0U,
         .initial_report_pending = initial_ttl == 0U,
@@ -379,6 +412,9 @@ bool ReceiveLossList::insert_sorted_batch(
             for (std::size_t i = 0; i < ranges.size(); ++i) {
                 entries_[i] = {
                     .range = ranges[i],
+                    .position = initial_loss_position
+                        + static_cast<std::uint64_t>(
+                            ranges[i].first.distance_from(ranges[0].first)),
                     .ttl = initial_ttl,
                     .fresh = initial_ttl != 0U,
                     .initial_report_pending = initial_ttl == 0U,
@@ -422,6 +458,9 @@ bool ReceiveLossList::insert_sorted_batch(
                     return false;
                 }
             }
+            const SequenceNumber anchor_seq = entries_[0].range.first;
+            const auto anchor_pos =
+                static_cast<std::int64_t>(entries_[0].position);
             std::size_t read_e = size_;
             std::size_t read_r = ranges.size();
             std::size_t write = size_ + ranges.size();
@@ -432,8 +471,11 @@ bool ReceiveLossList::insert_sorted_batch(
                         > ranges[read_r - 1U].first.distance_from(min_first)) {
                     entries_[--write] = entries_[--read_e];
                 } else {
+                    const SequenceRange added = ranges[--read_r];
                     Entry created {
-                        .range = ranges[--read_r],
+                        .range = added,
+                        .position = static_cast<std::uint64_t>(
+                            anchor_pos + added.first.distance_from(anchor_seq)),
                         .ttl = initial_ttl,
                         .fresh = initial_ttl != 0U,
                         .initial_report_pending = initial_ttl == 0U,
@@ -483,6 +525,18 @@ bool ReceiveLossList::can_append(
     return true;
 }
 
+void ReceiveLossList::refresh_single_epoch() noexcept
+{
+    if (size_ <= 1U) {
+        single_epoch_ = true;
+        return;
+    }
+    const auto& last = entries_[size_ - 1U];
+    const std::uint64_t last_end = last.position + range_span(last.range);
+    single_epoch_ = last_end >= entries_[0].position
+        && (last_end - entries_[0].position) < SequenceNumber::half_range;
+}
+
 void ReceiveLossList::erase(std::size_t index) noexcept
 {
     note_removed(entries_[index]);
@@ -491,9 +545,7 @@ void ReceiveLossList::erase(std::size_t index) noexcept
     }
     --size_;
     entries_[size_] = {};
-    if (size_ <= 1U) {
-        single_epoch_ = true;
-    }
+    refresh_single_epoch();
 }
 
 ReceiveLossRemoval ReceiveLossList::remove(
@@ -516,6 +568,7 @@ ReceiveLossRemoval ReceiveLossList::remove(
         }
         if (from_first == 0) {
             entry.range.first = sequence.next();
+            ++entry.position;
             return result;
         }
         if (from_last == 0) {
@@ -535,6 +588,8 @@ ReceiveLossRemoval ReceiveLossList::remove(
             sequence.advanced(SequenceNumber::mask);
         entries_[index + 1U] = upper;
         entries_[index + 1U].range.first = sequence.next();
+        entries_[index + 1U].position =
+            entry.position + static_cast<std::uint64_t>(from_first) + 1U;
         note_added(entries_[index + 1U]);
         ++size_;
         return result;
@@ -548,28 +603,28 @@ void ReceiveLossList::remove_through(
     if (size_ == 0U) {
         return;
     }
-    const auto origin = entries_[0].range.first;
-    const auto cutoff = last.distance_from(origin);
-    std::int32_t previous_end = -1;
+    const auto cutoff_offset = last.distance_from(entries_[0].range.first);
+    if (cutoff_offset < 0) {
+        return;
+    }
+    const std::uint64_t cutoff =
+        entries_[0].position + static_cast<std::uint64_t>(cutoff_offset);
     std::size_t removed = 0;
     while (removed < size_) {
         auto& entry = entries_[removed];
-        const auto first = entry.range.first.distance_from(origin);
-        if (first <= previous_end || first > cutoff) {
+        if (entry.position > cutoff) {
             break;
         }
-        // Unwrap the end relative to the entry itself. An end past the
-        // origin's forward half-range can still contain the cutoff.
-        const auto end = static_cast<std::int64_t>(first)
-            + entry.range.last.distance_from(entry.range.first);
+        const std::uint64_t end = entry.position + range_span(entry.range);
         if (cutoff < end) {
+            entry.position = cutoff + 1U;
             entry.range.first = last.next();
             break;
         }
-        previous_end = static_cast<std::int32_t>(end);
         ++removed;
     }
     if (removed == 0U) {
+        refresh_single_epoch();
         return;
     }
     for (std::size_t index = 0; index < removed; ++index) {
@@ -586,9 +641,7 @@ void ReceiveLossList::remove_through(
     for (std::size_t index = size_; index < previous_size; ++index) {
         entries_[index] = {};
     }
-    if (size_ <= 1U) {
-        single_epoch_ = true;
-    }
+    refresh_single_epoch();
 }
 
 bool ReceiveLossList::remove_range(SequenceRange range) noexcept
@@ -617,7 +670,10 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
                 continue;
             }
             if (covers_head) {
-                entry.range.first = range.last.next();
+                const SequenceNumber next_first = range.last.next();
+                entry.position += static_cast<std::uint64_t>(
+                    next_first.distance_from(entry.range.first));
+                entry.range.first = next_first;
             } else if (covers_tail) {
                 entry.range.last = range.first.advanced(SequenceNumber::mask);
             } else {
@@ -628,8 +684,12 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
                 for (std::size_t i = size_; i > read + 1U; --i) {
                     entries_[i] = entries_[i - 1U];
                 }
+                const SequenceNumber next_first = range.last.next();
                 entries_[read + 1U] = entry;
-                entries_[read + 1U].range.first = range.last.next();
+                entries_[read + 1U].position = entry.position
+                    + static_cast<std::uint64_t>(
+                        next_first.distance_from(entry.range.first));
+                entries_[read + 1U].range.first = next_first;
                 entry.range.last = range.first.advanced(SequenceNumber::mask);
                 note_added(entries_[read + 1U]);
                 ++size_;
@@ -650,10 +710,8 @@ bool ReceiveLossList::remove_range(SequenceRange range) noexcept
             entries_[i] = {};
         }
         size_ = new_size;
-        if (size_ <= 1U) {
-            single_epoch_ = true;
-        }
     }
+    refresh_single_epoch();
     return true;
 }
 
@@ -691,7 +749,10 @@ bool ReceiveLossList::remove_range_across_epochs(SequenceRange range) noexcept
                 continue;
             }
             if (head) {
-                entry.range.first = range.last.next();
+                const SequenceNumber next_first = range.last.next();
+                entry.position += static_cast<std::uint64_t>(
+                    next_first.distance_from(entry.range.first));
+                entry.range.first = next_first;
             } else if (tail) {
                 entry.range.last = range.first.advanced(SequenceNumber::mask);
             }
@@ -706,8 +767,12 @@ bool ReceiveLossList::remove_range_across_epochs(SequenceRange range) noexcept
     for (std::size_t out = new_size; kept < out;) {
         auto entry = entries_[--kept];
         if (ranges_overlap(range, entry.range)) {
+            const SequenceNumber next_first = range.last.next();
             auto upper = entry;
-            upper.range.first = range.last.next();
+            upper.position = entry.position
+                + static_cast<std::uint64_t>(
+                    next_first.distance_from(entry.range.first));
+            upper.range.first = next_first;
             entries_[--out] = upper;
             note_added(upper);
             entry.range.last = range.first.advanced(SequenceNumber::mask);
@@ -718,9 +783,7 @@ bool ReceiveLossList::remove_range_across_epochs(SequenceRange range) noexcept
         entries_[i] = {};
     }
     size_ = new_size;
-    if (size_ <= 1U) {
-        single_epoch_ = true;
-    }
+    refresh_single_epoch();
     return true;
 }
 

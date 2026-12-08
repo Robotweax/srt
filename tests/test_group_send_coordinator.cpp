@@ -3966,6 +3966,37 @@ TEST(
         REQUIRE_EQ(f.f.actor->snapshot().unicast_reservations, 1U);
     }
 }
+TEST(hybrid_return_sender_keeps_unicast_reservation_when_recovery_has_expired)
+{
+    BridgeFixture f(256, true, 1, {}, return_policy());
+    to_unicast(f);
+    ready(f, 2, 1, hb::Mode::overlap);
+    REQUIRE_EQ(f.reply().mode, hb::Mode::overlap);
+
+    // The overlap has two queued unicast originals. The first TTL makes the
+    // replay prefix unusable at the runtime clock without draining either.
+    REQUIRE_EQ(f.f.send(f.f.origin + 6ms), Status::accepted);
+    REQUIRE_EQ(f.f.send(f.f.origin + 8ms), Status::accepted);
+    f.f.pump();
+    f.receiver.now = 7000;
+    REQUIRE_EQ(f.receiver.buffered(), 2U);
+    ready(f, 3, 2, hb::Mode::multicast, 0, 2);
+    REQUIRE_EQ(f.reply().mode, hb::Mode::multicast);
+    REQUIRE_EQ(f.f.actor->snapshot().unicast_members, 0U);
+    REQUIRE_EQ(f.f.actor->snapshot().unicast_reservations, 1U);
+
+    Receiver other(f.f, 8, true, initial.advanced(2));
+    REQUIRE_EQ(f.f.actor->set_delivery(other.id, 0, Delivery::unicast).status,
+        Transition::full);
+    f.receiver.now = 9000;
+    for (int step = 0; step < 2; ++step)
+        (void)f.receiver.runtime->poll();
+    REQUIRE_EQ(f.receiver.buffered(), 0U);
+    f.f.pump();
+    REQUIRE_EQ(f.f.actor->snapshot().unicast_reservations, 0U);
+    REQUIRE_EQ(f.f.actor->set_delivery(other.id, 0, Delivery::unicast).status,
+        Transition::applied);
+}
 TEST(
     hybrid_return_sender_rejects_wrong_boundary_short_stale_or_out_of_horizon_coverage)
 {

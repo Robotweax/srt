@@ -416,24 +416,24 @@ GroupRuntimeAdmission::RecoveryGuard GroupRuntimeAdmission::try_recover_prefix(
     std::optional<GroupRuntimeSendState::RecoveryKeyLease> key_lease;
     if (result.error == Error::none && binding->schedule_
         && history.sequence_span()) {
-        const auto first =
-            history.group_original_submission(history.first_sequence());
-        if (!first
-            || first->sequence_position < binding->runtime_position_origin_)
-            return RecoveryGuard {Status::invalid};
-        const auto delta =
-            first->sequence_position - binding->runtime_position_origin_;
-        if (delta > std::numeric_limits<std::uint64_t>::max()
-                - binding->source_position_origin_)
-            return RecoveryGuard {Status::invalid};
-        const auto oldest = binding->schedule_->generation_at(
-            binding->source_position_origin_ + delta);
-        const auto newest = runtime->group_send_state_->prepared_key_generation;
-        // No key rollback. A later KM may already have replaced this parity.
-        if (newest >= oldest && newest - oldest >= 2U)
-            return RecoveryGuard {Status::invalid};
-        key_lease = {.generation = oldest,
-            .end_position = history.next_sequence_position()};
+        if (const auto first = history.first_recoverable_group_original()) {
+            if (first->sequence_position < binding->runtime_position_origin_)
+                return RecoveryGuard {Status::invalid};
+            const auto delta =
+                first->sequence_position - binding->runtime_position_origin_;
+            if (delta > std::numeric_limits<std::uint64_t>::max()
+                    - binding->source_position_origin_)
+                return RecoveryGuard {Status::invalid};
+            const auto oldest = binding->schedule_->generation_at(
+                binding->source_position_origin_ + delta);
+            const auto newest =
+                runtime->group_send_state_->prepared_key_generation;
+            // No key rollback. A later KM may already have replaced this parity.
+            if (newest >= oldest && newest - oldest >= 2U)
+                return RecoveryGuard {Status::invalid};
+            key_lease = {.generation = oldest,
+                .end_position = history.next_sequence_position()};
+        }
     }
     if (result.error != Error::none)
         return RecoveryGuard {result.error == Error::buffer_too_small
