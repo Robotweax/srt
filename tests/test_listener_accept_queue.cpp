@@ -261,3 +261,45 @@ TEST(listener_accept_queue_records_empty_transition_before_refill)
     REQUIRE_EQ(size.load(), 1U);
     REQUIRE_EQ(readiness.low_epochs().in, 1U);
 }
+
+TEST(listener_accept_queue_capacity_change_keeps_queued_order_and_bounds)
+{
+    ListenerAcceptQueue queue {2U};
+    const auto publish = [&](SRTSOCKET handle) {
+        return queue.publish(queue.reserve(),
+            {
+                .handle = handle,
+                .peer = IpEndpoint::loopback(9'000U),
+            });
+    };
+    ListenerAcceptedConnection accepted;
+    // Wrap the ring so growing has to linearize it.
+    REQUIRE_EQ(publish(201), ListenerAcceptPublishStatus::published);
+    REQUIRE(queue.pop(false, accepted));
+    REQUIRE_EQ(publish(202), ListenerAcceptPublishStatus::published);
+    REQUIRE_EQ(publish(203), ListenerAcceptPublishStatus::published);
+    REQUIRE_EQ(publish(204), ListenerAcceptPublishStatus::full);
+
+    REQUIRE(queue.set_capacity(4U));
+    REQUIRE_EQ(queue.snapshot().capacity, 4U);
+    REQUIRE_EQ(publish(204), ListenerAcceptPublishStatus::published);
+    REQUIRE_EQ(publish(205), ListenerAcceptPublishStatus::published);
+    REQUIRE_EQ(publish(206), ListenerAcceptPublishStatus::full);
+
+    // A lower bound keeps what is queued and admits nothing new until the
+    // queue drains below it.
+    REQUIRE(queue.set_capacity(1U));
+    REQUIRE_EQ(queue.snapshot().capacity, 1U);
+    REQUIRE_EQ(queue.snapshot().size, 4U);
+    for (const SRTSOCKET expected : {202, 203, 204}) {
+        REQUIRE(queue.pop(false, accepted));
+        REQUIRE_EQ(accepted.handle, expected);
+        REQUIRE_EQ(publish(207), ListenerAcceptPublishStatus::full);
+    }
+    REQUIRE(queue.pop(false, accepted));
+    REQUIRE_EQ(accepted.handle, 205);
+    REQUIRE_EQ(publish(207), ListenerAcceptPublishStatus::published);
+    REQUIRE_EQ(publish(208), ListenerAcceptPublishStatus::full);
+    REQUIRE(queue.pop(false, accepted));
+    REQUIRE_EQ(accepted.handle, 207);
+}

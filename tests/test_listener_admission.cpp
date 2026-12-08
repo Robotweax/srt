@@ -1249,3 +1249,89 @@ TEST(caller_post_runtime_hybrid_and_dispatch_failures_detach_runtime_and_routes)
     }
 }
 #endif
+
+TEST(srt_listen_on_a_listening_socket_applies_the_new_backlog)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    const SRTSOCKET listener = srt_create_socket();
+    REQUIRE(listener != SRT_INVALID_SOCK);
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<sockaddr*>(&address),
+                   sizeof(address)),
+        0);
+    REQUIRE_EQ(srt_listen(listener, 1), 0);
+    const auto record = SocketRegistry::instance().find(listener);
+    REQUIRE(record != nullptr);
+    std::shared_ptr<ListenerRuntime> runtime;
+    {
+        std::lock_guard lock(record->mutex);
+        runtime = record->listener_runtime;
+    }
+    REQUIRE(runtime != nullptr);
+    REQUIRE_EQ(ListenerRuntimeTestAccess::accept_capacity(*runtime), 1U);
+
+    // Haivision SRT 1.5.7 only replaces the backlog of a listening socket.
+    REQUIRE_EQ(srt_listen(listener, 8), 0);
+    REQUIRE_EQ(ListenerRuntimeTestAccess::accept_capacity(*runtime), 8U);
+    REQUIRE_EQ(srt_getsockstate(listener), SRTS_LISTENING);
+    REQUIRE_EQ(srt_listen(listener, 2), 0);
+    REQUIRE_EQ(ListenerRuntimeTestAccess::accept_capacity(*runtime), 2U);
+    REQUIRE_EQ(srt_listen(listener, 1'000'000), 0);
+    REQUIRE_EQ(ListenerRuntimeTestAccess::accept_capacity(*runtime), 4'096U);
+    {
+        std::lock_guard lock(record->mutex);
+        REQUIRE(record->listener_runtime == runtime);
+        REQUIRE_EQ(record->listen_backlog, 1'000'000);
+    }
+    REQUIRE_EQ(srt_listen(listener, 0), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+    REQUIRE_EQ(ListenerRuntimeTestAccess::accept_capacity(*runtime), 4'096U);
+
+    REQUIRE_EQ(srt_close(listener), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+
+TEST(srt_listen_applies_the_backlog_after_an_overlapping_start)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    const SRTSOCKET listener = srt_create_socket();
+    REQUIRE(listener != SRT_INVALID_SOCK);
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE_EQ(srt_bind(listener, reinterpret_cast<sockaddr*>(&address),
+                   sizeof(address)),
+        0);
+    const auto record = SocketRegistry::instance().find(listener);
+    REQUIRE(record != nullptr);
+
+    struct ConcurrentListen {
+        SRTSOCKET handle;
+        int result = SRT_ERROR;
+    } other {listener};
+    // Both calls observe a bound socket. The second publishes the listener
+    // while the first is still preparing its own startup.
+    REQUIRE_EQ(listen_socket(
+                   record, 8,
+                   [](void* context) noexcept {
+                       auto& pending = *static_cast<ConcurrentListen*>(context);
+                       pending.result = srt_listen(pending.handle, 1);
+                   },
+                   &other),
+        0);
+    REQUIRE_EQ(other.result, 0);
+    REQUIRE_EQ(srt_getsockstate(listener), SRTS_LISTENING);
+    {
+        std::lock_guard lock(record->mutex);
+        REQUIRE(record->listener_runtime != nullptr);
+        REQUIRE_EQ(ListenerRuntimeTestAccess::accept_capacity(
+                       *record->listener_runtime),
+            8U);
+        REQUIRE_EQ(record->listen_backlog, 8);
+    }
+
+    REQUIRE_EQ(srt_close(listener), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
