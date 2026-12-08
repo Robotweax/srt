@@ -2004,11 +2004,8 @@ void ReliabilitySession::observe_tsbpd_drift(PacketTimestamp timestamp,
             tsbpd_clock_->observe_idle_arrival(arrival_microseconds);
         return;
     }
-    const auto drift =
-        tsbpd_clock_->observe_arrival(timestamp, arrival_microseconds,
-            rtt_.has_sample() ? std::optional {rtt_.smoothed_microseconds()}
-                              : std::nullopt,
-            advance_epoch);
+    const auto drift = tsbpd_clock_->observe_arrival(
+        timestamp, arrival_microseconds, advance_epoch);
     if (drift.window_complete
         && drift.correction_microseconds != 0) {
         ++drift_correction_count_;

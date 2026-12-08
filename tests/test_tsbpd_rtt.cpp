@@ -11,57 +11,9 @@
 
 using namespace robotweax::srt;
 
-TEST(tsbpd_rtt_reference_waits_for_a_valid_estimate)
-{
-    for (const std::uint32_t rtt : {10'000U, 80'000U, 100'000U, 200'000U}) {
-        TsbpdClock clock {1'000'000, PacketTimestamp {0}, 120'000};
-        for (std::uint32_t index = 0; index < 3'000; ++index) {
-            const PacketTimestamp timestamp {index * 1'000};
-            const auto arrival = 1'000'000ULL + timestamp.value();
-            const auto estimate =
-                index < 1'500 ? std::nullopt : std::optional {rtt};
-            const auto update =
-                clock.observe_arrival(timestamp, arrival, estimate);
-            REQUIRE_EQ(update.correction_microseconds, 0);
-            REQUIRE_EQ(clock.delivery_time(timestamp), arrival + 120'000);
-        }
-    }
-}
-
-TEST(tsbpd_rtt_real_100ms_reference_survives_unmeasured_samples)
-{
-    TsbpdClock clock {1'000'000, PacketTimestamp {0}, 120'000};
-    (void)clock.observe_arrival(PacketTimestamp {0}, 1'000'000, 100'000);
-    for (std::uint32_t index = 1; index < 2'000; ++index) {
-        const PacketTimestamp timestamp {index * 1'000};
-        const auto estimate =
-            index < 100 ? std::nullopt : std::optional {80'000U};
-        const auto arrival = 1'000'000ULL + timestamp.value()
-            - (estimate.has_value() ? 10'000U : 0U);
-        const auto update = clock.observe_arrival(timestamp, arrival, estimate);
-        REQUIRE_EQ(update.correction_microseconds, 0);
-        REQUIRE_EQ(
-            clock.delivery_time(timestamp), 1'120'000ULL + timestamp.value());
-    }
-}
-
-TEST(tsbpd_rtt_unknown_estimate_preserves_physical_drift_sampling)
-{
-    TsbpdClock clock {1'000'000, PacketTimestamp {0}, 120'000};
-    DriftUpdate update;
-    for (std::uint32_t index = 0; index < 2'000; ++index) {
-        const PacketTimestamp timestamp {index * 1'000};
-        update =
-            clock.observe_arrival(timestamp, 1'008'000ULL + timestamp.value(),
-                index < 1'000 ? std::nullopt : std::optional {80'000U});
-        if (index == 999) {
-            REQUIRE(update.window_complete);
-            REQUIRE_EQ(update.correction_microseconds, 5'000);
-        }
-    }
-    REQUIRE(update.window_complete);
-    REQUIRE_EQ(update.correction_microseconds, 3'000);
-}
+// The receive clock has no RTT input. A late ACKACK after a stall, or an
+// RTT that changes with ACK processing load, cannot move it; the sessions
+// below measure RTTs from 10 to 200 ms and must keep every deadline.
 
 namespace {
 
