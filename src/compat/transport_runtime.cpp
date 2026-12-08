@@ -2192,6 +2192,10 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     , close_retry_hook_for_testing_(configuration.close_retry_hook_for_testing)
     , close_retry_context_for_testing_(
           configuration.close_retry_context_for_testing)
+    , recovered_packet_hook_for_testing_(
+          configuration.recovered_packet_hook_for_testing)
+    , recovered_packet_context_for_testing_(
+          configuration.recovered_packet_context_for_testing)
     , peer_flow_window_ceiling_(effective_peer_flow_window(configuration))
     , flow_window_packets_(peer_flow_window_ceiling_)
 {
@@ -6333,13 +6337,34 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                         return false;
                     }
 #endif
-                    if (!process_reliability_packet_locked(packets[index], now,
+                    const bool rejected_for_testing =
+                        recovered_packet_hook_for_testing_ != nullptr
+                        && !recovered_packet_hook_for_testing_(
+                            recovered_packet_context_for_testing_,
+                            packets[index].data.sequence);
+                    if (rejected_for_testing
+                        || !process_reliability_packet_locked(packets[index],
+                            now,
                             {
                                 .filter_supplied = true,
                                 .defer_feedback = index + 1U < packets.size(),
                             },
                             false, recovered_auth)) {
-                        return false;
+                        // Only a broken connection stops the rest of the
+                        // batch and its loss report. A rejected recovery (no
+                        // key yet, invalid payload) is a loss the filter
+                        // believes repaired; report it, or on-request ARQ
+                        // never asks for it again.
+                        if (broken_)
+                            return false;
+                        const SequenceRange rejected {
+                            packets[index].data.sequence,
+                            packets[index].data.sequence};
+                        if (!report_filter_losses_locked(
+                                std::span {&rejected, 1U}, now)
+                            && broken_)
+                            return false;
+                        continue;
                     }
                     last_peer_activity_microseconds_ = now;
                 }
@@ -6378,11 +6403,11 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             return;
         }
         if (!filtered.reconstructed_packets.empty()) {
-            if (!process_reliability_packet_locked(packet, now,
-                    {.defer_feedback = true}, true, preauthenticated)) {
+            if (process_reliability_packet_locked(packet, now,
+                    {.defer_feedback = true}, true, preauthenticated))
+                last_peer_activity_microseconds_ = now;
+            else if (broken_)
                 return;
-            }
-            last_peer_activity_microseconds_ = now;
             if (!process_reconstructed(
                     filtered.reconstructed_packets)) {
                 return;

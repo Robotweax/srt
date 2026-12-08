@@ -6,6 +6,12 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- FEC: when the runtime rejects one packet the filter rebuilt (for example
+  under a key that is not installed yet), the other rebuilt packets of that
+  batch are still delivered, the batch's unrecoverable losses are still
+  reported, and the rejected one is reported as lost too. Before, all three
+  were dropped, so with `arq:onreq` or `arq:never` those packets were never
+  requested again.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about

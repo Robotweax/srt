@@ -659,6 +659,8 @@ public:
     using NowFunction = std::uint64_t (*)(void*) noexcept;
     using ReceivePopHook = void (*)(void*) noexcept;
     using CloseRetryHook = void (*)(void*) noexcept;
+    // Returns false to reject a packet the FEC filter reconstructed.
+    using RecoveredPacketHook = bool (*)(void*, SequenceNumber) noexcept;
 
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     struct LiveAg1 {
@@ -773,6 +775,8 @@ public:
         // Never installed by the public API.
         CloseRetryHook close_retry_hook_for_testing = nullptr;
         void* close_retry_context_for_testing = nullptr;
+        RecoveredPacketHook recovered_packet_hook_for_testing = nullptr;
+        void* recovered_packet_context_for_testing = nullptr;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         std::optional<LiveAg1> live_ag1 {};
 #endif
@@ -1461,6 +1465,8 @@ private:
     void* receive_pop_context_for_testing_ = nullptr;
     CloseRetryHook close_retry_hook_for_testing_ = nullptr;
     void* close_retry_context_for_testing_ = nullptr;
+    RecoveredPacketHook recovered_packet_hook_for_testing_ = nullptr;
+    void* recovered_packet_context_for_testing_ = nullptr;
     const std::size_t peer_flow_window_ceiling_;
     std::size_t flow_window_packets_ = 1;
     int system_error_ = 0;
