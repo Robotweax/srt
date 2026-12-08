@@ -208,7 +208,12 @@ level replacement when transactional storage is required.
 
 Receiving peer SHUTDOWN does not discard already buffered stream bytes. Reads
 continue until that buffer is empty; the next receive returns zero to report
-EOF.
+EOF. When `srt_recvfile` reaches clean EOF after writing fewer bytes than
+requested, Robotweax returns the bytes written. Haivision SRT 1.5.7 returns
+zero in that case. Both advance `offset` by the bytes written. For example,
+if the peer sends four bytes before shutdown and the application requests
+eight, Robotweax returns `4`, Haivision returns `0`, and `offset` advances by
+`4` in both libraries.
 
 `SRTO_LINGER` uses the public `struct linger` ABI. Its defaults are:
 

@@ -27,11 +27,7 @@ class GosrtInteropTests(unittest.TestCase):
 
         self.assertEqual(combinations("none"), every_combination)
         self.assertEqual(combinations("shared"), every_combination)
-        # gosrt adopts the announced key for its own DATA, which a
-        # default-mode Robotweax peer does not deliver.
-        self.assertEqual(
-            combinations("default"), {("caller", True), ("listener", True)}
-        )
+        self.assertEqual(combinations("default"), every_combination)
         scenarios = harness.scenario_matrix()
         self.assertEqual(
             {scenario.encryption for scenario in scenarios},
@@ -91,6 +87,10 @@ class GosrtInteropTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     "--input" in robotweax, scenario.robotweax_sends
+                )
+                self.assertEqual(
+                    robotweax[robotweax.index("--data-role") + 1],
+                    "sender" if scenario.robotweax_sends else "receiver",
                 )
                 self.assertEqual(
                     "--source-pacing" in robotweax, scenario.robotweax_sends

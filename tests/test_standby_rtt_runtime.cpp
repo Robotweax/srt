@@ -599,7 +599,7 @@ static void exercise_native_standby_profile(int profile)
     constexpr char message[] = "standby-data";
     REQUIRE_EQ(srt_sendmsg(sockets.caller, message, sizeof(message), -1, 1),
         static_cast<int>(sizeof(message)));
-    std::array<char, 64> received {};
+    std::array<char, SRT_LIVE_MAX_PLSIZE> received {};
     REQUIRE_EQ(srt_recvmsg(sockets.receiver, received.data(), received.size()),
         static_cast<int>(sizeof(message)));
     REQUIRE_EQ(std::memcmp(received.data(), message, sizeof(message)), 0);
@@ -741,7 +741,6 @@ TEST(standby_rtt_if_offered_listener_accepts_offering_and_plain_peers)
         constexpr char message[] = "either";
         REQUIRE_EQ(srt_sendmsg(sockets.caller, message, sizeof(message), -1, 1),
             static_cast<int>(sizeof(message)));
-        // Live sockets need a full-payload buffer; groups accept any size.
         std::array<char, SRT_LIVE_MAX_PLSIZE> received {};
         REQUIRE_EQ(
             srt_recvmsg(sockets.receiver, received.data(), received.size()),

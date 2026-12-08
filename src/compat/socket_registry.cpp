@@ -485,7 +485,9 @@ void shutdown_record(
             GroupRegistry::instance().retain_member_receive(record->group_id,
                 record->group_generation,
                 static_cast<SRTSOCKET>(record->protocol_socket_id),
-                record->member_generation, record->runtime);
+                record->member_generation, record->runtime,
+                static_cast<std::size_t>(
+                    record->public_options.maximum_payload_size));
         }
         record->state = SRTS_CLOSING;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE

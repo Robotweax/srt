@@ -11101,7 +11101,7 @@ TEST(ag1_key_lifetime_slow_reader_is_capped)
         std::size_t delivered = 0;
         const auto stop_at = std::chrono::steady_clock::now()
             + std::chrono::milliseconds(delay_ms + cap_ms + 700);
-        char buffer[128] {};
+        char buffer[SRT_LIVE_MAX_PLSIZE] {};
         while (!ended_seen.load(std::memory_order_acquire)
             && std::chrono::steady_clock::now() < stop_at) {
             SRT_EPOLL_EVENT ready {};

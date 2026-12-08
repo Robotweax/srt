@@ -1,3 +1,7 @@
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
+
 #include "test.hpp"
 #include "crypto_test_helpers.hpp"
 
@@ -37,6 +41,14 @@
 
 #if defined(_WIN32)
 #include <winsock2.h>
+#else
+#include <unistd.h>
+#endif
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #endif
 
 using namespace robotweax::srt;
@@ -4030,6 +4042,171 @@ TEST(compat_runtime_oversized_source_cannot_poison_fec_recovery)
     check_row_fec_recovery(true);
 }
 
+TEST(compat_runtime_fec_parity_with_retransmit_flag_is_not_counted_as_retrans)
+{
+    const auto caller_channel = std::make_shared<DatagramChannel>();
+    const auto listener_channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams caller_output;
+    CapturedDatagrams listener_output;
+    caller_channel->set_send_hook_for_testing(capture_datagram, &caller_output);
+    listener_channel->set_send_hook_for_testing(
+        capture_datagram, &listener_output);
+    const Ipv4Endpoint caller_endpoint {
+        .address = {192, 0, 2, 33},
+        .port = 14'103,
+    };
+    const Ipv4Endpoint listener_endpoint {
+        .address = {192, 0, 2, 34},
+        .port = 14'104,
+    };
+
+    SocketOptions options;
+    REQUIRE_EQ(
+        options.set_packet_filter("fec,cols:2,rows:1,arq:never"), Error::none);
+    std::uint64_t caller_now = 100'000;
+    std::uint64_t listener_now = 100'000;
+    const auto origin = ConnectionRuntime::Clock::now();
+    ConnectionRuntime caller {{
+        .channel = caller_channel,
+        .peer = listener_endpoint,
+        .peer_socket_id = 322,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 256,
+        .options = options,
+        .origin = origin,
+        .now_function = injected_now,
+        .now_context = &caller_now,
+    }};
+    ConnectionRuntime listener {{
+        .channel = listener_channel,
+        .peer = caller_endpoint,
+        .peer_socket_id = 312,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 256,
+        .options = options,
+        .origin = origin,
+        .now_function = injected_now,
+        .now_context = &listener_now,
+    }};
+
+    const std::array first {std::byte {'A'}};
+    const std::array second {std::byte {'B'}};
+    REQUIRE_EQ(caller.queue_message(first, 0, false, false, -1).status,
+        MessageIoStatus::success);
+    REQUIRE_EQ(caller.queue_message(second, 0, false, false, -1).status,
+        MessageIoStatus::success);
+
+    for (int step = 0; step < 3; ++step) {
+        (void)caller.poll();
+        caller_now += 10U;
+    }
+    const auto outgoing = take_datagrams(caller_output);
+    REQUIRE_EQ(outgoing.size(), 3U);
+
+    std::vector<std::byte> surviving_datagram;
+    bool delivered_parity = false;
+    for (const auto& datagram : outgoing) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        if (decoded.packet.data.message_number == 0U) {
+            auto parity = decoded.packet;
+            parity.data.retransmitted = true;
+            listener.process_packet(parity, caller_endpoint);
+            delivered_parity = true;
+        } else if (decoded.packet.data.sequence != SequenceNumber {500}) {
+            listener.process_packet(decoded.packet, caller_endpoint);
+            surviving_datagram = datagram;
+        }
+    }
+    REQUIRE(delivered_parity);
+    REQUIRE(!surviving_datagram.empty());
+
+    std::array<std::byte, 8> received_bytes {};
+    const auto recovered = listener.receive_message(received_bytes, false, -1);
+    REQUIRE_EQ(recovered.status, MessageIoStatus::success);
+    REQUIRE_EQ(recovered.first_sequence, SequenceNumber {500});
+    REQUIRE_EQ(received_bytes[0], std::byte {'A'});
+    const auto following = listener.receive_message(received_bytes, false, -1);
+    REQUIRE_EQ(following.status, MessageIoStatus::success);
+    REQUIRE_EQ(following.first_sequence, SequenceNumber {501});
+    REQUIRE_EQ(received_bytes[0], std::byte {'B'});
+
+    const auto after_fec = listener.statistics(false, true);
+    REQUIRE_EQ(after_fec.total.receiver_filter_extra, 1U);
+    REQUIRE_EQ(after_fec.total.receiver_filter_supply, 1U);
+    REQUIRE_EQ(after_fec.total.received_retransmitted.packets, 0U);
+
+    // Genuine retransmitted media packets still increment pktRcvRetrans.
+    const auto retrans_decoded = decode_packet(surviving_datagram);
+    REQUIRE(retrans_decoded);
+    auto retrans_packet = retrans_decoded.packet;
+    retrans_packet.data.retransmitted = true;
+    listener.process_packet(retrans_packet, caller_endpoint);
+    const auto after_retrans = listener.statistics(false, true);
+    REQUIRE_EQ(after_retrans.total.receiver_filter_extra, 1U);
+    REQUIRE_EQ(after_retrans.total.received_retransmitted.packets, 1U);
+}
+
+TEST(compat_runtime_fec_parity_without_decoder_is_not_counted_as_retrans)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    channel->set_send_hook_for_testing(capture_datagram, &output);
+    const Ipv4Endpoint peer {.address = {192, 0, 2, 35}, .port = 14'105};
+    SocketOptions options;
+    REQUIRE_EQ(
+        options.set_packet_filter("fec,cols:2,rows:1,arq:never"), Error::none);
+    ConnectionRuntime runtime {{
+        .channel = channel,
+        .peer = peer,
+        .peer_socket_id = 350,
+        .initial_sequence = SequenceNumber {800},
+        // One receive slot cannot hold a two-packet FEC row. The session
+        // consumes filter control packets without a runtime decoder.
+        .flow_window_packets = 1,
+        .options = options,
+        .negotiated_options = {.retransmit_flag = true},
+        .origin = ConnectionRuntime::Clock::now(),
+    }};
+
+    std::array<std::byte, 8> recovery_payload {};
+    REQUIRE_EQ(encode_fec_control_header({}, recovery_payload), Error::none);
+    const PacketView parity {
+        .kind = PacketKind::data,
+        .data = {.sequence = SequenceNumber {801},
+            .message_number = 0,
+            .boundary = MessageBoundary::solo,
+            .retransmitted = true},
+        .payload = recovery_payload,
+    };
+    runtime.process_packet(parity, peer);
+
+    const auto snapshot = runtime.statistics(false, true);
+    REQUIRE_EQ(snapshot.total.received.packets, 1U);
+    REQUIRE_EQ(snapshot.total.received_unique.packets, 0U);
+    REQUIRE_EQ(snapshot.total.receiver_filter_extra, 1U);
+    REQUIRE_EQ(snapshot.total.receiver_filter_supply, 0U);
+    REQUIRE_EQ(snapshot.total.received_retransmitted.packets, 0U);
+    SRT_TRACEBSTATS stats {};
+    populate_trace_statistics(snapshot, stats);
+    REQUIRE_EQ(stats.pktRcvFilterExtra, 1);
+    REQUIRE_EQ(stats.pktRcvRetrans, 0);
+
+    const std::array media_payload {std::byte {'A'}};
+    const PacketView retransmission {
+        .kind = PacketKind::data,
+        .data = {.sequence = SequenceNumber {800},
+            .message_number = 1,
+            .boundary = MessageBoundary::solo,
+            .retransmitted = true},
+        .payload = media_payload,
+    };
+    runtime.process_packet(retransmission, peer);
+    populate_trace_statistics(runtime.statistics(false, true), stats);
+    REQUIRE_EQ(stats.pktRcvFilterExtra, 1);
+    REQUIRE_EQ(stats.pktRcvRetrans, 1);
+}
+
 TEST(compat_runtime_onreq_fec_reports_only_expired_row_losses)
 {
     const auto channel =
@@ -7014,6 +7191,177 @@ TEST(compat_runtime_confirms_independent_bidirectional_keys_before_data)
             REQUIRE(std::equal(clear.begin(), clear.end(), received.begin()));
             REQUIRE(!runtime->broken());
         }
+    }
+}
+
+TEST(compat_runtime_defers_directional_kmreq_until_first_outbound_data)
+{
+    for (const auto mode : {CryptoMode::aes_ctr, CryptoMode::aes_gcm}) {
+        auto caller_channel = std::make_shared<DatagramChannel>();
+        auto listener_channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams caller_output;
+        CapturedDatagrams listener_output;
+        caller_channel->set_send_hook_for_testing(
+            capture_datagram, &caller_output);
+        listener_channel->set_send_hook_for_testing(
+            capture_datagram, &listener_output);
+        const Ipv4Endpoint caller_endpoint {{192, 0, 2, 82}, 14802};
+        const Ipv4Endpoint listener_endpoint {{192, 0, 2, 83}, 14803};
+        const CryptoConfiguration configuration {
+            .passphrase = "deferred directional listener key",
+            .mode = mode,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+        };
+        auto caller_crypto = std::make_shared<CryptoSession>(configuration);
+        auto listener_crypto = std::make_shared<CryptoSession>(configuration);
+        REQUIRE_EQ(caller_crypto->start_initiator(), Error::none);
+        REQUIRE_EQ(listener_crypto->accept_key_material(
+                       caller_crypto->pending_key_material(), true),
+            Error::none);
+        REQUIRE_EQ(caller_crypto->acknowledge_key_material(
+                       listener_crypto->key_material_response(), true),
+            Error::none);
+
+        SocketOptions options;
+        REQUIRE_EQ(
+            options.set(SocketOption::maximum_payload_size, 64), Error::none);
+        std::uint64_t now = 1'000'000;
+        const auto origin = ConnectionRuntime::Clock::now();
+        ConnectionRuntime caller {{
+            .channel = caller_channel,
+            .peer = listener_endpoint,
+            .peer_socket_id = 83,
+            .initial_sequence = SequenceNumber {900},
+            .flow_window_packets = 256,
+            .options = options,
+            .origin = origin,
+            .crypto = caller_crypto,
+            .now_function = injected_now,
+            .now_context = &now,
+        }};
+        ConnectionRuntime listener {{
+            .channel = listener_channel,
+            .peer = caller_endpoint,
+            .peer_socket_id = 82,
+            .initial_sequence = SequenceNumber {900},
+            .flow_window_packets = 256,
+            .options = options,
+            .origin = origin,
+            .crypto = listener_crypto,
+            .now_function = injected_now,
+            .now_context = &now,
+        }};
+
+        // Polling a receive-only listener without outbound DATA must not emit
+        // an unsolicited directional KMREQ.
+        (void)listener.poll();
+        now += 200'000;
+        (void)listener.poll();
+        for (const auto& datagram : take_datagrams(listener_output)) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            REQUIRE(decoded.packet.kind != PacketKind::control
+                || decoded.packet.control.type != ControlType::user_defined
+                || decoded.packet.control.subtype
+                    != key_material_request_subtype);
+        }
+
+        // Caller sends encrypted DATA; listener answers caller's KMREQ and
+        // decrypts caller DATA without emitting its own directional KMREQ.
+        const std::array<std::byte, 16> inbound {std::byte {0x2a}};
+        REQUIRE_EQ(caller.queue_message(inbound, 0, false, false, -1).status,
+            MessageIoStatus::success);
+        (void)caller.poll();
+        deliver(caller_output, listener, caller_endpoint);
+        (void)listener.poll();
+        bool saw_listener_kmreq = false;
+        for (const auto& datagram : take_datagrams(listener_output)) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            if (decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.type == ControlType::user_defined
+                && decoded.packet.control.subtype
+                    == key_material_request_subtype) {
+                saw_listener_kmreq = true;
+            }
+            caller.process_packet(decoded.packet, listener_endpoint);
+        }
+        REQUIRE(!saw_listener_kmreq);
+        now += 1'000;
+        (void)caller.poll();
+        deliver(caller_output, listener, caller_endpoint);
+        std::array<std::byte, 64> received {};
+        const auto got_inbound = listener.receive_message(received, false, -1);
+        REQUIRE_EQ(got_inbound.status, MessageIoStatus::success);
+        REQUIRE_EQ(got_inbound.bytes, inbound.size());
+        REQUIRE(std::equal(inbound.begin(), inbound.end(), received.begin()));
+
+        // Once the listener actually queues outbound DATA, it announces and
+        // confirms its independent directional transmit key before releasing
+        // DATA.
+        const std::array<std::byte, 16> outbound {std::byte {0x7b}};
+        REQUIRE_EQ(listener.queue_message(outbound, 0, false, false, -1).status,
+            MessageIoStatus::success);
+        (void)listener.poll();
+        const auto listener_requests = take_datagrams(listener_output);
+        bool sent_kmreq = false;
+        for (const auto& datagram : listener_requests) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            REQUIRE(decoded.packet.kind != PacketKind::data);
+            if (decoded.packet.kind == PacketKind::control
+                && decoded.packet.control.type == ControlType::user_defined
+                && decoded.packet.control.subtype
+                    == key_material_request_subtype) {
+                sent_kmreq = true;
+            }
+            caller.process_packet(decoded.packet, listener_endpoint);
+        }
+        REQUIRE(sent_kmreq);
+        (void)caller.poll();
+        deliver(caller_output, listener, caller_endpoint);
+        REQUIRE(listener_crypto->ready_to_send_data());
+        now += 1'000;
+        (void)listener.poll();
+        deliver(listener_output, caller, listener_endpoint);
+        const auto got_outbound = caller.receive_message(received, false, -1);
+        REQUIRE_EQ(got_outbound.status, MessageIoStatus::success);
+        REQUIRE_EQ(got_outbound.bytes, outbound.size());
+        REQUIRE(std::equal(outbound.begin(), outbound.end(), received.begin()));
+
+        // Explicit SRTO_SENDER=1 still initiates directional KMREQ eagerly.
+        auto eager_crypto = std::make_shared<CryptoSession>(configuration);
+        auto peer_init = std::make_shared<CryptoSession>(configuration);
+        REQUIRE_EQ(peer_init->start_initiator(), Error::none);
+        REQUIRE_EQ(eager_crypto->accept_key_material(
+                       peer_init->pending_key_material(), true),
+            Error::none);
+        auto eager_channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams eager_output;
+        eager_channel->set_send_hook_for_testing(
+            capture_datagram, &eager_output);
+        ConnectionRuntime eager_sender {{
+            .channel = eager_channel,
+            .peer = caller_endpoint,
+            .peer_socket_id = 84,
+            .initial_sequence = SequenceNumber {900},
+            .flow_window_packets = 256,
+            .options = options,
+            .origin = origin,
+            .crypto = eager_crypto,
+            .data_sender = true,
+            .now_function = injected_now,
+            .now_context = &now,
+        }};
+        (void)eager_sender.poll();
+        const auto eager_packets = take_datagrams(eager_output);
+        REQUIRE_EQ(eager_packets.size(), 1U);
+        const auto eager_decoded = decode_packet(eager_packets.front());
+        REQUIRE(eager_decoded);
+        REQUIRE_EQ(eager_decoded.packet.kind, PacketKind::control);
+        REQUIRE_EQ(
+            eager_decoded.packet.control.subtype, key_material_request_subtype);
     }
 }
 
@@ -10391,7 +10739,7 @@ TEST(compat_runtime_pmtu_snapshot_keeps_concurrent_refusal_details_consistent)
     REQUIRE_EQ(stats.last_refused_bytes, packet_header_size + payload.size());
 }
 
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 namespace {
 
 struct Ipv6DontFragmentFixture {
@@ -10417,6 +10765,9 @@ struct Ipv6DontFragmentFixture {
                        static_cast<int>(sizeof(df))),
             0);
         sockaddr_in6 address {};
+#if defined(__APPLE__)
+        address.sin6_len = sizeof(address);
+#endif
         address.sin6_family = AF_INET6;
         REQUIRE_EQ(srt_bind(socket, reinterpret_cast<const sockaddr*>(&address),
                        static_cast<int>(sizeof(address))),
@@ -10457,6 +10808,32 @@ TEST(compat_runtime_dontfrag_enforces_native_windows_ipv6_policy)
     REQUIRE_EQ(enabled, 1UL);
     REQUIRE_EQ(fixture.dontfrag_active(), 1U);
 }
+
+TEST(compat_runtime_dontfrag_enforces_both_windows_dual_stack_policies)
+{
+    Ipv6DontFragmentFixture fixture;
+    const auto channel = fixture.bind(0);
+    const auto native = static_cast<SOCKET>(channel->socket.native_handle());
+    DWORD enabled = 0;
+    int size = sizeof(enabled);
+    REQUIRE_EQ(::getsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG,
+                   reinterpret_cast<char*>(&enabled), &size),
+        0);
+    REQUIRE_EQ(enabled, 1UL);
+    enabled = 0;
+    size = sizeof(enabled);
+    REQUIRE_EQ(::getsockopt(native, IPPROTO_IP, IP_DONTFRAGMENT,
+                   reinterpret_cast<char*>(&enabled), &size),
+        0);
+    REQUIRE_EQ(enabled, 1UL);
+    REQUIRE_EQ(fixture.dontfrag_active(), 1U);
+
+    enabled = 0UL;
+    REQUIRE_EQ(::setsockopt(native, IPPROTO_IP, IP_DONTFRAGMENT,
+                   reinterpret_cast<const char*>(&enabled), sizeof(enabled)),
+        0);
+    REQUIRE_EQ(fixture.dontfrag_active(), 0U);
+}
 #elif defined(__linux__)
 TEST(compat_runtime_dontfrag_enforces_both_linux_dual_stack_policies)
 {
@@ -10482,7 +10859,251 @@ TEST(compat_runtime_dontfrag_enforces_both_linux_dual_stack_policies)
         0);
     REQUIRE_EQ(fixture.dontfrag_active(), 0U);
 }
+#elif defined(__APPLE__)
+TEST(compat_runtime_dontfrag_enforces_native_apple_ipv6_and_dual_stack_policy)
+{
+    for (const std::int32_t ipv6_only : {1, 0}) {
+        Ipv6DontFragmentFixture fixture;
+        const auto channel = fixture.bind(ipv6_only);
+        const auto native = static_cast<int>(channel->socket.native_handle());
+        int value = 0;
+        socklen_t size = sizeof(value);
+        REQUIRE_EQ(
+            ::getsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG, &value, &size),
+            0);
+        REQUIRE(value != 0);
+        bool mapped_df = true;
+#if TARGET_OS_OSX
+        if (__builtin_available(macOS 15.0, *)) {
+            mapped_df = true;
+        } else {
+            mapped_df = false;
+        }
 #endif
+        REQUIRE_EQ(
+            fixture.dontfrag_active(), (ipv6_only != 0 || mapped_df) ? 1U : 0U);
+
+        value = 0;
+        REQUIRE_EQ(::setsockopt(native, IPPROTO_IPV6, IPV6_DONTFRAG, &value,
+                       sizeof(value)),
+            0);
+        REQUIRE_EQ(fixture.dontfrag_active(), 0U);
+    }
+}
+
+#if TARGET_OS_OSX
+TEST(compat_runtime_dontfrag_controls_apple_mapped_sends)
+{
+    Ipv6DontFragmentFixture fixture;
+    const auto channel = fixture.bind(0);
+    UdpSocket receiver {IpAddressFamily::ipv4};
+    REQUIRE_EQ(
+        receiver.bind(IpEndpoint {.address = {127, 0, 0, 1}}), Error::none);
+    const auto bound = receiver.local_endpoint();
+    REQUIRE(bound);
+    auto destination = IpEndpoint::ipv6_any(bound.endpoint.port);
+    destination.address[10] = destination.address[11] = 0xff;
+    destination.address[12] = 127;
+    destination.address[15] = 1;
+
+    ifreq loopback {};
+    std::memcpy(loopback.ifr_name, "lo0", sizeof("lo0"));
+    REQUIRE_EQ(::ioctl(static_cast<int>(receiver.native_handle()), SIOCGIFMTU,
+                   &loopback),
+        0);
+    REQUIRE(loopback.ifr_mtu > 0);
+    const std::vector<std::byte> payload(
+        static_cast<std::size_t>(loopback.ifr_mtu));
+    const auto sent = channel->socket.send_to(payload, destination);
+    if (__builtin_available(macOS 15.0, *)) {
+        REQUIRE_EQ(sent.error, Error::io_error);
+        REQUIRE_EQ(sent.system_error, EMSGSIZE);
+    } else {
+        REQUIRE(sent);
+    }
+    REQUIRE_EQ(channel->socket.set_dont_fragment(false), Error::none);
+    REQUIRE(channel->socket.send_to(payload, destination));
+}
+#endif
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+TEST(compat_runtime_dontfrag_is_unchanged_after_rejected_acquire)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    UdpSocket raw {IpAddressFamily::ipv4};
+    REQUIRE_EQ(raw.set_dont_fragment(true), Error::none);
+    REQUIRE_EQ(raw.bind(IpEndpoint {.address = {127, 0, 0, 1}}), Error::none);
+    const int duplicate = ::dup(static_cast<int>(raw.native_handle()));
+    REQUIRE(duplicate >= 0);
+    const auto owner = srt_create_socket();
+    const auto rejected = srt_create_socket();
+    REQUIRE_EQ(
+        srt_bind_acquire(owner, static_cast<UDPSOCKET>(raw.release_native())),
+        0);
+    REQUIRE_EQ(srt_bind_acquire(rejected, duplicate), SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EBINDCONFLICT);
+    REQUIRE_EQ(::close(duplicate), 0);
+    REQUIRE_EQ(srt_getsockstate(rejected), SRTS_INIT);
+    std::int32_t df = -1;
+    int size = sizeof(df);
+    REQUIRE_EQ(
+        srt_getsockflag(rejected, SRTO_ROBOTWEAX_DONTFRAG, &df, &size), 0);
+    REQUIRE_EQ(df, 0);
+    REQUIRE_EQ(srt_close(rejected), 0);
+    REQUIRE_EQ(srt_close(owner), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+#endif
+
+#if defined(__linux__) || defined(_WIN32)
+TEST(compat_runtime_dontfrag_blocks_sharing_acquired_mixed_dual_stack_policy)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    for (const bool native_ipv6_df : {false, true}) {
+        UdpSocket raw {IpAddressFamily::ipv6};
+        REQUIRE_EQ(raw.set_ipv6_only(false), Error::none);
+        REQUIRE_EQ(raw.set_reuse_address(true), Error::none);
+        REQUIRE_EQ(raw.set_dont_fragment(true), Error::none);
+        const int level = native_ipv6_df ? IPPROTO_IP : IPPROTO_IPV6;
+#if defined(_WIN32)
+        const auto native = static_cast<SOCKET>(raw.native_handle());
+        const int option = native_ipv6_df ? IP_DONTFRAGMENT : IPV6_DONTFRAG;
+        const DWORD off = 0;
+        REQUIRE_EQ(::setsockopt(native, level, option,
+                       reinterpret_cast<const char*>(&off), sizeof(off)),
+            0);
+#else
+        const auto native = static_cast<int>(raw.native_handle());
+        const int option = native_ipv6_df ? IP_MTU_DISCOVER : IPV6_MTU_DISCOVER;
+        const int off = native_ipv6_df ? IP_PMTUDISC_WANT : IPV6_PMTUDISC_WANT;
+        REQUIRE_EQ(::setsockopt(native, level, option, &off, sizeof(off)), 0);
+#endif
+        REQUIRE_EQ(raw.bind(IpEndpoint::ipv6_any()), Error::none);
+        const auto bound = raw.local_endpoint();
+        REQUIRE(bound);
+        const auto owner = srt_create_socket();
+        REQUIRE_EQ(srt_bind_acquire(
+                       owner, static_cast<UDPSOCKET>(raw.release_native())),
+            0);
+        const auto other = srt_create_socket();
+        const std::int32_t dual = 0;
+        REQUIRE_EQ(
+            srt_setsockflag(other, SRTO_IPV6ONLY, &dual, sizeof(dual)), 0);
+        sockaddr_in6 address {};
+        address.sin6_family = AF_INET6;
+        address.sin6_port = htons(bound.endpoint.port);
+        REQUIRE_EQ(srt_bind(other, reinterpret_cast<const sockaddr*>(&address),
+                       sizeof(address)),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EBINDCONFLICT);
+        REQUIRE_EQ(srt_close(other), 0);
+        REQUIRE_EQ(srt_close(owner), 0);
+    }
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+#endif
+
+TEST(
+    compat_runtime_bind_acquire_preserves_native_dontfrag_and_independent_multicast_df)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    UdpSocket raw {IpAddressFamily::ipv4};
+    REQUIRE(raw.valid());
+    REQUIRE_EQ(raw.set_reuse_address(true), Error::none);
+    REQUIRE_EQ(raw.set_dont_fragment(true), Error::none);
+    REQUIRE_EQ(raw.bind(IpEndpoint {.address = {127, 0, 0, 1}, .port = 0}),
+        Error::none);
+    const auto bound = raw.local_endpoint();
+    REQUIRE(bound);
+
+    const SRTSOCKET acquired = srt_create_socket();
+    REQUIRE(acquired != SRT_INVALID_SOCK);
+    const auto native_fd = static_cast<UDPSOCKET>(raw.release_native());
+    REQUIRE_EQ(srt_bind_acquire(acquired, native_fd), 0);
+
+    std::int32_t df = 0;
+    int df_size = static_cast<int>(sizeof(df));
+    REQUIRE_EQ(
+        srt_getsockflag(acquired, SRTO_ROBOTWEAX_DONTFRAG, &df, &df_size), 0);
+    REQUIRE_EQ(df, 1);
+
+    sockaddr_in share_addr {};
+#if defined(__APPLE__)
+    share_addr.sin_len = sizeof(share_addr);
+#endif
+    share_addr.sin_family = AF_INET;
+    share_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    share_addr.sin_port = htons(bound.endpoint.port);
+
+    // Sharing with default DONTFRAG=0 must fail with SRT_EBINDCONFLICT.
+    const SRTSOCKET mismatch = srt_create_socket();
+    REQUIRE(mismatch != SRT_INVALID_SOCK);
+    REQUIRE_EQ(
+        srt_bind(mismatch, reinterpret_cast<const sockaddr*>(&share_addr),
+            static_cast<int>(sizeof(share_addr))),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EBINDCONFLICT);
+    REQUIRE_EQ(srt_close(mismatch), 0);
+
+    // Independent multicast transmitter socket must also apply DONTFRAG=1.
+    const SRTSOCKET mcast_listener = srt_create_socket();
+    REQUIRE(mcast_listener != SRT_INVALID_SOCK);
+    const std::int32_t one = 1;
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_DONTFRAG, &one,
+                   static_cast<int>(sizeof(one))),
+        0);
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_MCAST_INDEPENDENT,
+                   &one, static_cast<int>(sizeof(one))),
+        0);
+    sockaddr_in group_addr {};
+#if defined(__APPLE__)
+    group_addr.sin_len = sizeof(group_addr);
+#endif
+    group_addr.sin_family = AF_INET;
+    group_addr.sin_addr.s_addr = htonl(0xefff850bU); // 239.255.133.11
+    group_addr.sin_port = htons(6010);
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_MCAST_GROUP,
+                   &group_addr, static_cast<int>(sizeof(group_addr))),
+        0);
+    sockaddr_in source_addr {};
+#if defined(__APPLE__)
+    source_addr.sin_len = sizeof(source_addr);
+#endif
+    source_addr.sin_family = AF_INET;
+    source_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    source_addr.sin_port = 0;
+    REQUIRE_EQ(srt_setsockflag(mcast_listener, SRTO_ROBOTWEAX_MCAST_SOURCE,
+                   &source_addr, static_cast<int>(sizeof(source_addr))),
+        0);
+    REQUIRE_EQ(srt_bind(mcast_listener,
+                   reinterpret_cast<const sockaddr*>(&source_addr),
+                   static_cast<int>(sizeof(source_addr))),
+        0);
+    REQUIRE_EQ(srt_listen(mcast_listener, 2), 0);
+
+    const auto record = SocketRegistry::instance().find(mcast_listener);
+    REQUIRE(record);
+    {
+        std::lock_guard lock(record->mutex);
+        REQUIRE(record->multicast_transmit_channel);
+        const auto tx_df =
+            record->multicast_transmit_channel->socket.dont_fragment();
+        REQUIRE(tx_df);
+        REQUIRE_EQ(tx_df.value, 1);
+    }
+
+    ROBOTWEAX_SRT_PMTU_STATS_V1 stats {};
+    int stats_size = static_cast<int>(sizeof(stats));
+    REQUIRE_EQ(srt_getsockflag(mcast_listener, SRTO_ROBOTWEAX_PMTU_STATS,
+                   &stats, &stats_size),
+        0);
+    REQUIRE_EQ(stats.dontfrag_active, 1U);
+
+    REQUIRE_EQ(srt_close(mcast_listener), 0);
+    REQUIRE_EQ(srt_close(acquired), 0);
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
 
 TEST(compat_runtime_dontfrag_and_pmtu_stats_options)
 {
