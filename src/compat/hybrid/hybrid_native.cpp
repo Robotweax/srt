@@ -370,9 +370,39 @@ void NativeService::publish(Event e) noexcept
         std::lock_guard lock(queue_mutex_);
         if (closed())
             return;
-        if (event_size_ == event_capacity)
+        const bool received = e.kind == Event::Kind::received;
+        const bool duplicate =
+            received && e.received.status == Session::Status::duplicate;
+        // The peer sets the report rate and how often it retries a request.
+        // Keep one queued report per kind, the newest, so neither can fill
+        // the queue and close the service. Consumers only use the latest
+        // report and ignore duplicate ones.
+        if (received
+            && (e.message.kind == Kind::stream_progress
+                || e.message.kind == Kind::path_report)) {
+            for (std::size_t i = 0; i < event_size_; ++i) {
+                auto& queued = events_[(event_head_ + i) % event_capacity];
+                if (queued.kind != Event::Kind::received
+                    || queued.message.kind != e.message.kind
+                    || queued.generation != state_.generation)
+                    continue;
+                ++state_.coalesced_events;
+                if (!duplicate && e.message.serial > queued.message.serial) {
+                    e.generation = state_.generation;
+                    queued = e;
+                }
+                return;
+            }
+        }
+        if (event_size_ == event_capacity) {
+            // A duplicate request is retried by the peer; dropping it
+            // cannot lose state. Anything else still fails closed.
+            if (duplicate) {
+                ++state_.coalesced_events;
+                return;
+            }
             full = true;
-        else {
+        } else {
             e.generation = state_.generation;
             events_[(event_head_ + event_size_) % event_capacity] = e;
             ++event_size_;

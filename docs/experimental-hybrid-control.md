@@ -459,7 +459,11 @@ Each service reserves one slot on the existing bounded RuntimeScheduler. Slot
 exhaustion explicitly refuses attachment; no worker or scheduler limit is added.
 It owns a 16-job input queue, processes at most eight jobs per turn and exposes
 an eight-event output queue. The complete owner is below 64 KiB, including its
-bounded Exchange and inline Session. Input overflow drops/refuses work; event
+bounded Exchange and inline Session. Input overflow drops/refuses work. A
+received STREAM_PROGRESS or PATH_REPORT replaces a queued one of the same kind
+(the newer serial wins; a duplicate is dropped), and a duplicate request is
+dropped when the queue is full, both counted in `coalesced_events`, so the
+peer's report rate or request retries cannot fill the queue. Any other event
 overflow closes the service. Consumers must drain events. Inputs are
 authenticated only when processed, so unauthenticated datagrams that pass the
 subtype filter can occupy the input slots and starve genuine exchange records

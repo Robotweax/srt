@@ -2955,4 +2955,56 @@ TEST(hybrid_native_attach_normalizes_ipv4_mapped_ipv6_peer_endpoint)
     REQUIRE_EQ(revalidated.get(), canonical);
     attached->close();
 }
+TEST(hybrid_native_peer_reports_coalesce_instead_of_filling_the_event_queue)
+{
+    Pair p;
+    p.connect();
+    h::NativeService::Event e;
+    // More reports than the event queue holds arrive before the listener
+    // reads any: only the newest stays queued and the service stays open.
+    for (std::uint64_t serial = 1;
+        serial <= 3U * h::NativeService::event_capacity; ++serial) {
+        const auto now = p.clock->value.load();
+        REQUIRE_EQ(p.c->send(Pair::report(serial), now + 1000, now),
+            h::NativeService::Admission::accepted);
+        p.round();
+        while (p.c->pop(e)) {
+        }
+    }
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, 1U);
+    REQUIRE_EQ(p.l->snapshot().coalesced_events,
+        3U * h::NativeService::event_capacity - 1U);
+    REQUIRE(p.l->pop(e));
+    REQUIRE_EQ(e.kind, h::NativeService::Event::Kind::received);
+    REQUIRE_EQ(e.message.kind, h::Kind::path_report);
+    REQUIRE_EQ(e.message.serial, 3U * h::NativeService::event_capacity);
+}
+
+TEST(hybrid_native_retried_requests_cannot_close_the_service)
+{
+    Pair p;
+    p.connect();
+    h::NativeService::Event e;
+    // The peer retries one request (each time in a fresh envelope) more
+    // often than the listener reads its events. A replayed envelope is
+    // refused before it becomes an event; a retry arrives as a duplicate.
+    for (unsigned attempt = 0; attempt < 3U * h::NativeService::event_capacity;
+        ++attempt) {
+        REQUIRE_EQ(p.c->send(Pair::request(), p.clock->value.load() + 1000),
+            h::NativeService::Admission::accepted);
+        p.round();
+        while (p.c->pop(e)) {
+        }
+    }
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, h::NativeService::event_capacity);
+    REQUIRE_EQ(p.l->snapshot().coalesced_events,
+        2U * h::NativeService::event_capacity);
+    REQUIRE(p.l->pop(e));
+    REQUIRE_EQ(e.received.status, h::Session::Status::accepted);
+    REQUIRE(p.l->pop(e));
+    REQUIRE_EQ(e.received.status, h::Session::Status::duplicate);
+}
+
 #endif

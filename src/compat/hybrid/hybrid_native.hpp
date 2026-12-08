@@ -76,6 +76,9 @@ public:
         Failure failure = Failure::none;
         std::uint64_t generation = 0, submitted = 0, retryable = 0,
                       rejected = 0, dropped = 0, received = 0;
+        // Received reports merged into a queued one, and duplicates dropped
+        // because the event queue was full.
+        std::uint64_t coalesced_events = 0;
         std::uint64_t expires_at_us = UINT64_MAX;
         std::size_t queued = 0, events = 0;
         Context context;

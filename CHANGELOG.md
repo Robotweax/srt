@@ -6,6 +6,12 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Experimental hybrid control: received peer reports (STREAM_PROGRESS,
+  PATH_REPORT) now replace a queued report of the same kind, and a duplicate
+  request is dropped when the eight-event queue is full. Before, a peer
+  reporting faster than the local side drained events, or retrying a request
+  often enough, filled the queue and closed hybrid control, so later
+  multicast failures had no fallback.
 - Live ([#585](https://github.com/Robotweax/srt/pull/585)): the TSBPD drift
   tracer no longer corrects clock drift that is not there. It averaged arrival samples that include the receive path's dispatch
   delay, so on one host every connection moved its delivery clock by about
