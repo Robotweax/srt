@@ -37,9 +37,10 @@ profiles, together with negative regression mutants that check non-vacuity.
    - Models `PEERAUTH` (`"RWSRT-PEERAUTH-1"`) and `AG1` (`"RWSRT-AG1-PEERAUTH-1"`)
      executing concurrently over one network under identical pinned P-256 ECDSA
      identities (`Alice`, `Bob`, `Listener`) and one shared passphrase.
-   - Proves active-attacker confidentiality of directional `SEK` media payloads
-     (two-phase `phase 1` key/passphrase compromise is modeled separately in
-     `peer_authentication_pfs.pv`), caller-to-listener injective agreement on
+   - Proves active-attacker confidentiality of caller-to-listener media
+     encrypted under the caller's `SEK` in both profiles. The separate
+     `peer_authentication_pfs.pv` model checks both media directions after
+     `phase 1` compromise. Also proves caller-to-listener injective agreement on
      full 3-flight transcripts, AG1 group bindings, and listener `SEK` via
      deferred listener passphrase confirmation (`0x7f03`/`0x7f04`
      `KMREQ`/`KMRSP`), cross-profile domain separation (`CRYPTO-11`), and

@@ -3,7 +3,7 @@
 (* Covers:                                                                     *)
 (*  - P-256 ECDHE + canonical ECDSA + reversed two-stage KDF (ECDHE -> PSK)    *)
 (*  - Deferred listener passphrase proof via initial KMREQ/KMRSP (0x7f03/04)   *)
-(*  - Active-attacker media secrecy (two-phase PFS is in peer_authentication_pfs.pv) *)
+(*  - Active-attacker caller-to-listener media secrecy                       *)
 (*  - Full domain separation between PEERAUTH and AG1 (CRYPTO-11)              *)
 (*  - Same-principal verified_key_id enforcement on AG1 JOIN (CRYPTO-03)       *)
 
@@ -83,8 +83,8 @@ reduc forall k: key, iv: bitstring, aad: bitstring, m: bitstring;
 (* Listener GroupRegistry state for committed AG1 Backup groups *)
 table committed_groups(groupid, incarnation, keyid).
 
-(* Secret media payloads tested for active-attacker confidentiality            *)
-(* (two-phase phase-1 compromise PFS is proved in peer_authentication_pfs.pv)  *)
+(* Both private payloads are sent by the caller under the caller's SEK.       *)
+(* The PFS model checks both media directions after phase-1 compromise.       *)
 free secret_ordinary_media: bitstring [private].
 free secret_ag1_media: bitstring [private].
 
@@ -98,7 +98,7 @@ event CallerPublishedAg1(keyid, keyid, groupid, operation, slot, incarnation, bi
 event ListenerCommittedCreate(groupid, incarnation, keyid).
 event ListenerCommittedJoin(groupid, incarnation, keyid).
 
-(* 1. Directional media confidentiality under active Dolev-Yao adversary *)
+(* 1. Caller-to-listener media confidentiality under an active Dolev-Yao adversary *)
 query attacker(secret_ordinary_media).
 query attacker(secret_ag1_media).
 

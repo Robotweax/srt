@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -2044,8 +2045,8 @@ Error CryptoSession::encrypt(
         if (ciphertext.size() < plaintext.size()) {
             return Error::buffer_too_small;
         }
-        if (plaintext.data() != ciphertext.data()) {
-            std::copy(plaintext.begin(), plaintext.end(), ciphertext.begin());
+        if (!plaintext.empty()) {
+            std::memmove(ciphertext.data(), plaintext.data(), plaintext.size());
         }
         key = EncryptionKey::none;
         return Error::none;
@@ -2550,8 +2551,9 @@ Error CryptoSession::decrypt(
         if (plaintext.size() < ciphertext.size()) {
             return Error::buffer_too_small;
         }
-        if (ciphertext.data() != plaintext.data()) {
-            std::copy(ciphertext.begin(), ciphertext.end(), plaintext.begin());
+        if (!ciphertext.empty()) {
+            std::memmove(
+                plaintext.data(), ciphertext.data(), ciphertext.size());
         }
         return Error::none;
     }

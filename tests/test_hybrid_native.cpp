@@ -2856,14 +2856,38 @@ TEST(hybrid_native_attach_normalizes_ipv4_mapped_ipv6_peer_endpoint)
     mapped.address[14] = 2U;
     mapped.address[15] = 1U;
     REQUIRE(mapped.is_ipv4_mapped_ipv6());
+    const IpEndpoint canonical {.address = {192, 0, 2, 1}, .port = 9000};
 
+    Pair pair(false, true);
+    REQUIRE(pair.l->activate());
+    using Offer =
+        std::pair<std::array<std::byte, h::maximum_native_control_size>,
+            IpEndpoint>;
+    struct Capture {
+        std::promise<Offer> offer;
+        std::promise<IpEndpoint> resolved, revalidated;
+        std::atomic<bool> offer_seen = false, resolved_seen = false,
+                          revalidated_seen = false;
+    };
+    auto capture = std::make_shared<Capture>();
+    auto offer_received = capture->offer.get_future();
+    auto resolved = capture->resolved.get_future();
+    auto revalidated = capture->revalidated.get_future();
     auto channel = std::make_shared<compat::DatagramChannel>();
     channel->set_send_hook_for_testing(
-        [](std::span<const std::byte> bytes, IpEndpoint,
-            void*) noexcept -> UdpIoResult {
+        [](std::span<const std::byte> bytes, IpEndpoint peer,
+            void* context) noexcept -> UdpIoResult {
+            auto& capture = *static_cast<Capture*>(context);
+            Offer offer;
+            if (bytes.size() == offer.first.size()
+                && !capture.offer_seen.exchange(true)) {
+                std::copy(bytes.begin(), bytes.end(), offer.first.begin());
+                offer.second = peer;
+                capture.offer.set_value(offer);
+            }
             return {.bytes_transferred = bytes.size()};
         },
-        nullptr);
+        capture.get());
     auto runtime = std::make_shared<compat::ConnectionRuntime>(
         compat::ConnectionRuntime::Configuration {
             .channel = channel,
@@ -2871,40 +2895,37 @@ TEST(hybrid_native_attach_normalizes_ipv4_mapped_ipv6_peer_endpoint)
             .local_socket_id = 107,
             .peer_socket_id = 108,
         });
-    REQUIRE(runtime->publish_hybrid_conclusions(conclusions(), true));
+    REQUIRE(runtime->publish_hybrid_conclusions(pair.origin, true));
 
-    struct Capture {
-        IpEndpoint observed_peer {};
-        bool resolved = false;
-    } capture;
-    auto owner = std::shared_ptr<void>(&capture, [](void*) noexcept { });
-    h::NativeOptions opts;
-    opts.owner = owner;
-    opts.policy.kind = h::CapabilityKind::offer;
-    opts.policy.supported = h::startup_fallback | h::policy_query;
-    opts.policy.required = h::startup_fallback | h::policy_query;
-    opts.credential_id[0] = std::byte {0x42};
-    opts.retry_interval_us = 10'000;
-    opts.timeout_us = 100'000;
-    opts.maximum_sends_per_stage = 3;
+    const auto caller = pair.config(true);
+    auto opts = caller.callbacks;
+    opts.owner = capture;
+    opts.policy = caller.exchange.policy;
+    opts.credential_id = caller.exchange.credential_id;
+    opts.retry_interval_us = 500'000;
+    opts.timeout_us = h::maximum_age_us;
+    opts.maximum_sends_per_stage = 8;
     opts.resolve = [](void* p, const h::CredentialRequest& req,
                        h::Authorization& a,
                        std::span<std::byte, 32> secret) noexcept {
         auto& st = *static_cast<Capture*>(p);
-        st.observed_peer = req.established_peer;
-        st.resolved = true;
+        if (!st.resolved_seen.exchange(true))
+            st.resolved.set_value(req.established_peer);
         a = {.credential_id = req.credential_id,
             .caller_group = req.caller_group,
             .listener_group = req.listener_group,
             .stream_id = req.stream_id,
             .generation = 1,
             .expires_at_us = UINT64_MAX};
-        std::fill(secret.begin(), secret.end(), std::byte {0x11});
+        std::fill(secret.begin(), secret.end(), std::byte {0x22});
         return true;
     };
-    opts.revalidate = [](void*, const h::CredentialRequest&,
+    opts.revalidate = [](void* p, const h::CredentialRequest& req,
                           const h::Authorization& exp,
                           h::Authorization& a) noexcept {
+        auto& st = *static_cast<Capture*>(p);
+        if (!st.revalidated_seen.exchange(true))
+            st.revalidated.set_value(req.established_peer);
         a = exp;
         return true;
     };
@@ -2915,7 +2936,23 @@ TEST(hybrid_native_attach_normalizes_ipv4_mapped_ipv6_peer_endpoint)
 
     auto attached = h::attach_native_control(runtime, std::move(opts));
     REQUIRE(attached != nullptr);
-    REQUIRE(!attached->closed());
+    const auto timeout = std::chrono::seconds {5};
+    REQUIRE_EQ(offer_received.wait_for(timeout), std::future_status::ready);
+    const auto [wire, destination] = offer_received.get();
+    REQUIRE_EQ(destination, mapped);
+    const auto offer = decode_packet(wire);
+    REQUIRE(offer);
+    REQUIRE(pair.l->enqueue(offer.packet, pair.clock->value.load()));
+    pair.l->pump_for_testing();
+    const auto replies = pair.lt->take();
+    REQUIRE_EQ(replies.size(), 1U);
+    const auto selection = decode_packet(replies.front());
+    REQUIRE(selection);
+    runtime->process_packet(selection.packet, mapped);
+    REQUIRE_EQ(resolved.wait_for(timeout), std::future_status::ready);
+    REQUIRE_EQ(resolved.get(), canonical);
+    REQUIRE_EQ(revalidated.wait_for(timeout), std::future_status::ready);
+    REQUIRE_EQ(revalidated.get(), canonical);
     attached->close();
 }
 #endif
