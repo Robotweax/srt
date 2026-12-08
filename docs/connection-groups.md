@@ -529,6 +529,35 @@ not supervise or automatically re-add lost members. A replacement's protocol
 connection is distinct even if the application uses the same local token or
 negotiated path label.
 
+### Peer-group pinning and peer restart
+
+A caller bonding group pins the remote mirror group ID returned by the
+listener:
+
+- **Before the first runtime attaches (unconfirmed pin):** the first member
+  that observes a listener mirror claims that peer group ID. If every member
+  holding an unconfirmed pin fails before its transport runtime attaches, a
+  later member may claim a different peer group ID.
+- **After any member's runtime attaches (confirmed pin):** the peer group ID
+  is fixed for the lifetime of the caller group handle, matching Haivision SRT
+  v1.5.7. Additional hot-standby or cold-replacement members joining that same
+  peer group preserve logical sequence continuity, shared TSBPD timing, and
+  retained Backup replay history.
+
+If the remote listener restarts, closes its mirror group, or retires it after
+a total outage exceeding `SRTO_PEERIDLETIMEO`, the listener allocates a new
+mirror group ID. Subsequent `srt_connect_group` calls on the already-confirmed
+caller group handle reject the recreated peer group with `SRT_REJ_GROUP`
+rather than silently splicing unrelated sequence spaces, clocks,
+authentication domains, or Backup replay buffers (and subsequent sends on a
+group with no remaining live members report `SRT_ENOCONN`). Buffered
+unacknowledged Backup history from the old peer group is never replayed to a
+recreated peer group.
+
+To reconnect after a receiver restart or a total outage that may have retired
+the remote mirror group, close the dead caller group handle (`srt_close`) and
+create a fresh group (`srt_create_group`).
+
 ## Source time and TSBPD
 
 The shared-clock behavior in this section is the 0.2.3 correction noted above,
