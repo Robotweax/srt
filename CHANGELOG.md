@@ -6,6 +6,10 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- pkg-config: a static build's `robotweax-srt.pc` now lists the C++ runtime
+  (for example `-lstdc++` or `-lc++`) in `Libs.private`, so a C program can
+  link the static library with `pkg-config --static --libs robotweax-srt`
+  and the C compiler. Before, the link failed with undefined C++ symbols.
 - Haivision SRT 1.5.7 alignment for three API results:
   - `srt_sendmsg2` rejects a non-zero `srctime` earlier than the start time
     that `srt_connection_time` reports with `SRT_EINVALMSGAPI`. Bonding
