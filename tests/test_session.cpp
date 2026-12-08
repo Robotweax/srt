@@ -2154,9 +2154,9 @@ TEST(session_default_buffer_holds_a_tsbpd_burst_beyond_1024_packets)
 
 TEST(session_tsbpd_drift_ignores_retransmitted_duplicate_and_late_arrivals)
 {
-    ReliabilitySession receiver{{
-        .local_initial_sequence = SequenceNumber{1},
-        .peer_initial_sequence = SequenceNumber{10},
+    ReliabilitySession receiver {{
+        .local_initial_sequence = SequenceNumber {1},
+        .peer_initial_sequence = SequenceNumber {10},
         .send_capacity_packets = 8,
         .receive_capacity_packets = 4'096,
     }};

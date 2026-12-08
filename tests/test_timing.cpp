@@ -506,7 +506,7 @@ TEST(tsbpd_clock_slews_bounded_drift_without_a_deadline_step)
     REQUIRE(update.window_complete);
     REQUIRE_EQ(update.correction_microseconds, 5'000);
     REQUIRE_EQ(update.residual_drift_microseconds, 3'000);
-    REQUIRE_EQ(clock.delivery_time(PacketTimestamp{104'000}), 1'124'004U);
+    REQUIRE_EQ(clock.delivery_time(PacketTimestamp {104'000}), 1'124'004U);
     REQUIRE_EQ(clock.delivery_time(PacketTimestamp {105'000}), 1'125'005U);
 }
 
