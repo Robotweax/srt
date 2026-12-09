@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -41,16 +42,21 @@ public:
 
     void reserve(std::size_t capacity)
     {
-        if (overflow_.capacity() != 0U) {
-            overflow_.reserve(capacity);
+        if (overflow_) {
+            overflow_->reserve(capacity);
         } else if (capacity > inline_capacity) {
-            // Allocate before moving so reserve failure leaves the inline
-            // snapshot intact. Once allocated, moving the entries cannot fail.
+            // MSVC's debug vector allocates an iterator proxy inside its
+            // noexcept default and move constructors. Keep it out of the
+            // inline and move paths, and use the throwing count constructor
+            // so callers can recover if a spill runs out of memory.
+            auto overflow =
+                std::make_unique<std::vector<Value>>(std::size_t {0});
+            overflow->reserve(capacity);
             static_assert(std::is_nothrow_move_constructible_v<Value>);
-            overflow_.reserve(capacity);
             for (std::size_t index = 0; index < size_; ++index) {
-                overflow_.push_back(std::move(inline_[index]));
+                overflow->push_back(std::move(inline_[index]));
             }
+            overflow_ = std::move(overflow);
         }
     }
 
@@ -63,11 +69,11 @@ public:
 
     void push_back(Value value)
     {
-        if (overflow_.capacity() == 0U && size_ == inline_capacity) {
+        if (!overflow_ && size_ == inline_capacity) {
             reserve(std::max(deferred_capacity_, size_ + 1U));
         }
-        if (overflow_.capacity() != 0U) {
-            overflow_.push_back(std::move(value));
+        if (overflow_) {
+            overflow_->push_back(std::move(value));
         } else {
             inline_[size_] = std::move(value);
         }
@@ -77,8 +83,8 @@ public:
     void truncate(std::size_t size) noexcept
     {
         size = std::min(size, size_);
-        if (overflow_.capacity() != 0U) {
-            overflow_.resize(size);
+        if (overflow_) {
+            overflow_->resize(size);
         } else {
             for (std::size_t index = size; index < size_; ++index) {
                 inline_[index] = {};
@@ -89,14 +95,12 @@ public:
 
     [[nodiscard]] std::span<Value> view() noexcept
     {
-        return {overflow_.capacity() != 0U ? overflow_.data() : inline_.data(),
-            size_};
+        return {overflow_ ? overflow_->data() : inline_.data(), size_};
     }
 
     [[nodiscard]] std::span<const Value> view() const noexcept
     {
-        return {overflow_.capacity() != 0U ? overflow_.data() : inline_.data(),
-            size_};
+        return {overflow_ ? overflow_->data() : inline_.data(), size_};
     }
 
     [[nodiscard]] auto begin() noexcept
@@ -126,7 +130,7 @@ public:
 
 private:
     std::array<Value, inline_capacity> inline_ {};
-    std::vector<Value> overflow_;
+    std::unique_ptr<std::vector<Value>> overflow_;
     std::size_t size_ = 0;
     std::size_t deferred_capacity_ = 0;
 };

@@ -2,6 +2,7 @@
 #include "compat/connection.hpp"
 #include "compat/connect_handshake_operation.hpp"
 #include "compat/group_registry.hpp"
+#include "compat/group_io_snapshot_buffer.hpp"
 #include "compat/group_send_coordinator.hpp"
 #include "compat/message_io.hpp"
 #include "compat/runtime_scheduler_service.hpp"
@@ -584,6 +585,26 @@ TEST(coordinated_group_send_reports_encoder_allocation_failure_and_can_retry)
     }
     REQUIRE_EQ(send_group_message(group, "x", 1, nullptr), 1);
     REQUIRE_EQ(coordinator->snapshot().next_sequence, first.next());
+}
+
+TEST(group_io_snapshot_constructs_and_moves_without_allocating)
+{
+    using Buffer = GroupIoSnapshotBuffer<int>;
+    Buffer spilled;
+    for (std::size_t index = 0; index <= Buffer::inline_capacity; ++index)
+        spilled.push_back(42);
+
+    test::fail_all_allocations_on_thread = true;
+    Buffer local;
+    local.push_back(7);
+    Buffer moved(std::move(spilled));
+    local = std::move(moved);
+    test::fail_all_allocations_on_thread = false;
+
+    REQUIRE(spilled.empty());
+    REQUIRE(moved.empty());
+    REQUIRE_EQ(local.size(), Buffer::inline_capacity + 1U);
+    REQUIRE_EQ(local.view().back(), 42);
 }
 
 TEST(backup_recheck_survives_allocation_failure_without_terminating)
