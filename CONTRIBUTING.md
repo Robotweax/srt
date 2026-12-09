@@ -1,6 +1,6 @@
-# Contributing to Robotweax SRT
+# Contributing to Robotweax Transport
 
-Robotweax SRT is an independently authored implementation of the SRT protocol.
+Robotweax Transport is an independently authored implementation of the SRT protocol.
 Changes must preserve its provenance boundary, bounded runtime model, public C
 ABI, and evidence-based compatibility claims.
 
@@ -31,7 +31,7 @@ explicitly; it must not be approximated silently.
 
 ## Questions, bug reports, and suggestions
 
-Use [GitHub Issues](https://github.com/Robotweax/srt/issues/new/choose) as the
+Use [GitHub Issues](https://github.com/Robotweax/transport/issues/new/choose) as the
 preferred channel for technical questions and suggestions so others can find and
 benefit from the answers. Search existing issues and the
 [documentation](docs/README.md) first, then choose the appropriate template:
@@ -86,7 +86,7 @@ text or personal authorship metadata in individual source files.
 
 ## Development setup
 
-Robotweax SRT requires CMake 3.20 or newer, a C++20 compiler, OpenSSL 3 (or the documented Mbed TLS 3.6 backend), and
+Robotweax Transport requires CMake 3.20 or newer, a C++20 compiler, OpenSSL 3 (or the documented Mbed TLS 3.6 backend), and
 Python 3.10 or newer when tests are enabled. Start with the
 [build and installation guide](docs/building.md).
 

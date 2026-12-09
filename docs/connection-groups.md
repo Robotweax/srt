@@ -1,6 +1,6 @@
 # Connection Groups
 
-Robotweax SRT 0.3.5 implements the Haivision SRT v1.5.7 Connection Group ABI
+Robotweax Transport 0.3.5 implements the Haivision SRT v1.5.7 Connection Group ABI
 for Live-mode Caller/Listener Broadcast and weighted Main/Backup operation.
 Groups provide one public handle over several SRT connections. Members retain
 independent crypto, transport-sequence, and congestion state.
@@ -75,7 +75,7 @@ incarnation, an available slot, and the same verified peer key identifier
 (`verified_key_id`) that created the group. A caller's successful key exchange
 does not confirm listener admission.
 
-**Qualification and provenance ([issue #190](https://github.com/Robotweax/srt/issues/190)):**
+**Qualification and provenance ([issue #190](https://github.com/Robotweax/transport/issues/190)):**
 Symbolic protocol properties—mutual authentication, `phase 1` forward secrecy
 under simultaneous ECDSA and passphrase compromise, `weaksecret` resistance to
 offline passphrase guessing, domain separation from ordinary `PEERAUTH`, and

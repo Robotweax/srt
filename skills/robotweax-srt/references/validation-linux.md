@@ -247,4 +247,4 @@ Run the documented shell runner with `pin=9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e
 
 The tagged [installed-consumer example][v037-consumer] also configured, built and passed CTest with its lookup changed to `find_package(RobotweaxSRT 0.3.7 EXACT CONFIG REQUIRED)` and `CMAKE_PREFIX_PATH=/evidence/install`.
 
-[v037-consumer]: https://github.com/Robotweax/srt/tree/v0.3.7/examples/installed-consumer
+[v037-consumer]: https://github.com/Robotweax/transport/tree/v0.3.7/examples/installed-consumer

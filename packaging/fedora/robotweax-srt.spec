@@ -1,30 +1,30 @@
 Name:           robotweax-srt
 Version:        0.4.0
 Release:        1%{?dist}
-Summary:        Robotweax Secure Reliable Transport library
+Summary:        Robotweax Transport library
 License:        MIT
-URL:            https://github.com/Robotweax/srt
-Source0:        https://github.com/Robotweax/srt/archive/e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz
+URL:            https://github.com/Robotweax/transport
+Source0:        https://github.com/Robotweax/transport/archive/e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz
 BuildRequires:  cmake
 BuildRequires:  gcc-c++
 BuildRequires:  openssl-devel >= 3.0
 BuildRequires:  pkgconfig
 
 %description
-Robotweax SRT is an independent Secure Reliable Transport implementation.
+Robotweax Transport is an independent Secure Reliable Transport implementation.
 Its library and metadata use names distinct from Haivision's SRT package.
 
 %package devel
-Summary:        Development files for Robotweax SRT
+Summary:        Development files for Robotweax Transport
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 Requires:       openssl-devel
 
 %description devel
-Headers, CMake target and pkg-config metadata for Robotweax SRT.
+Headers, CMake target and pkg-config metadata for Robotweax Transport.
 Consumers explicitly select this provider at build time.
 
 %prep
-%autosetup -n srt-e90ac55355ab9272f9624d4ec8dd6fef808e39ee
+%autosetup -n transport-e90ac55355ab9272f9624d4ec8dd6fef808e39ee
 
 %build
 %cmake \

@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: Robotweax SRT
-Source: https://github.com/Robotweax/srt
+Upstream-Name: Robotweax Transport
+Source: https://github.com/Robotweax/transport
 
 Files: *
 Copyright: 2026 Robotweax GmbH and contributors

@@ -2,7 +2,7 @@
 
 ## Version 0.4.0 source recipes
 
-The recipes build Robotweax SRT 0.4.0 from frozen product commit
+The recipes build Robotweax Transport 0.4.0 from frozen product commit
 `e90ac55355ab9272f9624d4ec8dd6fef808e39ee`. The [source manifest](source-0.4.0.json)
 records the archive checksums and the intended release tag.
 
@@ -22,7 +22,7 @@ The [0.3.0 qualification record](qualification-0.3.0.md) and
 [publication record](../docs/release-process-0.3.0.md#publication-record) record
 the October 14 release and final tag checks. Signed OpenSSL/BCrypt Windows SDK
 installers, checksums and tag provenance are available from
-[v0.3.0](https://github.com/Robotweax/srt/releases/tag/v0.3.0).
+[v0.3.0](https://github.com/Robotweax/transport/releases/tag/v0.3.0).
 The separate [0.3.0 Homebrew bottle publication](https://github.com/Robotweax/homebrew-tap/blob/8490b0b7d6eda295207b180fb2704de1878d8908/README.md)
 was completed on 22 October 2026 for `arm64_sequoia`. The [published 0.2.9 record](qualification-0.2.9.md) and
 older release records remain unchanged. No vcpkg registry, PPA or COPR is published.

@@ -1,6 +1,6 @@
 # OBS integration
 
-Build OBS's production `obs-ffmpeg` and `obs-x264` modules with Robotweax SRT.
+Build OBS's production `obs-ffmpeg` and `obs-x264` modules with Robotweax Transport.
 The native `ffmpeg_mpegts_muxer` output calls the SRT API directly. The
 `ffmpeg_source` media source receives through FFmpeg's `libavformat`. Both
 paths must use the same Robotweax shared library in one OBS process.
@@ -162,7 +162,7 @@ The smoke suite requires:
 - repeated native output start/stop after the receiver disconnects, and
   bounded shutdown while an input or output waits for a connection;
 - process mappings showing the selected OBS module, selected libavformat,
-  exactly one namespaced Robotweax SRT library and no competing `libsrt`,
+  exactly one namespaced Robotweax Transport library and no competing `libsrt`,
   plus `srt_startup` symbol-origin checks through both the native module and
   libavformat.
 

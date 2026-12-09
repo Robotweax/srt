@@ -1,6 +1,6 @@
 # Logging compatibility
 
-Robotweax SRT implements the Haivision SRT v1.5.7 logging-control surface
+Robotweax Transport implements the Haivision SRT v1.5.7 logging-control surface
 without adding logging dependencies or policy to the native protocol core.
 The public boundary includes:
 

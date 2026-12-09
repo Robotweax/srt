@@ -1,6 +1,6 @@
 # Sender-drop semantics under kernel shaping
 
-This qualification starts at Robotweax SRT revision
+This qualification starts at Robotweax Transport revision
 `ce3d36f77c567b69c0429f7f8aea6d9717d91045`. It explains why
 `pktSndDropTotal` can increase while every original packet still reaches the
 peer and application.

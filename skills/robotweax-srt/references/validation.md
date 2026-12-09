@@ -166,6 +166,6 @@ claude -p --model haiku --permission-mode dontAsk \
 | Customer performance owner | Quantify shard count on target workloads with per-shard CPU, latency, loss and receiver goodput, and verify shared-link Live/File priority. |
 | Skill maintainer | Collect customer-facing lifecycle results. The local glibc Linux smoke covers endpoint reuse after both processes exit. |
 
-[release]: https://github.com/Robotweax/srt/releases/tag/v0.3.5
-[ci]: https://github.com/Robotweax/srt/actions/runs/45266706013
-[bridge]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/udp-srt-bridge.md
+[release]: https://github.com/Robotweax/transport/releases/tag/v0.3.5
+[ci]: https://github.com/Robotweax/transport/actions/runs/45266706013
+[bridge]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/udp-srt-bridge.md

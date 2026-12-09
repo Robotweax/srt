@@ -1,6 +1,6 @@
 # OBS Linux desktop qualification
 
-This profile builds the real OBS Studio Qt frontend with Robotweax SRT in
+This profile builds the real OBS Studio Qt frontend with Robotweax Transport in
 both its native MPEG-TS output and FFmpeg-backed media source. It extends
 the [headless integration](obs-integration.md); it does not replace that
 profile or qualify a general-purpose OBS distribution.

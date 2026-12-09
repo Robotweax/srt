@@ -1,15 +1,15 @@
-# Windows SDK installers — Robotweax SRT
+# Windows SDK installers — Robotweax Transport
 
 This SDK is for application developers. Separate OpenSSL and
 [BCrypt](../../docs/windows-bcrypt.md) installers contain static
-Robotweax SRT for Debug/Release × Win32/x64/Arm64. Consumers use `/MDd` for Debug
+Robotweax Transport for Debug/Release × Win32/x64/Arm64. Consumers use `/MDd` for Debug
 and `/MD` for Release. Debug binaries are development-only; applications must
 deploy the appropriate Microsoft runtime for Release. AES-GCM preview is disabled.
 The library's complete public documentation, including the current release notes,
 is installed under `share/doc/robotweax_srt/` and included in payload checksums.
 
 Published downloads and their qualification evidence are available from
-[GitHub releases](https://github.com/Robotweax/srt/releases). Release installers
+[GitHub releases](https://github.com/Robotweax/transport/releases). Release installers
 are Authenticode-signed by Robotweax GmbH using Microsoft Artifact Signing and
 trusted timestamps. Qualify your application's deployment on its target Windows
 machines; CI installation checks are not universal target-machine acceptance.
@@ -211,7 +211,7 @@ real earlier-release upgrades, repair, rejection and backend coexistence, then
 builds and runs a consumer against the installed SDK. For 0.3.5,
 the earlier inputs are the published signed 0.3.4 OpenSSL/BCrypt installers,
 checked against their fixed SHA-256 values and valid Authenticode signatures.
-The historical [0.3.0 final tag SDK run](https://github.com/Robotweax/srt/actions/runs/38624266358)
+The historical [0.3.0 final tag SDK run](https://github.com/Robotweax/transport/actions/runs/38624266358)
 passed installer, coexistence, independent-rebuild and signing checks for 0.3.0;
 see its [publication record](../../docs/release-process-0.3.0.md#publication-record). Uninstall removes the
 backend environment variable only when it still points to this installation.

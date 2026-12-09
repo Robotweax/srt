@@ -1,6 +1,6 @@
 # File/Stream mode and FileCC
 
-By default, Robotweax SRT File mode transports a continuous, reliable byte stream. It does
+By default, Robotweax Transport File mode transports a continuous, reliable byte stream. It does
 not preserve application write boundaries and does not schedule delivery with
 TSBPD. FileCC controls the packet window and sending period used to carry the
 stream.

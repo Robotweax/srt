@@ -1,7 +1,7 @@
-# srt-live-transmit with Robotweax SRT
+# srt-live-transmit with Robotweax Transport
 
 This opt-in recipe builds Haivision's familiar `srt-live-transmit` application
-against an **installed Robotweax SRT SDK** and adds `arqfirst=yes` to SRT output
+against an **installed Robotweax Transport SDK** and adds `arqfirst=yes` to SRT output
 URIs. The executable is named `srt-live-transmit-robotweax` so it can coexist
 with a regular Haivision installation. The version banner identifies the
 transport provider; SRT 1.5.7 is the compatibility version.

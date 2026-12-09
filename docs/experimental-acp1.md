@@ -5,7 +5,7 @@ ACP1 is an **experimental, unstable prototype**, behind
 security profile or a release compatibility promise. The wire values below
 are provisional.
 
-**Qualification and provenance ([issue #190](https://github.com/Robotweax/srt/issues/190)):**
+**Qualification and provenance ([issue #190](https://github.com/Robotweax/transport/issues/190)):**
 Symbolic protocol properties—confidentiality of initial and rotated `AES-GCM`
 keys, mutual injective agreement on the canonical two-peer handshake transcript
 (Caller/Listener `v3` and `v5`, and Rendezvous `v4` and `v6` with both cookies

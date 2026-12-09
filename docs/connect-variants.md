@@ -1,6 +1,6 @@
 # Connect variants
 
-Robotweax SRT implements the two Haivision SRT v1.5.7 connection entry points
+Robotweax Transport implements the two Haivision SRT v1.5.7 connection entry points
 that extend `srt_connect` without introducing a second connection state
 machine.
 

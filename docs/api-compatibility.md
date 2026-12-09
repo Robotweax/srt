@@ -1,6 +1,6 @@
 # Public SRT API compatibility
 
-Robotweax SRT 0.4.0 provides a compatible public C boundary for the selected
+Robotweax Transport 0.4.0 provides a compatible public C boundary for the selected
 Haivision SRT v1.5.7 API profile. It is an independent implementation, not a
 source fork and not a claim of complete compatibility with every historical or
 future `libsrt` behavior.
@@ -23,7 +23,7 @@ C++ consumers must rebuild.
 
 These values are intentionally independent:
 
-| Axis | Robotweax SRT 0.4.0 |
+| Axis | Robotweax Transport 0.4.0 |
 | --- | --- |
 | Project release | `0.4.0` |
 | Shared-library ABI line | `0.4` |
@@ -400,7 +400,7 @@ the manifest as the contract.
 
 ## Compatibility limits
 
-Robotweax SRT 0.4.0 is not yet a link-compatible replacement for arbitrary
+Robotweax Transport 0.4.0 is not yet a link-compatible replacement for arbitrary
 `libsrt` applications. In particular:
 
 - HSv4 positive connection establishment is not supported in 0.4;

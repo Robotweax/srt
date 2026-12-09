@@ -1,6 +1,6 @@
 # Architecture
 
-Robotweax SRT is organized around explicit protocol state, bounded storage,
+Robotweax Transport is organized around explicit protocol state, bounded storage,
 and a stable C compatibility boundary. The architecture is intentionally
 independent from the internal design of any other SRT implementation.
 
