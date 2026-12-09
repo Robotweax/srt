@@ -1,10 +1,10 @@
 # Package manager recipes
 
-## Version 0.3.7 source recipes
+## Version 0.4.0 source recipes
 
-The recipes build [v0.3.7](https://github.com/Robotweax/srt/releases/tag/v0.3.7)
-from tagged commit `9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`. The
-[source manifest](source-0.3.7.json) records the archive checksums.
+The recipes build Robotweax SRT 0.4.0 from frozen product commit
+`e90ac55355ab9272f9624d4ec8dd6fef808e39ee`. The [source manifest](source-0.4.0.json)
+records the archive checksums and the intended release tag.
 
 Tagged packaging runs use the active recipes on the default branch. The active
 source manifest must name the release tag and pin its product commit before
@@ -35,7 +35,7 @@ older release records remain unchanged. No vcpkg registry, PPA or COPR is publis
   `include/robotweax-srt`; consumers obtain include paths from package metadata.
 - Use OpenSSL from the package manager. BCrypt and AES-GCM preview are outside
   the initial recipes. Do not bundle third-party application binaries.
-- Preserve project version 0.3.7, ABI line 0.3 and compatible API 1.5.7 as separate
+- Preserve project version 0.4.0, ABI line 0.4 and compatible API 1.5.7 as separate
   version axes. Download only the exact source revision with verified hashes.
 - Installing this package does not redirect installed FFmpeg, GStreamer, VLC or
   OBS applications. Rebuild consumers explicitly with the selected provider;
@@ -47,7 +47,7 @@ older release records remain unchanged. No vcpkg registry, PPA or COPR is publis
 ## Linux package prototypes
 
 The [Ubuntu and Fedora recipes](linux/README.md) build DEB and RPM packages
-from the pinned 0.3.7 source archive. Separate runtime and development
+from the pinned 0.4.0 source archive. Separate runtime and development
 packages retain Robotweax-specific filenames and metadata. The Linux
 packages workflow builds and installs them on Ubuntu 26.04 and Fedora 44,
 executes installed consumers, checks coexistence with Haivision, and tests

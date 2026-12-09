@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
-echo "2acadb8aa1c2d57d6f0cdbb20923080ca2cbd2f5499d95847b5c2adbc2a6fb61  /source.tar.gz" | sha256sum --check -
+echo "000792aa27b3381778873511aaeb2f13d2f039eaee4779884585b226cb070891  /source.tar.gz" | sha256sum --check -
 
 dnf install -y rpm-build cmake gcc-c++ openssl-devel pkgconf-pkg-config cpio
 mkdir -p /build/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} /out
-cp /source.tar.gz /build/rpmbuild/SOURCES/9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69.tar.gz
+cp /source.tar.gz /build/rpmbuild/SOURCES/e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz
 rpmbuild --define '_topdir /build/rpmbuild' -bs /work/packaging/fedora/robotweax-srt.spec
 test "$(rpm -qp --qf '%{LICENSE}' /build/rpmbuild/SRPMS/*.src.rpm)" = MIT
 mkdir -p /build/source-reextract
 cd /build/source-reextract
 rpm2cpio /build/rpmbuild/SRPMS/*.src.rpm | cpio -id
-cmp 9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69.tar.gz /source.tar.gz
+cmp e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz /source.tar.gz
 cp /build/rpmbuild/SRPMS/*.src.rpm /out/
 rpmbuild --define '_topdir /build/rpmbuild' -bb /work/packaging/fedora/robotweax-srt.spec
 cp /build/rpmbuild/RPMS/*/*.rpm /out/
 
-dnf install -y /out/robotweax-srt-0.3.7-1*.rpm /out/robotweax-srt-devel-0.3.7-1*.rpm
-test "$(pkg-config --modversion robotweax-srt)" = 0.3.7
+dnf install -y /out/robotweax-srt-0.4.0-1*.rpm /out/robotweax-srt-devel-0.4.0-1*.rpm
+test "$(pkg-config --modversion robotweax-srt)" = 0.4.0
 cmake -S /work/packaging/tests -B /build/standalone -DTEST_HAIVISION=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build /build/standalone
 ctest --test-dir /build/standalone --output-on-failure

@@ -1,10 +1,10 @@
 Name:           robotweax-srt
-Version:        0.3.7
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Robotweax Secure Reliable Transport library
 License:        MIT
 URL:            https://github.com/Robotweax/srt
-Source0:        https://github.com/Robotweax/srt/archive/9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69.tar.gz
+Source0:        https://github.com/Robotweax/srt/archive/e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz
 BuildRequires:  cmake
 BuildRequires:  gcc-c++
 BuildRequires:  openssl-devel >= 3.0
@@ -24,7 +24,7 @@ Headers, CMake target and pkg-config metadata for Robotweax SRT.
 Consumers explicitly select this provider at build time.
 
 %prep
-%autosetup -n srt-9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69
+%autosetup -n srt-e90ac55355ab9272f9624d4ec8dd6fef808e39ee
 
 %build
 %cmake \
@@ -45,7 +45,7 @@ Consumers explicitly select this provider at build time.
 
 %files
 %license LICENSE
-%{_libdir}/librobotweax-srt.so.0.3*
+%{_libdir}/librobotweax-srt.so.0.4*
 
 %files devel
 %{_includedir}/robotweax-srt/
@@ -56,6 +56,9 @@ Consumers explicitly select this provider at build time.
 %{_datadir}/robotweax_srt/abi/
 
 %changelog
+* Wed Dec 09 2026 Robotweax GmbH <srtpioneer@proton.me> - 0.4.0-1
+- Package Robotweax SRT 0.4.0 from the frozen source commit with SONAME 0.4
+
 * Thu Dec 03 2026 Robotweax GmbH <srtpioneer@proton.me> - 0.3.7-1
 - Package Robotweax SRT 0.3.7 from the tagged commit
 
