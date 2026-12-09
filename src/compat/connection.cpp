@@ -5967,12 +5967,12 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         return fail_accept(SRT_ECONNSETUP);
     }
     const std::uint32_t caller_socket_id = initial.message.packet.socket_id;
-    // Zero-allocation pre-SetupContext admission gate: reject invalid or
-    // colliding caller socket IDs before allocating any per-setup state.
+    // Zero-allocation pre-SetupContext admission gate: reject the reserved
+    // caller socket ID before allocating per-setup state.
     // Future multi-slice suites inspect slice 0 (key IDs, outbound caller
     // nonce anti-loopback set, mode flags) and drop orphaned slice_idx > 0
     // packets here at zero heap allocation and zero asymmetric ops.
-    if (caller_socket_id == 0U || caller_socket_id == listener_socket_id) {
+    if (caller_socket_id == 0U) {
         return fail_accept(SRT_ECONNSETUP);
     }
     const std::uint32_t connection_sequence =
@@ -6044,8 +6044,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         registry.close(accepted_handle);
         return fail_accept(SRT_ESYSOBJ);
     }
-    if (accepted->protocol_socket_id == caller_socket_id
-        || accepted->protocol_socket_id == listener_socket_id) {
+    if (accepted->protocol_socket_id == listener_socket_id) {
         registry.close(accepted_handle);
         return fail_accept(SRT_ECONNSETUP);
     }
@@ -7504,8 +7503,9 @@ bool ListenerRuntime::process_result(
     // enqueue after the setup handoff drains it. Recheck the established route
     // before invoking admission policy or allocating another accepted socket.
     if (channel == nullptr
-        || !channel->replay_established_handshake(
-            result.step.admission.conclusion)) {
+        || channel->replay_established_handshake(
+               result.step.admission.conclusion)
+            == DatagramChannel::HandshakeReplayResult::no_route) {
         const SRTSOCKET accepted = start_admitted_socket(
             listener, result.step.admission, Clock::now());
         if (accepted != SRT_INVALID_SOCK) {

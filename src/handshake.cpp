@@ -567,8 +567,7 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             if (incoming.version != handshake_version_5) {
                 return reject(version_rejection_reason);
             }
-            if (incoming.socket_id == 0U
-                || incoming.socket_id == configuration_.local_socket_id) {
+            if (incoming.socket_id == 0U) {
                 return reject(rogue_rejection_reason);
             }
             if (!accepts_multicast_source_offer(message))
@@ -761,6 +760,8 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             listener_conclusion_mss_ =
                 std::min(configuration_.maximum_transmission_unit,
                     incoming.maximum_transmission_unit);
+            peer_initial_sequence_ = incoming.initial_sequence;
+            negotiated_initial_sequence_ = peer_initial_sequence_;
             peer_socket_id_ = incoming.socket_id;
             peer_flow_window_ = incoming.flow_window;
             retry_count_ = 0;
@@ -1000,12 +1001,9 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             if (!message.has_handshake_extension) {
                 return reject_locally(rogue_rejection_reason);
             }
-            // A CONCLUSION response carrying zero or the caller's own socket ID
-            // cannot address an accepted peer socket (such as a closed-listener
-            // replay echoing the caller's request). Reject it instead of
-            // installing a broken peer route.
-            if (incoming.socket_id == 0U
-                || incoming.socket_id == configuration_.local_socket_id) {
+            // Zero cannot address an accepted socket. A nonzero source ID
+            // belongs to the peer's namespace, so equality with ours is valid.
+            if (incoming.socket_id == 0U) {
                 return reject_locally(rogue_rejection_reason);
             }
             {
