@@ -332,7 +332,7 @@ std::optional<std::uint64_t> ReceiverBridge::admit_automatic_return(
         const auto coverage = runtime
             ? runtime->hybrid_multicast_coverage(service_.get(),
                   state_.commit_position, through,
-                  context_.selection.initial_position)
+                  context_.selection.initial_position, state_.revision)
             : std::nullopt;
         const auto checked = service_->now();
         if (!coverage || checked < at || checked >= deadline
