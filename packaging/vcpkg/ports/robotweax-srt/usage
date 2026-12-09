@@ -1,4 +1,4 @@
-Robotweax SRT provides a namespaced CMake package:
+Robotweax Transport provides a namespaced CMake package:
 
     find_package(RobotweaxSRT CONFIG REQUIRED)
     target_link_libraries(main PRIVATE RobotweaxSRT::srt)

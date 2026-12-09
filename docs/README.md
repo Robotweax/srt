@@ -1,7 +1,7 @@
-# Robotweax SRT documentation
+# Robotweax Transport documentation
 
 This directory contains the public documentation for building, integrating,
-operating, and evaluating Robotweax SRT 0.4.0.
+operating, and evaluating Robotweax Transport 0.4.0.
 It is written for application
 developers and transport integrators using the installed public API.
 
@@ -47,7 +47,7 @@ developers and transport integrators using the installed public API.
   readiness, encryption, errors, and shutdown.
 - [FFmpeg integration](ffmpeg-integration.md) — opt-in package discovery,
   reproducible builds, runtime verification, and the qualified media profile.
-- [srt-live-transmit with Robotweax SRT](srt-live-transmit.md): optional pinned
+- [srt-live-transmit with Robotweax Transport](srt-live-transmit.md): optional pinned
   application recipe against an installed SDK, with ARQ-first and local tests.
 - [GStreamer integration](gstreamer-integration.md) — `srtsrc`/`srtsink` builds,
   provider selection, interoperability tests, and controlled shutdown.
@@ -149,43 +149,43 @@ named as public contracts may change between pre-1.0 releases.
 
 ## Releases and migration
 
-- [Robotweax SRT 0.4.0 release notes](release-notes-0.4.0.md) — Haivision 1.5.7 alignment, ABI line 0.4, path MTU and transport fixes.
-- [Robotweax SRT 0.3.7 release notes](release-notes-0.3.7.md) — supported opt-ins, group reliability and encryption interoperability.
-- [Robotweax SRT 0.3.6 release notes](release-notes-0.3.6.md) — sparse Live pacing, group behavior and listener setup.
+- [Robotweax Transport 0.4.0 release notes](release-notes-0.4.0.md) — Haivision 1.5.7 alignment, ABI line 0.4, path MTU and transport fixes.
+- [Robotweax Transport 0.3.7 release notes](release-notes-0.3.7.md) — supported opt-ins, group reliability and encryption interoperability.
+- [Robotweax Transport 0.3.6 release notes](release-notes-0.3.6.md) — sparse Live pacing, group behavior and listener setup.
 - [0.3.5 security-sensitive delta review](security-delta-0.3.5.md) — reviewed changes and open dispositions.
-- [Robotweax SRT 0.3.5 release notes](release-notes-0.3.5.md) — mobile timer pacing, timing and reliability changes.
+- [Robotweax Transport 0.3.5 release notes](release-notes-0.3.5.md) — mobile timer pacing, timing and reliability changes.
 - [Release process for 0.3.5](release-process-0.3.5.md) — scope, qualification, signing and publication checklist.
 
 - [0.3.4 security-sensitive delta disposition](security-delta-0.3.4.md) — focused review of the changes since 0.3.3 and retained limits.
-- [Robotweax SRT 0.3.4 release notes](release-notes-0.3.4.md) — epoll wake, setup hardening, idle polling and experimental profiles.
+- [Robotweax Transport 0.3.4 release notes](release-notes-0.3.4.md) — epoll wake, setup hardening, idle polling and experimental profiles.
 - [Release contract for 0.3.4](release-process-0.3.4.md) — frozen-source qualification, single protected rebuild and publication gates.
 
 - [0.3.3 security-sensitive delta disposition](security-delta-0.3.3.md) — focused review, provenance fix and retained limits.
-- [Robotweax SRT 0.3.3 release notes](release-notes-0.3.3.md) — hybrid multicast, repair budgets and receive-key hardening.
+- [Robotweax Transport 0.3.3 release notes](release-notes-0.3.3.md) — hybrid multicast, repair budgets and receive-key hardening.
 - [Release contract for 0.3.3](release-process-0.3.3.md) — frozen-source qualification and publication gates.
 
-- [Robotweax SRT 0.3.2 release notes](release-notes-0.3.2.md) — multicast, optional ARQ-first, timing and admission changes.
+- [Robotweax Transport 0.3.2 release notes](release-notes-0.3.2.md) — multicast, optional ARQ-first, timing and admission changes.
 - [Release contract for 0.3.2](release-process-0.3.2.md) — source freeze, qualification, upgrade and publication requirements.
 - [Security source review — 2026-11-04](security-review-2026-11-04.md) — completed scan scope and finding disposition.
-- [Robotweax SRT 0.3.1 release notes](release-notes-0.3.1.md) — integrated changes, upgrade requirements and retained limits.
+- [Robotweax Transport 0.3.1 release notes](release-notes-0.3.1.md) — integrated changes, upgrade requirements and retained limits.
 - [Release contract for 0.3.1](release-process-0.3.1.md) — immutable source, documentation, qualification and signing requirements.
 
-- [Robotweax SRT 0.3.0 release notes](release-notes-0.3.0.md) — published scope, downloads and ABI migration.
+- [Robotweax Transport 0.3.0 release notes](release-notes-0.3.0.md) — published scope, downloads and ABI migration.
 - [Release process for 0.3.0](release-process-0.3.0.md) — publication evidence, historical gates and retained limits.
 
-- [Robotweax SRT 0.2.9 release notes](release-notes-0.2.9.md) — published changes, downloads and remaining limits.
+- [Robotweax Transport 0.2.9 release notes](release-notes-0.2.9.md) — published changes, downloads and remaining limits.
 - [Release process for 0.2.9](release-process-0.2.9.md) — completed source/package/signing and publication acceptance.
-- [Robotweax SRT 0.2.8 release notes](release-notes-0.2.8.md) — published scope, downloads and remaining limits.
+- [Robotweax Transport 0.2.8 release notes](release-notes-0.2.8.md) — published scope, downloads and remaining limits.
 - [Release process for 0.2.8](release-process-0.2.8.md) — completed acceptance record.
-- [Robotweax SRT 0.2.7 release notes](release-notes-0.2.7.md) — published scope and release boundaries.
+- [Robotweax Transport 0.2.7 release notes](release-notes-0.2.7.md) — published scope and release boundaries.
 - [Release process for 0.2.7](release-process-0.2.7.md) — source freeze, qualification and publication gates.
-- [Robotweax SRT 0.2.6 release notes](release-notes-0.2.6.md)
-- [Robotweax SRT 0.2.5 release notes](release-notes-0.2.5.md)
-- [Robotweax SRT 0.2.4 release notes](release-notes-0.2.4.md)
-- [Robotweax SRT 0.2.3 release notes](release-notes-0.2.3.md)
-- [Robotweax SRT 0.2.2 release notes](release-notes-0.2.2.md)
-- [Robotweax SRT 0.2.1 release notes](release-notes-0.2.1.md)
-- [Robotweax SRT 0.2.0 release notes](release-notes-0.2.0.md)
+- [Robotweax Transport 0.2.6 release notes](release-notes-0.2.6.md)
+- [Robotweax Transport 0.2.5 release notes](release-notes-0.2.5.md)
+- [Robotweax Transport 0.2.4 release notes](release-notes-0.2.4.md)
+- [Robotweax Transport 0.2.3 release notes](release-notes-0.2.3.md)
+- [Robotweax Transport 0.2.2 release notes](release-notes-0.2.2.md)
+- [Robotweax Transport 0.2.1 release notes](release-notes-0.2.1.md)
+- [Robotweax Transport 0.2.0 release notes](release-notes-0.2.0.md)
 - [Compatibility matrix](compatibility.md)
 - [Migrating from 0.1 to 0.2](migration-0.2.md)
 - [Project changelog](../CHANGELOG.md)

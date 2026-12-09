@@ -29,25 +29,25 @@ Use `python3 scripts/verify_artifact.py --observed /resolved/library --expected 
 
 If a stock app is only the remote peer, keep its installed provider and test that exact peer build across the wire. The above recipes apply when embedding Robotweax into the app.
 
-[release]: https://github.com/Robotweax/srt/releases/tag/v0.3.5
-[integration]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/integration.md
-[api]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/api-compatibility.md
-[compat]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/compatibility.md
-[examples]: https://github.com/Robotweax/srt/tree/v0.3.5/examples
-[testing]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/testing.md
-[ci]: https://github.com/Robotweax/srt/actions/runs/45266706013
-[workflows]: https://github.com/Robotweax/srt/blob/v0.3.5/.github/workflows/ci.yml
-[performance]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/performance.md
-[building]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/building.md
-[consumer]: https://github.com/Robotweax/srt/tree/v0.3.5/examples/installed-consumer
-[limits]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/limitations.md
-[groups]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/connection-groups.md
-[ffmpeg]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/ffmpeg-integration.md
-[gst]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/gstreamer-integration.md
-[obs]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/obs-integration.md
-[obs-desktop]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/obs-desktop.md
-[obs-win]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/obs-windows.md
-[obs-win-desktop]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/obs-windows-desktop.md
-[obs-mac]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/obs-macos.md
-[obs-mac-desktop]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/obs-macos-desktop.md
-[vlc]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/vlc-integration.md
+[release]: https://github.com/Robotweax/transport/releases/tag/v0.3.5
+[integration]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/integration.md
+[api]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/api-compatibility.md
+[compat]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/compatibility.md
+[examples]: https://github.com/Robotweax/transport/tree/v0.3.5/examples
+[testing]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/testing.md
+[ci]: https://github.com/Robotweax/transport/actions/runs/45266706013
+[workflows]: https://github.com/Robotweax/transport/blob/v0.3.5/.github/workflows/ci.yml
+[performance]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/performance.md
+[building]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/building.md
+[consumer]: https://github.com/Robotweax/transport/tree/v0.3.5/examples/installed-consumer
+[limits]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/limitations.md
+[groups]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/connection-groups.md
+[ffmpeg]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/ffmpeg-integration.md
+[gst]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/gstreamer-integration.md
+[obs]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/obs-integration.md
+[obs-desktop]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/obs-desktop.md
+[obs-win]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/obs-windows.md
+[obs-win-desktop]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/obs-windows-desktop.md
+[obs-mac]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/obs-macos.md
+[obs-mac-desktop]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/obs-macos-desktop.md
+[vlc]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/vlc-integration.md

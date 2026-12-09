@@ -1,6 +1,6 @@
 # Building and installing
 
-Robotweax SRT uses CMake and builds as a C++20 library. This guide covers
+Robotweax Transport uses CMake and builds as a C++20 library. This guide covers
 development builds, lean installation builds, static and shared linkage, and
 package consumption.
 
@@ -107,7 +107,7 @@ cmake -S . -B build-static \
 cmake --build build-static --parallel
 ```
 
-Static consumers must resolve Robotweax SRT's transitive platform and OpenSSL
+Static consumers must resolve Robotweax Transport's transitive platform and OpenSSL
 requirements. Prefer the exported CMake package or `pkg-config --static`
 instead of assembling linker flags manually. A static C application also
 needs the C++ runtime: compile C sources with the C compiler, then link the
@@ -126,7 +126,7 @@ cmake --build build-shared --parallel
 ctest --test-dir build-shared --output-on-failure
 ```
 
-Robotweax SRT 0.4.0 uses shared-library ABI line 0.4. Rebuild applications
+Robotweax Transport 0.4.0 uses shared-library ABI line 0.4. Rebuild applications
 and dependencies when moving from ABI line 0.3 to 0.4. The shared artifact
 exports the supported public C ABI; source-tree C++ implementation symbols are
 not a stable binary interface.
@@ -202,7 +202,7 @@ cmake --build consumer-build --parallel
 The complete, CI-tested version of this pattern is the
 [installed package consumer](../examples/installed-consumer/README.md). It is
 also shipped below the installed documentation directory so an integrator can
-build it without access to the Robotweax SRT source tree.
+build it without access to the Robotweax Transport source tree.
 
 The package version policy is same-minor compatibility. Before 1.0, do not
 assume a consumer built for one minor ABI line can load another.

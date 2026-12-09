@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Robotweax SRT is a pre-1.0 project. Security fixes are provided for the current
+Robotweax Transport is a pre-1.0 project. Security fixes are provided for the current
 `main` branch and the latest published release line. The cutover from
 `0.3.x` to `0.4.x` takes effect when the 0.4.0 release and its upgrade
 artifacts are published.
@@ -30,7 +30,7 @@ Email suspected vulnerabilities to Robotweax GmbH at
 no prior relationship with the maintainers is required.
 
 Alternatively, use GitHub's **Report a vulnerability** button on the
-repository's [Security advisories page](https://github.com/Robotweax/srt/security/advisories)
+repository's [Security advisories page](https://github.com/Robotweax/transport/security/advisories)
 when private vulnerability reporting is enabled. If that option is unavailable,
 use the email address above rather than a public issue or discussion.
 
@@ -66,7 +66,7 @@ not a modern password-storage recommendation.
 
 ### AES-GCM extension
 
-Since 0.2.0, Robotweax SRT also provides a version-pinned authenticated AES-GCM
+Since 0.2.0, Robotweax Transport also provides a version-pinned authenticated AES-GCM
 extension. It is enabled at build time with the historical flag
 `ENABLE_AEAD_API_PREVIEW=ON`; the extension itself is released, opt-in, and
 default-off. Both the library and consumer must use the matching public header

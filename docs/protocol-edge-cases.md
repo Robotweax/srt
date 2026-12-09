@@ -1,6 +1,6 @@
 # Protocol edge-case policy
 
-Robotweax SRT follows the selected
+Robotweax Transport follows the selected
 [`draft-sharabayko-srt-01`](https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-01)
 wire description and the public compatibility contract documented for release
 0.3.0. This page collects security- or interoperability-sensitive rules that

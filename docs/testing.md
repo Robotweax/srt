@@ -1,6 +1,6 @@
 # Testing
 
-Robotweax SRT combines deterministic protocol tests, public API tests,
+Robotweax Transport combines deterministic protocol tests, public API tests,
 real-socket integration tests, packaging checks, sanitizers, fuzz targets, and
 interoperability profiles. External integrators should run the layers relevant
 to their build and deployment rather than treating one loopback transfer as
@@ -786,13 +786,13 @@ the reference application remained in `CUDTGroup::recv_WaitForReadReady` /
 after the caller timed out and started closing its members. Packet capture
 and two post-stall thread snapshots established this distinction from a
 Robotweax reply-receive failure. See diagnostic runs
-[34282020452](https://github.com/Robotweax/srt/actions/runs/34282020452) and
-[34282329261](https://github.com/Robotweax/srt/actions/runs/34282329261).
+[34282020452](https://github.com/Robotweax/transport/actions/runs/34282020452) and
+[34282329261](https://github.com/Robotweax/transport/actions/runs/34282329261).
 The precise internal reference readiness race remains unproven; a passing
 retry or added logging alone must not be treated as a fix.
 
 With the reference-only nonblocking path, the subsequent
-[60-case Linux run](https://github.com/Robotweax/srt/actions/runs/34282747581)
+[60-case Linux run](https://github.com/Robotweax/transport/actions/runs/34282747581)
 passed without phase logging. This validates the harness mitigation, not a
 repair of Haivision's internal blocking implementation.
 

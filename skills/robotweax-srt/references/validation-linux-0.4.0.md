@@ -18,11 +18,11 @@ Validated on 2026-12-08 from a source archive of `6bebc3dc2bb676b347df97815dc965
 
 For each positive smoke peer, the four Caller/Listener and send/receive combinations ran twice on the same ports after both endpoints exited. All 24 trials matched 75 decoded MPEG-2 video frames and 125 decoded MP2 audio frames using Ubuntu FFmpeg 8.0.1 (`7:8.0.1-3ubuntu2`) as the independent generator and decoder. The profile was clear IPv4 Live/Message, 120 ms latency, and 1316 B MPEG-TS datagrams. Four FFmpeg captures had extra startup TS null packets ahead of the intact fixture. All other captures were byte-identical to it. The helper checked loaded shared images on both endpoint PIDs against the expected library hashes. Each wrong-provider trial reported the real peer image and yielded no captured media.
 
-The local smoke peer builds have their own results. The release ecosystem recipes for FFmpeg, GStreamer, VLC, and OBS were skipped in the candidate's normal [main CI run](https://github.com/Robotweax/srt/actions/runs/48172805160) and are recorded as NOT RUN for this candidate. No final-tag claims follow from these checks.
+The local smoke peer builds have their own results. The release ecosystem recipes for FFmpeg, GStreamer, VLC, and OBS were skipped in the candidate's normal [main CI run](https://github.com/Robotweax/transport/actions/runs/48172805160) and are recorded as NOT RUN for this candidate. No final-tag claims follow from these checks.
 
 ## Input and artifact identities
 
-The local smoke toolchain image was `sha256:0c42a67fa274af212e36b679dd8e2f8cdde99270913ab7f42153f86c7a93228d`. The candidate builds used a separate fresh build directory. The Go builder was `golang@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b`. Peer module pins and sums are in the candidate's [Go module files](https://github.com/Robotweax/srt/tree/6bebc3dc2bb676b347df97815dc96529f2e558e0/interop/gosrt).
+The local smoke toolchain image was `sha256:0c42a67fa274af212e36b679dd8e2f8cdde99270913ab7f42153f86c7a93228d`. The candidate builds used a separate fresh build directory. The Go builder was `golang@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b`. Peer module pins and sums are in the candidate's [Go module files](https://github.com/Robotweax/transport/tree/6bebc3dc2bb676b347df97815dc96529f2e558e0/interop/gosrt).
 
 | Artifact | SHA-256 |
 | --- | --- |

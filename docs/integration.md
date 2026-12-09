@@ -1,6 +1,6 @@
 # Integration guide
 
-This guide describes the stable integration surface of Robotweax SRT 0.3.5.
+This guide describes the stable integration surface of Robotweax Transport 0.3.5.
 It assumes the library has been installed or provided through a package built
 as described in [Building and installing](building.md).
 
@@ -133,7 +133,7 @@ Use either:
 - `SRTO_RENDEZVOUS` followed by bind/connect; or
 - `srt_rendezvous()` with local and remote addresses.
 
-Robotweax SRT 0.2 establishes supported connections with HSv5. It does not
+Robotweax Transport 0.2 establishes supported connections with HSv5. It does not
 automatically downgrade to positive HSv4. Read [Rendezvous](rendezvous.md) for
 startup ordering, role resolution, and failure behavior.
 
@@ -199,7 +199,7 @@ application requires authenticated payloads, evaluate the AES-GCM extension.
 
 ### Opt-in AES-GCM
 
-Robotweax SRT 0.2.0 releases a version-pinned AES-GCM extension selected with
+Robotweax Transport 0.2.0 releases a version-pinned AES-GCM extension selected with
 the historical `ENABLE_AEAD_API_PREVIEW=ON` build flag. In that build,
 `SRTO_CRYPTOMODE` is available as a pre-connection option. Use a matching
 GCM-enabled package throughout the dependency graph.

@@ -1,15 +1,15 @@
-# Migrating from Robotweax SRT 0.1 to 0.2
+# Migrating from Robotweax Transport 0.1 to 0.2
 
-Release: **Robotweax SRT 0.2.0**
+Release: **Robotweax Transport 0.2.0**
 
 Later-release note: this page preserves the 0.2.0 migration
 baseline. Since 0.2.2 the selected compatible API is 1.5.7. For current 0.3.5
 behavior consult [API compatibility](api-compatibility.md) and
 [release notes](release-notes-0.3.5.md); the historical table below is unchanged.
 
-Historical baseline: **Robotweax SRT 0.1.0**
+Historical baseline: **Robotweax Transport 0.1.0**
 
-Robotweax SRT 0.2 makes HSv5 the only supported production handshake and adds
+Robotweax Transport 0.2 makes HSv5 the only supported production handshake and adds
 the released, default-off AES-GCM extension. Applications already using SRT
 1.3.0-or-newer HSv5 peers normally need no handshake configuration change.
 
@@ -21,7 +21,7 @@ immutable `v0.1.0` release.
 
 Keep these values separate:
 
-| Axis | Robotweax SRT 0.2.0 |
+| Axis | Robotweax Transport 0.2.0 |
 | --- | --- |
 | Project release | `0.2.0` |
 | Shared-library ABI | `0.2` |

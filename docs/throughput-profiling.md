@@ -257,13 +257,13 @@ push, pull request or schedule. The existing workflow is already registered on
 main, so target the diagnostic branch explicitly:
 
 ```sh
-gh workflow run timing-diagnostics.yml --repo Robotweax/srt \
+gh workflow run timing-diagnostics.yml --repo Robotweax/transport \
   --ref codex/throughput-send-path -f investigation=throughput-baseline
 # After reviewing the baseline, separately:
-gh workflow run timing-diagnostics.yml --repo Robotweax/srt \
+gh workflow run timing-diagnostics.yml --repo Robotweax/transport \
   --ref codex/throughput-send-path -f investigation=throughput-cpu
 # Only if scheduler evidence is needed:
-gh workflow run timing-diagnostics.yml --repo Robotweax/srt \
+gh workflow run timing-diagnostics.yml --repo Robotweax/transport \
   --ref codex/throughput-send-path -f investigation=throughput-scheduler
 ```
 

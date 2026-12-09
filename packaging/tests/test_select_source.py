@@ -16,7 +16,7 @@ class PackagingSourceSelectionTests(unittest.TestCase):
         self.directory = Path(temporary.name)
 
     def manifest(self, version, commit, *, data_overrides=None):
-        url = f"https://github.com/Robotweax/srt/archive/{commit}.tar.gz"
+        url = f"https://github.com/Robotweax/transport/archive/{commit}.tar.gz"
         digest = "f" * 64
         data = {"version": version, "tag": f"v{version}", "commit": commit,
                 "url": url, "sha256": digest}
@@ -65,7 +65,7 @@ class PackagingSourceSelectionTests(unittest.TestCase):
 
     def test_tag_manifest_cannot_point_to_previous_archive(self):
         self.manifest("1.2.10", "a" * 40, data_overrides={
-            "url": "https://github.com/Robotweax/srt/archive/" + "b" * 40 + ".tar.gz",
+            "url": "https://github.com/Robotweax/transport/archive/" + "b" * 40 + ".tar.gz",
         })
         result = self.run_selector("--tag", "v1.2.10", "--tagged-commit", "a" * 40)
         self.assertNotEqual(result.returncode, 0)

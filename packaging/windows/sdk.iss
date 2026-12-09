@@ -17,7 +17,7 @@
 #endif
 [Setup]
 AppId=Robotweax.SRT.SDK.{#CryptoBackend}
-AppName=Robotweax SRT SDK ({#CryptoBackend})
+AppName=Robotweax Transport SDK ({#CryptoBackend})
 AppVersion={#ProductVersion}
 AppPublisher=Robotweax GmbH
 DefaultDirName={autopf}\Robotweax-SRT-{#CryptoBackend}
@@ -30,7 +30,7 @@ OutputBaseFilename=robotweax-srt-{#ProductVersion}-windows-sdk-{#CryptoBackend}
 Compression=lzma2
 SolidCompression=yes
 LicenseFile={#SdkRoot}\LICENSE.txt
-UninstallDisplayName=Robotweax SRT SDK ({#CryptoBackend})
+UninstallDisplayName=Robotweax Transport SDK ({#CryptoBackend})
 [Files]
 Source: "upgrade-check.ps1"; Flags: dontcopy
 Source: "{#SdkRoot}\checksums.json"; DestName: "incoming-checksums.json"; Flags: dontcopy

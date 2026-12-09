@@ -7,7 +7,7 @@ default on every platform. Win32 and ARM64 BCrypt remain experimental.
 The x64 review covered HMAC and CNG failure paths, encrypted interoperability,
 installed consumers and provider teardown. A historical setup timeout remained
 unexplained after 40 successful direct transfers on the tested commit.
-[Qualification and sign-off](https://github.com/Robotweax/srt/issues/450#issuecomment-7382249285).
+[Qualification and sign-off](https://github.com/Robotweax/transport/issues/450#issuecomment-7382249285).
 
 Starting with 0.2.4, applications can identify the loaded library's backend
 with the read-only `SRTO_ROBOTWEAX_CRYPTO_BACKEND` extension through
@@ -28,7 +28,7 @@ The Windows SDK has separate BCrypt and OpenSSL installers. Each contains
 public headers, static Debug and Release libraries for Win32, x64 and ARM64,
 and an MSBuild property sheet. The BCrypt SDK links the Windows system
 library. The OpenSSL SDK bundles its dependency and license.
-[Windows SDK packaging](https://github.com/Robotweax/srt/blob/main/packaging/windows/README.md).
+[Windows SDK packaging](https://github.com/Robotweax/transport/blob/main/packaging/windows/README.md).
 
 ## Implementation boundary
 
@@ -69,7 +69,7 @@ CTR interoperability. No reference binaries are uploaded.
 
 The above qualification jobs passed for commit
 `5c428c82f25e20f77806cd37fe448d9ef56e4ca2` in
-[PR #19](https://github.com/Robotweax/srt/pull/19), and their results were reviewed
+[PR #19](https://github.com/Robotweax/transport/pull/19), and their results were reviewed
 on 2026-09-10. The selected standard CI checks, including platform builds,
 sanitizers, reference interoperability and FFmpeg integration, also passed.
 This supports merging the opt-in experimental backend; it is not a production
@@ -77,14 +77,14 @@ qualification or an independent cryptographic audit.
 
 ### Open intermittent setup observation
 
-[Run 34444279850](https://github.com/Robotweax/srt/actions/runs/34444279850)
+[Run 34444279850](https://github.com/Robotweax/transport/actions/runs/34444279850)
 failed in the first Release AES-128 CTR baseline: the BCrypt caller timed out
 (`reject_reason=16`), while the OpenSSL listener had accepted a connection but
 received no payload. This is an unresolved setup observation, not a confirmed
 cryptographic calculation failure or a proven fix.
 
 On commit `087d3a3866870a17ab3af31e7deab27596c749f1`,
-[diagnostic run 34444918718](https://github.com/Robotweax/srt/actions/runs/34444918718)
+[diagnostic run 34444918718](https://github.com/Robotweax/transport/actions/runs/34444918718)
 completed ten alternating direct/handshake-proxy pairs, each in both directions:
 20 invocations and 40 successful transfers, with no reproduced failure. The
 regular CI also passed. The proxy changes scheduling, so traced successes do
@@ -162,6 +162,6 @@ Implementation acceptance criteria:
   separately. Compile/link success is not runtime validation, and no performance
   advantage over OpenSSL is assumed.
 
-References: [Issue #13](https://github.com/Robotweax/srt/issues/13),
+References: [Issue #13](https://github.com/Robotweax/transport/issues/13),
 [BCryptEncrypt](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptencrypt),
 [CNG key ownership](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgeneratesymmetrickey).

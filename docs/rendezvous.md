@@ -1,6 +1,6 @@
 # Rendezvous
 
-Robotweax SRT implements HSv5 Rendezvous as a simultaneous-open state machine
+Robotweax Transport implements HSv5 Rendezvous as a simultaneous-open state machine
 for two peers that both bind locally and connect to each other. It follows the
 behavior described in section 4.3.2 of the
 [SRT Internet-Draft](https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-01#section-4.3.2)
@@ -81,7 +81,7 @@ peer metadata or crypto state.
 
 ## Supported transport modes
 
-Robotweax SRT 0.2 supports Rendezvous for:
+Robotweax Transport 0.2 supports Rendezvous for:
 
 - IPv4 and IPv6;
 - Live/Message with LiveCC and TSBPD;

@@ -1,6 +1,6 @@
 # Live timing, TSBPD, and MPEG-TS/PCR
 
-Robotweax SRT treats time as transport metadata. It does not infer scheduling
+Robotweax Transport treats time as transport metadata. It does not infer scheduling
 semantics from application payload bytes. The same Live timing contract
 therefore applies to MPEG transport streams, elementary streams, telemetry,
 and arbitrary binary messages.
@@ -174,14 +174,14 @@ Applications that need full observability should retain four separate values:
 These values describe different stages and must not be collapsed into one
 timestamp.
 
-When Robotweax SRT uses Live timing with the message API disabled
+When Robotweax Transport uses Live timing with the message API disabled
 (`SRTO_MESSAGEAPI` off), the unit of stream delivery is the packet. A stream
 read hands out each packet's bytes only after its TSBPD deadline, stops before
 the first packet that is not yet due, and receiver too-late packet drop skips
 a lost packet when the next stored packet is due. A loss inside a chunk
 therefore neither holds its later bytes back nor drops them with the gap.
 
-This combination is a Robotweax SRT behavior, not a Haivision libsrt Live
+This combination is a Robotweax Transport behavior, not a Haivision libsrt Live
 Stream API compatibility claim. The pinned libsrt v1.5.7 reference rejects
 `srt_recv` in Live mode with TSBPD and requires `sendmsg`/`recvmsg` with its
 Live congestion controller. Direct Live Stream API interoperability with

@@ -174,7 +174,7 @@ history and handshake replay. Local group tests cover bilateral activation and o
 
 ### Qualification for v0.3.7
 
-Both endpoints ran [main commit `663322a`](https://github.com/Robotweax/srt/commit/663322a44972be348e936ac260cfba99a7e1ecaa).
+Both endpoints ran [main commit `663322a`](https://github.com/Robotweax/transport/commit/663322a44972be348e936ac260cfba99a7e1ecaa).
 On macOS arm64, the default Release build passed 37/37 standby and 36/36 Backup
 regression tests. The AEAD-enabled build passed 38/38 standby tests, including
 AES-GCM. The standby suites overlap.

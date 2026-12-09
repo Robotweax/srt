@@ -1,6 +1,6 @@
 # Performance and scalability measurement
 
-Performance claims in Robotweax SRT require reproducible evidence. Source-file
+Performance claims in Robotweax Transport require reproducible evidence. Source-file
 size, lock counts, or one unusually fast local transfer are not substitutes for
 a controlled comparison. Protocol correctness and timing semantics remain
 mandatory while measuring speed.
@@ -76,7 +76,7 @@ nanosecond results into portable CI pass thresholds.
 ### Public-API profiles
 
 `benchmarks/scalability_scorecard.py` runs public-API peer source linked
-unchanged against Robotweax SRT and the pinned Haivision library. It supports
+unchanged against Robotweax Transport and the pinned Haivision library. It supports
 two complementary topologies:
 
 - `process-isolated` uses `interop/api_peer.cpp` and one process for each

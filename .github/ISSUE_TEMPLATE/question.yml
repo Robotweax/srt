@@ -7,9 +7,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please search existing issues and check the [documentation](https://github.com/Robotweax/srt/blob/main/docs/README.md) first.
+        Please search existing issues and check the [documentation](https://github.com/Robotweax/transport/blob/main/docs/README.md) first.
         This is a public issue. Do not include credentials, passphrases, private addresses, or sensitive payloads.
-        For security-sensitive reports, follow [SECURITY.md](https://github.com/Robotweax/srt/blob/main/SECURITY.md).
+        For security-sensitive reports, follow [SECURITY.md](https://github.com/Robotweax/transport/blob/main/SECURITY.md).
   - type: textarea
     id: question
     attributes:

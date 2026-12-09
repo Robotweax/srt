@@ -12,6 +12,6 @@ Pin the Robotweax artifact, peer builds, security, addresses and roles. Keep off
 
 Choose the smallest measured count that meets service targets and headroom. Without measurements report **default, benchmark required**. The pinned scalability scorecard is a functional starting point with unencrypted integrity-checked traffic. Its completion percentiles measure transfer completion. Add actual workload and per-packet latency instrumentation for sizing claims. The published extrapolation is outside measured saturation evidence. [Performance recipes and boundaries][performance] · [Scorecard source][scorecard] · [Scheduler guide][shards]
 
-[shards]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/scheduler-shards.md
-[performance]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/performance.md
-[scorecard]: https://github.com/Robotweax/srt/blob/v0.3.5/benchmarks/scalability_scorecard.py
+[shards]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/scheduler-shards.md
+[performance]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/performance.md
+[scorecard]: https://github.com/Robotweax/transport/blob/v0.3.5/benchmarks/scalability_scorecard.py

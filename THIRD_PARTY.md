@@ -1,8 +1,8 @@
 # Third-party components and references
 
-Robotweax SRT source code in this repository is independently authored and is
+Robotweax Transport source code in this repository is independently authored and is
 licensed under the [MIT License](LICENSE). No third-party implementation source
-is vendored into the Robotweax SRT source tree.
+is vendored into the Robotweax Transport source tree.
 
 Compatibility research uses public protocol documents, public API
 documentation, reproducible black-box observations, and, for the explicitly
@@ -10,7 +10,7 @@ identified profiles below, review of public upstream source at immutable
 revisions. The project therefore describes its provenance as independently
 authored rather than claiming a strict no-source-review process. Recorded
 upstream references provide traceability; they do not make upstream source part
-of Robotweax SRT or change the license of independently authored Robotweax
+of Robotweax Transport or change the license of independently authored Robotweax
 files.
 
 ## OpenSSL
@@ -48,7 +48,7 @@ Haivision SRT is distributed under the
 `interop/bootstrap_ubuntu.sh` may clone and build the applicable revision in
 ignored, temporary development directories. Those checkouts, Haivision
 libraries and executables, and helpers linked against Haivision libraries are
-not part of the Robotweax SRT source tree or release packages. They must not be
+not part of the Robotweax Transport source tree or release packages. They must not be
 uploaded or published as GitHub Actions artifacts by this project.
 Repository-scoped GitHub Actions caches may retain these exact, pinned build
 trees solely to accelerate later CI jobs; those caches are not release assets

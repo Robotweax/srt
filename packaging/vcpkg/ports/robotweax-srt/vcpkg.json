@@ -2,7 +2,7 @@
   "name": "robotweax-srt",
   "version": "0.4.0",
   "description": "Independent Secure Reliable Transport implementation",
-  "homepage": "https://github.com/Robotweax/srt",
+  "homepage": "https://github.com/Robotweax/transport",
   "license": "MIT",
   "supports": "(windows & !uwp & !mingw & !xbox) | linux | osx",
   "dependencies": [

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-echo "000792aa27b3381778873511aaeb2f13d2f039eaee4779884585b226cb070891  /source.tar.gz" | sha256sum --check -
+echo "20c8b9a2a62258ede08e269b3a275c6c84ad78a48f3b28c6341779d86fbc0723  /source.tar.gz" | sha256sum --check -
 
 dnf install -y rpm-build cmake gcc-c++ openssl-devel pkgconf-pkg-config cpio
 mkdir -p /build/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} /out

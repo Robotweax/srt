@@ -18,8 +18,8 @@
     </Link>
   </ItemDefinitionGroup>
   <Target Name="ValidateRobotweaxSrtSdk" BeforeTargets="ClCompile">
-    <Error Condition="!Exists('$(RobotweaxSrtLibDir)\robotweax-srt.lib')" Text="Robotweax SRT SDK does not contain $(Configuration)-$(Platform)." />
-    <Error Condition="'$(Configuration)' == 'Debug' and '%(ClCompile.RuntimeLibrary)' != 'MultiThreadedDebugDLL'" Text="Robotweax SRT Debug SDK requires /MDd." />
-    <Error Condition="'$(Configuration)' == 'Release' and '%(ClCompile.RuntimeLibrary)' != 'MultiThreadedDLL'" Text="Robotweax SRT Release SDK requires /MD." />
+    <Error Condition="!Exists('$(RobotweaxSrtLibDir)\robotweax-srt.lib')" Text="Robotweax Transport SDK does not contain $(Configuration)-$(Platform)." />
+    <Error Condition="'$(Configuration)' == 'Debug' and '%(ClCompile.RuntimeLibrary)' != 'MultiThreadedDebugDLL'" Text="Robotweax Transport Debug SDK requires /MDd." />
+    <Error Condition="'$(Configuration)' == 'Release' and '%(ClCompile.RuntimeLibrary)' != 'MultiThreadedDLL'" Text="Robotweax Transport Release SDK requires /MD." />
   </Target>
 </Project>

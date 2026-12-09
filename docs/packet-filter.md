@@ -1,6 +1,6 @@
 # Packet-filter FEC
 
-Robotweax SRT provides a built-in, allocation-bounded Forward Error Correction
+Robotweax Transport provides a built-in, allocation-bounded Forward Error Correction
 (FEC) packet filter for Live/Message transport. The filter is negotiated during
 HSv5 establishment and remains separate from socket I/O, encryption, and ARQ
 reliability policy.
@@ -213,7 +213,7 @@ stuck. No out-of-window DATA is delivered or falsely acknowledged.
 Deterministic recovery tests include wraparound, a lost complete source window,
 continuous Sensor TTL expiry with real runtime/FEC handling and an injected
 clock, backpressure for unexpired sources, and retirement before any physical
-DATA observation. This addresses [issue #198](https://github.com/Robotweax/srt/issues/198);
+DATA observation. This addresses [issue #198](https://github.com/Robotweax/transport/issues/198);
 Broadcast Link's separate netem qualification must also pass before integration.
 
 ## Authenticated Sensor samples

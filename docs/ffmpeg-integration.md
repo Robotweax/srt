@@ -1,6 +1,6 @@
 # FFmpeg integration
 
-Robotweax SRT can provide the existing FFmpeg `srt://` protocol with an
+Robotweax Transport can provide the existing FFmpeg `srt://` protocol with an
 independent SRT transport implementation. FFmpeg itself does not need a new
 protocol adapter or a Robotweax-specific URL scheme. The integration uses
 FFmpeg's existing `libavformat/libsrt.c` source against Robotweax's installed

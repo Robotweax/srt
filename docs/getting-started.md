@@ -20,7 +20,7 @@ ship.
 ## 2. Clone and configure
 
 ```sh
-git clone https://github.com/Robotweax/srt.git robotweax-srt
+git clone https://github.com/Robotweax/transport.git robotweax-srt
 cd robotweax-srt
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 ```
@@ -123,7 +123,7 @@ Rendezvous has both endpoints bind local addresses and connect simultaneously.
 It requires explicit `SRTO_RENDEZVOUS` configuration or the
 `srt_rendezvous()` convenience function. See [Rendezvous](rendezvous.md).
 
-Robotweax SRT 0.2 supports HSv5 connection establishment. Peers must present a
+Robotweax Transport 0.2 supports HSv5 connection establishment. Peers must present a
 coherent HSv5 identity corresponding to SRT 1.3.0 or newer. There is no
 automatic fallback to positive HSv4 establishment.
 
@@ -139,7 +139,7 @@ already connected socket.
 
 ## 8. Add the installed package to an application
 
-Install Robotweax SRT to a prefix:
+Install Robotweax Transport to a prefix:
 
 ```sh
 cmake --install build --prefix "$PWD/stage"

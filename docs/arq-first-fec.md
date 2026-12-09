@@ -6,7 +6,7 @@ for the existing matrix FEC filter. The optional tail loss probe helps
 reveal losses at the end of a burst, when no later original packet would
 otherwise expose a gap.
 
-Available from Robotweax SRT 0.3.2. ARQ-first is a regular opt-in sender
+Available from Robotweax Transport 0.3.2. ARQ-first is a regular opt-in sender
 policy; existing applications retain always-on parity and no tail probes
 unless they explicitly enable these options.
 
@@ -29,8 +29,8 @@ messages 1–131 at both the two- and six-second checkpoints. The final cumulati
 ACK pointed to message 132. Nine originals remained outstanding, keepalives
 continued, and the traces showed zero NAKs, retransmissions or FEC recoveries.
 These observations cover the six-second window with the default sender policy
-and tail probes off. [Tested revision](https://github.com/Robotweax/srt/commit/6864a7d21733e5afd828660e8ba1f8fc49c3eecd),
-[qualification results](https://github.com/Robotweax/srt/issues/459#issuecomment-7279305234)
+and tail probes off. [Tested revision](https://github.com/Robotweax/transport/commit/6864a7d21733e5afd828660e8ba1f8fc49c3eecd),
+[qualification results](https://github.com/Robotweax/transport/issues/459#issuecomment-7279305234)
 
 All four no-loss controls delivered 140/140. FEC also restored one missing
 interior original in all four runs when its parity was forwarded. When

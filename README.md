@@ -1,7 +1,7 @@
-# Robotweax SRT
+# Robotweax Transport
 
-Robotweax SRT is an independent implementation of Secure Reliable Transport
-(SRT). It provides the familiar public SRT C API, reliable low-latency UDP
+Robotweax Transport is an independent, open-source implementation of the Secure Reliable Transport
+(SRT) protocol. It provides the familiar public SRT C API, reliable low-latency UDP
 transport, encryption, rendezvous connections, File/Stream mode, packet
 filtering, and connection groups in a portable C++20 library.
 
@@ -18,7 +18,7 @@ behavior. The shared-library ABI moves to 0.4: the `srt_connect_callback`
 contract and closed-socket epoll reporting changed. Connection groups default
 to off. See the [release notes](docs/release-notes-0.4.0.md) for details.
 
-| Axis | Robotweax SRT 0.4.0 |
+| Axis | Robotweax Transport 0.4.0 |
 | --- | --- |
 | Project release | `0.4.0` |
 | Shared-library ABI | `0.4` |
@@ -117,7 +117,7 @@ add_executable(my_srt_app main.cpp)
 target_link_libraries(my_srt_app PRIVATE RobotweaxSRT::srt)
 ```
 
-If Robotweax SRT is installed under a custom prefix, add that prefix to
+If Robotweax Transport is installed under a custom prefix, add that prefix to
 `CMAKE_PREFIX_PATH`. POSIX consumers may alternatively use:
 
 ```sh
@@ -184,7 +184,7 @@ The default build provides compatible AES-CTR behavior. Configure
 `SRTO_PASSPHRASE`, `SRTO_PBKEYLEN`, and related rotation options before
 connection establishment.
 
-Robotweax SRT 0.2.0 also releases an explicit AES-GCM extension. It is enabled
+Robotweax Transport 0.2.0 also releases an explicit AES-GCM extension. It is enabled
 with the historical build flag `ENABLE_AEAD_API_PREVIEW`:
 
 ```sh
@@ -210,7 +210,7 @@ Start with the [documentation index](docs/README.md):
 - [Getting started](docs/getting-started.md)
 - [Building and installing](docs/building.md)
 - [Integration guide](docs/integration.md)
-- [Robotweax SRT integration skill](https://github.com/Robotweax/srt/blob/main/skills/robotweax-srt/SKILL.md) for coding agents
+- [Robotweax Transport integration skill](https://github.com/Robotweax/transport/blob/main/skills/robotweax-srt/SKILL.md) for coding agents
 - [FFmpeg integration](docs/ffmpeg-integration.md)
 - [GStreamer integration](docs/gstreamer-integration.md)
 - [VLC integration](docs/vlc-integration.md)
@@ -248,9 +248,11 @@ security issues through the process in [SECURITY.md](SECURITY.md), not a public
 issue.
 
 Third-party attributions are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
-Robotweax SRT is distributed under the terms in [LICENSE](LICENSE).
+Robotweax Transport is distributed under the terms in [LICENSE](LICENSE).
 
 The development tree also contains a default-off
 [experimental ACP1 prototype](docs/experimental-acp1.md) for authenticated
 runtime controls. It requires explicit build and socket opt-in on both peers
 and is outside the supported security and interoperability profiles.
+
+SRT is a registered trademark of Haivision Systems Inc. [SRT Alliance trademark terms](https://srtalliance.org/membership-terms/).

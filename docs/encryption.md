@@ -1,6 +1,6 @@
 # Encryption and key rotation
 
-Since 0.2.0, Robotweax SRT provides two encryption profiles:
+Since 0.2.0, Robotweax Transport provides two encryption profiles:
 
 | Profile | Availability | Security property |
 | --- | --- | --- |

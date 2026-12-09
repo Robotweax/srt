@@ -422,7 +422,7 @@ identity of encrypted sessions or operating-system timing.
 
 ### Native Windows qualification
 
-[Windows qualification run 42222253159](https://github.com/Robotweax/srt/actions/runs/42222253159)
+[Windows qualification run 42222253159](https://github.com/Robotweax/transport/actions/runs/42222253159)
 passed on source `d2a3ca2a3748171d426375ef33cfcdff0ae20410`:
 
 | Native target | Provider | Result |
@@ -439,7 +439,7 @@ qualification.
 The timing-diagnostics workflow has a focused `windows-npd` manual mode:
 
 ```sh
-gh workflow run timing-diagnostics.yml --repo Robotweax/srt \
+gh workflow run timing-diagnostics.yml --repo Robotweax/transport \
   --ref dev/null-packet-deletion -f investigation=windows-npd
 ```
 
