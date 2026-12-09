@@ -1,8 +1,8 @@
 # Installed CMake package consumer
 
 This directory is a standalone downstream project. It does not add the
-Robotweax SRT source tree as a subdirectory and does not include private
-headers. Instead, it discovers an installed Robotweax SRT package and links
+Robotweax Transport source tree as a subdirectory and does not include private
+headers. Instead, it discovers an installed Robotweax Transport package and links
 the public `RobotweaxSRT::srt` target.
 
 The program demonstrates the minimum integration lifecycle:
@@ -19,7 +19,7 @@ package probe.
 
 ## Build from an install prefix
 
-First configure, build, and install Robotweax SRT. The prefix may be a system
+First configure, build, and install Robotweax Transport. The prefix may be a system
 installation or an isolated staging directory:
 
 ```sh
@@ -46,7 +46,7 @@ Run it directly when desired:
 ```
 
 On Windows with a shared build, ensure that the installed runtime directory is
-on `PATH`, or copy the Robotweax SRT DLL beside the executable. Multi-config
+on `PATH`, or copy the Robotweax Transport DLL beside the executable. Multi-config
 generators also require the same configuration at build and test time, for
 example `--config Release` and `ctest -C Release`.
 

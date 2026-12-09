@@ -1,6 +1,6 @@
 # Statistics
 
-Robotweax SRT exposes the selected Haivision SRT v1.5.7 statistics ABI with
+Robotweax Transport exposes the selected Haivision SRT v1.5.7 statistics ABI with
 Robotweax-owned, bounded runtime accounting.
 
 - `CBytePerfMon` and `SRT_TRACEBSTATS` use the compatible 496-byte layout on

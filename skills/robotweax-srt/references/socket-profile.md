@@ -30,16 +30,16 @@ For instance, for an input of 4,000,000 bit/s, set `MAXBW=0`, `INPUTBW=500000`, 
 
 When no verified common profile meets the requirement, preserve the unmet row and give the customer the choice of qualifying a compatible peer, changing the deployment topology within their requirements, or deferring deployment. For a separately authorized experimental check, also prove rejection of mismatched settings through the application's normal entry point. [Encryption][crypto] · [AES-GCM profiles][gcm] · [FEC][fec] · [Connection groups][groups] · [Peer authentication][auth] · [v0.3.5 support boundaries][release]
 
-[options]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/socket-options.md
-[integration]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/integration.md
-[compat]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/compatibility.md
-[live]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/live-timing.md
-[ffmpeg]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/ffmpeg-integration.md
-[file]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/file-mode.md
-[stats]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/statistics.md
-[crypto]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/encryption.md
-[gcm]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/aes-gcm-contract.md
-[fec]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/packet-filter.md
-[groups]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/connection-groups.md
-[auth]: https://github.com/Robotweax/srt/blob/v0.3.5/docs/peer-authentication.md
-[release]: https://github.com/Robotweax/srt/releases/tag/v0.3.5
+[options]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/socket-options.md
+[integration]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/integration.md
+[compat]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/compatibility.md
+[live]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/live-timing.md
+[ffmpeg]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/ffmpeg-integration.md
+[file]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/file-mode.md
+[stats]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/statistics.md
+[crypto]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/encryption.md
+[gcm]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/aes-gcm-contract.md
+[fec]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/packet-filter.md
+[groups]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/connection-groups.md
+[auth]: https://github.com/Robotweax/transport/blob/v0.3.5/docs/peer-authentication.md
+[release]: https://github.com/Robotweax/transport/releases/tag/v0.3.5

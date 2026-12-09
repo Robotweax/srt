@@ -3,7 +3,7 @@
 This is an isolated source-build and qualification profile for the production
 OBS 32.2.2 `obs-ffmpeg` and `obs-x264` modules on Apple Silicon. It exercises
 the native `ffmpeg_mpegts_muxer` SRT output and the `ffmpeg_source` SRT media
-input. Both paths must bind the same namespaced Robotweax SRT dylib in one
+input. Both paths must bind the same namespaced Robotweax Transport dylib in one
 OBS process. A separate process linked to the pinned Haivision SRT library
 acts as the independent reference peer. This is **not** a signed OBS app,
 installer, portable ZIP, or a release artifact.

@@ -1,9 +1,9 @@
 ---
 name: robotweax-srt
-description: Integrate or migrate an existing application to Robotweax SRT, verify its actual SRT provider and mixed-vendor peers, or size Robotweax scheduler shards. Use for native C/C++, FFmpeg, GStreamer, OBS, and VLC integrations involving Robotweax SRT.
+description: Integrate or migrate an existing application to Robotweax Transport, verify its actual SRT provider and mixed-vendor peers, or size Robotweax scheduler shards. Use for native C/C++, FFmpeg, GStreamer, OBS, and VLC integrations involving Robotweax Transport.
 ---
 
-# Integrate Robotweax SRT
+# Integrate Robotweax Transport
 
 1. Inspect the application before choosing a build. Record target OS, architecture, package/deployment format and build system, current headers and SRT provider, executable or loading plugin, peer products and exact versions, role (Caller/Listener/Rendezvous), independent media direction, Live/Message or File/Stream mode, and required security. Record codecs/selected tracks or file contract, independent UDP channels versus accepted sockets, offered rate and stream count, latency/loss targets, CPU quota/affinity and any shared bottleneck. Mark unknowns and verify ones that affect the choice.
 2. Pin the Robotweax release, exact artifact or source revision, ABI, architecture, crypto backend and feature flags before changing dependencies. Use the [v0.3.7 release profile](references/release-0.3.7.md) for v0.3.7 or the [v0.3.5 profile](references/integration.md) for that release and the provider verification workflow. For v0.4.0 preparation, use the [candidate profile](references/release-0.4.0.md) only for its exact commit. Read the [unreleased development snapshot](references/development.md) only for a matching development pin. Use the docs, headers, examples, harnesses and results for that exact tag or commit. Gather evidence of the provider bound in the running application, including plugins and static archives. API version or a successful wire connection alone cannot establish product identity.

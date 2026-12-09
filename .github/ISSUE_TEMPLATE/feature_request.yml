@@ -9,7 +9,7 @@ body:
       value: |
         Please search existing issues before submitting a suggestion.
         This is a public issue. Do not include credentials, passphrases, private addresses, or sensitive payloads.
-        For security-sensitive reports, follow [SECURITY.md](https://github.com/Robotweax/srt/blob/main/SECURITY.md).
+        For security-sensitive reports, follow [SECURITY.md](https://github.com/Robotweax/transport/blob/main/SECURITY.md).
   - type: textarea
     id: need
     attributes:

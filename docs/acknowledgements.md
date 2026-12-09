@@ -1,6 +1,6 @@
 # ACK and ACKACK semantics
 
-This document fixes Robotweax SRT's interpretation of Full, Small, and Light
+This document fixes Robotweax Transport's interpretation of Full, Small, and Light
 ACK numbering and the corresponding ACKACK/RTT state. It separates the
 32-bit acknowledgement-number space from the 31-bit DATA packet-sequence
 space.
@@ -41,7 +41,7 @@ in normal runtime operation; the low-level codec can still encode them.
 
 ### ACKACK control information field
 
-Since Robotweax SRT 0.2.2, the zero word is required on the wire, not optional
+Since Robotweax Transport 0.2.2, the zero word is required on the wire, not optional
 padding. ACKACK therefore occupies 20 bytes: the 16-byte SRT control header
 followed by the four-byte CIF. The acknowledgement number belongs in the
 header's type-specific field, not in the CIF.

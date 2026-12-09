@@ -1,5 +1,5 @@
 name: Bug report
-description: Report reproducible Robotweax SRT behavior that is not security-sensitive
+description: Report reproducible Robotweax Transport behavior that is not security-sensitive
 title: "[Bug] "
 labels:
   - bug

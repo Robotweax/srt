@@ -1,6 +1,6 @@
 # Live MPEG-TS UDP ↔ SRT bridge
 
-This demo is included starting with Robotweax SRT 0.2.4.
+This demo is included starting with Robotweax Transport 0.2.4.
 
 `robotweax_srt_udp_bridge` demonstrates a continuous live bridge using only
 the public `<srt/srt.h>` API. The same executable has two application modes:
@@ -50,7 +50,7 @@ ffplay -f mpegts 'udp://127.0.0.1:5001'
 ```
 
 VLC can instead open the network URL `udp://@127.0.0.1:5001`.
-These players are not bundled with Robotweax SRT.
+These players are not bundled with Robotweax Transport.
 
 ### 2. SRT receiver → UDP output
 

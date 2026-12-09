@@ -1,6 +1,6 @@
 # Known limitations
 
-Robotweax SRT 0.4.0 is a pre-1.0 release, with an explicit
+Robotweax Transport 0.4.0 is a pre-1.0 release, with an explicit
 support boundary. This document summarizes limits that application developers
 and integrators should account for. Unsupported operations are intended to fail
 with defined errors rather than being silently approximated.
@@ -42,7 +42,7 @@ never as evidence for missing transport data.
 
 ## HSv5-only connection establishment
 
-Robotweax SRT 0.3 supports positive connection establishment through HSv5.
+Robotweax Transport 0.3 supports positive connection establishment through HSv5.
 Positive HSv4 establishment is not supported and there is no automatic
 downgrade. An integrated HSv5 peer must identify coherently as SRT 1.3.0 or
 newer.

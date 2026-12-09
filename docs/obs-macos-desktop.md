@@ -1,7 +1,7 @@
 # OBS macOS desktop qualification
 
 This profile builds the OBS Studio 32.2.2 Qt application on Apple Silicon and
-exercises its real frontend with Robotweax SRT. It extends the
+exercises its real frontend with Robotweax Transport. It extends the
 [macOS module qualification](obs-macos.md); the same pinned OBS and FFmpeg
 revisions, Robotweax library, and independent Haivision SRT reference peer
 apply. The result is a local test build, not a signed or distributed OBS app.
@@ -35,7 +35,7 @@ QTBUG-147602. Without it Qt releases the color space of an ICC-tagged image
 before Core Graphics reads it, and OBS stops with `EXC_BREAKPOINT` on its first
 wait cursor on macOS 26.7 and later. The build verifies the archive hash and
 fails if CMake resolves any Qt package from another prefix. The OBS source, its
-other prebuilt dependencies, FFmpeg and Robotweax SRT are unchanged, and the
+other prebuilt dependencies, FFmpeg and Robotweax Transport are unchanged, and the
 module-only profile does not use Qt.
 
 The desktop test creates a fresh private macOS Application Support directory
@@ -60,7 +60,7 @@ launch, an independent encrypted SRT sender feeds OBS's FFmpeg media source;
 OBS forwards the result through a separate encrypted native SRT output, whose
 video and audio must decode. The process must shut down normally with its
 allocation count no higher than the idle baseline. Build cache, app contents,
-and running mappings must identify Robotweax SRT and the selected FFmpeg,
+and running mappings must identify Robotweax Transport and the selected FFmpeg,
 without a competing SRT provider.
 
 The dedicated macOS CI job enables kernel core dumps in a runner-temporary

@@ -22,7 +22,7 @@ set(ROBOTWEAX_SRT_ABI_VERSION
 set(ROBOTWEAX_SRT_COMPATIBLE_SRT_VERSION "1.5.7")
 set(ROBOTWEAX_SRT_INSTALL_CMAKEDIR
     "${CMAKE_INSTALL_LIBDIR}/cmake/RobotweaxSRT"
-    CACHE STRING "Install directory for the Robotweax SRT CMake package")
+    CACHE STRING "Install directory for the Robotweax Transport CMake package")
 
 option(ROBOTWEAX_SRT_BUILD_TESTS "Build unit tests" ON)
 set(ROBOTWEAX_SRT_MAX_GROUP_MEMBERS "64" CACHE STRING
@@ -219,7 +219,7 @@ if(NOT ROBOTWEAX_SRT_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
     # and whatever flags a packager supplies. It is also unoptimized, which is
     # not a meaningful basis for throughput or CPU measurements.
     message(STATUS
-        "Robotweax SRT: CMAKE_BUILD_TYPE is not set; the library is built "
+        "Robotweax Transport: CMAKE_BUILD_TYPE is not set; the library is built "
         "without optimization unless the supplied flags enable it. Use "
         "-DCMAKE_BUILD_TYPE=Release for deployment and measurements.")
 endif()
@@ -1505,7 +1505,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             endforeach()
         endif()
 
-        # This probe must not link against Robotweax SRT: it loads only the
+        # This probe must not link against Robotweax Transport: it loads only the
         # produced shared object and resolves the compatible C ABI at runtime.
         add_executable(
             robotweax_srt_shared_lifecycle_tests

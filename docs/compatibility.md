@@ -1,10 +1,10 @@
 # Compatibility status
 
-This document describes the public compatibility boundary of Robotweax SRT
+This document describes the public compatibility boundary of Robotweax Transport
 0.4.0. A listed capability is part of the supported boundary only for the
 roles, transport mode, address family, and encryption profile stated here.
 
-Robotweax SRT is an independent implementation. Compatibility means that the
+Robotweax Transport is an independent implementation. Compatibility means that the
 documented public behavior and wire exchange have been validated against the
 stated SRT profile; it does not imply shared implementation code or universal
 drop-in compatibility with every `libsrt` deployment.
@@ -16,7 +16,7 @@ C++ consumers must rebuild.
 
 ## Version boundary
 
-| Axis | Robotweax SRT 0.4.0 |
+| Axis | Robotweax Transport 0.4.0 |
 | --- | --- |
 | Project version | `0.4.0` |
 | Shared-library ABI line | `0.4` |
@@ -36,7 +36,7 @@ v1.5.7 tag at commit
 `899348d8318eb9a3c5a5b6ec43c4a1114288773a`. Focused 1.5.5 backward and 1.5.6
 security lanes remain separate evidence; they do not replace the 1.5.7 gate.
 
-Robotweax SRT 0.4.0 does not establish positive HSv4 sessions. Applications
+Robotweax Transport 0.4.0 does not establish positive HSv4 sessions. Applications
 that require genuine HSv4 must remain on the immutable 0.1 line or upgrade the
 peer. Valid unsupported legacy establishment attempts fail deterministically
 instead of causing an automatic downgrade.
@@ -86,7 +86,7 @@ instead of causing an automatic downgrade.
 | Logging control | Supported | Public log level, facilities, handler, stream, and flags with secret-safe cryptographic diagnostics |
 | Connection Groups API | Supported for Broadcast and Backup | Group creation, configuration, connect, accept, membership, send/receive, state with independent receive activity, read-only group type, callbacks, and epoll integration |
 
-Applications should treat Robotweax SRT as a capability-defined implementation,
+Applications should treat Robotweax Transport as a capability-defined implementation,
 not infer support from the presence of a similarly named upstream function.
 Unsupported or incoherent combinations return an explicit error.
 
@@ -142,7 +142,7 @@ by [Encryption and key rotation](encryption.md).
 
 ## Known limits
 
-- Robotweax SRT 0.4.0 is a pre-1.0 release and does not promise binary
+- Robotweax Transport 0.4.0 is a pre-1.0 release and does not promise binary
   compatibility with 0.1, 0.2 or 0.3. Applications must be rebuilt against ABI line 0.4.
 - The default public header intentionally matches the SRT 1.5.7 profile;
   AES-GCM does not constitute a complete SRT 1.6 API or ABI claim.

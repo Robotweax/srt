@@ -508,9 +508,9 @@ The signed message follows the framing of RFC 8446 section 4.4.3, which exists
 to stop a signature from being reused in another protocol or role:
 
 ```text
-signed_L  = 64 bytes of 0x20 || "Robotweax SRT peer authentication 1, listener"
+signed_L  = 64 bytes of 0x20 || "Robotweax Transport peer authentication 1, listener"
             || 0x00 || th_L
-signed_C  = 64 bytes of 0x20 || "Robotweax SRT peer authentication 1, caller"
+signed_C  = 64 bytes of 0x20 || "Robotweax Transport peer authentication 1, caller"
             || 0x00 || th_C
 sig_L     = low-S(ECDSA-P256-SHA256(listener identity key, signed_L))
 sig_C     = low-S(ECDSA-P256-SHA256(caller identity key, signed_C))
@@ -528,8 +528,8 @@ replaces the ordinary label with its AG1 counterpart:
 | Transcript hash `label` | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
 | `HKDF-Expand` info prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
 | PBKDF2 salt prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
-| Listener signing context | `Robotweax SRT peer authentication 1, listener` | `Robotweax SRT AG1 peer authentication 1, listener` |
-| Caller signing context | `Robotweax SRT peer authentication 1, caller` | `Robotweax SRT AG1 peer authentication 1, caller` |
+| Listener signing context | `Robotweax Transport peer authentication 1, listener` | `Robotweax Transport AG1 peer authentication 1, listener` |
+| Caller signing context | `Robotweax Transport peer authentication 1, caller` | `Robotweax Transport AG1 peer authentication 1, caller` |
 | KM and FEC MAC header prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
 
 **Canonical signatures.** For every ECDSA signature `(r, s)`, `(r, n - s)`
@@ -786,7 +786,7 @@ only to an address that returned a cookie, so the exchange adds no useful
 amplification.
 
 *Limit and mitigation:* peer-authentication listeners use a bounded parallel
-pending-setup table ([issue #476](https://github.com/Robotweax/srt/issues/476))
+pending-setup table ([issue #476](https://github.com/Robotweax/transport/issues/476))
 rather than a single serial setup slot, while ordinary (non-peer-authentication)
 setups and builds without the option remain unchanged:
 
@@ -883,7 +883,7 @@ several milliseconds per operation. No measurement exists yet; this is an
   identity are group or diagnostic features. Where they appear they are covered
   by the transcript as bytes.
 - **Null packet deletion.** That
-  [draft](https://github.com/Robotweax/srt/pull/384) notes that a forged echo
+  [draft](https://github.com/Robotweax/transport/pull/384) notes that a forged echo
   goes undetected. Under peer authentication its record is inside the
   transcript, so removal or forgery fails setup.
 
@@ -962,7 +962,7 @@ runtime controls. The first follow-up is therefore the composition with
   peer authentication does not emit. The composition needs its own selector,
   for example a flag in the `0x7f16` prefix, covered by the transcript.
 - ACP1's protocol properties are machine-checked in ProVerif
-  ([issue #190](https://github.com/Robotweax/srt/issues/190)), but composing
+  ([issue #190](https://github.com/Robotweax/transport/issues/190)), but composing
   ACP1 with peer authentication needs its own combined ProVerif model and
   negative mutation suite rather than being assumed from the two parts.
 
@@ -999,7 +999,7 @@ precomputed shares and portable cost measurements still need evaluation;
 bounded-queue tests are not a throughput benchmark. These are not prerequisites
 for the current experimental caller/listener scope.
 
-## Qualification and provenance ([issue #190](https://github.com/Robotweax/srt/issues/190))
+## Qualification and provenance ([issue #190](https://github.com/Robotweax/transport/issues/190))
 
 Rather than blocking indefinitely on an external third-party human audit,
 qualification of this profile and its AG1 Backup-group extension relies on
@@ -1028,11 +1028,11 @@ explicit provenance disclosure:
    negative mutation suites, `LibFuzzer` (`fuzz_peer_authentication`),
    `ASan`/`UBSan`, pinned `legacy-wire.sha256` and Haivision reference
    compatibility, and maintainer + AI-assisted cryptographic source audit
-   ([issue #190](https://github.com/Robotweax/srt/issues/190)).
+   ([issue #190](https://github.com/Robotweax/transport/issues/190)).
 3. **Provenance disclosure**: Neither `PEERAUTH` nor `AG1` has undergone a
    third-party human cryptographic audit; release notes and support statements
    must keep this provenance explicit, and legacy unauthenticated sessions
-   remain subject to [issue #112](https://github.com/Robotweax/srt/issues/112)
+   remain subject to [issue #112](https://github.com/Robotweax/transport/issues/112)
    (this profile was added after the
    [2026-11-04 source review](security-review-2026-11-04.md)).
 

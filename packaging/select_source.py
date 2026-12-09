@@ -34,7 +34,7 @@ def select_source(
         raise ValueError(f"active manifest {manifest} does not match release tag {tag} at {tagged_commit}")
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError(f"{manifest} has an invalid source commit")
-    url = f"https://github.com/Robotweax/srt/archive/{revision}.tar.gz"
+    url = f"https://github.com/Robotweax/transport/archive/{revision}.tar.gz"
     if data["url"] != url:
         raise ValueError(f"{manifest} URL does not pin the declared source commit")
     if not re.fullmatch(r"[a-f0-9]{64}", data["sha256"]):

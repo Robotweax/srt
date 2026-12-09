@@ -1,6 +1,6 @@
 # Early NAK diagnosis in encrypted FEC Rendezvous
 
-The scheduled CI run [36406240853](https://github.com/Robotweax/srt/actions/runs/36406240853)
+The scheduled CI run [36406240853](https://github.com/Robotweax/transport/actions/runs/36406240853)
 failed on `aes256-row-fec-rendezvous-haivision-to-robotweax-burst`.
 It reproduced the same symptom observed before merging PR #96. A successful
 retry does not establish that this issue is resolved.
@@ -51,7 +51,7 @@ from the relay process and should only be compared within that run.
 ## Linux reproduction and receiver correction
 
 The isolated Linux baseline run
-[36409639937](https://github.com/Robotweax/srt/actions/runs/36409639937)
+[36409639937](https://github.com/Robotweax/transport/actions/runs/36409639937)
 failed 35 of 60 uninstrumented attempts. A separate 20-attempt run under
 `strace` passed completely and showed NAK reception via `recvmsg`. Instrumentation
 therefore masks the failing timing; those successful syscall traces do not
@@ -73,7 +73,7 @@ after it, covering the timer directly and FEC `arq:onreq` with no subsequent DAT
 Validation of the correction: 739/739 native tests, the full local FEC matrix,
 and 60/60 uninstrumented local attempts of the originally failing scenario
 passed. The matching Linux run
-[36410079875](https://github.com/Robotweax/srt/actions/runs/36410079875)
+[36410079875](https://github.com/Robotweax/transport/actions/runs/36410079875)
 passed 60/60 uninstrumented and 20/20 separately traced attempts, compared with
 35/60 failures in the earlier Linux baseline.
 

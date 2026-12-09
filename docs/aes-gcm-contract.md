@@ -1,6 +1,6 @@
-# Robotweax SRT 0.2 AES-GCM contract
+# Robotweax Transport 0.2 AES-GCM contract
 
-Status: **released in Robotweax SRT 0.2.0; explicit and default-off**
+Status: **released in Robotweax Transport 0.2.0; explicit and default-off**
 
 Profile: **`robotweax-srt-0.2-aead`**
 
@@ -63,7 +63,7 @@ cmake -S . -B build-gcm \
 cmake --build build-gcm --parallel
 ```
 
-The build option retains its historical preview name. In Robotweax SRT 0.2.0,
+The build option retains its historical preview name. In Robotweax Transport 0.2.0,
 it is the supported switch for the released, default-off extension.
 
 An extension-enabled package exposes `SRTO_CRYPTOMODE`, `SRT_REJ_CRYPTO`, and

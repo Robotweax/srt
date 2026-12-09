@@ -362,7 +362,7 @@ rejected with `SRT_REJ_ROGUE`, matching the selected compatibility target. An
 omitted optional HSv5 response extension is not fabricated as version zero;
 it therefore remains compatible with peers that legitimately omit the
 response echo. Broadcast and Backup groups derive this policy for caller
-members and listener-created mirrors. Robotweax SRT v0.1.0 also exposed the
+members and listener-created mirrors. Robotweax Transport v0.1.0 also exposed the
 real peer library version after its historical HSv4 setup; that behavior is not
 part of the 0.2 production baseline. Version 0.2 preserves the
 public 1.0.0 option default and the separate 1.3.0 HSv5 coherence floor; see

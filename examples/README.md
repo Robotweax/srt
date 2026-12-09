@@ -7,7 +7,7 @@ The [multicast audio/video sample](../docs/multicast-media.md) sends live MPEG-T
 from one Listener to multiple Caller receivers, with UDP encoder input and player output.
 
 The examples in this directory are small, inspectable demonstrations of the
-installed Robotweax SRT C API. They include only `<srt/srt.h>` and link through
+installed Robotweax Transport C API. They include only `<srt/srt.h>` and link through
 the public `RobotweaxSRT::srt` target. They are not production relay tools and
 do not replace application-specific reconnect, credential, or monitoring
 policy.
@@ -53,7 +53,7 @@ The [standalone installed consumer](installed-consumer/README.md) is a small
 downstream CMake project intended to be copied or adapted by integrators. It
 uses only `<srt/srt.h>`, discovers an already installed package with
 `find_package(RobotweaxSRT 0.4 CONFIG REQUIRED)`, and links
-`RobotweaxSRT::srt`. The package-consumer CI test installs Robotweax SRT into
+`RobotweaxSRT::srt`. The package-consumer CI test installs Robotweax Transport into
 an isolated prefix and then configures, builds, and runs this exact public
 source from the staged installation.
 

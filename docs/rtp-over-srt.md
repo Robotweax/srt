@@ -1,13 +1,13 @@
 # RTP over SRT (Live Message carriage and external dual-path merge)
 
 This document defines the tested carriage profile for transporting RFC 2250 §2
-RTP/MPEG-TS datagrams over Robotweax SRT's existing Live Message API without
+RTP/MPEG-TS datagrams over Robotweax Transport's existing Live Message API without
 SRT wire-protocol extensions, summarizes verified interoperability boundaries
 against pinned Haivision SRT `v1.5.7`, and outlines the bounded external
 dual-path merge pattern.
 
 **Qualification baseline:** Local evaluation dated 7 December 2026 against
-Robotweax SRT `v0.3.7` (`9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`),
+Robotweax Transport `v0.3.7` (`9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`),
 development `main` (`fd404edfbd7b6ecd201d7575ed31259c938ad9db`), and unmodified
 Haivision SRT `v1.5.7` (`899348d8318eb9a3c5a5b6ec43c4a1114288773a`).
 All tests used unencrypted, non-FEC, constant-bitrate H.264/AAC MPEG-TS
@@ -120,7 +120,7 @@ Single-leg transfers passed across all four provider pairings (`rw→rw`,
 equal `SRTO_PAYLOADSIZE`. The following boundary behaviors differed and must be
 accounted for by applications:
 
-| Boundary | Robotweax SRT | Haivision SRT `v1.5.7` | Operational guidance |
+| Boundary | Robotweax Transport | Haivision SRT `v1.5.7` | Operational guidance |
 | --- | --- | --- | --- |
 | `1,328 B` sent to default `1,316 B` RX with `1,316 B` buffer | **Truncates** to `1,316 B`, consumes packet, and returns `1316` with no API error (matching `v1.5.7` when buffer `>=` local `SRTO_PAYLOADSIZE`; Live socket and group buffers `<` the selected receiver’s `SRTO_PAYLOADSIZE` fail unconsumed with `SRT_EINVALMSGAPI`) | **Silently truncates** to `1,316 B`, consumes packet, returns `1316` with no API error (logs `copied only 1316/1328 bytes`) | Always set explicit `SRTO_PAYLOADSIZE` on both peers and pass `>=1,456 B` RX buffers |
 | `SRTO_PAYLOADSIZE = 0` | Readback and connected limit = `1,316 B` | `0` pre-connect; `1,456 B` when connected | Never use `0`; always pass an explicit byte size |
