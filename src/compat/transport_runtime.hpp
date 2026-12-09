@@ -1357,15 +1357,19 @@ private:
     bool ag1_send_ended_ = false;
     bool ag1_limit_exceeded_ = false;
     std::optional<std::uint64_t> ag1_drain_deadline_microseconds_;
-    // Receiver: set when the member is to end (position E authenticated, or
-    // the peer's SHUTDOWN arrived with data still buffered). The member then
-    // ends once its receive buffer is empty.
+    // Receiver: set when the member is to end (position E stored in, or
+    // already released from, the receive window, or the peer's SHUTDOWN
+    // arrived with data still buffered). The member then ends once its
+    // receive buffer is empty.
     std::optional<std::uint64_t> ag1_receive_end_since_microseconds_;
     std::uint64_t ag1_receive_wait_base_microseconds_ = 0;
     std::uint64_t ag1_receive_cap_base_microseconds_ = 0;
     std::size_t ag1_receive_last_occupied_ = 0;
     bool ag1_peer_shutdown_seen_ = false;
     std::uint64_t ag1_precommit_next_keepalive_us_ = 0;
+    // Set by the first poll that sees the member committed. Peer activity
+    // before the commit is ignored, so the idle clock restarts there.
+    bool ag1_commit_observed_ = false;
     std::atomic<bool> ag1_end_pending_ {false};
     // Declare one before any lock of an entry function: the member's
     // "ended" event is then queued after mutex_ is released.
@@ -1387,6 +1391,10 @@ private:
         SequenceNumber sequence, std::uint64_t now) noexcept;
     void begin_ag1_send_end_locked(std::uint64_t now) noexcept;
     void begin_ag1_receive_end_locked(std::uint64_t now) noexcept;
+    // Starts the receive end once DATA at the last position was taken by
+    // the receive window (or was already behind it), not on authentication.
+    void note_ag1_received_position_locked(SequenceNumber sequence,
+        bool within_window, std::uint64_t now) noexcept;
     // True while a receiving member keeps the old timer rule (mutants only).
     [[nodiscard]] bool ag1_receive_timer_mutant() const noexcept;
     void service_ag1_key_lifetime_locked(RuntimePollResult& result) noexcept;

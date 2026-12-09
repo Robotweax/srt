@@ -160,10 +160,13 @@ constexpr std::uint64_t maximum_transient_send_retry_microseconds = 5'000'000U;
 }
 
 [[nodiscard]] std::uint64_t elapsed_microseconds(
-    ConnectionRuntime::Clock::time_point origin) noexcept
+    ConnectionRuntime::Clock::time_point origin,
+    ConnectionRuntime::Clock::time_point at =
+        ConnectionRuntime::Clock::now()) noexcept
 {
-    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-        ConnectionRuntime::Clock::now() - origin).count();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::microseconds>(at - origin)
+            .count();
     return elapsed <= 0 ? 0U : static_cast<std::uint64_t>(elapsed);
 }
 
@@ -5347,6 +5350,16 @@ bool ConnectionRuntime::process_reliability_packet_locked(
                 observation_arrival_us);
     }
 #endif
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (packet.kind == PacketKind::data && !consume_filter_control
+        && !processed.receiver_filter_control_packet && crypto_ != nullptr
+        && crypto_->authenticated_data_enabled())
+        note_ag1_received_position_locked(packet.data.sequence,
+            processed.receiver_packet_accepted_unique
+                || processed.receiver_packet_belated
+                || processed.receiver_member_copy_behind_group,
+            now);
+#endif
     if (packet.kind == PacketKind::data
         && processed.receiver_packet_accepted_unique && !context.discard_payload
         && !processed.receiver_filter_control_packet) {
@@ -6658,6 +6671,18 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         return {.immediate_work = true};
     }
     const std::uint64_t now = now_microseconds();
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_ && live_ag1_->member && !ag1_commit_observed_) {
+        if (const auto committed_at = live_ag1_->member->committed_at()) {
+            // Exclude the pending phase while preserving any newer activity
+            // that arrived before this worker got to poll.
+            last_peer_activity_microseconds_ =
+                std::max(last_peer_activity_microseconds_,
+                    elapsed_microseconds(origin_, *committed_at));
+            ag1_commit_observed_ = true;
+        }
+    }
+#endif
     // Extension failures are local terminal errors, not malformed peer packets.
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
     if (session_.poll_experimental_controller(now) != Error::none) {
@@ -7275,12 +7300,26 @@ bool ConnectionRuntime::note_ag1_authenticated_position_locked(
         if (live_ag1_->end)
             live_ag1_->end->position.store(position, std::memory_order_release);
     }
-    if (position >= limits.positions) {
-        // The last position arrived. The member ends once its buffer has
-        // released everything up to it, without waiting for SHUTDOWN.
-        begin_ag1_receive_end_locked(now_microseconds());
-    }
+    // The receive end starts in note_ag1_received_position_locked, once the
+    // receive window has taken this packet. Authentication alone is not
+    // enough: DATA beyond the window is not stored, and an empty buffer
+    // would then end the member while the tail is still in flight.
     return true;
+}
+
+void ConnectionRuntime::note_ag1_received_position_locked(
+    SequenceNumber sequence, bool within_window, std::uint64_t now) noexcept
+{
+    if (!within_window || !live_ag1_ || !live_ag1_->member)
+        return;
+    const auto position =
+        ag1::key_lifetime_position(sequence.value(), ag1_receive_base_);
+    if (position >= ag1::key_lifetime_limits().positions) {
+        // The last position is in the buffer, or already released through
+        // the group. The member ends once its buffer has released
+        // everything up to it, without waiting for SHUTDOWN.
+        begin_ag1_receive_end_locked(now);
+    }
 }
 
 void ConnectionRuntime::note_ag1_terminal_locked(bool by_peer_shutdown) noexcept
@@ -7408,6 +7447,19 @@ void ConnectionRuntime::service_ag1_key_lifetime_locked(
     if (!live_ag1_ || locally_closed_ || peer_closed_ || broken_)
         return;
     const std::uint64_t now = now_microseconds();
+    if (live_ag1_->member && !ag1_receive_end_since_microseconds_) {
+        const auto limit = ag1::key_lifetime_limits().positions;
+        const auto final_sequence = SequenceNumber {ag1_receive_base_}.advanced(
+            static_cast<std::uint32_t>(limit - 1U));
+        // A drop or group read can release an authenticated final position
+        // that initially lay outside this member's receive window.
+        if (ag1_highest_position_ >= limit
+            && session_.receive_buffer().first_stored_sequence().distance_from(
+                   final_sequence)
+                > 0) {
+            begin_ag1_receive_end_locked(now);
+        }
+    }
     std::optional<std::uint64_t> deadline;
     bool due = false;
     if (ag1_send_ended_) {

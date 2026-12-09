@@ -172,6 +172,16 @@ std::uint64_t PreparedMember::published_generation() const noexcept
         : 0;
 }
 
+std::optional<PreparedMember::Clock::time_point>
+PreparedMember::committed_at() const noexcept
+{
+    // commit() publishes the timestamp before its release store. The
+    // timestamp is immutable once the member has committed.
+    if (state_.load(std::memory_order_acquire) != State::committed)
+        return std::nullopt;
+    return commit_time_;
+}
+
 bool PreparedMember::accepts_receipt(
     std::uint64_t generation, Clock::time_point ingress
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES

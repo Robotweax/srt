@@ -327,7 +327,11 @@ struct Ag1ReceiveRuntime {
     std::shared_ptr<ag1::PreparedMember> member;
     std::unique_ptr<ConnectionRuntime> runtime;
 
-    Ag1ReceiveRuntime()
+    ConnectionRuntime::Clock::time_point origin =
+        ConnectionRuntime::Clock::now();
+
+    explicit Ag1ReceiveRuntime(std::uint64_t* now = nullptr,
+        const std::shared_ptr<DatagramChannel>& channel = {})
         : watch(ag1::PreparedWatch::open())
     {
         REQUIRE(watch);
@@ -341,13 +345,20 @@ struct Ag1ReceiveRuntime {
         REQUIRE_EQ(watch->enqueue(member), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
         std::shared_ptr<ag1::PreparedMember> taken;
         REQUIRE_EQ(watch->take(taken, snapshot), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
-        REQUIRE_EQ(member->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
         runtime = std::make_unique<ConnectionRuntime>(
-            ConnectionRuntime::Configuration {
+            ConnectionRuntime::Configuration {.channel = channel,
                 .peer = Ipv4Endpoint::loopback(12'020),
-                .origin = ConnectionRuntime::Clock::now(),
+                .origin = origin,
+                .now_function = now ? read_clock : nullptr,
+                .now_context = now,
                 .live_ag1 = ConnectionRuntime::LiveAg1 {
                     .member = member, .end = ag1::make_live_end_state()}});
+        REQUIRE_EQ(member->commit(), ROBOTWEAX_SRT_PRIVATE_AG1_OK);
+    }
+
+    static std::uint64_t read_clock(void* context) noexcept
+    {
+        return *static_cast<const std::uint64_t*>(context);
     }
 };
 }
@@ -375,6 +386,36 @@ TEST(ag1_live_failed_peer_error_publication_flushes_ended_event)
 }
 
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
+TEST(ag1_live_idle_expiry_counts_time_before_the_first_postcommit_poll)
+{
+    const auto channel = std::make_shared<DatagramChannel>();
+    channel->set_send_hook_for_testing(
+        [](std::span<const std::byte> bytes, Ipv4Endpoint,
+            void*) noexcept -> UdpIoResult {
+            return {.bytes_transferred = bytes.size()};
+        },
+        nullptr);
+    std::uint64_t now = 0;
+    Ag1ReceiveRuntime fixture(&now, channel);
+    const auto committed_at = fixture.member->committed_at();
+    REQUIRE(committed_at);
+    const auto committed_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            *committed_at - fixture.origin)
+            .count());
+    // Delay the first poll without sleeping or letting a worker poll early.
+    now = committed_us + 4'000'000;
+    (void)fixture.runtime->poll();
+    REQUIRE(!fixture.runtime->broken());
+    REQUIRE_EQ(fixture.runtime->response_health().last_response_microseconds,
+        committed_us);
+
+    // Cross the normal idle deadline, measured from commit.
+    now = committed_us + 6'000'000;
+    (void)fixture.runtime->poll();
+    REQUIRE(fixture.runtime->broken());
+}
+
 namespace {
 void exercise_ag1_sender_final_position_drop(bool ttl)
 {
