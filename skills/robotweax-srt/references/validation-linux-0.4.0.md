@@ -43,7 +43,7 @@ The local smoke toolchain image was `sha256:0c42a67fa274af212e36b679dd8e2f8cdde9
 
 ## Reproduce the candidate checks
 
-Use the recorded smoke toolchain image if available. To rerun the same scenarios without it, build the image from the [original Linux recipe](validation-linux.md#reproduction). That recipe pins the peer source revisions but installs packages from live Ubuntu mirrors. A rebuild can select different packages and produce different binaries. Record the rebuilt image, package versions, artifact hashes and results separately under the new build identity. Use the versions and hashes above when comparing with the original run.
+Use the recorded smoke toolchain image if available. To rerun the same scenarios without it, build the image from the [original Linux recipe](validation-linux.md#reproduction). That recipe pins the peer source revisions but installs packages from live Ubuntu mirrors. A rebuild can select different packages and produce different binaries. Record the rebuilt image, package versions, artifact hashes and results separately under the new build identity. Use the versions and hashes above when comparing with the original run. For the static consumer, include `libjitterentropy3-dev`, `zlib1g-dev`, and `libzstd-dev` in the image's package installation before starting the offline container.
 
 From a clone containing the candidate commit, use the commands below. If you rebuilt the image, set `smoke_image` to its image ID and update the smoke build labels for the actual Robotweax backend and peer builds.
 
@@ -54,13 +54,13 @@ lab=$(cd "$lab" && pwd -P)
 mkdir "$lab/source" "$lab/evidence"
 git archive "$candidate" | tar -xf - -C "$lab/source"
 
-docker run --rm -v "$lab:/candidate" -w /candidate/source/interop/gosrt \
+docker run --rm --platform linux/arm64 -v "$lab:/candidate" -w /candidate/source/interop/gosrt \
   -e GOFLAGS=-mod=readonly -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
   golang@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b \
   go build -trimpath -o /candidate/gosrt_peer .
 
-smoke_image=sha256:0c42a67fa274af212e36b679dd8e2f8cdde99270913ab7f42153f86c7a93228d
-docker run --rm -it --network none -v "$lab:/candidate" -w /candidate \
+smoke_image=${smoke_image:-sha256:0c42a67fa274af212e36b679dd8e2f8cdde99270913ab7f42153f86c7a93228d}
+docker run --rm -it --platform linux/arm64 --network none -v "$lab:/candidate" -w /candidate \
   --entrypoint /bin/bash "$smoke_image"
 ```
 
@@ -123,14 +123,54 @@ test "$negative_status" = 1
 
 Inspect each `evidence/<peer>/results.json` for the generated endpoint commands, loaded paths and hashes, capture hashes, and decoded counts. For the negative control, require eight provider-mismatch errors naming the actual GnuTLS SRT image and confirm no trial produced a nonempty `received.ts`. Exit 1 alone also occurs on setup errors.
 
-For the installed shared package, build an external C executable with the [candidate CMake example](release-0.4.0.md#build-and-verify-the-provider), selecting the install prefix with `-DCMAKE_PREFIX_PATH=/candidate/install` after `cmake --install shared`. Include `<srt/srt.h>`, require `srt_getversion() == 0x010507`, and require successful `srt_startup()` and `srt_cleanup()`. Inspect `ldd` on the executable to confirm the installed path.
+### Installed C consumer
 
-For the static package, install the static build into its own prefix with `cmake --install static --prefix /candidate/static-install`. Use a toolchain with the development dependencies listed above. From the same mounted scratch directory:
+Inside the smoke toolchain container, create one external C consumer for both package checks. It verifies the compatibility API version and exercises startup and cleanup.
 
 ```bash
+mkdir -p consumer
+cat > consumer/main.c <<'EOF'
+#include <srt/srt.h>
+
+int main(void)
+{
+    if (srt_startup() != 0)
+        return 1;
+
+    const int version = srt_getversion();
+    if (srt_cleanup() != 0)
+        return 2;
+
+    return version == 0x010507 ? 0 : 3;
+}
+EOF
+
+cat > consumer/CMakeLists.txt <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(candidate_consumer LANGUAGES C)
+find_package(RobotweaxSRT 0.3.7 EXACT CONFIG REQUIRED)
+add_executable(candidate_consumer main.c)
+target_link_libraries(candidate_consumer PRIVATE RobotweaxSRT::srt)
+EOF
+
+cmake --install shared
+cmake -S consumer -B consumer/shared -G Ninja -DCMAKE_PREFIX_PATH=/candidate/install
+cmake --build consumer/shared
+./consumer/shared/candidate_consumer
+ldd consumer/shared/candidate_consumer | grep -F '/candidate/install/lib/librobotweax-srt.so.0.3'
+```
+
+Install the static build into a separate prefix. The same consumer must link with the C compiler using pkg-config flags and have no dynamic SRT dependency.
+
+```bash
+cmake --install static --prefix /candidate/static-install
 export PKG_CONFIG_PATH=/candidate/static-install/lib/pkgconfig
 pkg-config --static --libs robotweax-srt
 cc consumer/main.c $(pkg-config --static --cflags --libs robotweax-srt) -o consumer-static
 ./consumer-static
-ldd consumer-static
+ldd consumer-static | tee evidence/static-consumer.ldd
+if grep -E 'lib(robotweax-)?srt[.]so' evidence/static-consumer.ldd; then
+    printf '%s\n' 'Unexpected shared SRT dependency in the static consumer' >&2
+    exit 1
+fi
 ```
