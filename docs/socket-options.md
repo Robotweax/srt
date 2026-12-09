@@ -982,7 +982,7 @@ These options occupy a separate namespace and do not alter the upstream
 | FECPOLICY | 0x01000016 | int32 / ALWAYS (0) | R/W, PRE; ARQFIRST (1) only with live TSBPD, no rendezvous, `fec` filter `arq:always` and `rows >= 2`; sender-local, not negotiated | Group sockets and members reject ARQFIRST |
 | TAILPROBE | 0x01000017 | bool / false | R/W, PRE; only together with FECPOLICY = ARQFIRST; sender-local | Group sockets and members reject true |
 | DONTFRAG | 0x01000024 | int32 / 0 | R/W, PRE-BIND; 0 (OS default) or 1 (force Don't-Fragment: `IP_PMTUDISC_DO` / `IPV6_PMTUDISC_DO` on Linux, `IP_DONTFRAG` / `IPV6_DONTFRAG` on BSD/macOS, `IP_DONTFRAGMENT` / `IPV6_DONTFRAG` on Windows); fails `SRT_EINVOP` if unsupported | Rejected on group handles (`SRT_EINVOP`) |
-| PMTU_STATS | 0x01000025 | `ROBOTWEAX_SRT_PMTU_STATS_V1` | Read-only cumulative snapshot (`abi_version=1`, `dontfrag_active`, `oversize_send_drops`, `last_refused_bytes`, `last_system_error`, the platform's own error number such as `EMSGSIZE` or Windows `WSAEMSGSIZE`); no clear-on-read | Rejected on group handles (`SRT_EINVOP`) |
+| PMTU_STATS | 0x01000025 | `ROBOTWEAX_SRT_PMTU_STATS_V1` | Read-only cumulative snapshot (`abi_version=1`, `dontfrag_active`, `oversize_send_drops`, `last_refused_bytes`, `last_system_error`). Compare the native error with `EMSGSIZE` on POSIX or `WSAEMSGSIZE` on Windows. No clear-on-read | Rejected on group handles (`SRT_EINVOP`) |
 
 On macOS before 15, `IPV6_DONTFRAG` protects native IPv6 traffic only.
 On a socket that can send to IPv4-mapped addresses, `DONTFRAG` readback and

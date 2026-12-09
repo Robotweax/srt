@@ -178,28 +178,39 @@ MembershipRecovery::Snapshot MembershipRecovery::snapshot() const noexcept
         s.joined = false;
     }
     const auto expiry = service_->snapshot().expires_at_us;
+    bool pending_loss = false;
     if (!s.closed) {
         std::lock_guard runtime(runtime_->mutex_);
         s.route_epoch = runtime_->multicast_ingress_generation_;
-        if (runtime_->hybrid_membership_loss_) {
+        pending_loss = runtime_->hybrid_membership_loss_;
+        if (pending_loss) {
             s.joined = false;
-            s.phase = Phase::awaiting_unicast;
-            s.not_after_us = std::min(add(runtime_->hybrid_membership_loss_at_,
-                                          configuration_.timeout_us),
-                expiry);
+            if (s.recoveries >= configuration_.maximum_recoveries) {
+                s.phase = Phase::exhausted;
+            } else {
+                s.phase = Phase::awaiting_unicast;
+                s.not_after_us =
+                    std::min(add(runtime_->hybrid_membership_loss_at_,
+                                 configuration_.timeout_us),
+                        expiry);
+            }
         }
     }
-    // An exhausted owner keeps that phase: its last join deadline no
-    // longer applies, so passing it does not make the owner expired.
-    if (!s.closed && !s.joined && s.phase != Phase::exhausted
+    // The creation-time deadline is provisional until the first pump.
+    // An exhausted owner has no active join deadline.
+    if (armed_ && !s.closed && !s.joined && s.phase != Phase::exhausted
         && now >= s.not_after_us)
         s.phase = Phase::expired;
-    s.budget_exhausted = s.cycle_attempts >= configuration_.maximum_attempts
+    s.budget_exhausted = s.phase == Phase::exhausted
+        || (!pending_loss
+            && s.cycle_attempts >= configuration_.maximum_attempts)
         || (!s.joined && s.losses > s.recoveries
             && s.recoveries >= configuration_.maximum_recoveries);
-    s.next_wakeup_us =
-        s.closed ? UINT64_MAX : service_->snapshot().expires_at_us;
-    if (!s.closed && s.phase == Phase::awaiting_unicast)
+    s.next_wakeup_us = s.closed ? UINT64_MAX : expiry;
+    // The next pump still needs to retire the old channel.
+    if (pending_loss)
+        s.next_wakeup_us = std::min(s.next_wakeup_us, now);
+    else if (!s.closed && s.phase == Phase::awaiting_unicast)
         s.next_wakeup_us = std::min({s.next_wakeup_us, now, s.not_after_us});
     if (!s.closed && s.phase == Phase::waiting)
         s.next_wakeup_us =

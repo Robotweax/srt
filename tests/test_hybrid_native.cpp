@@ -1939,6 +1939,9 @@ TEST(hybrid_membership_deadline_starts_at_the_first_pump_not_at_creation)
     const auto created = f.membership->snapshot().not_after_us;
     // Longer than the whole timeout passes before the first pump.
     f.p.clock->value = created + 1'000;
+    REQUIRE_EQ(
+        f.membership->snapshot().phase, h::MembershipRecovery::Phase::waiting);
+    REQUIRE_EQ(f.provider->calls, 0U);
     f.membership->pump();
     REQUIRE_EQ(f.provider->calls, 1U);
     REQUIRE(f.membership->snapshot().phase
@@ -2797,6 +2800,38 @@ TEST(hybrid_rejoin_cycle_attempts_backoff_and_lifetime_loss_budget_are_bounded)
     REQUIRE_EQ(f.provider->calls, 4U);
     REQUIRE(f.receiver->data_progress());
     REQUIRE(!h::MembershipRecovery::create(f.p.c, f.policy()));
+}
+TEST(hybrid_rejoin_reports_exhaustion_before_pumping_the_final_loss)
+{
+    RejoinFixture f;
+    f.uc();
+    REQUIRE(f.membership->report_loss());
+    f.membership->pump();
+    const auto joined = f.membership->snapshot();
+    REQUIRE(joined.joined);
+    REQUIRE_EQ(joined.recoveries, 1U);
+    REQUIRE_EQ(joined.cycle_attempts, 1U);
+    REQUIRE(!joined.budget_exhausted);
+    REQUIRE(f.membership->report_loss());
+
+    const auto pending = f.membership->snapshot();
+    REQUIRE(!pending.joined);
+    REQUIRE_EQ(pending.phase, h::MembershipRecovery::Phase::exhausted);
+    REQUIRE(pending.budget_exhausted);
+    REQUIRE_EQ(pending.next_wakeup_us, f.p.clock->value.load());
+
+    f.p.clock->value = pending.not_after_us + 1U;
+    const auto overdue = f.membership->snapshot();
+    REQUIRE_EQ(overdue.phase, h::MembershipRecovery::Phase::exhausted);
+    REQUIRE(overdue.budget_exhausted);
+    REQUIRE_EQ(overdue.next_wakeup_us, f.p.clock->value.load());
+    f.membership->pump();
+    const auto retired = f.membership->snapshot();
+    REQUIRE_EQ(retired.phase, h::MembershipRecovery::Phase::exhausted);
+    REQUIRE(retired.budget_exhausted);
+    REQUIRE_EQ(retired.losses, joined.losses + 1U);
+    REQUIRE(retired.next_wakeup_us > f.p.clock->value.load());
+    REQUIRE_EQ(f.provider->calls, 2U);
 }
 TEST(
     hybrid_rejoin_deadline_starts_at_loss_and_provider_cannot_refresh_uc_or_time)
