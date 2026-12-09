@@ -1,7 +1,8 @@
 # Robotweax Transport
 
 Robotweax Transport is an independent, open-source implementation of the Secure Reliable Transport
-(SRT) protocol. It provides the familiar public SRT C API, reliable low-latency UDP
+(SRT) protocol. Haivision created, open-sourced, and maintains the SRT protocol.
+Robotweax Transport provides the familiar public SRT C API, reliable low-latency UDP
 transport, encryption, rendezvous connections, File/Stream mode, packet
 filtering, and connection groups in a portable C++20 library.
 
