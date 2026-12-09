@@ -4042,6 +4042,278 @@ TEST(compat_runtime_oversized_source_cannot_poison_fec_recovery)
     check_row_fec_recovery(true);
 }
 
+TEST(compat_runtime_rejected_fec_recovery_is_reported_for_on_request_arq)
+{
+    const auto caller_channel = std::make_shared<DatagramChannel>();
+    const auto listener_channel = std::make_shared<DatagramChannel>();
+    CapturedDatagrams caller_output;
+    CapturedDatagrams listener_output;
+    caller_channel->set_send_hook_for_testing(capture_datagram, &caller_output);
+    listener_channel->set_send_hook_for_testing(
+        capture_datagram, &listener_output);
+    const Ipv4Endpoint caller_endpoint {
+        .address = {192, 0, 2, 35},
+        .port = 14'105,
+    };
+    const Ipv4Endpoint listener_endpoint {
+        .address = {192, 0, 2, 36},
+        .port = 14'106,
+    };
+    SocketOptions options;
+    REQUIRE_EQ(
+        options.set_packet_filter("fec,cols:2,rows:2,arq:onreq"), Error::none);
+    // The runtime rejects the recovery of 500, as for one under a key that
+    // is not installed yet; the filter believes it repaired.
+    struct Rejection {
+        static bool keep(
+            void*, SequenceNumber sequence, bool reconstructed) noexcept
+        {
+            return !reconstructed || sequence != SequenceNumber {500};
+        }
+    };
+    std::uint64_t caller_now = 100'000;
+    std::uint64_t listener_now = 100'000;
+    const auto origin = ConnectionRuntime::Clock::now();
+    ConnectionRuntime caller {{
+        .channel = caller_channel,
+        .peer = listener_endpoint,
+        .peer_socket_id = 324,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 256,
+        .options = options,
+        .origin = origin,
+        .now_function = injected_now,
+        .now_context = &caller_now,
+    }};
+    ConnectionRuntime listener {{
+        .channel = listener_channel,
+        .peer = caller_endpoint,
+        .peer_socket_id = 314,
+        .initial_sequence = SequenceNumber {500},
+        .flow_window_packets = 256,
+        .options = options,
+        .origin = origin,
+        .now_function = injected_now,
+        .now_context = &listener_now,
+        .fec_packet_hook_for_testing = Rejection::keep,
+    }};
+    for (char value : {'A', 'B', 'C', 'D'}) {
+        const std::array payload {static_cast<std::byte>(value)};
+        REQUIRE_EQ(caller.queue_message(payload, 0, false, false, -1).status,
+            MessageIoStatus::success);
+    }
+    for (int step = 0; step < 12; ++step) {
+        (void)caller.poll();
+        caller_now += 10U;
+    }
+
+    // 500 and 502 are lost. The column parity that completes last rebuilds
+    // both in one batch; 500 is rejected, 502 must still be delivered.
+    std::vector<PacketView> parity;
+    std::vector<std::vector<std::byte>> datagrams =
+        take_datagrams(caller_output);
+    for (const auto& datagram : datagrams) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        const auto& packet = decoded.packet;
+        if (packet.kind != PacketKind::data)
+            continue;
+        if (packet.data.message_number == 0U) {
+            parity.push_back(packet);
+            continue;
+        }
+        if (packet.data.sequence != SequenceNumber {500}
+            && packet.data.sequence != SequenceNumber {502})
+            listener.process_packet(packet, caller_endpoint);
+    }
+    REQUIRE(!parity.empty());
+    for (const auto& packet : parity)
+        listener.process_packet(packet, caller_endpoint);
+    REQUIRE(!listener.broken());
+    // 502 is supplied; the rejected 500 is not.
+    REQUIRE_EQ(
+        listener.statistics(false, true).total.receiver_filter_supply, 1U);
+    listener_now += 20'000U;
+    (void)listener.poll();
+
+    // On-request ARQ asks for 500 again.
+    bool nak_for_500 = false;
+    for (const auto& datagram : take_datagrams(listener_output)) {
+        const auto decoded = decode_packet(datagram);
+        REQUIRE(decoded);
+        if (decoded.packet.kind != PacketKind::control
+            || decoded.packet.control.type
+                != ControlType::negative_acknowledgement)
+            continue;
+        const auto loss = decode_loss_range(decoded.packet.payload);
+        REQUIRE(loss);
+        nak_for_500 |= loss.range.first == SequenceNumber {500}
+            || loss.range.last == SequenceNumber {500};
+    }
+    REQUIRE(nak_for_500);
+}
+
+namespace {
+struct FecSourceRejectionFixture {
+    const Ipv4Endpoint peer {.address = {192, 0, 2, 36}, .port = 14'106};
+    std::shared_ptr<DatagramChannel> channel =
+        std::make_shared<DatagramChannel>();
+    CapturedDatagrams output;
+    std::uint64_t now = 100'000;
+    SequenceNumber rejected;
+    bool reject_source = true;
+    std::unique_ptr<ConnectionRuntime> runtime;
+
+    FecSourceRejectionFixture(std::string_view filter, SequenceNumber first,
+        SequenceNumber rejected_sequence)
+        : rejected(rejected_sequence)
+    {
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+        SocketOptions options;
+        REQUIRE_EQ(options.set_packet_filter(filter), Error::none);
+        runtime = std::make_unique<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = channel,
+                .peer = peer,
+                .peer_socket_id = 360,
+                .initial_sequence = first,
+                .flow_window_packets = 256,
+                .options = options,
+                .negotiated_options = {.retransmit_flag = true},
+                .origin = ConnectionRuntime::Clock::now(),
+                .now_function = injected_now,
+                .now_context = &now,
+                .fec_packet_hook_for_testing =
+                    [](void* context, SequenceNumber sequence,
+                        bool reconstructed) noexcept {
+                        const auto& fixture =
+                            *static_cast<FecSourceRejectionFixture*>(context);
+                        return reconstructed || !fixture.reject_source
+                            || sequence != fixture.rejected;
+                    },
+                .fec_packet_context_for_testing = this,
+            });
+    }
+
+    static PacketView source(
+        SequenceNumber sequence, std::span<const std::byte> payload)
+    {
+        return {.kind = PacketKind::data,
+            .data = {.sequence = sequence,
+                .message_number = sequence.value() + 1U,
+                .boundary = MessageBoundary::solo},
+            .payload = payload};
+    }
+
+    std::vector<SequenceRange> take_loss_reports()
+    {
+        std::vector<SequenceRange> ranges;
+        for (const auto& datagram : take_datagrams(output)) {
+            const auto decoded = decode_packet(datagram);
+            REQUIRE(decoded);
+            if (decoded.packet.kind != PacketKind::control
+                || decoded.packet.control.type
+                    != ControlType::negative_acknowledgement)
+                continue;
+            auto payload = decoded.packet.payload;
+            while (!payload.empty()) {
+                const auto loss = decode_loss_range(payload);
+                REQUIRE(loss);
+                ranges.push_back(loss.range);
+                payload = payload.subspan(loss.bytes_consumed);
+            }
+        }
+        return ranges;
+    }
+};
+} // namespace
+
+TEST(compat_runtime_rejected_fec_source_preserves_reconstruction_and_arq_policy)
+{
+    const auto first = SequenceNumber {500};
+    const auto second = first.next();
+    const std::array first_payload {std::byte {'A'}};
+    const std::array second_payload {std::byte {'B'}};
+    for (const bool on_request : {true, false}) {
+        const auto filter = on_request ? "fec,cols:2,rows:1,arq:onreq"
+                                       : "fec,cols:2,rows:1,arq:never";
+        FecSourceRejectionFixture fixture {filter, first, second};
+        const auto original = fixture.source(first, first_payload);
+        auto source = fixture.source(second, second_payload);
+        RowFecEncoder encoder {
+            parse_packet_filter_configuration(filter).configuration, first, 4};
+        REQUIRE_EQ(encoder.feed_source(original), Error::none);
+        REQUIRE_EQ(encoder.feed_source(source), Error::none);
+        const auto parity = encoder.control_packet();
+        REQUIRE(parity.has_value());
+        fixture.runtime->process_packet({.kind = PacketKind::data,
+                                            .data = parity->header,
+                                            .payload = parity->payload},
+            fixture.peer);
+        fixture.runtime->process_packet(source, fixture.peer);
+
+        REQUIRE(!fixture.runtime->broken());
+        REQUIRE_EQ(fixture.runtime->statistics(false, true)
+                       .total.receiver_filter_supply,
+            1U);
+        const auto losses = fixture.take_loss_reports();
+        REQUIRE_EQ(losses.size(), on_request ? 1U : 0U);
+        if (on_request) {
+            REQUIRE_EQ(losses.front().first, second);
+            REQUIRE_EQ(losses.front().last, second);
+        }
+
+        std::array<std::byte, 8> bytes {};
+        const auto recovered =
+            fixture.runtime->receive_message(bytes, false, -1);
+        REQUIRE_EQ(recovered.status, MessageIoStatus::success);
+        REQUIRE_EQ(recovered.first_sequence, first);
+        REQUIRE_EQ(bytes[0], first_payload[0]);
+        REQUIRE_EQ(fixture.runtime->receive_message(bytes, false, -1).status,
+            MessageIoStatus::would_block);
+        if (on_request) {
+            fixture.reject_source = false;
+            source.data.retransmitted = true;
+            fixture.runtime->process_packet(source, fixture.peer);
+            const auto retried =
+                fixture.runtime->receive_message(bytes, false, -1);
+            REQUIRE_EQ(retried.status, MessageIoStatus::success);
+            REQUIRE_EQ(retried.first_sequence, second);
+            REQUIRE_EQ(bytes[0], second_payload[0]);
+        }
+    }
+}
+
+TEST(compat_runtime_rejected_fec_source_reports_expiry_without_reconstruction)
+{
+    FecSourceRejectionFixture fixture {"fec,cols:4,rows:1,arq:onreq",
+        SequenceNumber {100}, SequenceNumber {106}};
+    const std::array payload {std::byte {'x'}};
+    for (const std::uint32_t sequence : {102U, 103U, 104U, 105U}) {
+        fixture.runtime->process_packet(
+            fixture.source(SequenceNumber {sequence}, payload), fixture.peer);
+        ++fixture.now;
+    }
+    REQUIRE(fixture.take_loss_reports().empty());
+    fixture.runtime->process_packet(
+        fixture.source(SequenceNumber {106}, payload), fixture.peer);
+
+    REQUIRE(!fixture.runtime->broken());
+    const auto stats = fixture.runtime->statistics(false, true);
+    REQUIRE_EQ(stats.total.receiver_filter_supply, 0U);
+    REQUIRE_EQ(stats.total.receiver_filter_loss, 3U);
+    auto losses = fixture.take_loss_reports();
+    REQUIRE_EQ(losses.size(), 2U);
+    std::sort(losses.begin(), losses.end(),
+        [](const SequenceRange& left, const SequenceRange& right) {
+            return left.first.value() < right.first.value();
+        });
+    REQUIRE_EQ(losses[0].first, SequenceNumber {100});
+    REQUIRE_EQ(losses[0].last, SequenceNumber {101});
+    REQUIRE_EQ(losses[1].first, SequenceNumber {106});
+    REQUIRE_EQ(losses[1].last, SequenceNumber {106});
+}
+
 TEST(compat_runtime_fec_parity_with_retransmit_flag_is_not_counted_as_retrans)
 {
     const auto caller_channel = std::make_shared<DatagramChannel>();

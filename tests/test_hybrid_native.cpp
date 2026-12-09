@@ -114,6 +114,11 @@ TEST(hybrid_native_unconfigured_carrier_cannot_refresh_ordinary_peer_liveness)
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
 namespace robotweax::srt::compat {
 struct HybridAutomaticTestAccess {
+    static void publish(
+        hybrid::NativeService& service, hybrid::NativeService::Event event)
+    {
+        service.publish(event);
+    }
     static auto lock_protocol(hybrid::NativeService& service)
     {
         return hybrid::NativeService::ProtocolAccess(service);
@@ -1243,8 +1248,9 @@ struct AutomaticReturnFixture : ReceiverFixture {
         return {2, 350, 4, 20, 100};
     }
     explicit AutomaticReturnFixture(
-        h::AutomaticReturn::Configuration c = policy())
-        : ReceiverFixture(AutomaticFixture::configuration(), true, true)
+        h::AutomaticReturn::Configuration c = policy(),
+        h::ReceiverBridge::Configuration r = AutomaticFixture::configuration())
+        : ReceiverFixture(r, true, true)
     {
         controller = h::AutomaticReturn::create(receiver, c);
         REQUIRE(controller);
@@ -1393,6 +1399,104 @@ TEST(hybrid_auto_return_recovery_opens_overlap_then_requires_exact_coverage)
     REQUIRE_EQ(s.through, f.boundary + 4);
     REQUIRE_EQ(
         f.receiver->snapshot().fallback, h::ReceiverBridge::RequestState::none);
+}
+TEST(hybrid_auto_return_proves_coverage_when_reception_passes_cache_first)
+{
+    // 1000 pkt/s with a 20 ms transit bound and a 20 ms report period, scaled
+    // 1000x into this clock: one packet per tick, transit and reports at 20.
+    // Admission needs a settled overlap report, so about 40 positions pass B
+    // before the proof of [B,B+32) can be checked; the 32-position exact-copy
+    // cache alone has evicted B by then.
+    auto policy = AutomaticReturnFixture::policy();
+    policy.coverage_packets = 32;
+    auto receiver = AutomaticFixture::configuration();
+    receiver.detection->maximum_transit_us = 20;
+    AutomaticReturnFixture f(policy, receiver);
+    f.open();
+    std::uint64_t admitted_past = 0;
+    for (unsigned i = 0; i < 120
+        && f.controller->snapshot().phase
+            == h::AutomaticReturn::Phase::collecting;
+        ++i) {
+        f.advance(1);
+        const auto sequence = static_cast<std::uint32_t>(42 + f.offset);
+        const auto at = f.p.clock->value.load();
+        compat::HybridAutomaticTestAccess::multicast(
+            f.runtime, f.p.c, sequence, at, false);
+        compat::HybridAutomaticTestAccess::multicast(
+            f.runtime, f.p.c, sequence, at, true);
+        ++f.offset;
+        if (i % 20 == 19)
+            f.progress(h::Mode::overlap, 2);
+        f.controller->pump();
+        if (f.controller->snapshot().phase
+            == h::AutomaticReturn::Phase::multicast_pending) {
+            const auto data = f.receiver->data_progress();
+            REQUIRE(data);
+            admitted_past = data->all.next - f.boundary;
+        }
+    }
+    REQUIRE_EQ(f.controller->snapshot().phase,
+        h::AutomaticReturn::Phase::multicast_pending);
+    REQUIRE(admitted_past > 32U);
+    REQUIRE_EQ(f.controller->snapshot().through, f.boundary + 32);
+    f.step();
+    REQUIRE_EQ(f.requests.back().kind, h::Kind::multicast_ready);
+    REQUIRE_EQ(f.requests.back().multicast_next, f.boundary);
+    REQUIRE_EQ(f.requests.back().next_position, f.boundary + 32);
+    f.deliver(f.response(
+        h::Kind::delivery_commit, 3, h::Mode::multicast, 1234 + f.offset));
+    const auto s = f.controller->snapshot();
+    REQUIRE_EQ(s.result, h::ReceiverBridge::RequestState::confirmed);
+    REQUIRE_EQ(s.operations, 1U);
+    REQUIRE_EQ(s.multicast_admitted, 1U);
+}
+TEST(hybrid_return_keeps_coverage_while_overlap_reply_waits_for_bridge)
+{
+    for (const auto kind :
+        {h::Kind::delivery_commit, h::Kind::delivery_status}) {
+        AutomaticReturnFixture f;
+        f.candidate();
+        f.controller->pump();
+        f.step();
+        REQUIRE_EQ(f.requests.back().kind, h::Kind::multicast_ready);
+        const auto boundary = 1234 + f.offset;
+        const auto reply_at = f.p.clock->value.load();
+        REQUIRE_EQ(f.p.l->send(f.response(kind, 2, h::Mode::overlap, boundary),
+                       reply_at + 1000),
+            h::NativeService::Admission::accepted);
+        f.p.l->pump_for_testing();
+        f.p.deliver(f.p.lt, f.p.c);
+        f.p.c->pump_for_testing();
+        REQUIRE(f.p.c->snapshot().events > 0U);
+        REQUIRE_EQ(f.receiver->snapshot().mode, h::Mode::unicast);
+
+        // Matched copies advance the exact cache while the accepted reply
+        // waits for the bridge to confirm it.
+        for (unsigned i = 0; i < 40; ++i) {
+            ++f.p.clock->value;
+            const auto sequence = static_cast<std::uint32_t>(42 + f.offset++);
+            const auto at = f.p.clock->value.load();
+            compat::HybridAutomaticTestAccess::multicast(
+                f.runtime, f.p.c, sequence, at, false);
+            compat::HybridAutomaticTestAccess::multicast(
+                f.runtime, f.p.c, sequence, at, true);
+        }
+        REQUIRE(!f.receiver->coverage_proof(boundary + 8, 100));
+        f.receiver->pump();
+        const auto state = f.receiver->snapshot();
+        REQUIRE(state.fresh);
+        REQUIRE(state.has_commit);
+        REQUIRE_EQ(state.mode, h::Mode::overlap);
+        REQUIRE_EQ(state.commit_position, boundary);
+        const auto proof = f.receiver->coverage_proof(boundary + 8, 100);
+        REQUIRE(proof);
+        REQUIRE_EQ(proof->revision, 2U);
+        REQUIRE_EQ(proof->boundary, boundary);
+        REQUIRE_EQ(proof->through, boundary + 8);
+        REQUIRE_EQ(proof->observed_at_us, reply_at + 8);
+        REQUIRE_EQ(proof->interval_us, 7U);
+    }
 }
 TEST(hybrid_auto_return_sparse_high_water_does_not_prove_contiguous_coverage)
 {
@@ -1835,6 +1939,9 @@ TEST(hybrid_membership_deadline_starts_at_the_first_pump_not_at_creation)
     const auto created = f.membership->snapshot().not_after_us;
     // Longer than the whole timeout passes before the first pump.
     f.p.clock->value = created + 1'000;
+    REQUIRE_EQ(
+        f.membership->snapshot().phase, h::MembershipRecovery::Phase::waiting);
+    REQUIRE_EQ(f.provider->calls, 0U);
     f.membership->pump();
     REQUIRE_EQ(f.provider->calls, 1U);
     REQUIRE(f.membership->snapshot().phase
@@ -2684,11 +2791,47 @@ TEST(hybrid_rejoin_cycle_attempts_backoff_and_lifetime_loss_budget_are_bounded)
     REQUIRE_EQ(f.membership->snapshot().phase,
         h::MembershipRecovery::Phase::exhausted);
     REQUIRE(f.membership->snapshot().budget_exhausted);
+    // Passing the last join deadline does not turn exhaustion into expiry.
+    f.p.clock->value = f.membership->snapshot().not_after_us + 1U;
+    REQUIRE_EQ(f.membership->snapshot().phase,
+        h::MembershipRecovery::Phase::exhausted);
     for (unsigned i = 0; i < 20; ++i)
         f.membership->pump();
     REQUIRE_EQ(f.provider->calls, 4U);
     REQUIRE(f.receiver->data_progress());
     REQUIRE(!h::MembershipRecovery::create(f.p.c, f.policy()));
+}
+TEST(hybrid_rejoin_reports_exhaustion_before_pumping_the_final_loss)
+{
+    RejoinFixture f;
+    f.uc();
+    REQUIRE(f.membership->report_loss());
+    f.membership->pump();
+    const auto joined = f.membership->snapshot();
+    REQUIRE(joined.joined);
+    REQUIRE_EQ(joined.recoveries, 1U);
+    REQUIRE_EQ(joined.cycle_attempts, 1U);
+    REQUIRE(!joined.budget_exhausted);
+    REQUIRE(f.membership->report_loss());
+
+    const auto pending = f.membership->snapshot();
+    REQUIRE(!pending.joined);
+    REQUIRE_EQ(pending.phase, h::MembershipRecovery::Phase::exhausted);
+    REQUIRE(pending.budget_exhausted);
+    REQUIRE_EQ(pending.next_wakeup_us, f.p.clock->value.load());
+
+    f.p.clock->value = pending.not_after_us + 1U;
+    const auto overdue = f.membership->snapshot();
+    REQUIRE_EQ(overdue.phase, h::MembershipRecovery::Phase::exhausted);
+    REQUIRE(overdue.budget_exhausted);
+    REQUIRE_EQ(overdue.next_wakeup_us, f.p.clock->value.load());
+    f.membership->pump();
+    const auto retired = f.membership->snapshot();
+    REQUIRE_EQ(retired.phase, h::MembershipRecovery::Phase::exhausted);
+    REQUIRE(retired.budget_exhausted);
+    REQUIRE_EQ(retired.losses, joined.losses + 1U);
+    REQUIRE(retired.next_wakeup_us > f.p.clock->value.load());
+    REQUIRE_EQ(f.provider->calls, 2U);
 }
 TEST(
     hybrid_rejoin_deadline_starts_at_loss_and_provider_cannot_refresh_uc_or_time)
@@ -2955,4 +3098,187 @@ TEST(hybrid_native_attach_normalizes_ipv4_mapped_ipv6_peer_endpoint)
     REQUIRE_EQ(revalidated.get(), canonical);
     attached->close();
 }
+TEST(hybrid_native_peer_reports_coalesce_instead_of_filling_the_event_queue)
+{
+    Pair p;
+    p.connect();
+    h::NativeService::Event e;
+    // More reports than the event queue holds arrive before the listener
+    // reads any: only the newest stays queued and the service stays open.
+    for (std::uint64_t serial = 1;
+        serial <= 3U * h::NativeService::event_capacity; ++serial) {
+        const auto now = p.clock->value.load();
+        REQUIRE_EQ(p.c->send(Pair::report(serial), now + 1000, now),
+            h::NativeService::Admission::accepted);
+        p.round();
+        while (p.c->pop(e)) {
+        }
+    }
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, 1U);
+    REQUIRE_EQ(p.l->snapshot().coalesced_events,
+        3U * h::NativeService::event_capacity - 1U);
+    REQUIRE(p.l->pop(e));
+    REQUIRE_EQ(e.kind, h::NativeService::Event::Kind::received);
+    REQUIRE_EQ(e.message.kind, h::Kind::path_report);
+    REQUIRE_EQ(e.message.serial, 3U * h::NativeService::event_capacity);
+}
+
+TEST(hybrid_native_retried_requests_cannot_close_the_service)
+{
+    Pair p;
+    p.connect();
+    h::NativeService::Event e;
+    // The peer retries one request (each time in a fresh envelope) more
+    // often than the listener reads its events.
+    for (unsigned attempt = 0; attempt < 3U * h::NativeService::event_capacity;
+        ++attempt) {
+        REQUIRE_EQ(p.c->send(Pair::request(), p.clock->value.load() + 1000),
+            h::NativeService::Admission::accepted);
+        p.round();
+        while (p.c->pop(e)) {
+        }
+    }
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, 1U);
+    REQUIRE_EQ(p.l->snapshot().coalesced_events,
+        3U * h::NativeService::event_capacity - 1U);
+    REQUIRE(p.l->pop(e));
+    REQUIRE_EQ(e.received.status, h::Session::Status::accepted);
+    REQUIRE(!p.l->pop(e));
+    REQUIRE_EQ(p.c->send(Pair::request(), p.clock->value.load() + 1000),
+        h::NativeService::Admission::accepted);
+    p.round();
+    REQUIRE(p.l->pop(e));
+    REQUIRE_EQ(e.received.status, h::Session::Status::duplicate);
+}
+
+namespace {
+void publish_received(h::NativeService& service, h::Message message,
+    std::uint64_t received_at,
+    h::Session::Status status = h::Session::Status::accepted)
+{
+    compat::HybridAutomaticTestAccess::publish(service,
+        {.kind = h::NativeService::Event::Kind::received,
+            .received = {.status = status,
+                .message = message,
+                .first_received_us = received_at},
+            .message = message});
+}
+}
+
+TEST(hybrid_native_request_retries_leave_room_for_other_control_events)
+{
+    using Event = h::NativeService::Event;
+    Pair p;
+    p.connect();
+    const auto request = Pair::request();
+    const auto at = p.clock->value.load();
+    publish_received(*p.l, request, at);
+    for (std::size_t i = 0; i < h::NativeService::event_capacity; ++i)
+        publish_received(*p.l, request, at, h::Session::Status::duplicate);
+
+    publish_received(*p.l, Pair::report(2), at);
+    compat::HybridAutomaticTestAccess::publish(
+        *p.l, {.kind = Event::Kind::submitted});
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, 3U);
+    REQUIRE_EQ(
+        p.l->snapshot().coalesced_events, h::NativeService::event_capacity);
+    Event event;
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, request);
+    REQUIRE_EQ(event.received.status, h::Session::Status::accepted);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, Pair::report(2));
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.kind, Event::Kind::submitted);
+}
+
+TEST(hybrid_native_regressive_reports_do_not_replace_valid_progress)
+{
+    Pair p;
+    p.connect();
+    const auto at = p.clock->value.load();
+    auto latest = Pair::report();
+    latest.revision = 2;
+    latest.next_position += 20;
+    latest.next_sequence += 20;
+    latest.multicast_next = latest.next_position;
+    publish_received(*p.l, latest, at);
+    auto regressive = Pair::report(2);
+    regressive.revision = latest.revision;
+    publish_received(*p.l, regressive, at + 1U);
+
+    h::NativeService::Event event;
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, latest);
+    regressive.serial++;
+    publish_received(*p.l, regressive, at + 2U);
+    REQUIRE(!p.l->pop(event));
+    latest.serial = 4;
+    publish_received(*p.l, latest, at + 3U);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, latest);
+
+    auto terminal = Pair::report();
+    terminal.kind = h::Kind::stream_progress;
+    terminal.produced_next = terminal.retained_floor = terminal.next_position;
+    terminal.activity = h::Activity::ended;
+    publish_received(*p.c, terminal, at);
+    auto restarted = terminal;
+    restarted.serial++;
+    restarted.activity = h::Activity::producing;
+    publish_received(*p.c, restarted, at + 1U);
+    REQUIRE(p.c->pop(event));
+    REQUIRE_EQ(event.message, terminal);
+    REQUIRE(!p.c->pop(event));
+}
+
+TEST(hybrid_native_return_retries_share_a_slot_and_keep_newest_proof_metadata)
+{
+    using Event = h::NativeService::Event;
+    Pair p(true);
+    p.connect();
+    const auto at = p.clock->value.load();
+    constexpr auto completions = h::NativeService::event_capacity - 3U;
+    for (std::size_t i = 0; i < completions; ++i)
+        compat::HybridAutomaticTestAccess::publish(
+            *p.l, {.kind = Event::Kind::submitted});
+
+    auto ready = Pair::report(1);
+    ready.kind = h::Kind::multicast_ready;
+    ready.mode = h::Mode::overlap;
+    publish_received(*p.l, ready, at);
+    auto distinct = ready;
+    distinct.serial = 2;
+    distinct.mode = h::Mode::multicast;
+    publish_received(*p.l, distinct, at + 1U);
+    auto last = ready;
+    for (std::size_t i = 0; i < h::NativeService::event_capacity; ++i) {
+        last.serial = 3U + i;
+        last.age_us = 100U + static_cast<std::uint32_t>(i);
+        publish_received(*p.l, last, at + last.age_us);
+    }
+    publish_received(*p.l, Pair::report(last.serial + 1U), at + last.age_us);
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, h::NativeService::event_capacity);
+    REQUIRE_EQ(
+        p.l->snapshot().coalesced_events, h::NativeService::event_capacity);
+    Event event;
+    for (std::size_t i = 0; i < completions; ++i) {
+        REQUIRE(p.l->pop(event));
+        REQUIRE_EQ(event.kind, Event::Kind::submitted);
+    }
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, distinct);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, last);
+    REQUIRE_EQ(event.received.message, last);
+    REQUIRE_EQ(event.received.first_received_us, at + last.age_us);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, Pair::report(last.serial + 1U));
+    REQUIRE(!p.l->pop(event));
+}
+
 #endif

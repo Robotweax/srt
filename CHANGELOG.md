@@ -6,6 +6,40 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- AG1 live members (private): a receiving member no longer ends before the
+  tail of its stream arrives. It started its end as soon as DATA at the last
+  key lifetime position authenticated, even when that packet lay beyond the
+  receive window and was not stored; with nothing buffered the member then
+  ended at once and lost the packets still in flight up to the limit. The
+  end now starts once the receive window has taken that packet or the
+  receive cursor has moved past it.
+- AG1 live members (private): a member committed after a long pending phase
+  is no longer shut down as idle. Peer packets before the commit are dropped
+  unread and did not count as activity, so a pending phase longer than the
+  peer idle expiry (at least 5.1 s) made the first poll after the commit send
+  SHUTDOWN. The idle clock now starts at the commit.
+- Experimental hybrid control: membership snapshots report `exhausted`
+  immediately when a membership is lost after its recovery budget is spent.
+  Initial join expiry is measured from the first pump.
+- Experimental hybrid control: automatic return from unicast to multicast
+  keeps multicast coverage for the overlap boundary after the exact-copy
+  cache advances. Recording starts when the native service accepts the
+  authenticated overlap reply, before the receiver bridge drains it. The
+  bridge still confirms the matching overlap revision before using the proof.
+- Experimental hybrid control: the event queue retains the latest valid peer
+  report and coalesces retries of requests still waiting in the queue. Return
+  retries carrying the same proof can coalesce across serials. This leaves
+  room for other control events when the peer reports or retries quickly.
+- FEC: when the receiver rejects a source or reconstructed packet and the
+  connection remains open, it continues processing the other reconstructions.
+  With `arq:onreq`, the receiver can request retransmission of the rejected
+  packet and of losses the decoder reports as irrecoverable. With
+  `arq:never`, the receiver still suppresses retransmission requests.
+- Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
+  pauses segmented sends to the affected destination for 60 seconds. For
+  `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
+  Other destinations on the same socket retain segmentation, and transient
+  failures such as `ENETUNREACH` leave the cooldown unchanged.
 - Close: after the final ACK, SHUTDOWN is sent straight to the socket, as in
   Haivision SRT. Close drops queued DATA before sending either control. If
   the UDP send buffer is full, close retries SHUTDOWN for up to 10 ms when

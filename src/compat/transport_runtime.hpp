@@ -659,6 +659,9 @@ public:
     using NowFunction = std::uint64_t (*)(void*) noexcept;
     using ReceivePopHook = void (*)(void*) noexcept;
     using CloseRetryHook = void (*)(void*) noexcept;
+    // Returns false to reject source or reconstructed DATA after FEC.
+    using FecPacketHook = bool (*)(
+        void*, SequenceNumber, bool reconstructed) noexcept;
 
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     struct LiveAg1 {
@@ -773,6 +776,8 @@ public:
         // Never installed by the public API.
         CloseRetryHook close_retry_hook_for_testing = nullptr;
         void* close_retry_context_for_testing = nullptr;
+        FecPacketHook fec_packet_hook_for_testing = nullptr;
+        void* fec_packet_context_for_testing = nullptr;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         std::optional<LiveAg1> live_ag1 {};
 #endif
@@ -792,7 +797,11 @@ public:
         const hybrid::NativeService*, std::uint64_t epoch) const noexcept;
     [[nodiscard]] std::optional<hybrid::MulticastCoverage>
     hybrid_multicast_coverage(const hybrid::NativeService*, std::uint64_t begin,
-        std::uint64_t through, std::uint64_t origin) const noexcept;
+        std::uint64_t through, std::uint64_t origin,
+        std::uint64_t revision) const noexcept;
+    void hybrid_arm_multicast_coverage(const hybrid::NativeService*,
+        std::uint64_t begin, std::uint64_t origin,
+        std::uint64_t revision) noexcept;
 #endif
 
     [[nodiscard]] MessageIoResult queue_message(
@@ -1348,15 +1357,19 @@ private:
     bool ag1_send_ended_ = false;
     bool ag1_limit_exceeded_ = false;
     std::optional<std::uint64_t> ag1_drain_deadline_microseconds_;
-    // Receiver: set when the member is to end (position E authenticated, or
-    // the peer's SHUTDOWN arrived with data still buffered). The member then
-    // ends once its receive buffer is empty.
+    // Receiver: set when the member is to end (position E stored in, or
+    // already released from, the receive window, or the peer's SHUTDOWN
+    // arrived with data still buffered). The member then ends once its
+    // receive buffer is empty.
     std::optional<std::uint64_t> ag1_receive_end_since_microseconds_;
     std::uint64_t ag1_receive_wait_base_microseconds_ = 0;
     std::uint64_t ag1_receive_cap_base_microseconds_ = 0;
     std::size_t ag1_receive_last_occupied_ = 0;
     bool ag1_peer_shutdown_seen_ = false;
     std::uint64_t ag1_precommit_next_keepalive_us_ = 0;
+    // Set by the first poll that sees the member committed. Peer activity
+    // before the commit is ignored, so the idle clock restarts there.
+    bool ag1_commit_observed_ = false;
     std::atomic<bool> ag1_end_pending_ {false};
     // Declare one before any lock of an entry function: the member's
     // "ended" event is then queued after mutex_ is released.
@@ -1378,6 +1391,10 @@ private:
         SequenceNumber sequence, std::uint64_t now) noexcept;
     void begin_ag1_send_end_locked(std::uint64_t now) noexcept;
     void begin_ag1_receive_end_locked(std::uint64_t now) noexcept;
+    // Starts the receive end once DATA at the last position was taken by
+    // the receive window (or was already behind it), not on authentication.
+    void note_ag1_received_position_locked(SequenceNumber sequence,
+        bool within_window, std::uint64_t now) noexcept;
     // True while a receiving member keeps the old timer rule (mutants only).
     [[nodiscard]] bool ag1_receive_timer_mutant() const noexcept;
     void service_ag1_key_lifetime_locked(RuntimePollResult& result) noexcept;
@@ -1461,6 +1478,8 @@ private:
     void* receive_pop_context_for_testing_ = nullptr;
     CloseRetryHook close_retry_hook_for_testing_ = nullptr;
     void* close_retry_context_for_testing_ = nullptr;
+    FecPacketHook fec_packet_hook_for_testing_ = nullptr;
+    void* fec_packet_context_for_testing_ = nullptr;
     const std::size_t peer_flow_window_ceiling_;
     std::size_t flow_window_packets_ = 1;
     int system_error_ = 0;
