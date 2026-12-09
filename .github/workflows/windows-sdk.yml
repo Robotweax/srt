@@ -51,8 +51,11 @@ jobs:
           tag=
           tag_object=
           if [[ -n "$RECOVERY_TAG" ]]; then
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main &&
-               "$SIGN_REQUESTED" == true && "$QUALIFY_REBUILD" != true ]]
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ||
+                  "$SIGN_REQUESTED" != true || "$QUALIFY_REBUILD" == true ]]; then
+              echo 'Tag recovery requires a signing dispatch on main' >&2
+              exit 1
+            fi
             tag="$RECOVERY_TAG"
           elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"

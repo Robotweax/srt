@@ -103,8 +103,9 @@ class WindowsSdkTests(unittest.TestCase):
     def test_recovery_binds_signing_to_the_frozen_tag_source(self):
         workflow = (ROOT / '.github/workflows/windows-sdk.yml').read_text()
         validate = workflow.split('\n  validate:\n', 1)[1].split('\n  build:\n', 1)[0]
-        self.assertIn('"$GITHUB_REF" == refs/heads/main', validate)
-        self.assertIn('"$SIGN_REQUESTED" == true && "$QUALIFY_REBUILD" != true', validate)
+        self.assertIn('"$GITHUB_REF" != refs/heads/main', validate)
+        self.assertIn('"$SIGN_REQUESTED" != true || "$QUALIFY_REBUILD" == true', validate)
+        self.assertIn("echo 'Tag recovery requires a signing dispatch on main' >&2\n              exit 1", validate)
         self.assertIn('git rev-parse --verify "refs/tags/${tag}^{tag}"', validate)
         self.assertIn('git rev-parse --verify "refs/tags/${tag}^{commit}"', validate)
         self.assertIn('git merge-base --is-ancestor "$revision" refs/remotes/origin/main', validate)
