@@ -68,10 +68,23 @@ std::uint64_t add(std::uint64_t a, std::uint64_t b) noexcept
 {
     return b > UINT64_MAX - a ? UINT64_MAX : a + b;
 }
+bool peer_report(Kind k) noexcept
+{
+    return k == Kind::stream_progress || k == Kind::path_report;
+}
 bool timed(Kind k) noexcept
 {
-    return k == Kind::stream_progress || k == Kind::path_report
-        || k == Kind::multicast_ready;
+    return peer_report(k) || k == Kind::multicast_ready;
+}
+bool same_return_proof(Message queued, const Message& received) noexcept
+{
+    if (queued.kind != Kind::multicast_ready
+        || received.kind != Kind::multicast_ready)
+        return false;
+    // Retries reseal the same proof at its current age under a fresh serial.
+    queued.serial = received.serial;
+    queued.age_us = received.age_us;
+    return queued == received;
 }
 struct ProtocolScope {
     NativeService* owner;
@@ -371,25 +384,43 @@ void NativeService::publish(Event e) noexcept
         if (closed())
             return;
         const bool received = e.kind == Event::Kind::received;
+        const bool report = received && peer_report(e.message.kind);
         const bool duplicate =
             received && e.received.status == Session::Status::duplicate;
-        // The peer sets the report rate and how often it retries a request.
-        // Keep one queued report per kind, the newest, so neither can fill
-        // the queue and close the service. Consumers only use the latest
-        // report and ignore duplicate ones.
-        if (received
-            && (e.message.kind == Kind::stream_progress
-                || e.message.kind == Kind::path_report)) {
+        if (report) {
+            if (duplicate) {
+                ++state_.coalesced_events;
+                return;
+            }
+            const auto first = e.received.first_received_us;
+            if (!peer_reports_.accept(e.message, false, first, first)) {
+                ++state_.rejected;
+                return;
+            }
+        }
+        e.generation = state_.generation;
+        if (received) {
             for (std::size_t i = 0; i < event_size_; ++i) {
-                auto& queued = events_[(event_head_ + i) % event_capacity];
+                const auto& queued =
+                    events_[(event_head_ + i) % event_capacity];
                 if (queued.kind != Event::Kind::received
                     || queued.message.kind != e.message.kind
                     || queued.generation != state_.generation)
                     continue;
+                const bool queued_duplicate =
+                    duplicate && queued.message.serial == e.message.serial;
+                if (!queued_duplicate && !report
+                    && !same_return_proof(queued.message, e.message))
+                    continue;
                 ++state_.coalesced_events;
                 if (!duplicate && e.message.serial > queued.message.serial) {
-                    e.generation = state_.generation;
-                    queued = e;
+                    // Keep the new receipt in arrival order. In particular,
+                    // carry the retry's own proof age, arrival and reply serial.
+                    for (auto j = i; j + 1U < event_size_; ++j)
+                        events_[(event_head_ + j) % event_capacity] =
+                            events_[(event_head_ + j + 1U) % event_capacity];
+                    events_[(event_head_ + event_size_ - 1U) % event_capacity] =
+                        e;
                 }
                 return;
             }
@@ -403,7 +434,6 @@ void NativeService::publish(Event e) noexcept
             }
             full = true;
         } else {
-            e.generation = state_.generation;
             events_[(event_head_ + event_size_) % event_capacity] = e;
             ++event_size_;
             state_.events = event_size_;
@@ -473,6 +503,9 @@ bool NativeService::ensure_active() noexcept
             return false;
         state_.active = true;
         state_.context = exchange_.context();
+        peer_reports_ = ReportTracker(
+            configuration_.caller ? Kind::stream_progress : Kind::path_report,
+            state_.context.selection.initial_position);
         state_.expires_at_us = grant->expires_at_us;
         expires_at_.store(grant->expires_at_us);
     }

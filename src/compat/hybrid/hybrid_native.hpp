@@ -3,6 +3,7 @@
 #include "compat/hybrid/hybrid_conclusions.hpp"
 #include "compat/hybrid/hybrid_exchange.hpp"
 #include "compat/hybrid/hybrid_progress.hpp"
+#include "compat/hybrid/hybrid_reporting.hpp"
 #include "compat/runtime_scheduler.hpp"
 #include <atomic>
 #include <mutex>
@@ -76,8 +77,7 @@ public:
         Failure failure = Failure::none;
         std::uint64_t generation = 0, submitted = 0, retryable = 0,
                       rejected = 0, dropped = 0, received = 0;
-        // Received reports merged into a queued one, and duplicates dropped
-        // because the event queue was full.
+        // Reports and retries merged or dropped by the event queue.
         std::uint64_t coalesced_events = 0;
         std::uint64_t expires_at_us = UINT64_MAX;
         std::size_t queued = 0, events = 0;
@@ -204,6 +204,7 @@ private:
     std::array<Job, capacity> jobs_ {};
     std::array<Event, event_capacity> events_ {};
     std::size_t head_ = 0, size_ = 0, event_head_ = 0, event_size_ = 0;
+    ReportTracker peer_reports_;
     Snapshot state_;
     std::atomic_bool cancelled_ = false;
     std::atomic<std::uint64_t> expires_at_ = UINT64_MAX;

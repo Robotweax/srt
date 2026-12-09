@@ -114,6 +114,11 @@ TEST(hybrid_native_unconfigured_carrier_cannot_refresh_ordinary_peer_liveness)
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
 namespace robotweax::srt::compat {
 struct HybridAutomaticTestAccess {
+    static void publish(
+        hybrid::NativeService& service, hybrid::NativeService::Event event)
+    {
+        service.publish(event);
+    }
     static auto lock_protocol(hybrid::NativeService& service)
     {
         return hybrid::NativeService::ProtocolAccess(service);
@@ -2987,8 +2992,7 @@ TEST(hybrid_native_retried_requests_cannot_close_the_service)
     p.connect();
     h::NativeService::Event e;
     // The peer retries one request (each time in a fresh envelope) more
-    // often than the listener reads its events. A replayed envelope is
-    // refused before it becomes an event; a retry arrives as a duplicate.
+    // often than the listener reads its events.
     for (unsigned attempt = 0; attempt < 3U * h::NativeService::event_capacity;
         ++attempt) {
         REQUIRE_EQ(p.c->send(Pair::request(), p.clock->value.load() + 1000),
@@ -2998,13 +3002,145 @@ TEST(hybrid_native_retried_requests_cannot_close_the_service)
         }
     }
     REQUIRE(!p.l->snapshot().closed);
-    REQUIRE_EQ(p.l->snapshot().events, h::NativeService::event_capacity);
+    REQUIRE_EQ(p.l->snapshot().events, 1U);
     REQUIRE_EQ(p.l->snapshot().coalesced_events,
-        2U * h::NativeService::event_capacity);
+        3U * h::NativeService::event_capacity - 1U);
     REQUIRE(p.l->pop(e));
     REQUIRE_EQ(e.received.status, h::Session::Status::accepted);
+    REQUIRE(!p.l->pop(e));
+    REQUIRE_EQ(p.c->send(Pair::request(), p.clock->value.load() + 1000),
+        h::NativeService::Admission::accepted);
+    p.round();
     REQUIRE(p.l->pop(e));
     REQUIRE_EQ(e.received.status, h::Session::Status::duplicate);
+}
+
+namespace {
+void publish_received(h::NativeService& service, h::Message message,
+    std::uint64_t received_at,
+    h::Session::Status status = h::Session::Status::accepted)
+{
+    compat::HybridAutomaticTestAccess::publish(service,
+        {.kind = h::NativeService::Event::Kind::received,
+            .received = {.status = status,
+                .message = message,
+                .first_received_us = received_at},
+            .message = message});
+}
+}
+
+TEST(hybrid_native_request_retries_leave_room_for_other_control_events)
+{
+    using Event = h::NativeService::Event;
+    Pair p;
+    p.connect();
+    const auto request = Pair::request();
+    const auto at = p.clock->value.load();
+    publish_received(*p.l, request, at);
+    for (std::size_t i = 0; i < h::NativeService::event_capacity; ++i)
+        publish_received(*p.l, request, at, h::Session::Status::duplicate);
+
+    publish_received(*p.l, Pair::report(2), at);
+    compat::HybridAutomaticTestAccess::publish(
+        *p.l, {.kind = Event::Kind::submitted});
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, 3U);
+    REQUIRE_EQ(
+        p.l->snapshot().coalesced_events, h::NativeService::event_capacity);
+    Event event;
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, request);
+    REQUIRE_EQ(event.received.status, h::Session::Status::accepted);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, Pair::report(2));
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.kind, Event::Kind::submitted);
+}
+
+TEST(hybrid_native_regressive_reports_do_not_replace_valid_progress)
+{
+    Pair p;
+    p.connect();
+    const auto at = p.clock->value.load();
+    auto latest = Pair::report();
+    latest.revision = 2;
+    latest.next_position += 20;
+    latest.next_sequence += 20;
+    latest.multicast_next = latest.next_position;
+    publish_received(*p.l, latest, at);
+    auto regressive = Pair::report(2);
+    regressive.revision = latest.revision;
+    publish_received(*p.l, regressive, at + 1U);
+
+    h::NativeService::Event event;
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, latest);
+    regressive.serial++;
+    publish_received(*p.l, regressive, at + 2U);
+    REQUIRE(!p.l->pop(event));
+    latest.serial = 4;
+    publish_received(*p.l, latest, at + 3U);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, latest);
+
+    auto terminal = Pair::report();
+    terminal.kind = h::Kind::stream_progress;
+    terminal.produced_next = terminal.retained_floor = terminal.next_position;
+    terminal.activity = h::Activity::ended;
+    publish_received(*p.c, terminal, at);
+    auto restarted = terminal;
+    restarted.serial++;
+    restarted.activity = h::Activity::producing;
+    publish_received(*p.c, restarted, at + 1U);
+    REQUIRE(p.c->pop(event));
+    REQUIRE_EQ(event.message, terminal);
+    REQUIRE(!p.c->pop(event));
+}
+
+TEST(hybrid_native_return_retries_share_a_slot_and_keep_newest_proof_metadata)
+{
+    using Event = h::NativeService::Event;
+    Pair p(true);
+    p.connect();
+    const auto at = p.clock->value.load();
+    constexpr auto completions = h::NativeService::event_capacity - 3U;
+    for (std::size_t i = 0; i < completions; ++i)
+        compat::HybridAutomaticTestAccess::publish(
+            *p.l, {.kind = Event::Kind::submitted});
+
+    auto ready = Pair::report(1);
+    ready.kind = h::Kind::multicast_ready;
+    ready.mode = h::Mode::overlap;
+    publish_received(*p.l, ready, at);
+    auto distinct = ready;
+    distinct.serial = 2;
+    distinct.mode = h::Mode::multicast;
+    publish_received(*p.l, distinct, at + 1U);
+    auto last = ready;
+    for (std::size_t i = 0; i < h::NativeService::event_capacity; ++i) {
+        last.serial = 3U + i;
+        last.age_us = 100U + static_cast<std::uint32_t>(i);
+        publish_received(*p.l, last, at + last.age_us);
+    }
+    publish_received(*p.l, Pair::report(last.serial + 1U), at + last.age_us);
+    REQUIRE(!p.l->snapshot().closed);
+    REQUIRE_EQ(p.l->snapshot().events, h::NativeService::event_capacity);
+    REQUIRE_EQ(
+        p.l->snapshot().coalesced_events, h::NativeService::event_capacity);
+    Event event;
+    for (std::size_t i = 0; i < completions; ++i) {
+        REQUIRE(p.l->pop(event));
+        REQUIRE_EQ(event.kind, Event::Kind::submitted);
+    }
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, distinct);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, last);
+    REQUIRE_EQ(event.received.message, last);
+    REQUIRE_EQ(event.received.first_received_us, at + last.age_us);
+    REQUIRE(p.l->pop(event));
+    REQUIRE_EQ(event.message, Pair::report(last.serial + 1U));
+    REQUIRE(!p.l->pop(event));
 }
 
 #endif
