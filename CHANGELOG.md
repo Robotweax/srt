@@ -6,6 +6,10 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Experimental hybrid control: the event queue retains the latest valid peer
+  report and coalesces retries of requests still waiting in the queue. Return
+  retries carrying the same proof can coalesce across serials. This leaves
+  room for other control events when the peer reports or retries quickly.
 - FEC: when the receiver rejects a source or reconstructed packet and the
   connection remains open, it continues processing the other reconstructions.
   With `arq:onreq`, the receiver can request retransmission of the rejected
