@@ -6,6 +6,9 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Experimental hybrid control: membership snapshots report `exhausted`
+  immediately when a membership is lost after its recovery budget is spent.
+  Initial join expiry is measured from the first pump.
 - Experimental hybrid control: automatic return from unicast to multicast
   keeps multicast coverage for the overlap boundary after the exact-copy
   cache advances. Recording starts when the native service accepts the

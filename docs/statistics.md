@@ -246,5 +246,7 @@ cleared on read, without changing the `CBytePerfMon` ABI):
 - `last_refused_bytes`: UDP payload length in bytes of the most recently
   refused datagram (`0` if none).
 - `last_system_error`: native error code recorded for that refusal (`0` if none).
+  Compare it with the platform's symbolic constant, `EMSGSIZE` on POSIX or
+  `WSAEMSGSIZE` on Windows.
 
 This option is per-socket and returns `SRT_EINVOP` on group handles.
