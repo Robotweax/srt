@@ -5708,7 +5708,8 @@ bool ConnectionRuntime::hybrid_multicast_fence(
 std::optional<hybrid::MulticastCoverage>
 ConnectionRuntime::hybrid_multicast_coverage(
     const hybrid::NativeService* service, std::uint64_t begin,
-    std::uint64_t through, std::uint64_t origin) const noexcept
+    std::uint64_t through, std::uint64_t origin,
+    std::uint64_t revision) const noexcept
 {
     std::lock_guard lock(mutex_);
     if (locally_closed_ || broken_ || peer_closed_ || peer_error_pending_
@@ -5718,10 +5719,23 @@ ConnectionRuntime::hybrid_multicast_coverage(
         return {};
     hybrid_receive_->sync_floor(
         session_.receive_buffer().first_stored_sequence());
-    auto coverage = hybrid_receive_->coverage(begin, through, origin);
+    auto coverage = hybrid_receive_->coverage(begin, through, origin, revision);
     if (coverage)
         coverage->route_epoch = multicast_ingress_generation_;
     return coverage;
+}
+void ConnectionRuntime::hybrid_arm_multicast_coverage(
+    const hybrid::NativeService* service, std::uint64_t begin,
+    std::uint64_t origin, std::uint64_t revision) noexcept
+{
+    std::lock_guard lock(mutex_);
+    if (locally_closed_ || broken_ || peer_closed_ || peer_error_pending_
+        || !service || service->closed() || hybrid_service_.get() != service
+        || hybrid_conclusions_ != service->origin() || !hybrid_receive_)
+        return;
+    hybrid_receive_->sync_floor(
+        session_.receive_buffer().first_stored_sequence());
+    hybrid_receive_->arm_multicast_coverage(begin, origin, revision);
 }
 #endif
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES

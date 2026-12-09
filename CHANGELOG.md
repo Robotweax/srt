@@ -6,6 +6,11 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
+- Experimental hybrid control: automatic return from unicast to multicast
+  keeps multicast coverage for the overlap boundary after the exact-copy
+  cache advances. Recording starts when the native service accepts the
+  authenticated overlap reply, before the receiver bridge drains it. The
+  bridge still confirms the matching overlap revision before using the proof.
 - Experimental hybrid control: the event queue retains the latest valid peer
   report and coalesces retries of requests still waiting in the queue. Return
   retries carrying the same proof can coalesce across serials. This leaves

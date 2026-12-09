@@ -319,7 +319,8 @@ std::optional<CoverageProof> ReceiverBridge::coverage_proof(
     if (!runtime)
         return {};
     const auto observed = runtime->hybrid_multicast_coverage(service_.get(),
-        state_.commit_position, through, context_.selection.initial_position);
+        state_.commit_position, through, context_.selection.initial_position,
+        state_.revision);
     const auto checked = service_->now();
     if (!observed)
         return {};
