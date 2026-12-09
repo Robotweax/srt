@@ -134,7 +134,8 @@ def validate_release(root: Path, version: str) -> list[str]:
     if not (root / "README.md").is_file():
         return ["missing release README"]
     content = notes.read_text(encoding="utf-8")
-    if not content.startswith(f"# Robotweax SRT {version} "):
+    product = "Robotweax Transport" if tuple(map(int, version.split("."))) >= (0, 4, 0) else "Robotweax SRT"
+    if not content.startswith(f"# {product} {version} "):
         errors.append("release-note title differs from product version")
     for path in (root / "README.md", notes):
         text = path.read_text(encoding="utf-8")

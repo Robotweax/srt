@@ -209,7 +209,7 @@ rejection normally returns 7; treat any nonzero exit as failure with the options
 above. A newly opened shell observes machine environment changes. CI exercises
 real earlier-release upgrades, repair, rejection and backend coexistence, then
 builds and runs a consumer against the installed SDK. For 0.3.5,
-the earlier inputs are the published signed 0.3.4 OpenSSL/BCrypt installers,
+the earlier inputs are the published signed 0.3.7 OpenSSL/BCrypt installers,
 checked against their fixed SHA-256 values and valid Authenticode signatures.
 The historical [0.3.0 final tag SDK run](https://github.com/Robotweax/transport/actions/runs/38624266358)
 passed installer, coexistence, independent-rebuild and signing checks for 0.3.0;

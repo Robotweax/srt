@@ -105,7 +105,7 @@ int main()
                                      "compatibility versions differ");
         }
 
-        std::cout << "Robotweax SRT installed consumer OK\n"
+        std::cout << "Robotweax Transport installed consumer OK\n"
                   << "SRT compatibility version: "
                   << version_string(runtime_version) << '\n'
                   << "configured latency: " << reported_latency_milliseconds

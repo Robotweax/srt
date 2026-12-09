@@ -1,6 +1,6 @@
 # Changelog
 
-All notable project changes are recorded in this file. Robotweax SRT uses
+All notable project changes are recorded in this file. Robotweax Transport uses
 semantic project versions independently from the compatible Haivision SRT API
 version returned by `srt_getversion()`.
 
