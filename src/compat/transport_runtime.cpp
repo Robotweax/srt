@@ -1038,9 +1038,12 @@ void DatagramChannel::unregister_connection(std::uint32_t protocol_socket_id,
     routes_version_.fetch_add(1U, std::memory_order_release);
 }
 
-bool DatagramChannel::replay_established_handshake(
+DatagramChannel::HandshakeReplayResult
+DatagramChannel::replay_established_handshake(
     const HandshakeEnvelope& envelope) noexcept
 {
+    if (envelope.message.packet.request != HandshakeRequest::conclusion)
+        return HandshakeReplayResult::no_route;
     std::shared_ptr<ConnectionRuntime> runtime;
     {
         std::lock_guard lock(routes_mutex_);
@@ -1052,8 +1055,11 @@ bool DatagramChannel::replay_established_handshake(
             runtime = replay->second;
         }
     }
-    return runtime != nullptr
-        && runtime->process_handshake(envelope.message, envelope.peer);
+    if (runtime == nullptr)
+        return HandshakeReplayResult::no_route;
+    return runtime->process_handshake(envelope.message, envelope.peer)
+        ? HandshakeReplayResult::replayed
+        : HandshakeReplayResult::declined;
 }
 
 bool DatagramChannel::register_setup_inbox(
@@ -1643,8 +1649,10 @@ void DatagramChannel::dispatch(const PacketView& packet,
             inbox = listener_inbox_.lock();
         }
         if (replay_runtime != nullptr
-            && replay_runtime->process_handshake(
-                decoded.message, peer)) {
+            && decoded.message.packet.request == HandshakeRequest::conclusion) {
+            // The established route owns this conclusion even when replay
+            // validation declines it. Do not send it to listener admission.
+            (void)replay_runtime->process_handshake(decoded.message, peer);
             return;
         }
         if (setup_inbox != nullptr) {
@@ -2177,6 +2185,11 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     , handshake_replay_response_(configuration.handshake_replay_enabled
               ? configuration.handshake_replay_response
               : HandshakeAction {})
+    , handshake_replay_peer_isn_(
+          configuration.peer_wire_initial_sequence.value_or(
+              configuration.has_distinct_peer_initial_sequence
+                  ? configuration.peer_initial_sequence
+                  : configuration.initial_sequence))
     , handshake_replay_peer_cookie_(configuration.handshake_replay_peer_cookie)
     , acp1_caller_transcript_(configuration.acp1_caller_transcript.size != 0U
               ? std::make_unique<Acp1CallerTranscript>(
@@ -6493,19 +6506,17 @@ bool ConnectionRuntime::process_handshake(
     IpEndpoint peer) noexcept
 {
     std::lock_guard lock(mutex_);
-    if (peer != peer_
-        || locally_closed_
-        || broken_
-        || handshake_replay_response_.kind
-            != HandshakeActionKind::send
-        || message.packet.request
-            != HandshakeRequest::conclusion
+    if (peer != peer_ || locally_closed_ || broken_
+        || handshake_replay_response_.kind != HandshakeActionKind::send
+        || message.packet.request != HandshakeRequest::conclusion
         || message.packet.socket_id != peer_socket_id_
+        || (handshake_replay_response_.packet.request
+                == HandshakeRequest::conclusion
+            && message.packet.initial_sequence != handshake_replay_peer_isn_)
         || message.packet.syn_cookie
             != (handshake_replay_peer_cookie_ != 0U
                     ? handshake_replay_peer_cookie_
-                    : handshake_replay_response_
-                          .packet.syn_cookie)) {
+                    : handshake_replay_response_.packet.syn_cookie)) {
         return false;
     }
 

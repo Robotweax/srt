@@ -943,6 +943,7 @@ TEST(
         .now_context = &now});
     HandshakeMessage offer;
     offer.packet.request = HandshakeRequest::conclusion;
+    offer.packet.initial_sequence = SequenceNumber {900};
     offer.packet.socket_id = 77;
     offer.packet.syn_cookie = 100;
     offer.has_standby_rtt = true;

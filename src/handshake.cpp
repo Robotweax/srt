@@ -403,7 +403,8 @@ bool HandshakeMachine::ignores_setup_message(
             // ends through the runtime, as with a reference listener.
             return packet.request != HandshakeRequest::conclusion
                 || packet.socket_id != peer_socket_id_
-                || packet.syn_cookie != cookie_;
+                || packet.syn_cookie != cookie_
+                || packet.initial_sequence != peer_initial_sequence_;
         }
         return false;
     }
@@ -565,6 +566,9 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             && incoming.syn_cookie == cookie_) {
             if (incoming.version != handshake_version_5) {
                 return reject(version_rejection_reason);
+            }
+            if (incoming.socket_id == 0U) {
+                return reject(rogue_rejection_reason);
             }
             if (!accepts_multicast_source_offer(message))
                 return reject(group_rejection_reason);
@@ -756,6 +760,8 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             listener_conclusion_mss_ =
                 std::min(configuration_.maximum_transmission_unit,
                     incoming.maximum_transmission_unit);
+            peer_initial_sequence_ = incoming.initial_sequence;
+            negotiated_initial_sequence_ = peer_initial_sequence_;
             peer_socket_id_ = incoming.socket_id;
             peer_flow_window_ = incoming.flow_window;
             retry_count_ = 0;
@@ -845,6 +851,7 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
                 return actions;
             if (incoming.version != handshake_version_5
                 || incoming.socket_id != peer_socket_id_
+                || incoming.initial_sequence != peer_initial_sequence_
                 || (configuration_.require_npd
                     && (!message.has_npd || !message.npd_valid))
                 || message.has_path_identifier
@@ -992,6 +999,11 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             // The listener's CONCLUSION must answer with HSRSP; libsrt treats
             // an HSv5 conclusion without it as rogue.
             if (!message.has_handshake_extension) {
+                return reject_locally(rogue_rejection_reason);
+            }
+            // Zero cannot address an accepted socket. A nonzero source ID
+            // belongs to the peer's namespace, so equality with ours is valid.
+            if (incoming.socket_id == 0U) {
                 return reject_locally(rogue_rejection_reason);
             }
             {

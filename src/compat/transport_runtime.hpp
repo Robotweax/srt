@@ -336,7 +336,9 @@ public:
     void unregister_connection(std::uint32_t protocol_socket_id,
         const ConnectionRuntime* expected = nullptr,
         const MulticastIngressBinding* expected_binding = nullptr) noexcept;
-    [[nodiscard]] bool replay_established_handshake(
+    // Only no_route permits fresh listener admission.
+    enum class HandshakeReplayResult { no_route, declined, replayed };
+    [[nodiscard]] HandshakeReplayResult replay_established_handshake(
         const HandshakeEnvelope& envelope) noexcept;
     [[nodiscard]] bool register_setup_inbox(
         std::uint32_t protocol_socket_id, IpEndpoint peer,
@@ -1344,6 +1346,7 @@ private:
     std::uint64_t peer_idle_timeout_microseconds_ = 5'000'000;
     std::uint64_t last_peer_activity_microseconds_ = 0;
     HandshakeAction handshake_replay_response_{};
+    const SequenceNumber handshake_replay_peer_isn_;
     std::uint32_t handshake_replay_peer_cookie_ = 0;
     std::unique_ptr<Acp1CallerTranscript> acp1_caller_transcript_;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
