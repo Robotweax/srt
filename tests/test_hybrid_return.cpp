@@ -137,18 +137,18 @@ TEST(
     p.receive(packet(0), true, hr::DataPath::multicast, 100);
     p.receive(packet(1), true, hr::DataPath::unicast, 110);
     p.receive(packet(2), true, hr::DataPath::multicast, 120);
-    REQUIRE(!p.coverage(1000, 1003, 1000));
+    REQUIRE(!p.coverage(1000, 1003, 1000, 2));
     p.receive(packet(1), false, hr::DataPath::multicast, 130);
-    auto proof = p.coverage(1000, 1003, 1000);
+    auto proof = p.coverage(1000, 1003, 1000, 2);
     REQUIRE(proof);
     REQUIRE_EQ(proof->first_at_us, 100U);
     REQUIRE_EQ(proof->last_at_us, 130U);
     p.sync_floor(SequenceNumber {3});
     p.receive(packet(1), false, hr::DataPath::multicast, 300);
-    REQUIRE_EQ(p.coverage(1000, 1003, 1000)->last_at_us, 130U);
+    REQUIRE_EQ(p.coverage(1000, 1003, 1000, 2)->last_at_us, 130U);
     p.receive(packet(40), true, hr::DataPath::unicast, 400);
-    REQUIRE(!p.coverage(1000, 1003, 1000));
-    REQUIRE(!p.coverage(999, 1003, 1000));
+    REQUIRE(!p.coverage(1000, 1003, 1000, 2));
+    REQUIRE(!p.coverage(999, 1003, 1000, 2));
 }
 
 TEST(
