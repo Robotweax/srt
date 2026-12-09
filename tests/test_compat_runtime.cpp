@@ -10561,6 +10561,7 @@ TEST(compat_runtime_replays_the_final_listener_handshake)
     response.kind = HandshakeActionKind::send;
     response.packet.version = handshake_version_5;
     response.packet.request = HandshakeRequest::conclusion;
+    response.packet.initial_sequence = SequenceNumber {4'000};
     response.packet.socket_id = 700;
     response.packet.syn_cookie = 0x1234'5678U;
     response.packet.extension_field = 1;
@@ -10581,6 +10582,7 @@ TEST(compat_runtime_replays_the_final_listener_handshake)
     HandshakeMessage duplicate;
     duplicate.packet.version = handshake_version_5;
     duplicate.packet.request = HandshakeRequest::conclusion;
+    duplicate.packet.initial_sequence = SequenceNumber {4'000};
     duplicate.packet.socket_id = 600;
     duplicate.packet.syn_cookie = 0x1234'5678U;
     duplicate.has_handshake_extension = true;
@@ -10600,6 +10602,11 @@ TEST(compat_runtime_replays_the_final_listener_handshake)
     REQUIRE(decoded.message.has_handshake_extension);
     REQUIRE_EQ(decoded.message.extension_type,
         HandshakeExtensionType::handshake_response);
+
+    auto mismatched_isn = duplicate;
+    mismatched_isn.packet.initial_sequence = SequenceNumber {4'001};
+    REQUIRE(!runtime.process_handshake(mismatched_isn, peer));
+    REQUIRE(take_datagrams(output).empty());
 
     duplicate.packet.syn_cookie = 1;
     REQUIRE(!runtime.process_handshake(duplicate, peer));
@@ -18615,4 +18622,244 @@ TEST(compat_runtime_splits_naks_to_fit_the_negotiated_segment_size)
     }
     REQUIRE(nak_datagrams >= 2U);
     REQUIRE_EQ(reported_packets, 120U);
+}
+
+TEST(compat_caller_rejects_conclusion_response_with_zero_or_own_socket_id)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    for (const bool echo_caller_id : {false, true}) {
+        UdpSocket responder {IpAddressFamily::ipv4};
+        REQUIRE_EQ(responder.bind(IpEndpoint::loopback()), Error::none);
+        const auto responder_endpoint = responder.local_endpoint();
+        REQUIRE(responder_endpoint);
+
+        std::atomic_bool stop = false;
+        std::atomic_int answered = 0;
+        std::thread server {[&] {
+            constexpr std::uint32_t cookie = 0x2468'ace0U;
+            std::array<std::byte, 1500> rx {};
+            std::array<std::byte, 1500> tx {};
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds {5};
+            while (!stop.load(std::memory_order_acquire)
+                && std::chrono::steady_clock::now() < deadline) {
+                if (!responder.wait_readable(20).ready) {
+                    continue;
+                }
+                const auto received = responder.receive_from(rx);
+                if (!received) {
+                    continue;
+                }
+                const auto decoded = decode_handshake_datagram(
+                    std::span {rx}.first(received.bytes_transferred));
+                if (!decoded) {
+                    continue;
+                }
+                HandshakeAction reply {};
+                reply.kind = HandshakeActionKind::send;
+                reply.packet = decoded.message.packet;
+                reply.packet.version = handshake_version_5;
+                reply.packet.syn_cookie = cookie;
+                if (decoded.message.packet.request
+                    == HandshakeRequest::induction) {
+                    reply.packet.extension_field = handshake_srt_magic;
+                    reply.packet.socket_id = 0x1111'2222U;
+                } else if (decoded.message.packet.request
+                    == HandshakeRequest::conclusion) {
+                    reply.packet.extension_field = 1U;
+                    reply.packet.socket_id =
+                        echo_caller_id ? decoded.message.packet.socket_id : 0U;
+                    reply.has_handshake_extension = true;
+                    reply.extension_type =
+                        HandshakeExtensionType::handshake_response;
+                    reply.extension_parameters =
+                        decoded.message.extension_parameters;
+                    answered.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    continue;
+                }
+                const auto encoded =
+                    encode_handshake_datagram(reply, PacketTimestamp {1'000U},
+                        decoded.message.packet.socket_id, tx);
+                if (encoded) {
+                    (void)responder.send_to(
+                        std::span {tx}.first(encoded.bytes_written),
+                        received.peer);
+                }
+            }
+        }};
+        struct ServerJoinGuard {
+            std::atomic_bool& stop;
+            std::thread& thread;
+            ~ServerJoinGuard()
+            {
+                stop.store(true, std::memory_order_release);
+                if (thread.joinable()) {
+                    thread.join();
+                }
+            }
+        } server_guard {stop, server};
+
+        const SRTSOCKET caller = srt_create_socket();
+        REQUIRE(caller != SRT_INVALID_SOCK);
+        const int timeout_ms = 2'000;
+        REQUIRE_EQ(srt_setsockflag(
+                       caller, SRTO_CONNTIMEO, &timeout_ms, sizeof(timeout_ms)),
+            0);
+        sockaddr_in peer_addr {};
+        peer_addr.sin_family = AF_INET;
+        peer_addr.sin_port = htons(responder_endpoint.endpoint.port);
+        peer_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        const int connect_result = srt_connect(caller,
+            reinterpret_cast<const sockaddr*>(&peer_addr), sizeof(peer_addr));
+        const int connect_error = srt_getlasterror(nullptr);
+        const int reject_reason = srt_getrejectreason(caller);
+        REQUIRE_EQ(srt_close(caller), 0);
+        REQUIRE_EQ(connect_result, SRT_ERROR);
+        REQUIRE_EQ(connect_error, SRT_ECONNREJ);
+        REQUIRE_EQ(reject_reason, SRT_REJ_ROGUE);
+        REQUIRE(answered.load(std::memory_order_relaxed) >= 1);
+    }
+    REQUIRE_EQ(srt_cleanup(), 0);
+}
+
+TEST(compat_closed_listener_accepted_socket_replays_dropped_conclusion)
+{
+    REQUIRE_EQ(srt_startup(), 0);
+    const SRTSOCKET listener = srt_create_socket();
+    REQUIRE(listener != SRT_INVALID_SOCK);
+    sockaddr_in listen_addr {};
+    listen_addr.sin_family = AF_INET;
+    listen_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    listen_addr.sin_port = 0;
+    REQUIRE_EQ(
+        srt_bind(listener, reinterpret_cast<const sockaddr*>(&listen_addr),
+            sizeof(listen_addr)),
+        0);
+    int listen_len = static_cast<int>(sizeof(listen_addr));
+    REQUIRE_EQ(srt_getsockname(listener,
+                   reinterpret_cast<sockaddr*>(&listen_addr), &listen_len),
+        0);
+    REQUIRE_EQ(srt_listen(listener, 1), 0);
+
+    const IpEndpoint listener_endpoint =
+        Ipv4Endpoint::loopback(ntohs(listen_addr.sin_port));
+
+    UdpSocket relay_front {IpAddressFamily::ipv4};
+    UdpSocket relay_back {IpAddressFamily::ipv4};
+    REQUIRE_EQ(relay_front.bind(IpEndpoint::loopback()), Error::none);
+    REQUIRE_EQ(relay_back.bind(IpEndpoint::loopback()), Error::none);
+    const auto front_endpoint = relay_front.local_endpoint();
+    REQUIRE(front_endpoint);
+
+    std::atomic_bool stop = false;
+    std::atomic_int dropped_conclusions = 0;
+    std::thread relay {[&] {
+        IpEndpoint caller_peer {};
+        bool have_caller = false;
+        std::array<std::byte, 2048> buf {};
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds {8};
+        while (!stop.load(std::memory_order_acquire)
+            && std::chrono::steady_clock::now() < deadline) {
+            bool progress = false;
+            const auto from_caller = relay_front.receive_from(buf);
+            if (from_caller) {
+                progress = true;
+                caller_peer = from_caller.peer;
+                have_caller = true;
+                (void)relay_back.send_to(
+                    std::span {buf}.first(from_caller.bytes_transferred),
+                    listener_endpoint);
+            }
+            const auto from_listener = relay_back.receive_from(buf);
+            if (from_listener && have_caller) {
+                progress = true;
+                const auto datagram =
+                    std::span {buf}.first(from_listener.bytes_transferred);
+                const auto decoded = decode_handshake_datagram(datagram);
+                if (decoded
+                    && decoded.message.packet.request
+                        == HandshakeRequest::conclusion
+                    && dropped_conclusions.load(std::memory_order_relaxed)
+                        == 0) {
+                    dropped_conclusions.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    (void)relay_front.send_to(datagram, caller_peer);
+                }
+            }
+            if (!progress) {
+                std::this_thread::sleep_for(std::chrono::milliseconds {1});
+            }
+        }
+    }};
+    struct RelayJoinGuard {
+        std::atomic_bool& stop;
+        std::thread& thread;
+        ~RelayJoinGuard()
+        {
+            stop.store(true, std::memory_order_release);
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } relay_guard {stop, relay};
+
+    const SRTSOCKET caller = srt_create_socket();
+    REQUIRE(caller != SRT_INVALID_SOCK);
+    const int timeout_ms = 3'000;
+    REQUIRE_EQ(srt_setsockflag(
+                   caller, SRTO_CONNTIMEO, &timeout_ms, sizeof(timeout_ms)),
+        0);
+    REQUIRE_EQ(
+        srt_setsockflag(caller, SRTO_RCVTIMEO, &timeout_ms, sizeof(timeout_ms)),
+        0);
+    sockaddr_in relay_addr {};
+    relay_addr.sin_family = AF_INET;
+    relay_addr.sin_port = htons(front_endpoint.endpoint.port);
+    relay_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    auto connect_future = std::async(std::launch::async, [&] {
+        return srt_connect(caller,
+            reinterpret_cast<const sockaddr*>(&relay_addr), sizeof(relay_addr));
+    });
+
+    const SRTSOCKET accepted = srt_accept(listener, nullptr, nullptr);
+    REQUIRE(accepted != SRT_INVALID_SOCK);
+    // Close the listening socket immediately after accept; the accepted socket
+    // must still answer the caller's retried CONCLUSION.
+    REQUIRE_EQ(srt_close(listener), 0);
+    REQUIRE_EQ(srt_setsockflag(
+                   accepted, SRTO_RCVTIMEO, &timeout_ms, sizeof(timeout_ms)),
+        0);
+
+    REQUIRE_EQ(connect_future.get(), 0);
+    REQUIRE_EQ(dropped_conclusions.load(std::memory_order_relaxed), 1);
+
+    const char c2l[] = "caller-to-accepted";
+    char received[2'048] {};
+    REQUIRE_EQ(
+        srt_sendmsg(caller, c2l, static_cast<int>(sizeof(c2l)), -1, true),
+        static_cast<int>(sizeof(c2l)));
+    REQUIRE_EQ(
+        srt_recvmsg(accepted, received, static_cast<int>(sizeof(received))),
+        static_cast<int>(sizeof(c2l)));
+    REQUIRE_EQ(std::memcmp(received, c2l, sizeof(c2l)), 0);
+
+    const char l2c[] = "accepted-to-caller";
+    REQUIRE_EQ(
+        srt_sendmsg(accepted, l2c, static_cast<int>(sizeof(l2c)), -1, true),
+        static_cast<int>(sizeof(l2c)));
+    REQUIRE_EQ(
+        srt_recvmsg(caller, received, static_cast<int>(sizeof(received))),
+        static_cast<int>(sizeof(l2c)));
+    REQUIRE_EQ(std::memcmp(received, l2c, sizeof(l2c)), 0);
+
+    REQUIRE_EQ(srt_close(caller), 0);
+    REQUIRE_EQ(srt_close(accepted), 0);
+    stop.store(true, std::memory_order_release);
+    if (relay.joinable()) {
+        relay.join();
+    }
+    REQUIRE_EQ(srt_cleanup(), 0);
 }

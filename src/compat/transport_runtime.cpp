@@ -6480,19 +6480,18 @@ bool ConnectionRuntime::process_handshake(
     IpEndpoint peer) noexcept
 {
     std::lock_guard lock(mutex_);
-    if (peer != peer_
-        || locally_closed_
-        || broken_
-        || handshake_replay_response_.kind
-            != HandshakeActionKind::send
-        || message.packet.request
-            != HandshakeRequest::conclusion
+    if (peer != peer_ || locally_closed_ || broken_
+        || handshake_replay_response_.kind != HandshakeActionKind::send
+        || message.packet.request != HandshakeRequest::conclusion
         || message.packet.socket_id != peer_socket_id_
+        || (handshake_replay_response_.packet.request
+                == HandshakeRequest::conclusion
+            && message.packet.initial_sequence
+                != handshake_replay_response_.packet.initial_sequence)
         || message.packet.syn_cookie
             != (handshake_replay_peer_cookie_ != 0U
                     ? handshake_replay_peer_cookie_
-                    : handshake_replay_response_
-                          .packet.syn_cookie)) {
+                    : handshake_replay_response_.packet.syn_cookie)) {
         return false;
     }
 

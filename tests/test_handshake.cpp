@@ -359,12 +359,14 @@ TEST(connected_listener_replies_to_repeated_conclusion)
     Handshake induction;
     induction.version = handshake_version_4;
     induction.socket_id = 100;
+    induction.initial_sequence = SequenceNumber {4'200};
     const auto induction_response = listener.receive(induction);
 
     HandshakeMessage conclusion;
     conclusion.packet.version = handshake_version_5;
     conclusion.packet.request = HandshakeRequest::conclusion;
     conclusion.packet.socket_id = 100;
+    conclusion.packet.initial_sequence = SequenceNumber {4'200};
     conclusion.packet.syn_cookie = induction_response.values[0].packet.syn_cookie;
     conclusion.has_handshake_extension = true;
     conclusion.extension_type = HandshakeExtensionType::handshake_request;
@@ -390,6 +392,89 @@ TEST(connected_listener_replies_to_repeated_conclusion)
     REQUIRE_EQ(repeated_response.values[0].extension_type,
         HandshakeExtensionType::handshake_response);
     REQUIRE_EQ(listener.state(), HandshakeState::connected);
+
+    auto mismatched_isn = conclusion;
+    mismatched_isn.packet.initial_sequence = SequenceNumber {4'201};
+    REQUIRE(listener.ignores_setup_message(mismatched_isn));
+    REQUIRE_EQ(listener.receive(mismatched_isn).size, 0U);
+    REQUIRE_EQ(listener.state(), HandshakeState::connected);
+}
+
+TEST(caller_rejects_conclusion_response_with_zero_or_own_socket_id)
+{
+    std::uint32_t cookie_salt = 0x517c'c1b7U;
+    for (const std::uint32_t bad_socket_id : {0U, 100U}) {
+        HandshakeMachine caller {{
+            .role = ConnectionRole::caller,
+            .local_socket_id = 100,
+            .initial_sequence = SequenceNumber {10},
+        }};
+        HandshakeMachine listener {{
+            .role = ConnectionRole::listener,
+            .local_socket_id = 200,
+            .initial_sequence = SequenceNumber {20},
+            .cookie_generator = test_cookie,
+            .cookie_context = &cookie_salt,
+        }};
+
+        const auto induction = caller.start();
+        const auto induction_response =
+            listener.receive(message_from(induction.values[0]));
+        const auto conclusion =
+            caller.receive(message_from(induction_response.values[0]));
+        const auto listener_conclusion =
+            listener.receive(message_from(conclusion.values[0]));
+        REQUIRE_EQ(
+            listener_conclusion.values[0].kind, HandshakeActionKind::send);
+
+        auto malformed = message_from(listener_conclusion.values[0]);
+        malformed.packet.socket_id = bad_socket_id;
+        const auto result = caller.receive(malformed);
+        REQUIRE_EQ(result.size, 1U);
+        REQUIRE_EQ(result.values[0].kind, HandshakeActionKind::rejected);
+        REQUIRE_EQ(result.values[0].rejection_reason, 4);
+        REQUIRE_EQ(caller.state(), HandshakeState::rejected);
+        REQUIRE_EQ(caller.rejection_reason(), 4);
+    }
+}
+
+TEST(listener_rejects_conclusion_request_with_zero_or_own_socket_id)
+{
+    std::uint32_t cookie_salt = 0x517c'c1b7U;
+    for (const std::uint32_t bad_socket_id : {0U, 200U}) {
+        HandshakeMachine listener {{
+            .role = ConnectionRole::listener,
+            .local_socket_id = 200,
+            .cookie_generator = test_cookie,
+            .cookie_context = &cookie_salt,
+        }};
+
+        Handshake induction;
+        induction.version = handshake_version_4;
+        induction.socket_id = bad_socket_id;
+        induction.initial_sequence = SequenceNumber {50};
+        const auto induction_response = listener.receive(induction);
+        REQUIRE_EQ(
+            induction_response.values[0].kind, HandshakeActionKind::send);
+
+        HandshakeMessage conclusion;
+        conclusion.packet.version = handshake_version_5;
+        conclusion.packet.request = HandshakeRequest::conclusion;
+        conclusion.packet.socket_id = bad_socket_id;
+        conclusion.packet.initial_sequence = SequenceNumber {50};
+        conclusion.packet.syn_cookie =
+            induction_response.values[0].packet.syn_cookie;
+        conclusion.has_handshake_extension = true;
+        conclusion.extension_type = HandshakeExtensionType::handshake_request;
+        const auto result = listener.receive(conclusion);
+        REQUIRE_EQ(result.size, 2U);
+        REQUIRE_EQ(result.values[0].kind, HandshakeActionKind::send);
+        REQUIRE_EQ(
+            static_cast<std::int32_t>(result.values[0].packet.request), 1'004);
+        REQUIRE_EQ(result.values[1].kind, HandshakeActionKind::rejected);
+        REQUIRE_EQ(result.values[1].rejection_reason, 4);
+        REQUIRE_EQ(listener.state(), HandshakeState::rejected);
+    }
 }
 
 TEST(caller_preserves_the_wire_rejection_reason)

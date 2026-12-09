@@ -403,7 +403,8 @@ bool HandshakeMachine::ignores_setup_message(
             // ends through the runtime, as with a reference listener.
             return packet.request != HandshakeRequest::conclusion
                 || packet.socket_id != peer_socket_id_
-                || packet.syn_cookie != cookie_;
+                || packet.syn_cookie != cookie_
+                || packet.initial_sequence != peer_initial_sequence_;
         }
         return false;
     }
@@ -565,6 +566,10 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             && incoming.syn_cookie == cookie_) {
             if (incoming.version != handshake_version_5) {
                 return reject(version_rejection_reason);
+            }
+            if (incoming.socket_id == 0U
+                || incoming.socket_id == configuration_.local_socket_id) {
+                return reject(rogue_rejection_reason);
             }
             if (!accepts_multicast_source_offer(message))
                 return reject(group_rejection_reason);
@@ -845,6 +850,7 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
                 return actions;
             if (incoming.version != handshake_version_5
                 || incoming.socket_id != peer_socket_id_
+                || incoming.initial_sequence != peer_initial_sequence_
                 || (configuration_.require_npd
                     && (!message.has_npd || !message.npd_valid))
                 || message.has_path_identifier
@@ -992,6 +998,14 @@ HandshakeActions HandshakeMachine::receive(const HandshakeMessage& message) noex
             // The listener's CONCLUSION must answer with HSRSP; libsrt treats
             // an HSv5 conclusion without it as rogue.
             if (!message.has_handshake_extension) {
+                return reject_locally(rogue_rejection_reason);
+            }
+            // A CONCLUSION response carrying zero or the caller's own socket ID
+            // cannot address an accepted peer socket (such as a closed-listener
+            // replay echoing the caller's request). Reject it instead of
+            // installing a broken peer route.
+            if (incoming.socket_id == 0U
+                || incoming.socket_id == configuration_.local_socket_id) {
                 return reject_locally(rogue_rejection_reason);
             }
             {
