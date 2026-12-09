@@ -24,9 +24,9 @@
 
 /* Local implementation release, not the wire/API compatibility version. */
 #define ROBOTWEAX_SRT_VERSION_MAJOR 0
-#define ROBOTWEAX_SRT_VERSION_MINOR 3
-#define ROBOTWEAX_SRT_VERSION_PATCH 7
-#define ROBOTWEAX_SRT_VERSION_STRING "0.3.7"
+#define ROBOTWEAX_SRT_VERSION_MINOR 4
+#define ROBOTWEAX_SRT_VERSION_PATCH 0
+#define ROBOTWEAX_SRT_VERSION_STRING "0.4.0"
 #define ROBOTWEAX_SRT_VERSION_VALUE                                            \
     SRT_MAKE_VERSION_VALUE(ROBOTWEAX_SRT_VERSION_MAJOR,                        \
         ROBOTWEAX_SRT_VERSION_MINOR, ROBOTWEAX_SRT_VERSION_PATCH)

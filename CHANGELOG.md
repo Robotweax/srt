@@ -4,8 +4,27 @@ All notable project changes are recorded in this file. Robotweax SRT uses
 semantic project versions independently from the compatible Haivision SRT API
 version returned by `srt_getversion()`.
 
-## 0.4.0 (unreleased)
+## 0.4.0 — Haivision 1.5.7 alignment, path MTU and transport fixes
 
+- The shared-library ABI moves to 0.4 because several API results changed to
+  match Haivision SRT 1.5.7. Rebuild applications and dependencies. The
+  exported symbols are unchanged from 0.3.7. See the
+  [release notes](docs/release-notes-0.4.0.md) for the migration checks.
+- Breaking behavior: `srt_connect_callback` no longer reports a successful
+  non-blocking connect or a local close, and a closed socket reports
+  `SRT_EPOLL_ERR` once instead of on every wait.
+- Add `SRTO_ROBOTWEAX_DONTFRAG`, `SRTO_ROBOTWEAX_PMTU_STATS` and RTP framing
+  in the UDP bridge. Rendezvous cookies are now keyed by a random secret.
+- Group Authentication (AG1) and hybrid control remain experimental and off by
+  default.
+
+- Handshake ([#599](https://github.com/Robotweax/srt/pull/599)): the public
+  listener drops an HSv5 `CONCLUSION` request with socket ID 0. A caller reports
+  `SRT_REJ_ROGUE` for a zero-ID response. A listener replays its stored
+  `CONCLUSION` response only when the
+  repeated request also carries the initial sequence number of the admitted
+  connection; a request on that route that does not match is dropped and does
+  not start a second admission.
 - AG1 live members (private): a receiving member no longer ends before the
   tail of its stream arrives. It started its end as soon as DATA at the last
   key lifetime position authenticated, even when that packet lay beyond the

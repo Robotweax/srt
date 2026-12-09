@@ -1,7 +1,7 @@
 # Robotweax SRT documentation
 
 This directory contains the public documentation for building, integrating,
-operating, and evaluating Robotweax SRT 0.3.7.
+operating, and evaluating Robotweax SRT 0.4.0.
 It is written for application
 developers and transport integrators using the installed public API.
 
@@ -32,7 +32,7 @@ developers and transport integrators using the installed public API.
 
 - [Remote implementation identity](implementation-identity.md) — supported opt-in
   peer labels for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous
-  connections in v0.3.7. Advertising defaults to off.
+  connections since v0.3.7. Advertising defaults to off.
 
 - [Getting started](getting-started.md) — prerequisites, first build, and the
   basic socket lifecycle.
@@ -104,7 +104,7 @@ and are not a source- or binary-compatibility contract.
 - [Reliable control-message profile](control-profile.md)
 - [Rendezvous](rendezvous.md)
 - [Connection groups and bonding](connection-groups.md)
-- [Standby RTT monitoring](standby-rtt-foundation.md) — supported in 0.3.7 for
+- [Standby RTT monitoring](standby-rtt-foundation.md) — supported since 0.3.7 for
   opt-in Robotweax-to-Robotweax Backup Live Message Caller/Listener groups with
   TSBPD in both directions.
 - [Optional group path identifiers](group-path-identifiers.md) — development-branch
@@ -149,6 +149,7 @@ named as public contracts may change between pre-1.0 releases.
 
 ## Releases and migration
 
+- [Robotweax SRT 0.4.0 release notes](release-notes-0.4.0.md) — Haivision 1.5.7 alignment, ABI line 0.4, path MTU and transport fixes.
 - [Robotweax SRT 0.3.7 release notes](release-notes-0.3.7.md) — supported opt-ins, group reliability and encryption interoperability.
 - [Robotweax SRT 0.3.6 release notes](release-notes-0.3.6.md) — sparse Live pacing, group behavior and listener setup.
 - [0.3.5 security-sensitive delta review](security-delta-0.3.5.md) — reviewed changes and open dispositions.
@@ -190,8 +191,8 @@ named as public contracts may change between pre-1.0 releases.
 - [Project changelog](../CHANGELOG.md)
 
 Robotweax release numbers, the shared-library ABI, the compatible SRT API
-value, and the wire handshake generation are independent. For 0.3.7, the ABI
-line is 0.3, the default public API and `srt_getversion()` value are 1.5.7,
+value, and the wire handshake generation are independent. For 0.4.0, the ABI
+line is 0.4, the default public API and `srt_getversion()` value are 1.5.7,
 and supported connection establishment uses HSv5.
 
 ## Project policies

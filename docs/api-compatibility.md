@@ -1,6 +1,6 @@
 # Public SRT API compatibility
 
-Robotweax SRT 0.3.7 provides a compatible public C boundary for the selected
+Robotweax SRT 0.4.0 provides a compatible public C boundary for the selected
 Haivision SRT v1.5.7 API profile. It is an independent implementation, not a
 source fork and not a claim of complete compatibility with every historical or
 future `libsrt` behavior.
@@ -14,18 +14,19 @@ selected function, public type, socket option, constant group, ABI check, and
 its exact implemented or partial scope. When this overview and the manifest
 differ, the manifest is authoritative.
 
-See the [0.3.7 release notes](release-notes-0.3.7.md) for changes and migration.
-Applications linked to ABI line 0.2 must rebuild for 0.3. Existing 0.3 C
-exports and layouts are preserved; source-tree C++ consumers must rebuild.
+See the [0.4.0 release notes](release-notes-0.4.0.md) for changes and migration.
+Applications linked to ABI line 0.3 must rebuild for 0.4, because several API
+results changed. Existing 0.3 C exports and layouts are preserved; source-tree
+C++ consumers must rebuild.
 
 ## Version axes
 
 These values are intentionally independent:
 
-| Axis | Robotweax SRT 0.3.7 |
+| Axis | Robotweax SRT 0.4.0 |
 | --- | --- |
-| Project release | `0.3.7` |
-| Shared-library ABI line | `0.3` |
+| Project release | `0.4.0` |
+| Shared-library ABI line | `0.4` |
 | Default compatible public API | Haivision SRT `1.5.7` |
 | `srt_getversion()` | `1.5.7` |
 | Supported production handshake | HSv5 |
@@ -41,7 +42,7 @@ the unconditional v1.5.7 key-management enum.
 
 ## Remote implementation identity API
 
-In v0.3.7, [remote implementation identity](implementation-identity.md) is
+Since v0.3.7, [remote implementation identity](implementation-identity.md) is
 supported opt-in for Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous
 connections. The API uses two
 private socket options and a fixed 132-byte C snapshot. It preserves existing
@@ -399,10 +400,10 @@ the manifest as the contract.
 
 ## Compatibility limits
 
-Robotweax SRT 0.3.7 is not yet a link-compatible replacement for arbitrary
+Robotweax SRT 0.4.0 is not yet a link-compatible replacement for arbitrary
 `libsrt` applications. In particular:
 
-- HSv4 positive connection establishment is not supported in 0.3;
+- HSv4 positive connection establishment is not supported in 0.4;
 - APIs introduced outside the selected v1.5.7 surface are excluded unless a
   Robotweax extension explicitly documents them;
 - platform-, topology-, or mode-specific behavior not named in the manifest

@@ -126,8 +126,8 @@ cmake --build build-shared --parallel
 ctest --test-dir build-shared --output-on-failure
 ```
 
-Robotweax SRT 0.3.7 uses shared-library ABI line 0.3. Rebuild applications
-and dependencies when moving from ABI line 0.2 to 0.3. The shared artifact
+Robotweax SRT 0.4.0 uses shared-library ABI line 0.4. Rebuild applications
+and dependencies when moving from ABI line 0.3 to 0.4. The shared artifact
 exports the supported public C ABI; source-tree C++ implementation symbols are
 not a stable binary interface.
 
@@ -185,7 +185,7 @@ metadata.
 cmake_minimum_required(VERSION 3.20)
 project(example LANGUAGES C CXX)
 
-find_package(RobotweaxSRT 0.3 CONFIG REQUIRED)
+find_package(RobotweaxSRT 0.4 CONFIG REQUIRED)
 
 add_executable(example main.cpp)
 target_link_libraries(example PRIVATE RobotweaxSRT::srt)

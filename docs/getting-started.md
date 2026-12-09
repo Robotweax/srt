@@ -1,7 +1,7 @@
 # Getting started
 
 This guide takes a new developer from a clean checkout to a tested Robotweax
-SRT 0.3.7 build and outlines the first application integration steps.
+SRT 0.4.0 build and outlines the first application integration steps.
 
 ## 1. Install prerequisites
 
@@ -148,7 +148,7 @@ cmake --install build --prefix "$PWD/stage"
 Then use the exported target:
 
 ```cmake
-find_package(RobotweaxSRT 0.3 CONFIG REQUIRED)
+find_package(RobotweaxSRT 0.4 CONFIG REQUIRED)
 target_link_libraries(my_srt_app PRIVATE RobotweaxSRT::srt)
 ```
 
