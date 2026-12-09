@@ -22,7 +22,7 @@ The local smoke peer builds have their own results. The release ecosystem recipe
 
 ## Input and artifact identities
 
-The local smoke toolchain image was `sha256:0c42a67fa274af212e36b679dd8e2f8cdde99270913ab7f42153f86c7a93228d`. Use the Dockerfile and pinned peer builds in the [original Linux reproduction](validation-linux.md#reproduction) to recreate the toolchain if needed. The candidate builds used a separate fresh build directory. The Go builder was `golang@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b`. Peer module pins and sums are in the candidate's [Go module files](https://github.com/Robotweax/srt/tree/6bebc3dc2bb676b347df97815dc96529f2e558e0/interop/gosrt).
+The local smoke toolchain image was `sha256:0c42a67fa274af212e36b679dd8e2f8cdde99270913ab7f42153f86c7a93228d`. The candidate builds used a separate fresh build directory. The Go builder was `golang@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b`. Peer module pins and sums are in the candidate's [Go module files](https://github.com/Robotweax/srt/tree/6bebc3dc2bb676b347df97815dc96529f2e558e0/interop/gosrt).
 
 | Artifact | SHA-256 |
 | --- | --- |
@@ -43,7 +43,9 @@ The local smoke toolchain image was `sha256:0c42a67fa274af212e36b679dd8e2f8cdde9
 
 ## Reproduce the candidate checks
 
-From a clone containing the candidate commit:
+Use the recorded smoke toolchain image if available. To rerun the same scenarios without it, build the image from the [original Linux recipe](validation-linux.md#reproduction). That recipe pins the peer source revisions but installs packages from live Ubuntu mirrors. A rebuild can select different packages and produce different binaries. Record the rebuilt image, package versions, artifact hashes and results separately under the new build identity. Use the versions and hashes above when comparing with the original run.
+
+From a clone containing the candidate commit, use the commands below. If you rebuilt the image, set `smoke_image` to its image ID and update the smoke build labels for the actual Robotweax backend and peer builds.
 
 ```bash
 candidate=6bebc3dc2bb676b347df97815dc96529f2e558e0
@@ -57,8 +59,9 @@ docker run --rm -v "$lab:/candidate" -w /candidate/source/interop/gosrt \
   golang@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b \
   go build -trimpath -o /candidate/gosrt_peer .
 
+smoke_image=sha256:0c42a67fa274af212e36b679dd8e2f8cdde99270913ab7f42153f86c7a93228d
 docker run --rm -it --network none -v "$lab:/candidate" -w /candidate \
-  --entrypoint /bin/bash robotweax-srt-glibc-smoke:local
+  --entrypoint /bin/bash "$smoke_image"
 ```
 
 Inside the smoke toolchain container:
