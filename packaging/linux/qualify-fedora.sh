@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-echo "20c8b9a2a62258ede08e269b3a275c6c84ad78a48f3b28c6341779d86fbc0723  /source.tar.gz" | sha256sum --check -
+echo "14484437eaf33be8abe077ad0aeff12bdb80c6f0bd0376472b4731ee35ee7b46  /source.tar.gz" | sha256sum --check -
 
 dnf install -y rpm-build cmake gcc-c++ openssl-devel pkgconf-pkg-config cpio
 mkdir -p /build/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} /out
-cp /source.tar.gz /build/rpmbuild/SOURCES/e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz
+cp /source.tar.gz /build/rpmbuild/SOURCES/31c0293bb99a0a25e6ff5ee3a71ed259913b56ab.tar.gz
 rpmbuild --define '_topdir /build/rpmbuild' -bs /work/packaging/fedora/robotweax-srt.spec
 test "$(rpm -qp --qf '%{LICENSE}' /build/rpmbuild/SRPMS/*.src.rpm)" = MIT
 mkdir -p /build/source-reextract
 cd /build/source-reextract
 rpm2cpio /build/rpmbuild/SRPMS/*.src.rpm | cpio -id
-cmp e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz /source.tar.gz
+cmp 31c0293bb99a0a25e6ff5ee3a71ed259913b56ab.tar.gz /source.tar.gz
 cp /build/rpmbuild/SRPMS/*.src.rpm /out/
 rpmbuild --define '_topdir /build/rpmbuild' -bb /work/packaging/fedora/robotweax-srt.spec
 cp /build/rpmbuild/RPMS/*/*.rpm /out/

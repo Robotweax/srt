@@ -1,4 +1,4 @@
-# Robotweax SRT v0.4.0 preparation profile
+# Robotweax Transport v0.4.0 preparation profile
 
 Use this profile for the unreleased source pin `6bebc3dc2bb676b347df97815dc96529f2e558e0` on `main`, after the release-prep PR merged. The tested build declares product/package version **0.3.7**, has ELF SONAME `librobotweax-srt.so.0.3`, and targets Haivision SRT API **1.5.7**. The commit and artifact hashes identify this build. The product version and API version alone do not distinguish it from the published v0.3.7 build. Resolve the final package version, ABI, and evidence from the eventual tag and artifacts. [Pinned build definition][cmake] · [Changelog][changes] · [Release preparation PR][prep]
 

@@ -46,7 +46,7 @@ struct Configuration {
     std::string remote_address = "127.0.0.1";
     std::uint16_t port = 0;
     std::uint16_t local_port = 0;
-    std::string message = "hello from Robotweax SRT";
+    std::string message = "hello from Robotweax Transport";
     std::optional<std::string> expected_message;
     std::optional<std::string> stream_id;
     std::optional<std::string> expected_stream_id;

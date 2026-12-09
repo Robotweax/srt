@@ -116,25 +116,35 @@ jobs:
         with:
           ref: ${{ needs.source_manifest.outputs.recipe_sha }}
           persist-credentials: false
-      - name: Install Robotweax without Haivision
+      - name: Upgrade the published 0.3.7 bottle in place
         run: |
           if brew list --formula srt >/dev/null 2>&1; then
             brew uninstall srt
           fi
-          brew tap-new robotweax/validation
-          cp packaging/homebrew/robotweax-srt.rb "$(brew --repository)/Library/Taps/robotweax/homebrew-validation/Formula/"
-          brew install --build-from-source robotweax/validation/robotweax-srt
-          brew install --only-dependencies --include-test robotweax/validation/robotweax-srt
+          brew tap robotweax/tap
+          recipe="$(brew --repository robotweax/tap)/Formula/robotweax-srt.rb"
+          git -C "$(brew --repository robotweax/tap)" show 7a0a8442b05e38632b7cd9838c073c62e8130843:Formula/robotweax-srt.rb > "$recipe"
+          brew install --force-bottle robotweax/tap/robotweax-srt
+          test "$(brew list --versions robotweax-srt)" = 'robotweax-srt 0.3.7'
+          export PKG_CONFIG_PATH="$(brew --prefix robotweax-srt)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig"
+          cc tests/package_consumer/native_c_consumer.c $(pkg-config --cflags --libs robotweax-srt) -o "$RUNNER_TEMP/consumer-037"
+          "$RUNNER_TEMP/consumer-037"
+          otool -L "$RUNNER_TEMP/consumer-037" | grep -F librobotweax-srt.0.3.dylib
+          cp packaging/homebrew/robotweax-srt.rb "$recipe"
+          brew upgrade --build-from-source robotweax/tap/robotweax-srt
+          test "$(pkg-config --modversion robotweax-srt)" = 0.4.0
+          brew install --only-dependencies --include-test robotweax/tap/robotweax-srt
       - name: Execute standalone consumers before installing Haivision
         run: |
           cmake -S packaging/tests -B package-standalone -DCMAKE_BUILD_TYPE=Release -DTEST_HAIVISION=OFF -DCMAKE_PREFIX_PATH="$(brew --prefix robotweax-srt);$(brew --prefix openssl@3)"
           cmake --build package-standalone
           ctest --test-dir package-standalone --output-on-failure
+          otool -L package-standalone/robotweax_native | grep -F librobotweax-srt.0.4.dylib
           brew install srt
       - name: Audit and execute consumers
         run: |
-          brew test robotweax/validation/robotweax-srt
-          brew audit --strict robotweax/validation/robotweax-srt
+          brew test robotweax/tap/robotweax-srt
+          brew audit --strict robotweax/tap/robotweax-srt
           cmake -S packaging/tests -B package-consumers -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix robotweax-srt);$(brew --prefix openssl@3)" -DHAIVISION_PREFIX="$(brew --prefix srt)"
           cmake --build package-consumers --config Release
           ctest --test-dir package-consumers -C Release --output-on-failure

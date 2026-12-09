@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-echo "20c8b9a2a62258ede08e269b3a275c6c84ad78a48f3b28c6341779d86fbc0723  /source.tar.gz" | sha256sum --check -
+echo "14484437eaf33be8abe077ad0aeff12bdb80c6f0bd0376472b4731ee35ee7b46  /source.tar.gz" | sha256sum --check -
 
 apt-get update
 apt-get install -y --no-install-recommends build-essential cmake debhelper dpkg-dev lintian libssl-dev pkgconf
@@ -9,7 +9,7 @@ mkdir -p /build /out
 cd /build
 cp /source.tar.gz robotweax-srt_0.4.0.orig.tar.gz
 tar -xf /source.tar.gz
-mv transport-e90ac55355ab9272f9624d4ec8dd6fef808e39ee robotweax-srt-0.4.0
+mv transport-31c0293bb99a0a25e6ff5ee3a71ed259913b56ab robotweax-srt-0.4.0
 cp -R /work/packaging/debian robotweax-srt-0.4.0/debian
 cd robotweax-srt-0.4.0
 dpkg-buildpackage -S -us -uc

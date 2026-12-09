@@ -3,7 +3,7 @@
 ## Version 0.4.0 source recipes
 
 The recipes build Robotweax Transport 0.4.0 from frozen product commit
-`e90ac55355ab9272f9624d4ec8dd6fef808e39ee`. The [source manifest](source-0.4.0.json)
+`31c0293bb99a0a25e6ff5ee3a71ed259913b56ab`. The [source manifest](source-0.4.0.json)
 records the archive checksums and the intended release tag.
 
 Tagged packaging runs use the active recipes on the default branch. The active

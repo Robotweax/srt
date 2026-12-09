@@ -209,7 +209,7 @@ rejection normally returns 7; treat any nonzero exit as failure with the options
 above. A newly opened shell observes machine environment changes. CI exercises
 real earlier-release upgrades, repair, rejection and backend coexistence, then
 builds and runs a consumer against the installed SDK. For 0.3.5,
-the earlier inputs are the published signed 0.3.4 OpenSSL/BCrypt installers,
+the earlier inputs are the published signed 0.3.7 OpenSSL/BCrypt installers,
 checked against their fixed SHA-256 values and valid Authenticode signatures.
 The historical [0.3.0 final tag SDK run](https://github.com/Robotweax/transport/actions/runs/38624266358)
 passed installer, coexistence, independent-rebuild and signing checks for 0.3.0;
@@ -266,3 +266,17 @@ protected environment approvals, fresh source/OpenSSL build, no-cache/no-OIDC
 rebuild, source/run/hash binding and signed-byte retests remain required. If the
 frozen product changes or the rebuild fails, the previous result cannot qualify
 the new product; retain the failure and reassess before another full run.
+
+If the tagged workflow cannot reach signing, a reviewed workflow on `main`
+can recover the existing annotated tag with a fresh protected rebuild:
+
+```sh
+gh workflow run windows-sdk.yml --ref main -f sign=true -f recovery_tag=vX.Y.Z
+```
+
+The recovery dispatch validates the live tag object and version and requires
+the tagged commit to be on main history. Both the normal build checks and the
+protected rebuild use that commit. Signing still waits for the rebuilt native
+ARM64 consumers and the protected environment approval. The workflow rechecks
+the original tag object before signing and draft upload, and leaves publication
+to the release owner.

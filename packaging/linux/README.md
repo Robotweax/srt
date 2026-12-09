@@ -1,9 +1,9 @@
 # Ubuntu and Fedora package prototypes
 
 These distribution recipes build the immutable Robotweax Transport 0.4.0 source
-revision `e90ac55355ab9272f9624d4ec8dd6fef808e39ee`, not the repository
+revision `31c0293bb99a0a25e6ff5ee3a71ed259913b56ab`, not the repository
 checkout. The source archive SHA-256 is
-`20c8b9a2a62258ede08e269b3a275c6c84ad78a48f3b28c6341779d86fbc0723`.
+`14484437eaf33be8abe077ad0aeff12bdb80c6f0bd0376472b4731ee35ee7b46`.
 The CI workflow verifies this hash before starting a container.
 
 Ubuntu 26.04 produces `librobotweax-srt0.4` and

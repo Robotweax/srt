@@ -24,7 +24,9 @@ function Assert-Installed([string]$Backend) {
     $Variable = 'ROBOTWEAX_SRT_' + $Backend.ToUpperInvariant()
     if ([Environment]::GetEnvironmentVariable($Variable,'Machine') -ne $Destination) { throw 'Incorrect SDK root' }
     $Key = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Robotweax.SRT.SDK.${Backend}_is1"
-    if ((Get-ItemProperty $Key).DisplayVersion -ne $Version) { throw 'Incorrect installed SDK version' }
+    $Entry = Get-ItemProperty $Key
+    if ($Entry.DisplayName -cne "Robotweax Transport SDK ($Backend)") { throw "Incorrect SDK display name: $($Entry.DisplayName)" }
+    if ($Entry.DisplayVersion -ne $Version) { throw 'Incorrect installed SDK version' }
     [xml]$Props = Get-Content "$Destination/srt-backend.props" -Raw
     if ($Props.Project.PropertyGroup.RobotweaxSrtCryptoBackend -ne $Backend) { throw 'Incorrect installed backend' }
     foreach ($Document in @('README.md','CHANGELOG.md','docs/README.md','docs/api-compatibility.md',"docs/release-notes-$Version.md")) {
@@ -97,8 +99,8 @@ try {
     New-Item -ItemType Directory "$Root/older" -Force | Out-Null
     # Immutable, signed, real earlier SDKs: verifies migration from released inventory.
     $OlderHashes = @{
-        openssl='73bf1fe6510d96ddf01e048fa7d1833fbb8b5ffc277c02ceec7d218c0f8805dc'
-        bcrypt='ac638a864f1891a09ad3c01eb1872224a36f616c8cd9f8a89c38c7be71023df6'
+        openssl='4a795422b9e8b4a5c5c944662b244000585a592de482041196a118ba4c86ffe2'
+        bcrypt='133620c1a3dee65d4051ef1bc7c634eb83d20d722bd3210142d8093c32e4fc8a'
     }
     foreach ($Backend in 'openssl','bcrypt') {
         if ([Environment]::GetEnvironmentVariable(('ROBOTWEAX_SRT_' + $Backend.ToUpperInvariant()),'Machine')) { throw 'Run installer qualification on a fresh Windows host' }
@@ -106,8 +108,8 @@ try {
         if ($Matches.Count -ne 1) { throw "Expected one $Backend installer" }
         $Executables[$Backend] = $Matches[0].FullName
         $Paths[$Backend] = Join-Path $Root $Backend
-        $Older = "$Root/older/robotweax-srt-0.3.4-windows-sdk-$Backend.exe"
-        Invoke-WebRequest "https://github.com/Robotweax/srt/releases/download/v0.3.4/robotweax-srt-0.3.4-windows-sdk-$Backend.exe" -OutFile $Older
+        $Older = "$Root/older/robotweax-srt-0.3.7-windows-sdk-$Backend.exe"
+        Invoke-WebRequest "https://github.com/Robotweax/transport/releases/download/v0.3.7/robotweax-srt-0.3.7-windows-sdk-$Backend.exe" -OutFile $Older
         if ((Get-FileHash $Older).Hash.ToLowerInvariant() -cne $OlderHashes[$Backend]) { throw 'Earlier SDK release digest mismatch' }
         if ((Get-AuthenticodeSignature $Older).Status -ne 'Valid') { throw 'Earlier SDK signature is invalid' }
         $OlderExecutables[$Backend] = $Older
