@@ -12,10 +12,10 @@ The [changelog](../CHANGELOG.md) lists every change with its pull request.
 | Area | What changed and what to check |
 | --- | --- |
 | `srt_connect_callback` ([#551](https://github.com/Robotweax/srt/pull/551), [#580](https://github.com/Robotweax/srt/pull/580)) | The callback reports asynchronous setup failures and established-connection breaks only. It no longer fires on a successful non-blocking connect or on local `srt_close`. Wait for `SRT_EPOLL_OUT \| SRT_EPOLL_ERR` and confirm `SRTS_CONNECTED` with `srt_getsockstate`; a failed setup can also signal OUT. The callback can now be installed, replaced or cleared while connecting or connected. |
-| Epoll | A closed socket or group reports `SRT_EPOLL_ERR` once, if watched, and its subscription is then removed. `srt_epoll_wait` returns the number of all ready events, including those that did not fit the output arrays; iterate only up to the capacities supplied. `srt_epoll_add_usock` and `srt_epoll_update_usock` fail with `SRT_EINVSOCK` for a closed socket. |
+| Epoll | A closed socket or group reports `SRT_EPOLL_ERR` once, if watched, and its subscription is then removed. `srt_epoll_wait` returns the number of all ready events, including those that did not fit the output arrays; use each output array’s returned count to iterate over the descriptors written. `srt_epoll_add_usock` and `srt_epoll_update_usock` fail with `SRT_EINVSOCK` for a closed socket. |
 | `srt_listen` and send limits | Calling `srt_listen` again on a listening socket replaces its backlog and returns 0. With Live congestion control and `SRTO_TSBPDMODE=0`, `srt_sendmsg` rejects a message above the LiveCC payload limit with `SRT_EINVALMSGAPI`. `srt_sendmsg2` rejects a non-zero `srctime` earlier than the connection start time. |
 | Short message reads | LiveCC and TSBPD message receives need a buffer of at least the configured maximum payload; a smaller buffer returns `SRT_EINVALMSGAPI` and leaves the message queued. |
-| Live close with linger | With `SRTO_LINGER` enabled, close also waits for the peer's TSBPD delivery window after the final ACK, bounded by the linger time. The Live default (linger off) still closes immediately. |
+| Live close with linger | With `SRTO_LINGER` enabled, a Live TSBPD sender allows time for peer playout after the final ACK, within the linger deadline. With `SRTO_SNDSYN=true` the close call waits. With `SRTO_SNDSYN=false` it can return in `SRTS_CLOSING` and the lifecycle worker waits. Live defaults to linger off. |
 | Static linking from C | The static `robotweax-srt.pc` lists the C++ runtime in `Libs.private`. Use `pkg-config --static --libs robotweax-srt`. |
 
 ## Transport and interoperability
@@ -32,10 +32,12 @@ The [changelog](../CHANGELOG.md) lists every change with its pull request.
   framing with `--payload-format rtp`. See the [RTP-over-SRT guide](rtp-over-srt.md).
 - **Security.** Rendezvous cookies are keyed by a random secret instead of an
   unkeyed hash of public values ([#578](https://github.com/Robotweax/srt/pull/578)).
-  HSv5 `CONCLUSION` packets with socket ID 0 are rejected, and a listener
-  replays its handshake response only for a request with the admitted initial
-  sequence number ([#599](https://github.com/Robotweax/srt/pull/599)).
-  Passphrases are erased from connected sockets once the session is established.
+  The public listener drops HSv5 `CONCLUSION` requests with socket ID 0.
+  A caller reports `SRT_REJ_ROGUE` for a zero-ID response. The listener replays
+  its handshake response only for a request with the admitted initial sequence
+  number ([#599](https://github.com/Robotweax/srt/pull/599)). Socket-option
+  passphrase copies are cleared once the session is established. An active
+  passphrase-based crypto session retains its own copy for key derivation.
 - **Close.** After the final ACK, SHUTDOWN is sent ahead of queued DATA, as in
   Haivision SRT ([#591](https://github.com/Robotweax/srt/pull/591)).
 - **Encryption.** A receive-only encrypted socket sends its directional KMREQ
@@ -62,6 +64,10 @@ refresh their traffic keys: a member ends cleanly with a reported reason after
 
 ## Qualification
 
-The release commit runs the full CI, including the FFmpeg, GStreamer, VLC and
-OBS suites, and the Windows SDK installer builds before it is tagged. Packaging
-recipes are pinned to the tagged source afterwards.
+Run full CI, including the FFmpeg, GStreamer, VLC and OBS suites, and qualify
+the unsigned Windows SDK installers on the frozen product commit. Pin the
+0.4.0 source manifest and packaging recipes to that commit, merge them to
+`main`, and qualify them with the Packaging workflow. Push the annotated
+`v0.4.0` tag only after these checks pass. The tag must point to the frozen
+product commit named in the manifest. See the [0.4.0 packaging
+checklist](release-process-0.3.5.md#5-subsequent-workflow-and-minor-version-packaging-notes-037--040).

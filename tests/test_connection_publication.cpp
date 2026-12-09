@@ -16,6 +16,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string_view>
@@ -589,6 +590,11 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
 {
     using namespace std::chrono_literals;
 
+    const auto phase = [](const char* description) {
+        std::fprintf(stderr, "[backup recheck] %s\n", description);
+        std::fflush(stderr);
+    };
+    phase("start scheduler and work executor");
     REQUIRE_EQ(srt_startup(), 0);
     // Warm the scheduler and work executor before injecting OOM on this thread.
     const auto scheduler = acquire_runtime_scheduler();
@@ -605,6 +611,10 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
         nullptr);
     const SRTSOCKET group = srt_create_group(SRT_GTYPE_BACKUP);
     REQUIRE(group != SRT_INVALID_SOCK);
+    // The test runtimes borrow these clocks through now_context. Keep both
+    // alive until Cleanup has closed the groups and joined the workers.
+    std::atomic<std::uint64_t> now_us {1'000U};
+    std::atomic<std::uint64_t> closing_now_us {1'000U};
     struct Cleanup {
         SRTSOCKET group;
         std::vector<SRTSOCKET> handles;
@@ -674,8 +684,8 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
 
     const auto group_record = GroupRegistry::instance().find(group);
     REQUIRE(group_record != nullptr);
-    std::atomic<std::uint64_t> now_us {1'000U};
 
+    phase("attach overflow group members");
     // Attach 18 members (> GroupIoSnapshotBuffer::inline_capacity == 16) so
     // both recheck_backup_group's overflow snapshot and schedule_backup_recheck
     // exercise their noexcept OOM boundaries.
@@ -692,7 +702,9 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     {
         std::lock_guard lock(group_record->mutex);
         group_record->backup_recheck_scheduled = true;
+        group_record->send_timeout_milliseconds = 1'000;
     }
+    phase("queue initial backup payload");
     constexpr char payload[] = "oom probe";
     REQUIRE_EQ(srt_send(group, payload, static_cast<int>(sizeof(payload))),
         static_cast<int>(sizeof(payload)));
@@ -701,6 +713,7 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     // With >16 members under OOM, recheck_backup_group catches std::bad_alloc
     // without terminating; once OOM clears, the exact same state schedules a
     // recheck (proving delay != 0).
+    phase("exercise overflow allocation failure");
     now_us.store(10'000U, std::memory_order_relaxed);
     {
         std::lock_guard lock(group_record->mutex);
@@ -723,6 +736,7 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     // snapshot, no heap allocation in group_members). With delay == 32ms > 0,
     // failing BackupRecheckContext allocation resets backup_recheck_scheduled
     // to false; clearing OOM schedules it cleanly.
+    phase("close excess members and exercise timer allocation failure");
     for (std::size_t index = 2U; index < members.size(); ++index) {
         REQUIRE_EQ(srt_close(members[index]), 0);
     }
@@ -746,6 +760,7 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     }
 
     // Past the 41ms stability deadline, recheck_backup_group starts the probe.
+    phase("start the replacement probe");
     now_us.store(50'000U, std::memory_order_relaxed);
     recheck_backup_group(group_record);
     {
@@ -756,7 +771,7 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     // 3. Verify BackupRecheckContext lifetime across group close and GroupRecord
     // destruction: arm a 32ms recheck timer, close the group and its members
     // immediately before it fires, and verify scheduler/executor drain cleanly.
-    std::atomic<std::uint64_t> closing_now_us {1'000U};
+    phase("arm recheck for a closing group");
     const SRTSOCKET closing_group = srt_create_group(SRT_GTYPE_BACKUP);
     REQUIRE(closing_group != SRT_INVALID_SOCK);
     cleanup.handles.push_back(closing_group);
@@ -769,19 +784,21 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     {
         std::lock_guard lock(closing_record->mutex);
         closing_record->backup_recheck_scheduled = true;
+        closing_record->send_timeout_milliseconds = 1'000;
     }
     REQUIRE_EQ(
         srt_send(closing_group, payload, static_cast<int>(sizeof(payload))),
         static_cast<int>(sizeof(payload)));
     closing_now_us.store(10'000U, std::memory_order_relaxed);
-    const std::size_t timers_before = scheduler->snapshot().timers;
+    const auto timers_before = scheduler->snapshot().timers_scheduled;
     {
         std::lock_guard lock(closing_record->mutex);
         closing_record->backup_recheck_scheduled = false;
     }
     recheck_backup_group(closing_record);
-    REQUIRE(scheduler->snapshot().timers >= timers_before + 1U);
+    REQUIRE(scheduler->snapshot().timers_scheduled > timers_before);
 
+    phase("close groups and drain pending rechecks");
     const std::weak_ptr<GroupRecord> weak_closing = closing_record;
     closing_record.reset();
     REQUIRE_EQ(srt_close(closing_a), 0);
@@ -797,13 +814,15 @@ TEST(backup_recheck_survives_allocation_failure_without_terminating)
     for (;;) {
         const auto sched = scheduler->snapshot();
         const auto exec = executor->snapshot();
-        if (sched.timers == 0U && exec.queued == 0U && exec.executing == 0U
+        if (sched.timers == 0U && sched.queued == 0U && sched.executing == 0U
+            && exec.queued == 0U && exec.executing == 0U
             && weak_closing.expired()) {
             break;
         }
         REQUIRE(std::chrono::steady_clock::now() < drain_deadline);
         std::this_thread::sleep_for(1ms);
     }
+    phase("release runtime services");
 }
 #endif
 

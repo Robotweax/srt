@@ -18,9 +18,10 @@ version returned by `srt_getversion()`.
 - Group Authentication (AG1) and hybrid control remain experimental and off by
   default.
 
-- Handshake ([#599](https://github.com/Robotweax/srt/pull/599)): an HSv5
-  `CONCLUSION` carrying socket ID 0 is rejected with `SRT_REJ_ROGUE` in both
-  roles. A listener replays its stored `CONCLUSION` response only when the
+- Handshake ([#599](https://github.com/Robotweax/srt/pull/599)): the public
+  listener drops an HSv5 `CONCLUSION` request with socket ID 0. A caller reports
+  `SRT_REJ_ROGUE` for a zero-ID response. A listener replays its stored
+  `CONCLUSION` response only when the
   repeated request also carries the initial sequence number of the admitted
   connection; a request on that route that does not match is dropped and does
   not start a second admission.
