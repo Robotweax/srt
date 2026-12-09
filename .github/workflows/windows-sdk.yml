@@ -560,7 +560,7 @@ jobs:
           if gh release view "$RELEASE_TAG" --json isDraft > release.json; then
             test "$(jq -r .isDraft release.json)" = true || { echo 'Refusing to modify a published release'; exit 1; }
           else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Robotweax SRT ${RELEASE_TAG#v}" --notes 'Windows SDK installers: OpenSSL and BCrypt. Authenticode-signed by Robotweax GmbH with trusted timestamps; review qualification and release notes before publishing.'
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Robotweax Transport ${RELEASE_TAG#v}" --notes 'Windows SDK installers: OpenSSL and BCrypt. Authenticode-signed by Robotweax GmbH with trusted timestamps; review qualification and release notes before publishing.'
           fi
           python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$SOURCE_REVISION" --object "$TAG_OBJECT" > tag-provenance.json
           python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "$openssl" "$bcrypt" SHA256SUMS tag-provenance.json
@@ -618,7 +618,7 @@ jobs:
       ((github.event_name == 'push' && github.ref_type == 'tag') ||
        (github.event_name == 'workflow_dispatch' && inputs.recovery_tag != ''))
     needs: release-draft
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Require a signed draft
