@@ -12,16 +12,16 @@ depending on implementation-specific C++ internals.
 
 ## Release status
 
-Version **0.3.7** supports three opt-ins: Windows x64 BCrypt, standby RTT
-monitoring for Robotweax Backup Live Message Caller/Listener groups with TSBPD
-in both directions, and implementation identity for Robotweax HSv5 Caller/Listener
-and Rendezvous peers. Connection groups and advertising default to off.
-See the [release notes](docs/release-notes-0.3.7.md) for details.
+Version **0.4.0** aligns more API results with Haivision SRT 1.5.7, adds
+Don't-Fragment and path MTU reporting, and fixes Live timing, close and epoll
+behavior. The shared-library ABI moves to 0.4: the `srt_connect_callback`
+contract and closed-socket epoll reporting changed. Connection groups default
+to off. See the [release notes](docs/release-notes-0.4.0.md) for details.
 
-| Axis | Robotweax SRT 0.3.7 |
+| Axis | Robotweax SRT 0.4.0 |
 | --- | --- |
-| Project release | `0.3.7` |
-| Shared-library ABI | `0.3` |
+| Project release | `0.4.0` |
+| Shared-library ABI | `0.4` |
 | Default public API target | SRT `1.5.7` |
 | `srt_getversion()` | `1.5.7` |
 | Supported handshake generation | HSv5 |
@@ -33,8 +33,8 @@ handshake, and encryption profile are separate version axes. In particular,
 `srt_getversion()` reports the compatible SRT API target, not the Robotweax
 release number.
 
-Version 0.3 is a pre-1.0 release. Rebuild applications and dependencies when
-moving from ABI line 0.2 to 0.3. See the [0.3.7 release notes](docs/release-notes-0.3.7.md)
+Version 0.4 is a pre-1.0 release. Rebuild applications and dependencies when
+moving from ABI line 0.3 to 0.4. See the [0.4.0 release notes](docs/release-notes-0.4.0.md)
 and [0.1-to-0.2 migration guide](docs/migration-0.2.md).
 
 See the [ecosystem support matrix](docs/compatibility.md#ecosystem-build-profiles)
@@ -111,7 +111,7 @@ options, platform notes, and troubleshooting.
 After installation, consume the exported package and stable public target:
 
 ```cmake
-find_package(RobotweaxSRT 0.3 CONFIG REQUIRED)
+find_package(RobotweaxSRT 0.4 CONFIG REQUIRED)
 
 add_executable(my_srt_app main.cpp)
 target_link_libraries(my_srt_app PRIVATE RobotweaxSRT::srt)

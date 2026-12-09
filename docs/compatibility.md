@@ -1,7 +1,7 @@
 # Compatibility status
 
 This document describes the public compatibility boundary of Robotweax SRT
-0.3.7. A listed capability is part of the supported boundary only for the
+0.4.0. A listed capability is part of the supported boundary only for the
 roles, transport mode, address family, and encryption profile stated here.
 
 Robotweax SRT is an independent implementation. Compatibility means that the
@@ -9,16 +9,17 @@ documented public behavior and wire exchange have been validated against the
 stated SRT profile; it does not imply shared implementation code or universal
 drop-in compatibility with every `libsrt` deployment.
 
-See the [0.3.7 release notes](release-notes-0.3.7.md) for changes and migration.
-Applications linked to ABI line 0.2 must rebuild for 0.3. Existing 0.3 C
-exports and layouts are preserved; source-tree C++ consumers must rebuild.
+See the [0.4.0 release notes](release-notes-0.4.0.md) for changes and migration.
+Applications linked to ABI line 0.3 must rebuild for 0.4, because several API
+results changed. Existing 0.3 C exports and layouts are preserved; source-tree
+C++ consumers must rebuild.
 
 ## Version boundary
 
-| Axis | Robotweax SRT 0.3.7 |
+| Axis | Robotweax SRT 0.4.0 |
 | --- | --- |
-| Project version | `0.3.7` |
-| Shared-library ABI line | `0.3` |
+| Project version | `0.4.0` |
+| Shared-library ABI line | `0.4` |
 | Default public SRT API profile | Haivision SRT `1.5.7` |
 | `srt_getversion()` | `1.5.7` |
 | Production handshake | HSv5 |
@@ -35,7 +36,7 @@ v1.5.7 tag at commit
 `899348d8318eb9a3c5a5b6ec43c4a1114288773a`. Focused 1.5.5 backward and 1.5.6
 security lanes remain separate evidence; they do not replace the 1.5.7 gate.
 
-Robotweax SRT 0.3.7 does not establish positive HSv4 sessions. Applications
+Robotweax SRT 0.4.0 does not establish positive HSv4 sessions. Applications
 that require genuine HSv4 must remain on the immutable 0.1 line or upgrade the
 peer. Valid unsupported legacy establishment attempts fail deterministically
 instead of causing an automatic downgrade.
@@ -53,7 +54,7 @@ instead of causing an automatic downgrade.
 
 ## Transport and protocol matrix
 
-| Capability | Status | Public scope in 0.3.7 |
+| Capability | Status | Public scope in 0.4.0 |
 | --- | --- | --- |
 | HSv5 Caller/Listener | Supported | Blocking and nonblocking establishment, admission callbacks, connection completion, Stream ID, IPv4 and IPv6 |
 | HSv5 Rendezvous | Supported | IPv4 and IPv6 simultaneous open with deterministic role resolution |
@@ -66,7 +67,7 @@ instead of causing an automatic downgrade.
 | FileCC | Supported | Clear and AES-CTR transfer in the default compatibility profile; Robotweax-to-Robotweax AES-GCM transfer in an extension-enabled build; Caller/Listener and Rendezvous, loss recovery, delayed ACK/flow-window handling, runtime bandwidth changes, and rollover. Cross-implementation GCM File/Stream is not claimed. |
 | Packet filters and FEC | Supported | Row, Column, and recursive Matrix geometries, negotiation, recovery, rollover, clear and encrypted Live/Message operation |
 | Broadcast groups | Supported | Member admission, mirrored messages, late join, redundant receive suppression, member callbacks, and group metadata |
-| [Standby RTT monitoring](standby-rtt-foundation.md) | Supported opt-in in 0.3.7 | Robotweax-to-Robotweax Backup Live Message Caller/Listener groups with TSBPD in both directions. Off by default. |
+| [Standby RTT monitoring](standby-rtt-foundation.md) | Supported opt-in since 0.3.7 | Robotweax-to-Robotweax Backup Live Message Caller/Listener groups with TSBPD in both directions. Off by default. |
 | Backup groups | Supported | Weighted selection, stable failover, bounded replay, path replacement, a shared group timestamp origin/receive clock, and member-local encryption |
 | ACK/NAK/KEEPALIVE | Supported | Periodic control, ACKACK/RTT sampling, receive-window updates, bounded loss reports, rollover-safe ranges, and stale-loss handling |
 | Per-message TTL | Foundation | Finite and infinite TTL, expiry, DROPREQ, rollover, and repeated-NAK handling |
@@ -141,11 +142,11 @@ by [Encryption and key rotation](encryption.md).
 
 ## Known limits
 
-- Robotweax SRT 0.3.7 is a pre-1.0 release and does not promise binary
-  compatibility with 0.1 or 0.2. Applications must be rebuilt against ABI line 0.3.
+- Robotweax SRT 0.4.0 is a pre-1.0 release and does not promise binary
+  compatibility with 0.1, 0.2 or 0.3. Applications must be rebuilt against ABI line 0.4.
 - The default public header intentionally matches the SRT 1.5.7 profile;
   AES-GCM does not constitute a complete SRT 1.6 API or ABI claim.
-- Positive HSv4 establishment is not supported in the 0.3 release.
+- Positive HSv4 establishment is not supported in the 0.4 release.
 - Complete behavioral parity for every lifecycle, epoll, statistics,
   congestion-control, and uncommon flag combination is not claimed.
 - AES-GCM combinations outside the explicit matrix above are not qualified.
@@ -204,7 +205,7 @@ See [session authentication](session-authentication.md) for the wire contract,
 
 ## Established endpoints and NAT rebinding
 
-An established 0.3.7 connection retains its peer IP address and UDP port.
+An established 0.4.0 connection retains its peer IP address and UDP port.
 Packets from another endpoint cannot migrate it or refresh its idle timer,
 including when their destination socket ID matches. Applications recover through
 a new handshake or replacement group member after ordinary transport failure.
@@ -322,8 +323,9 @@ there is no RIST or general relay-interoperability claim.
 
 ## Remote implementation identity
 
-v0.3.7 supports opt-in remote implementation identity for Robotweax-to-Robotweax
-HSv5 Caller/Listener and Rendezvous connections. Advertising defaults to off.
+Since v0.3.7, Robotweax supports opt-in remote implementation identity for
+Robotweax-to-Robotweax HSv5 Caller/Listener and Rendezvous connections.
+Advertising defaults to off.
 The peer snapshot reports unknown when the peer omits a valid label, including
 when connecting to Robotweax v0.2.9. The CONFIG identifier `0x7f13` remains
 provisional. Third-party identity exchange is outside the supported scope.
