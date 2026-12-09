@@ -266,3 +266,17 @@ protected environment approvals, fresh source/OpenSSL build, no-cache/no-OIDC
 rebuild, source/run/hash binding and signed-byte retests remain required. If the
 frozen product changes or the rebuild fails, the previous result cannot qualify
 the new product; retain the failure and reassess before another full run.
+
+If the tagged workflow cannot reach signing, a reviewed workflow on `main`
+can recover the existing annotated tag with a fresh protected rebuild:
+
+```sh
+gh workflow run windows-sdk.yml --ref main -f sign=true -f recovery_tag=vX.Y.Z
+```
+
+The recovery dispatch validates the live tag object and version and requires
+the tagged commit to be on main history. Both the normal build checks and the
+protected rebuild use that commit. Signing still waits for the rebuilt native
+ARM64 consumers and the protected environment approval. The workflow rechecks
+the original tag object before signing and draft upload, and leaves publication
+to the release owner.
