@@ -6,12 +6,15 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
-- Experimental hybrid control: received peer reports (STREAM_PROGRESS,
-  PATH_REPORT) now replace a queued report of the same kind, and a duplicate
-  request is dropped when the eight-event queue is full. Before, a peer
-  reporting faster than the local side drained events, or retrying a request
-  often enough, filled the queue and closed hybrid control, so later
-  multicast failures had no fallback.
+- Experimental hybrid control: the event queue retains the latest valid peer
+  report and coalesces retries of requests still waiting in the queue. Return
+  retries carrying the same proof can coalesce across serials. This leaves
+  room for other control events when the peer reports or retries quickly.
+- FEC: when the receiver rejects a source or reconstructed packet and the
+  connection remains open, it continues processing the other reconstructions.
+  With `arq:onreq`, the receiver can request retransmission of the rejected
+  packet and of losses the decoder reports as irrecoverable. With
+  `arq:never`, the receiver still suppresses retransmission requests.
 - Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
   pauses segmented sends to the affected destination for 60 seconds. For
   `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.

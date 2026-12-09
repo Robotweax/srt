@@ -2192,6 +2192,9 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     , close_retry_hook_for_testing_(configuration.close_retry_hook_for_testing)
     , close_retry_context_for_testing_(
           configuration.close_retry_context_for_testing)
+    , fec_packet_hook_for_testing_(configuration.fec_packet_hook_for_testing)
+    , fec_packet_context_for_testing_(
+          configuration.fec_packet_context_for_testing)
     , peer_flow_window_ceiling_(effective_peer_flow_window(configuration))
     , flow_window_packets_(peer_flow_window_ceiling_)
 {
@@ -6319,6 +6322,29 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             }
             return {};
         };
+        const auto process_fec_data = [&](const PacketView& data,
+                                          ReliabilityReceiveContext context,
+                                          PreauthenticatedData auth) noexcept {
+            const bool rejected_for_testing =
+                fec_packet_hook_for_testing_ != nullptr
+                && !fec_packet_hook_for_testing_(
+                    fec_packet_context_for_testing_, data.data.sequence,
+                    context.filter_supplied);
+            if (!rejected_for_testing
+                && process_reliability_packet_locked(
+                    data, now, context, !context.filter_supplied, auth)) {
+                last_peer_activity_microseconds_ = now;
+                return true;
+            }
+            if (broken_)
+                return false;
+            // The decoder has already recorded this source or reconstruction.
+            // Without a loss report, on-request ARQ may never request it.
+            const SequenceRange rejected {
+                data.data.sequence, data.data.sequence};
+            (void)report_filter_losses_locked(std::span {&rejected, 1U}, now);
+            return !broken_;
+        };
         const auto process_reconstructed =
             [&](std::span<const PacketView> packets)
                 noexcept {
@@ -6333,15 +6359,11 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                         return false;
                     }
 #endif
-                    if (!process_reliability_packet_locked(packets[index], now,
-                            {
-                                .filter_supplied = true,
-                                .defer_feedback = index + 1U < packets.size(),
-                            },
-                            false, recovered_auth)) {
+                    if (!process_fec_data(packets[index],
+                            {.filter_supplied = true,
+                                .defer_feedback = index + 1U < packets.size()},
+                            recovered_auth))
                         return false;
-                    }
-                    last_peer_activity_microseconds_ = now;
                 }
                 return true;
             };
@@ -6377,25 +6399,12 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                 filtered.irrecoverable_losses, now);
             return;
         }
-        if (!filtered.reconstructed_packets.empty()) {
-            if (!process_reliability_packet_locked(packet, now,
-                    {.defer_feedback = true}, true, preauthenticated)) {
-                return;
-            }
-            last_peer_activity_microseconds_ = now;
-            if (!process_reconstructed(
-                    filtered.reconstructed_packets)) {
-                return;
-            }
-            (void)report_filter_losses_locked(
-                filtered.irrecoverable_losses, now);
+        if (!process_fec_data(packet,
+                {.defer_feedback = !filtered.reconstructed_packets.empty()},
+                preauthenticated)
+            || !process_reconstructed(filtered.reconstructed_packets)) {
             return;
         }
-        if (!process_reliability_packet_locked(
-                packet, now, {}, true, preauthenticated)) {
-            return;
-        }
-        last_peer_activity_microseconds_ = now;
         (void)report_filter_losses_locked(
             filtered.irrecoverable_losses, now);
         return;
