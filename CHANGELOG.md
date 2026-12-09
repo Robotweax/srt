@@ -7,15 +7,19 @@ version returned by `srt_getversion()`.
 ## 0.4.0 (unreleased)
 
 - Experimental hybrid control: automatic return from unicast to multicast
-  now also succeeds on fast streams. Before, the receiver could only prove
-  multicast coverage of the overlap window [B,B+packets) while fewer than 32
-  packets had arrived past B, but admission waits for a settled overlap report,
-  so at about 1000 packets/s with a 20 ms transit bound and report period some
-  40 packets had passed B first; every attempt timed out, the overlap expired
-  back to unicast and an allowance was spent. The receiver now starts recording
-  multicast receipt for [B,B+32) when it learns B, using the same exact-copy
-  validation, so the proof no longer depends on how far reception has advanced.
-  Holes, uncached copies and membership loss still refuse the proof.
+  keeps multicast coverage for the overlap boundary after the exact-copy
+  cache advances. Recording starts when the native service accepts the
+  authenticated overlap reply, before the receiver bridge drains it. The
+  bridge still confirms the matching overlap revision before using the proof.
+- Experimental hybrid control: the event queue retains the latest valid peer
+  report and coalesces retries of requests still waiting in the queue. Return
+  retries carrying the same proof can coalesce across serials. This leaves
+  room for other control events when the peer reports or retries quickly.
+- FEC: when the receiver rejects a source or reconstructed packet and the
+  connection remains open, it continues processing the other reconstructions.
+  With `arq:onreq`, the receiver can request retransmission of the rejected
+  packet and of losses the decoder reports as irrecoverable. With
+  `arq:never`, the receiver still suppresses retransmission requests.
 - Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
   pauses segmented sends to the affected destination for 60 seconds. For
   `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
