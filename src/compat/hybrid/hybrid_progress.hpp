@@ -43,14 +43,14 @@ public:
     // Preserve canonical/UC history and high waters; old MC copies cannot prove
     // coverage after a membership loss. New matching MC copies may fill it.
     void invalidate_multicast_coverage() noexcept;
-    // Retain first MC receipt times for [begin,begin+capacity) from now on,
-    // copied from the cache for positions it still holds. Coverage inside the
-    // window then no longer depends on how far reception has advanced. Every
-    // recorded position passed the same exact-copy validation as the cache.
-    void arm_multicast_coverage(
-        std::uint64_t begin, std::uint64_t origin) noexcept;
+    // Retain first MC receipts in [begin,begin+capacity) for this overlap
+    // revision, including entries still cached when the window is armed.
+    // A repeat or older revision cannot replace the window.
+    void arm_multicast_coverage(std::uint64_t begin, std::uint64_t origin,
+        std::uint64_t revision) noexcept;
     [[nodiscard]] std::optional<MulticastCoverage> coverage(std::uint64_t begin,
-        std::uint64_t through, std::uint64_t origin) const noexcept;
+        std::uint64_t through, std::uint64_t origin,
+        std::uint64_t revision) const noexcept;
     void receive(const PacketView& clear, bool accepted_unique, DataPath,
         std::uint64_t arrival_us) noexcept;
     [[nodiscard]] std::optional<ReceiveDataProgress> snapshot(
@@ -69,6 +69,7 @@ private:
     // One armed proof window: bit i records first MC receipt of first+i.
     struct Window {
         std::uint64_t first = 0;
+        std::uint64_t revision = 0;
         std::uint64_t covered = 0;
         std::array<std::uint64_t, capacity> multicast_at_us {};
         bool armed = false;

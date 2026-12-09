@@ -605,6 +605,20 @@ void NativeService::process(const Job& job) noexcept
             || result.status == Session::Status::duplicate) {
             if (!live())
                 return;
+            const auto& m = result.message;
+            const auto& selection = exchange_.context().selection;
+            if (result.status == Session::Status::accepted
+                && (selection.supported & return_control)
+                && m.mode == Mode::overlap
+                && (m.kind == Kind::delivery_commit
+                    || m.kind == Kind::delivery_status)) {
+                // Preserve evidence while the reply waits for the bridge.
+                // Only the bridge can confirm the revision and use the proof.
+                if (const auto runtime = runtime_.lock())
+                    runtime->hybrid_arm_multicast_coverage(this,
+                        m.multicast_next, selection.initial_position,
+                        m.revision);
+            }
             {
                 std::lock_guard lock(queue_mutex_);
                 ++state_.received;

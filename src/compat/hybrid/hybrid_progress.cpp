@@ -28,15 +28,15 @@ void ReceiveProgress::invalidate_multicast_coverage() noexcept
     window_.multicast_at_us = {};
 }
 void ReceiveProgress::arm_multicast_coverage(
-    std::uint64_t begin, std::uint64_t origin) noexcept
+    std::uint64_t begin, std::uint64_t origin, std::uint64_t revision) noexcept
 {
     if (!state_.valid || begin < origin)
         return;
     const auto first = begin - origin;
     if (first > UINT64_MAX - capacity
-        || (window_.armed && window_.first == first))
+        || (window_.armed && revision <= window_.revision))
         return;
-    window_ = {.first = first, .armed = true};
+    window_ = {.first = first, .revision = revision, .armed = true};
     for (std::size_t i = 0; i < capacity; ++i) {
         const auto& entry = entries_[(first + i) % capacity];
         if (entry.occupied && entry.position == first + i
@@ -50,11 +50,12 @@ void ReceiveProgress::note_window(std::uint64_t p, std::uint64_t at) noexcept
 {
     if (!window_.armed || p < window_.first || p - window_.first >= capacity)
         return;
-    const auto bit = std::uint64_t {1} << (p - window_.first);
+    const auto index = static_cast<std::size_t>(p - window_.first);
+    const auto bit = std::uint64_t {1} << index;
     if (window_.covered & bit)
         return;
     window_.covered |= bit;
-    window_.multicast_at_us[p - window_.first] = at;
+    window_.multicast_at_us[index] = at;
 }
 void ReceiveProgress::sync_floor(SequenceNumber s) noexcept
 {
@@ -149,7 +150,8 @@ void ReceiveProgress::receive(
         .note(*pos, at);
 }
 std::optional<MulticastCoverage> ReceiveProgress::coverage(std::uint64_t begin,
-    std::uint64_t through, std::uint64_t origin) const noexcept
+    std::uint64_t through, std::uint64_t origin,
+    std::uint64_t revision) const noexcept
 {
     if (!state_.valid || begin < origin || through <= begin
         || through - begin > capacity || !state_.all.observed)
@@ -158,10 +160,10 @@ std::optional<MulticastCoverage> ReceiveProgress::coverage(std::uint64_t begin,
     if (last > state_.all.next)
         return {};
     MulticastCoverage result {UINT64_MAX, 0};
-    if (window_.armed && first >= window_.first
+    if (window_.armed && window_.revision == revision && first >= window_.first
         && last - window_.first <= capacity) {
         for (auto p = first; p < last; ++p) {
-            const auto i = p - window_.first;
+            const auto i = static_cast<std::size_t>(p - window_.first);
             if (!(window_.covered & (std::uint64_t {1} << i)))
                 return {};
             result.first_at_us =

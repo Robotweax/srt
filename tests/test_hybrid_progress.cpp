@@ -165,11 +165,11 @@ TEST(
     p.receive(a, true, hp::DataPath::unicast, 100);
     p.receive(a, false, hp::DataPath::multicast, 110);
     p.receive(b, true, hp::DataPath::multicast, 120);
-    REQUIRE(p.coverage(1000, 1002, 1000));
+    REQUIRE(p.coverage(1000, 1002, 1000, 2));
     const auto before = p.snapshot(1000);
     REQUIRE(before);
     p.invalidate_multicast_coverage();
-    REQUIRE(!p.coverage(1000, 1002, 1000));
+    REQUIRE(!p.coverage(1000, 1002, 1000, 2));
     const auto after = p.snapshot(1000);
     REQUIRE(after);
     REQUIRE_EQ(after->all.next, before->all.next);
@@ -178,9 +178,9 @@ TEST(
     REQUIRE_EQ(after->unicast.next, before->unicast.next);
     REQUIRE_EQ(after->unique_packets, before->unique_packets);
     p.receive(a, false, hp::DataPath::multicast, 200);
-    REQUIRE(!p.coverage(1000, 1002, 1000));
+    REQUIRE(!p.coverage(1000, 1002, 1000, 2));
     p.receive(b, false, hp::DataPath::multicast, 210);
-    const auto fresh = p.coverage(1000, 1002, 1000);
+    const auto fresh = p.coverage(1000, 1002, 1000, 2);
     REQUIRE(fresh);
     REQUIRE_EQ(fresh->first_at_us, 200U);
     REQUIRE_EQ(fresh->last_at_us, 210U);
@@ -200,40 +200,45 @@ TEST(hybrid_progress_armed_window_keeps_coverage_after_cache_eviction)
     for (std::uint32_t i = 0; i < 20; ++i)
         deliver(i, true);
     // Overlap commit at B=10 is learned while B is still cached.
-    p.arm_multicast_coverage(1010, 1000);
+    p.arm_multicast_coverage(1010, 1000, 2);
     for (std::uint32_t i = 20; i < 90; ++i)
         deliver(i, i != 60);
     // Reception is now 80 positions past B; the window is still proven.
-    const auto c = p.coverage(1010, 1042, 1000);
+    const auto c = p.coverage(1010, 1042, 1000, 2);
     REQUIRE(c);
     REQUIRE_EQ(c->first_at_us, 1'010'300U);
     REQUIRE_EQ(c->last_at_us, 1'041'300U);
-    REQUIRE(p.coverage(1012, 1020, 1000));
+    REQUIRE(p.coverage(1012, 1020, 1000, 2));
     // Outside the armed window the bounded cache still decides.
-    REQUIRE(!p.coverage(1009, 1020, 1000));
-    REQUIRE(!p.coverage(1010, 1043, 1000));
-    REQUIRE(p.coverage(1060, 1062, 1000) == std::nullopt);
-    REQUIRE(p.coverage(1061, 1090, 1000));
+    REQUIRE(!p.coverage(1009, 1020, 1000, 2));
+    REQUIRE(!p.coverage(1010, 1043, 1000, 2));
+    REQUIRE(p.coverage(1060, 1062, 1000, 2) == std::nullopt);
+    REQUIRE(p.coverage(1061, 1090, 1000, 2));
     // Re-arming the same boundary keeps the evidence; a hole stays a hole.
-    p.arm_multicast_coverage(1010, 1000);
-    REQUIRE(p.coverage(1010, 1042, 1000));
+    p.arm_multicast_coverage(1010, 1000, 2);
+    REQUIRE(p.coverage(1010, 1042, 1000, 2));
+    p.arm_multicast_coverage(1020, 1000, 1);
+    p.arm_multicast_coverage(1020, 1000, 2);
+    REQUIRE(p.coverage(1010, 1042, 1000, 2));
+    REQUIRE(!p.coverage(1010, 1042, 1000, 1));
+    REQUIRE(!p.coverage(1010, 1042, 1000, 3));
     hp::ReceiveProgress q(SequenceNumber {0});
-    q.arm_multicast_coverage(1000, 1000);
+    q.arm_multicast_coverage(1000, 1000, 2);
     for (std::uint32_t i = 0; i < 60; ++i) {
         q.receive(packet(i), true, hp::DataPath::unicast, 100 + i);
         if (i != 5)
             q.receive(packet(i), false, hp::DataPath::multicast, 200 + i);
     }
-    REQUIRE(!q.coverage(1000, 1032, 1000));
-    REQUIRE(q.coverage(1006, 1032, 1000));
+    REQUIRE(!q.coverage(1000, 1032, 1000, 2));
+    REQUIRE(q.coverage(1006, 1032, 1000, 2));
     // Membership loss clears the window; old copies cannot prove it again.
     p.invalidate_multicast_coverage();
-    REQUIRE(!p.coverage(1010, 1042, 1000));
+    REQUIRE(!p.coverage(1010, 1042, 1000, 2));
     // Without arming, eviction still refuses the window (existing bound).
     hp::ReceiveProgress r(SequenceNumber {0});
     for (std::uint32_t i = 0; i < 90; ++i) {
         r.receive(packet(i), true, hp::DataPath::unicast, 100 + i);
         r.receive(packet(i), false, hp::DataPath::multicast, 200 + i);
     }
-    REQUIRE(!r.coverage(1010, 1042, 1000));
+    REQUIRE(!r.coverage(1010, 1042, 1000, 2));
 }

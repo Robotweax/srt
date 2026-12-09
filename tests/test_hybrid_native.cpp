@@ -1451,6 +1451,53 @@ TEST(hybrid_auto_return_proves_coverage_when_reception_passes_cache_first)
     REQUIRE_EQ(s.operations, 1U);
     REQUIRE_EQ(s.multicast_admitted, 1U);
 }
+TEST(hybrid_return_keeps_coverage_while_overlap_reply_waits_for_bridge)
+{
+    for (const auto kind :
+        {h::Kind::delivery_commit, h::Kind::delivery_status}) {
+        AutomaticReturnFixture f;
+        f.candidate();
+        f.controller->pump();
+        f.step();
+        REQUIRE_EQ(f.requests.back().kind, h::Kind::multicast_ready);
+        const auto boundary = 1234 + f.offset;
+        const auto reply_at = f.p.clock->value.load();
+        REQUIRE_EQ(f.p.l->send(f.response(kind, 2, h::Mode::overlap, boundary),
+                       reply_at + 1000),
+            h::NativeService::Admission::accepted);
+        f.p.l->pump_for_testing();
+        f.p.deliver(f.p.lt, f.p.c);
+        f.p.c->pump_for_testing();
+        REQUIRE(f.p.c->snapshot().events > 0U);
+        REQUIRE_EQ(f.receiver->snapshot().mode, h::Mode::unicast);
+
+        // Matched copies advance the exact cache while the accepted reply
+        // waits for the bridge to confirm it.
+        for (unsigned i = 0; i < 40; ++i) {
+            ++f.p.clock->value;
+            const auto sequence = static_cast<std::uint32_t>(42 + f.offset++);
+            const auto at = f.p.clock->value.load();
+            compat::HybridAutomaticTestAccess::multicast(
+                f.runtime, f.p.c, sequence, at, false);
+            compat::HybridAutomaticTestAccess::multicast(
+                f.runtime, f.p.c, sequence, at, true);
+        }
+        REQUIRE(!f.receiver->coverage_proof(boundary + 8, 100));
+        f.receiver->pump();
+        const auto state = f.receiver->snapshot();
+        REQUIRE(state.fresh);
+        REQUIRE(state.has_commit);
+        REQUIRE_EQ(state.mode, h::Mode::overlap);
+        REQUIRE_EQ(state.commit_position, boundary);
+        const auto proof = f.receiver->coverage_proof(boundary + 8, 100);
+        REQUIRE(proof);
+        REQUIRE_EQ(proof->revision, 2U);
+        REQUIRE_EQ(proof->boundary, boundary);
+        REQUIRE_EQ(proof->through, boundary + 8);
+        REQUIRE_EQ(proof->observed_at_us, reply_at + 8);
+        REQUIRE_EQ(proof->interval_us, 7U);
+    }
+}
 TEST(hybrid_auto_return_sparse_high_water_does_not_prove_contiguous_coverage)
 {
     AutomaticReturnFixture f;
