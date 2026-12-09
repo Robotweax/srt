@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        Robotweax Transport library
 License:        MIT
 URL:            https://github.com/Robotweax/transport
-Source0:        https://github.com/Robotweax/transport/archive/e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz
+Source0:        https://github.com/Robotweax/transport/archive/31c0293bb99a0a25e6ff5ee3a71ed259913b56ab.tar.gz
 BuildRequires:  cmake
 BuildRequires:  gcc-c++
 BuildRequires:  openssl-devel >= 3.0
@@ -24,7 +24,7 @@ Headers, CMake target and pkg-config metadata for Robotweax Transport.
 Consumers explicitly select this provider at build time.
 
 %prep
-%autosetup -n transport-e90ac55355ab9272f9624d4ec8dd6fef808e39ee
+%autosetup -n transport-31c0293bb99a0a25e6ff5ee3a71ed259913b56ab
 
 %build
 %cmake \
