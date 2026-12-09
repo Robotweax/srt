@@ -659,6 +659,9 @@ public:
     using NowFunction = std::uint64_t (*)(void*) noexcept;
     using ReceivePopHook = void (*)(void*) noexcept;
     using CloseRetryHook = void (*)(void*) noexcept;
+    // Returns false to reject source or reconstructed DATA after FEC.
+    using FecPacketHook = bool (*)(
+        void*, SequenceNumber, bool reconstructed) noexcept;
 
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     struct LiveAg1 {
@@ -773,6 +776,8 @@ public:
         // Never installed by the public API.
         CloseRetryHook close_retry_hook_for_testing = nullptr;
         void* close_retry_context_for_testing = nullptr;
+        FecPacketHook fec_packet_hook_for_testing = nullptr;
+        void* fec_packet_context_for_testing = nullptr;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         std::optional<LiveAg1> live_ag1 {};
 #endif
@@ -792,7 +797,11 @@ public:
         const hybrid::NativeService*, std::uint64_t epoch) const noexcept;
     [[nodiscard]] std::optional<hybrid::MulticastCoverage>
     hybrid_multicast_coverage(const hybrid::NativeService*, std::uint64_t begin,
-        std::uint64_t through, std::uint64_t origin) const noexcept;
+        std::uint64_t through, std::uint64_t origin,
+        std::uint64_t revision) const noexcept;
+    void hybrid_arm_multicast_coverage(const hybrid::NativeService*,
+        std::uint64_t begin, std::uint64_t origin,
+        std::uint64_t revision) noexcept;
 #endif
 
     [[nodiscard]] MessageIoResult queue_message(
@@ -1461,6 +1470,8 @@ private:
     void* receive_pop_context_for_testing_ = nullptr;
     CloseRetryHook close_retry_hook_for_testing_ = nullptr;
     void* close_retry_context_for_testing_ = nullptr;
+    FecPacketHook fec_packet_hook_for_testing_ = nullptr;
+    void* fec_packet_context_for_testing_ = nullptr;
     const std::size_t peer_flow_window_ceiling_;
     std::size_t flow_window_packets_ = 1;
     int system_error_ = 0;

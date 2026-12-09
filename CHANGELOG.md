@@ -6,9 +6,23 @@ version returned by `srt_getversion()`.
 
 ## 0.4.0 (unreleased)
 
-- Experimental hybrid control: a membership owner whose recovery budget is
-  exhausted now keeps reporting `exhausted` instead of switching to `expired`
-  once its last join deadline passes.
+- Experimental hybrid control: membership snapshots report `exhausted`
+  immediately when a membership is lost after its recovery budget is spent.
+  Initial join expiry is measured from the first pump.
+- Experimental hybrid control: automatic return from unicast to multicast
+  keeps multicast coverage for the overlap boundary after the exact-copy
+  cache advances. Recording starts when the native service accepts the
+  authenticated overlap reply, before the receiver bridge drains it. The
+  bridge still confirms the matching overlap revision before using the proof.
+- Experimental hybrid control: the event queue retains the latest valid peer
+  report and coalesces retries of requests still waiting in the queue. Return
+  retries carrying the same proof can coalesce across serials. This leaves
+  room for other control events when the peer reports or retries quickly.
+- FEC: when the receiver rejects a source or reconstructed packet and the
+  connection remains open, it continues processing the other reconstructions.
+  With `arq:onreq`, the receiver can request retransmission of the rejected
+  packet and of losses the decoder reports as irrecoverable. With
+  `arq:never`, the receiver still suppresses retransmission requests.
 - Experimental UDP segmentation (`UDP_SEGMENT`): a segmentation refusal
   pauses segmented sends to the affected destination for 60 seconds. For
   `EMSGSIZE` and `EINVAL`, smaller segments can still use segmentation.
