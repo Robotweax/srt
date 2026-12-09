@@ -11877,7 +11877,7 @@ TEST(ag1_commit_after_a_long_pending_phase_is_not_idle)
 
 namespace {
 // Shapes the caller's DATA by message index (0 = position 1). Indices in
-// [lost_first, held_first) never arrive, nor does any DROPREQ before
+// [lost_first, held_first) never arrive. DROPREQs are held until
 // release_drop_requests(). Indices in [held_first, last) are held back until
 // release_data(). The last index passes at once, so it reaches the receiver
 // beyond its window with the buffer empty; release_data() sends it again.
@@ -11887,10 +11887,11 @@ struct LifetimeTailHold {
     std::mutex mutex;
     std::optional<std::uint32_t> first_sequence;
     std::vector<std::vector<std::byte>> held;
+    std::vector<std::vector<std::byte>> held_drops;
     std::vector<std::byte> last_copy;
     IpEndpoint peer {};
-    bool holding = true;
-    std::atomic<bool> last_sent {false};
+    bool holding_drops = true;
+    bool holding_data = true;
 
     LifetimeTailHold(
         SRTSOCKET socket, unsigned lost, unsigned hold, unsigned final_index)
@@ -11925,40 +11926,55 @@ struct LifetimeTailHold {
             const auto index = (sequence - *test.first_sequence) & 0x7fff'ffffU;
             if (index >= test.lost_first && index < test.held_first)
                 return {.bytes_transferred = bytes.size()};
-            if (index >= test.held_first && index < test.last && test.holding) {
+            if (index >= test.held_first && index < test.last
+                && test.holding_data) {
                 test.held.emplace_back(bytes.begin(), bytes.end());
                 return {.bytes_transferred = bytes.size()};
             }
-            if (index == test.last && test.last_copy.empty()) {
+            if (index == test.last && test.holding_data) {
+                if (!test.last_copy.empty())
+                    return {.bytes_transferred = bytes.size()};
                 test.last_copy.assign(bytes.begin(), bytes.end());
-                test.last_sent.store(true);
             }
-        } else if (packet && packet.packet.kind == PacketKind::control
-            && packet.packet.control.type == ControlType::drop_request
-            && test.holding) {
-            return {.bytes_transferred = bytes.size()};
+        } else if (packet && packet.packet.kind == PacketKind::control) {
+            if (packet.packet.control.type == ControlType::shutdown)
+                return {.bytes_transferred = bytes.size()};
+            if (packet.packet.control.type == ControlType::drop_request
+                && test.holding_drops) {
+                test.held_drops.emplace_back(bytes.begin(), bytes.end());
+                return {.bytes_transferred = bytes.size()};
+            }
         }
         return test.channel->socket.send_to(bytes, peer);
     }
-    // Lets the caller's next DROPREQ (its answer to a NAK) through.
-    void release_drop_requests()
+    bool release_drop_requests()
     {
         std::lock_guard lock(mutex);
-        holding = false;
+        holding_drops = false;
+        for (const auto& bytes : held_drops) {
+            if (channel->socket.send_to(bytes, peer).bytes_transferred
+                != bytes.size())
+                return false;
+        }
+        return true;
     }
     // Sends the held DATA, in order, then the last packet once more.
-    void release_data()
+    bool release_data()
     {
         std::lock_guard lock(mutex);
-        for (const auto& bytes : held)
-            (void)channel->socket.send_to(bytes, peer);
-        if (!last_copy.empty())
-            (void)channel->socket.send_to(last_copy, peer);
+        holding_data = false;
+        for (const auto& bytes : held) {
+            if (channel->socket.send_to(bytes, peer).bytes_transferred
+                != bytes.size())
+                return false;
+        }
+        return !last_copy.empty()
+            && channel->socket.send_to(last_copy, peer).bytes_transferred
+            == last_copy.size();
     }
 };
-} // namespace
 
-TEST(ag1_key_lifetime_receiver_waits_for_the_tail_beyond_its_window)
+void exercise_ag1_tail_beyond_window(bool discard_tail)
 {
     // The receiver keeps 32 packets. The caller's packets 11 to 42 are lost
     // and dropped by the caller as too late, and its DROPREQs are lost too,
@@ -11976,6 +11992,16 @@ TEST(ag1_key_lifetime_receiver_waits_for_the_tail_beyond_its_window)
     auto member =
         connect_lifetime_member(listener, listener.sockets.caller, true, {});
     const auto group = member.snapshot.listener_group_socket;
+    const auto member_socket = member.snapshot.member_socket;
+    const auto record = compat::SocketRegistry::instance().find(member_socket);
+    REQUIRE(record);
+    std::shared_ptr<compat::ConnectionRuntime> receiver;
+    {
+        std::lock_guard lock(record->mutex);
+        receiver = record->runtime;
+    }
+    REQUIRE(receiver);
+    const auto initial_sequence = receiver->receive_floor_sequence();
     LifetimeTailHold hold(member.caller, before, before + window, last);
     REQUIRE_EQ(lifetime_send(member.caller, before), before);
     auto delivered =
@@ -11989,37 +12015,48 @@ TEST(ag1_key_lifetime_receiver_waits_for_the_tail_beyond_its_window)
     REQUIRE_EQ(lifetime_send(member.caller, tail, before + window), tail);
     REQUIRE(lifetime_wait(
         [&] {
-            return hold.last_sent.load();
+            return lifetime_remaining(member_socket) == 0;
         },
         std::chrono::milliseconds(2'000)));
-    SRT_TRACEBSTATS stats {};
-    REQUIRE_EQ(srt_bstats(member.caller, &stats, 0), 0);
-    REQUIRE(stats.pktSndDropTotal >= static_cast<int>(window));
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    const auto reason_before_release = lifetime_member_reason(member);
-    // The receiver NAKs 11 to 42; the caller answers with a DROPREQ, which
-    // now passes and moves the window to 43. Then 43 to 48 arrive.
-    hold.release_drop_requests();
-    (void)lifetime_wait(
+    REQUIRE_EQ(
+        receiver->receive_floor_sequence(), initial_sequence.advanced(before));
+    REQUIRE(!receiver->has_buffered_receive_data());
+    // Drive the drain check after the first copy was processed and before
+    // either drops or held DATA can advance the receive cursor.
+    (void)receiver->poll();
+    REQUIRE_EQ(
+        lifetime_member_reason(member), ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
+
+    REQUIRE(hold.release_drop_requests());
+    REQUIRE(lifetime_wait(
         [&] {
-            SRT_TRACEBSTATS r {};
-            return srt_bstats(member.snapshot.member_socket, &r, 0) == 0
-                && r.pktRcvDropTotal >= static_cast<int>(window);
+            return receiver->receive_floor_sequence()
+                == initial_sequence.advanced(before + window);
         },
-        std::chrono::milliseconds(1'000));
-    hold.release_data();
+        std::chrono::milliseconds(2'000)));
+
+    if (discard_tail) {
+        // Retire this member's missing tail as the group would when its
+        // read cursor reaches the corresponding position on another member.
+        // Leave the terminal DATA retransmissions and SHUTDOWN held back.
+        const auto next = initial_sequence.advanced(last + 1U);
+        REQUIRE(receiver->discard_received_before(next));
+        REQUIRE_EQ(receiver->receive_floor_sequence(), next);
+        (void)receiver->poll();
+        const auto events =
+            lifetime_take_ended(listener, std::chrono::milliseconds(500));
+        REQUIRE_EQ(events.size(), std::size_t {1});
+        REQUIRE_EQ(
+            events[0].reason, ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
+        (void)srt_close(group);
+        return;
+    }
+    REQUIRE(hold.release_data());
     const auto rest =
         lifetime_receive(listener, group, std::chrono::milliseconds(700));
     delivered.insert(delivered.end(), rest.begin(), rest.end());
     const auto events =
         lifetime_take_ended(listener, std::chrono::milliseconds(2'500));
-    std::fprintf(stderr,
-        "[KEY_LIFETIME] {\"run\":\"tail_beyond_window\","
-        "\"reason_before_release\":%d,\"delivered\":%zu,\"events\":%zu,"
-        "\"event_reason\":%d}\n",
-        reason_before_release, delivered.size(), events.size(),
-        events.empty() ? -1 : events[0].reason);
-    REQUIRE_EQ(reason_before_release, ROBOTWEAX_SRT_PRIVATE_AG1_END_NONE);
     std::vector<unsigned> expected;
     for (unsigned i = 0; i < before; ++i)
         expected.push_back(i);
@@ -12029,6 +12066,17 @@ TEST(ag1_key_lifetime_receiver_waits_for_the_tail_beyond_its_window)
     REQUIRE_EQ(events.size(), std::size_t {1});
     REQUIRE_EQ(events[0].reason, ROBOTWEAX_SRT_PRIVATE_AG1_END_KEY_LIFETIME);
     (void)srt_close(group);
+}
+} // namespace
+
+TEST(ag1_key_lifetime_receiver_waits_for_the_tail_beyond_its_window)
+{
+    exercise_ag1_tail_beyond_window(false);
+}
+
+TEST(ag1_key_lifetime_receiver_ends_when_the_group_discards_the_final_position)
+{
+    exercise_ag1_tail_beyond_window(true);
 }
 
 TEST(ag1_post_m3_km_wait_is_capped_separately)

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <optional>
 #include <memory>
 #include <vector>
 
@@ -45,6 +46,8 @@ public:
     // Before the member is offered: where its "ended" event goes.
     void bind_watch(const std::shared_ptr<PreparedWatch>& watch) noexcept;
     [[nodiscard]] std::uint64_t published_generation() const noexcept;
+    [[nodiscard]] std::optional<Clock::time_point>
+    committed_at() const noexcept;
     [[nodiscard]] bool accepts_receipt(
         std::uint64_t generation, Clock::time_point ingress
 #ifdef ROBOTWEAX_SRT_AG1_R6_FIXTURES
