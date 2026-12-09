@@ -1,9 +1,9 @@
 class RobotweaxSrt < Formula
   desc "Robotweax Secure Reliable Transport"
   homepage "https://github.com/Robotweax/srt"
-  url "https://github.com/Robotweax/srt/archive/9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69.tar.gz"
-  version "0.3.7"
-  sha256 "2acadb8aa1c2d57d6f0cdbb20923080ca2cbd2f5499d95847b5c2adbc2a6fb61"
+  url "https://github.com/Robotweax/srt/archive/e90ac55355ab9272f9624d4ec8dd6fef808e39ee.tar.gz"
+  version "0.4.0"
+  sha256 "000792aa27b3381778873511aaeb2f13d2f039eaee4779884585b226cb070891"
   license "MIT"
 
   depends_on "cmake" => :build

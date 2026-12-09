@@ -1,3 +1,10 @@
+robotweax-srt (0.4.0-1) resolute; urgency=medium
+
+  * Package Robotweax SRT 0.4.0 from the frozen source commit.
+  * Install the ABI 0.4 runtime as librobotweax-srt0.4.
+
+ -- Robotweax GmbH <srtpioneer@proton.me>  Wed, 09 Dec 2026 14:00:00 +0100
+
 robotweax-srt (0.3.7-1) resolute; urgency=medium
 
   * Package Robotweax SRT 0.3.7 from the tagged commit.
