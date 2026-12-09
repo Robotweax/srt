@@ -53,7 +53,7 @@ class WindowsSdkTests(unittest.TestCase):
         self.assertIn("if: matrix.platform == 'Arm64'", build)
         self.assertIn(f'name: {artifact}', build)
         self.assertIn(f'name: {artifact}', runtime)
-        self.assertIn('needs: build', runtime)
+        self.assertIn('needs: [validate, build]', runtime)
         self.assertIn('runs-on: windows-11-arm', runtime)
         self.assertIn("$env:RUNNER_ARCH -ne 'ARM64'", runtime)
         self.assertIn('backend: [openssl, bcrypt]', runtime)
@@ -61,7 +61,7 @@ class WindowsSdkTests(unittest.TestCase):
         self.assertIn("@('consumer.exe', 'sdk-consumer.exe')", runtime)
         self.assertIn('if ($LASTEXITCODE -ne 0)', runtime)
         installer = workflow.split('\n  installer:\n', 1)[1].split('\n  coexistence:\n', 1)[0]
-        self.assertIn('needs: [build, arm64-runtime]', installer)
+        self.assertIn('needs: [validate, build, arm64-runtime]', installer)
         signing = workflow.split('\n  sign:\n', 1)[1].split('\n  release-draft:\n', 1)[0]
         self.assertIn('needs: [validate, rebuild, rebuild-arm64-runtime]', signing)
         rebuilt_arm64 = workflow.split('\n  rebuild-arm64-runtime:\n', 1)[1]
@@ -78,12 +78,43 @@ class WindowsSdkTests(unittest.TestCase):
         self.assertIn('arm64-runtime-artifact-id: ${{ steps.upload_arm64_probes.outputs.artifact-id }}', qualification)
         self.assertNotIn('environment:', qualification)
         runtime = workflow.split('\n  rebuild-arm64-runtime:\n', 1)[1]
-        self.assertIn('needs: [rebuild, rebuild-qualification]', runtime)
+        self.assertIn('needs: [validate, rebuild, rebuild-qualification]', runtime)
         self.assertIn('!cancelled() &&', runtime)
         self.assertIn("needs.rebuild-qualification.result == 'success'", runtime)
         self.assertIn('needs.rebuild.outputs.arm64-runtime-artifact-id || needs.rebuild-qualification.outputs.arm64-runtime-artifact-id', runtime)
         for variants in ("@('openssl', 'bcrypt')", "@('Debug', 'Release')", "@('consumer.exe', 'sdk-consumer.exe')"):
             self.assertIn(variants, runtime)
+
+    def test_tag_signing_ignores_only_the_skipped_unsigned_rebuild(self):
+        workflow = (ROOT / '.github/workflows/windows-sdk.yml').read_text()
+        signing = workflow.split('\n  sign:\n', 1)[1].split('\n  release-draft:\n', 1)[0]
+        condition = signing.split('if: >-', 1)[1].split('needs:', 1)[0]
+        self.assertIn('!cancelled() &&', condition)
+        for job in ('validate', 'rebuild', 'rebuild-arm64-runtime'):
+            self.assertIn(f"needs.{job}.result == 'success'", condition)
+        draft = workflow.split('\n  release-draft:\n', 1)[1].split('\n  rebuild-arm64-runtime:\n', 1)[0]
+        self.assertIn('!cancelled() &&', draft)
+        self.assertIn("needs.sign.result == 'success'", draft)
+        self.assertIn("needs.validate.outputs.tag != ''", draft)
+        gate = workflow.split('\n  release-gate:\n', 1)[1]
+        self.assertIn('needs: release-draft', gate)
+        self.assertIn('test "$DRAFT_RESULT" = success', gate)
+
+    def test_recovery_binds_signing_to_the_frozen_tag_source(self):
+        workflow = (ROOT / '.github/workflows/windows-sdk.yml').read_text()
+        validate = workflow.split('\n  validate:\n', 1)[1].split('\n  build:\n', 1)[0]
+        self.assertIn('"$GITHUB_REF" != refs/heads/main', validate)
+        self.assertIn('"$SIGN_REQUESTED" != true || "$QUALIFY_REBUILD" == true', validate)
+        self.assertIn("echo 'Tag recovery requires a signing dispatch on main' >&2\n              exit 1", validate)
+        self.assertIn('git rev-parse --verify "refs/tags/${tag}^{tag}"', validate)
+        self.assertIn('git rev-parse --verify "refs/tags/${tag}^{commit}"', validate)
+        self.assertIn('git merge-base --is-ancestor "$revision" refs/remotes/origin/main', validate)
+        self.assertIn('--commit "$revision" --object "$tag_object"', validate)
+        self.assertIn('git checkout --detach "$revision"', validate)
+        signing = workflow.split('\n  sign:\n', 1)[1].split('\n  release-draft:\n', 1)[0]
+        self.assertIn('ref: ${{ needs.validate.outputs.revision }}', signing)
+        self.assertIn('$env:SDK_VERSION $env:SOURCE_REVISION $env:GITHUB_RUN_ID', signing)
+        self.assertLess(signing.index('--object "$TAG_OBJECT"'), signing.index('uses: azure/login@'))
 
     def test_msvc_crypto_configurations_are_explicit(self):
         script = (ROOT / 'packaging/windows/build-sdk.ps1').read_text()
@@ -119,7 +150,7 @@ class WindowsSdkTests(unittest.TestCase):
         self.assertNotIn('id-token:', rebuild)
         self.assertNotIn('download-artifact', rebuild)
         self.assertNotIn('actions/cache', rebuild)
-        self.assertIn('ref: ${{ github.sha }}', rebuild)
+        self.assertIn('ref: ${{ needs.validate.outputs.revision }}', rebuild)
         self.assertIn('rebuild-installers.ps1', rebuild)
         self.assertIn('overwrite: false', rebuild)
         self.assertIn('artifact-ids: ${{ needs.rebuild.outputs.artifact-id }}', signing)

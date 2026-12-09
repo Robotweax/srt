@@ -47,4 +47,4 @@ class ReleaseTagTests(unittest.TestCase):
         self.assertLess(first, create)
         self.assertLess(create, second)
         self.assertLess(second, upload)
-        self.assertIn('--object "$tag_object"', step)
+        self.assertEqual(step.count('--commit "$SOURCE_REVISION" --object "$TAG_OBJECT"'), 2)

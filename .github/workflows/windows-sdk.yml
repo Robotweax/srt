@@ -10,6 +10,10 @@ on:
         description: 'Qualify the unsigned rebuild and run its consumers on native ARM64'
         type: boolean
         default: false
+      recovery_tag:
+        description: 'Existing annotated release tag to recover (main with sign enabled)'
+        type: string
+        default: ''
   push:
     tags: ['v*']
   pull_request:
@@ -25,20 +29,64 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      revision: ${{ steps.source.outputs.revision }}
+      tag: ${{ steps.source.outputs.tag }}
+      tag_object: ${{ steps.source.outputs.tag_object }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Validate release tag
+      - name: Select and pin the SDK source
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECOVERY_TAG: ${{ inputs.recovery_tag }}
+          SIGN_REQUESTED: ${{ inputs.sign }}
+          QUALIFY_REBUILD: ${{ inputs.qualify_rebuild }}
+        run: |
+          set -euo pipefail
+          revision="$GITHUB_SHA"
+          tag=
+          tag_object=
+          if [[ -n "$RECOVERY_TAG" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ||
+                  "$SIGN_REQUESTED" != true || "$QUALIFY_REBUILD" == true ]]; then
+              echo 'Tag recovery requires a signing dispatch on main' >&2
+              exit 1
+            fi
+            tag="$RECOVERY_TAG"
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+            tag_object=$(git rev-parse --verify "refs/tags/${tag}^{tag}")
+            revision=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              test "$revision" = "$GITHUB_SHA"
+            fi
+            git merge-base --is-ancestor "$revision" refs/remotes/origin/main
+            python tools/verify_release_tag.py --repo "$GITHUB_REPOSITORY" --tag "$tag" --commit "$revision" --object "$tag_object"
+            git checkout --detach "$revision"
+          fi
+          {
+            echo "revision=$revision"
+            echo "tag=$tag"
+            echo "tag_object=$tag_object"
+          } >> "$GITHUB_OUTPUT"
+      - name: Validate release version
         id: version
         shell: pwsh
         env:
           SIGN_REQUESTED: ${{ inputs.sign }}
           QUALIFY_REBUILD: ${{ inputs.qualify_rebuild }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
         run: |
           $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(robotweax_srt VERSION ([0-9.]+)').Groups[1].Value
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid CMake project version' }
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag must match the CMake project version exactly' }
+          if ($env:RELEASE_TAG -and $env:RELEASE_TAG -cne "v$version") { throw 'Tag must match the CMake project version exactly' }
           if ($env:SIGN_REQUESTED -eq 'true' -and $env:QUALIFY_REBUILD -eq 'true') { throw 'Choose either unsigned recipe qualification or protected signing' }
           if ($env:SIGN_REQUESTED -eq 'true' -and $env:GITHUB_REF -cne 'refs/heads/main') { throw 'Manual signing requires main' }
           "version=$version" >> $env:GITHUB_OUTPUT
@@ -70,6 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.validate.outputs.revision }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: matrix.backend == 'openssl'
@@ -106,7 +155,7 @@ jobs:
           retention-days: 7
   arm64-runtime:
     name: Native ARM64 SDK consumers (${{ matrix.backend }}, ${{ matrix.configuration }})
-    needs: build
+    needs: [validate, build]
     runs-on: windows-11-arm
     timeout-minutes: 10
     strategy:
@@ -124,10 +173,11 @@ jobs:
         env:
           SDK_CONFIGURATION: ${{ matrix.configuration }}
           SDK_CRYPTO_BACKEND: ${{ matrix.backend }}
+          SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
         run: |
           if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Native ARM64 runner required' }
           $build = Get-Content -Raw probes/build.json | ConvertFrom-Json
-          if ($build.source -ne $env:GITHUB_SHA -or $build.platform -ne 'Arm64' -or
+          if ($build.source -ne $env:SOURCE_REVISION -or $build.platform -ne 'Arm64' -or
               $build.configuration -ne $env:SDK_CONFIGURATION -or
               $build.crypto_backend -ne $env:SDK_CRYPTO_BACKEND) {
             throw 'Unexpected SDK probe provenance'
@@ -138,7 +188,7 @@ jobs:
             Write-Host "Passed $exe on native ARM64 ($env:SDK_CRYPTO_BACKEND, $env:SDK_CONFIGURATION, $($build.source))"
           }
   installer:
-    needs: [build, arm64-runtime]
+    needs: [validate, build, arm64-runtime]
     runs-on: windows-latest
     timeout-minutes: 10
     strategy:
@@ -150,6 +200,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.validate.outputs.revision }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -220,6 +271,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.validate.outputs.revision }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -234,9 +286,10 @@ jobs:
         shell: pwsh
         env:
           SDK_VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
         run: |
           . ./packaging/windows/signing.ps1
-          $record = Get-SdkInstallerProvenance installers $env:SDK_VERSION $env:GITHUB_SHA $env:GITHUB_RUN_ID
+          $record = Get-SdkInstallerProvenance installers $env:SDK_VERSION $env:SOURCE_REVISION $env:GITHUB_RUN_ID
           "json=$($record | ConvertTo-Json -Compress -Depth 5)" >> $env:GITHUB_OUTPUT
   rebuild-qualification:
     # Unsigned qualification exercises the same rebuild and ARM64 probes as
@@ -263,7 +316,8 @@ jobs:
         shell: pwsh
         env:
           SDK_VERSION: ${{ needs.validate.outputs.version }}
-        run: ./packaging/windows/rebuild-installers.ps1 -Revision $env:GITHUB_SHA -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"
+          SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
+        run: ./packaging/windows/rebuild-installers.ps1 -Revision $env:SOURCE_REVISION -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"
       - name: Test independently rebuilt installers
         shell: pwsh
         run: ./packaging/windows/test-installers.ps1 -Installers rebuilt-installers
@@ -282,6 +336,8 @@ jobs:
       (github.event_name == 'push' && github.ref_type == 'tag') ||
       (github.event_name == 'workflow_dispatch' && inputs.sign && github.ref == 'refs/heads/main')
     needs: [validate, coexistence]
+    env:
+      SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
     runs-on: windows-latest
     timeout-minutes: 180
     environment: windows-release-signing
@@ -294,7 +350,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.validate.outputs.revision }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -310,7 +366,7 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Rebuild requires a commit on main history' }
-          ./packaging/windows/rebuild-installers.ps1 -Revision $env:GITHUB_SHA -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"
+          ./packaging/windows/rebuild-installers.ps1 -Revision $env:SOURCE_REVISION -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"
       - name: Test the rebuilt unsigned pair
         shell: pwsh
         run: ./packaging/windows/test-installers.ps1 -Installers rebuilt-installers
@@ -321,7 +377,7 @@ jobs:
           SDK_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           . ./packaging/windows/signing.ps1
-          $record = Get-SdkInstallerProvenance rebuilt-installers $env:SDK_VERSION $env:GITHUB_SHA $env:GITHUB_RUN_ID
+          $record = Get-SdkInstallerProvenance rebuilt-installers $env:SDK_VERSION $env:SOURCE_REVISION $env:GITHUB_RUN_ID
           "json=$($record | ConvertTo-Json -Compress -Depth 5)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
@@ -340,9 +396,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   sign:
+    # The unsigned-only rebuild is skipped on signed runs. Check the actual
+    # protected dependencies so that a skipped ancestor cannot suppress signing.
     if: >-
-      (github.event_name == 'push' && github.ref_type == 'tag') ||
-      (github.event_name == 'workflow_dispatch' && inputs.sign && github.ref == 'refs/heads/main')
+      !cancelled() &&
+      needs.validate.result == 'success' &&
+      needs.rebuild.result == 'success' &&
+      needs.rebuild-arm64-runtime.result == 'success'
     needs: [validate, rebuild, rebuild-arm64-runtime]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -356,12 +416,14 @@ jobs:
     env:
       SDK_VERSION: ${{ needs.validate.outputs.version }}
       INSTALLER_PROVENANCE: ${{ needs.rebuild.outputs.installer-provenance }}
+      SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
       SIGNING_ACCOUNT_NAME: ${{ vars.SIGNING_ACCOUNT_NAME }}
       SIGNING_CERTIFICATE_PROFILE: ${{ vars.SIGNING_CERTIFICATE_PROFILE }}
       SIGNING_ENDPOINT: ${{ vars.SIGNING_ENDPOINT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.validate.outputs.revision }}
           fetch-depth: 0
           persist-credentials: false
       - name: Require the independently rebuilt artifact identity
@@ -392,12 +454,21 @@ jobs:
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Signing requires a commit on main history' }
           . ./packaging/windows/signing.ps1
-          Assert-SdkInstallerProvenance installers $env:SDK_VERSION $env:GITHUB_SHA $env:GITHUB_RUN_ID $env:INSTALLER_PROVENANCE
+          Assert-SdkInstallerProvenance installers $env:SDK_VERSION $env:SOURCE_REVISION $env:GITHUB_RUN_ID $env:INSTALLER_PROVENANCE
           foreach ($file in @(Get-SdkInstallerPair installers $env:SDK_VERSION)) {
             if ([string](Get-AuthenticodeSignature -LiteralPath $file.FullName).Status -cne 'NotSigned') {
               throw 'Expected an unsigned installer candidate before signing'
             }
           }
+      - name: Reverify the bound release tag before signing
+        if: needs.validate.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          TAG_OBJECT: ${{ needs.validate.outputs.tag_object }}
+        run: |
+          python tools/verify_release_tag.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --commit "$SOURCE_REVISION" --object "$TAG_OBJECT"
       - name: Authenticate to Azure with OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
         with:
@@ -445,7 +516,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   release-draft:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: >-
+      !cancelled() &&
+      needs.validate.result == 'success' &&
+      needs.sign.result == 'success' &&
+      needs.validate.outputs.tag != ''
     needs: [validate, sign]
     runs-on: windows-latest
     timeout-minutes: 10
@@ -454,6 +529,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.validate.outputs.revision }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -468,7 +544,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
+          TAG_OBJECT: ${{ needs.validate.outputs.tag_object }}
         shell: bash
         working-directory: installers
         run: |
@@ -478,21 +556,20 @@ jobs:
           test -s "$openssl"
           test -s "$bcrypt"
           sha256sum --check SHA256SUMS
-          python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" > tag-provenance.json
-          tag_object="$(jq -r .object tag-provenance.json)"
+          python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$SOURCE_REVISION" --object "$TAG_OBJECT" > tag-provenance.json
           if gh release view "$RELEASE_TAG" --json isDraft > release.json; then
             test "$(jq -r .isDraft release.json)" = true || { echo 'Refusing to modify a published release'; exit 1; }
           else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Robotweax SRT ${RELEASE_TAG#v}" --notes 'Windows SDK installers: OpenSSL and BCrypt. Authenticode-signed by Robotweax GmbH with trusted timestamps; review qualification and release notes before publishing.'
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Robotweax Transport ${RELEASE_TAG#v}" --notes 'Windows SDK installers: OpenSSL and BCrypt. Authenticode-signed by Robotweax GmbH with trusted timestamps; review qualification and release notes before publishing.'
           fi
-          python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --object "$tag_object" > tag-provenance.json
+          python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$SOURCE_REVISION" --object "$TAG_OBJECT" > tag-provenance.json
           python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "$openssl" "$bcrypt" SHA256SUMS tag-provenance.json
   rebuild-arm64-runtime:
     name: Native ARM64 rebuilt SDK consumers
     if: >-
       !cancelled() &&
       (needs.rebuild.result == 'success' || needs.rebuild-qualification.result == 'success')
-    needs: [rebuild, rebuild-qualification]
+    needs: [validate, rebuild, rebuild-qualification]
     runs-on: windows-11-arm
     timeout-minutes: 15
     permissions:
@@ -513,13 +590,15 @@ jobs:
           merge-multiple: true
       - name: Execute all independently rebuilt ARM64 SDK consumers
         shell: pwsh
+        env:
+          SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
         run: |
           if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Native ARM64 runner required' }
           foreach ($backend in @('openssl', 'bcrypt')) {
             foreach ($configuration in @('Debug', 'Release')) {
               $probeDir = Join-Path $PWD "rebuilt-probes/$backend-$configuration"
               $build = Get-Content -Raw (Join-Path $probeDir 'build.json') | ConvertFrom-Json
-              if ($build.source -ne $env:GITHUB_SHA -or $build.platform -ne 'Arm64' -or
+              if ($build.source -ne $env:SOURCE_REVISION -or $build.platform -ne 'Arm64' -or
                   $build.configuration -ne $configuration -or
                   $build.crypto_backend -ne $backend) {
                 throw "Unexpected rebuilt SDK probe provenance for $backend-$configuration"
@@ -531,3 +610,19 @@ jobs:
               }
             }
           }
+
+  release-gate:
+    name: Windows SDK release gate
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       (github.event_name == 'workflow_dispatch' && inputs.recovery_tag != ''))
+    needs: release-draft
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Require a signed draft
+        shell: bash
+        env:
+          DRAFT_RESULT: ${{ needs.release-draft.result }}
+        run: test "$DRAFT_RESULT" = success
