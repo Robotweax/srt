@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
 #include "peer_authentication.hpp"
+#include "peer_authentication_test_hooks.hpp"
 #include "robotweax/srt/crypto.hpp"
 #include "robotweax/srt/handshake.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
@@ -814,6 +815,7 @@ std::vector<std::byte> encode_peer_auth_flight(
 
 TEST(peer_auth_crypto_session_kek_cap_and_cached_retries)
 {
+    const peer_auth_test::ScopedMinimumRefreshRateOverride refresh_override {8};
     CountingWrapProvider caller_provider;
     CountingWrapProvider listener_provider;
     std::array<std::byte, 32> caller_scalar {}, listener_scalar {};
@@ -967,14 +969,14 @@ TEST(peer_auth_crypto_session_kek_cap_and_cached_retries)
 TEST(
     peer_auth_crypto_session_passwordless_enforces_refresh_and_passphrase_bounds)
 {
-    // Valid PASSWORDLESS configuration with empty passphrase.
+    // Valid PASSWORDLESS configuration with empty passphrase at the 2^16 floor.
     {
         CryptoSession valid(CryptoConfiguration {
             .mode = CryptoMode::aes_gcm,
             .enable_aes_gcm = true,
             .key_length = 16,
-            .refresh_rate_packets = 3,
-            .preannouncement_packets = 1,
+            .refresh_rate_packets = minimum_peer_auth_key_refresh_rate,
+            .preannouncement_packets = default_key_preannouncement,
             .peer_authentication_passwordless = true,
         });
         REQUIRE(valid.enabled());
@@ -991,20 +993,21 @@ TEST(
             .mode = CryptoMode::aes_gcm,
             .enable_aes_gcm = true,
             .key_length = 16,
-            .refresh_rate_packets = 16,
-            .preannouncement_packets = 4,
+            .refresh_rate_packets = minimum_peer_auth_key_refresh_rate,
+            .preannouncement_packets = default_key_preannouncement,
             .peer_authentication_passwordless = true,
         });
         REQUIRE_EQ(CryptoSessionTestAccess::configuration_error(bad),
             Error::invalid_state);
     }
-    // refresh_rate < 3 rejected even though passphrase is empty.
-    {
+    // refresh_rate < 65,536 (both 65,535 and 2) rejected in PASSWORDLESS mode.
+    for (const std::uint32_t bad_refresh :
+        {std::uint32_t {2}, minimum_peer_auth_key_refresh_rate - 1U}) {
         CryptoSession bad(CryptoConfiguration {
             .mode = CryptoMode::aes_gcm,
             .enable_aes_gcm = true,
             .key_length = 16,
-            .refresh_rate_packets = 2,
+            .refresh_rate_packets = bad_refresh,
             .preannouncement_packets = 1,
             .peer_authentication_passwordless = true,
         });
@@ -1017,8 +1020,8 @@ TEST(
             .mode = CryptoMode::aes_gcm,
             .enable_aes_gcm = true,
             .key_length = 16,
-            .refresh_rate_packets = 8,
-            .preannouncement_packets = 4,
+            .refresh_rate_packets = minimum_peer_auth_key_refresh_rate,
+            .preannouncement_packets = minimum_peer_auth_key_refresh_rate / 2U,
             .peer_authentication_passwordless = true,
         });
         REQUIRE_EQ(CryptoSessionTestAccess::configuration_error(bad),
@@ -1030,8 +1033,8 @@ TEST(
             .mode = CryptoMode::aes_ctr,
             .enable_aes_gcm = true,
             .key_length = 16,
-            .refresh_rate_packets = 16,
-            .preannouncement_packets = 4,
+            .refresh_rate_packets = minimum_peer_auth_key_refresh_rate,
+            .preannouncement_packets = default_key_preannouncement,
             .peer_authentication_passwordless = true,
         });
         REQUIRE_EQ(CryptoSessionTestAccess::configuration_error(bad),

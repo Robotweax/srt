@@ -878,6 +878,13 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         endif()
         target_sources(robotweax_srt_tests PRIVATE tests/test_peer_authentication.cpp
             tests/test_peer_authentication_p256.cpp tests/test_peer_authentication_exchange.cpp)
+        # These objects satisfy the test executable's references before the
+        # linker looks in the static library. The installed archive always
+        # uses the fixed refresh floor, even when built alongside the tests.
+        target_sources(robotweax_srt_tests PRIVATE
+            src/crypto.cpp src/peer_authentication.cpp)
+        target_compile_definitions(robotweax_srt_tests PRIVATE
+            ROBOTWEAX_SRT_PEERAUTH_TEST_HOOKS)
         if(ROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE)
             target_sources(robotweax_srt_tests PRIVATE
                 tests/test_ag1_live_prepared.cpp tests/test_ag1_live_member_api.cpp)

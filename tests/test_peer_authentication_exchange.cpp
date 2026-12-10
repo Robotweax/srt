@@ -4,6 +4,7 @@
 #include "listener_runtime_test_access.hpp"
 #include "peer_authentication.hpp"
 #include "peer_authentication_admission.hpp"
+#include "peer_authentication_test_hooks.hpp"
 #include "robotweax/srt/handshake.hpp"
 #include "robotweax/srt/handshake_datagram.hpp"
 #include "robotweax/srt/crypto.hpp"
@@ -4095,6 +4096,8 @@ TEST(peer_auth_public_caller_gates_publication_without_shifting_receive_clock)
 
 TEST(peer_auth_public_rotation_and_authenticated_fec_recover_loss)
 {
+    const peer_auth_test::ScopedMinimumRefreshRateOverride refresh_override {
+        16};
     for (const int key_length : {16, 24, 32}) {
         for (const bool fec : {false, true}) {
             PublicPeerSockets sockets;
@@ -12857,6 +12860,7 @@ TEST(ag1_child_profile_ag1_record_group_type)
 
 TEST(peer_auth_kmreq_long_horizon_replay_preserves_key_and_data)
 {
+    const peer_auth_test::ScopedMinimumRefreshRateOverride refresh_override {8};
     PublicPeerSockets sockets;
     for (const auto s : {sockets.listener, sockets.caller}) {
         const std::int32_t timeout_ms = 3000;
@@ -15246,6 +15250,8 @@ TEST(peer_auth_m1_mixed_listener_passwordless_setting_orders_and_receive_only)
 
 TEST(peer_auth_m1_passwordless_sessionauth_off_km_and_fec_gates)
 {
+    const peer_auth_test::ScopedMinimumRefreshRateOverride refresh_override {
+        16};
     const auto pub1 = public_key(1);
     const auto pub2 = public_key(2);
     M1PeerGuard g;
@@ -15400,6 +15406,7 @@ TEST(peer_auth_m1_passwordless_sessionauth_off_km_and_fec_gates)
 
 TEST(peer_auth_m1_km_retry_outer_replay_handoff_and_corrupted_unwrap)
 {
+    const peer_auth_test::ScopedMinimumRefreshRateOverride refresh_override {8};
     const auto pub1 = public_key(1);
     const auto pub2 = public_key(2);
 
@@ -16022,5 +16029,278 @@ TEST(peer_auth_m1_reserved_suite_two_refused_decode_and_live)
                        sizeof(nonblocking)),
             0);
         REQUIRE_EQ(srt_accept(g.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
+}
+
+TEST(peer_auth_m1_refresh_rate_floor_enforced_at_setup)
+{
+    REQUIRE_EQ(peer_auth_test::minimum_refresh_rate_override.load(),
+        std::uint32_t {0});
+    constexpr int floor = static_cast<int>(minimum_peer_auth_key_refresh_rate);
+    constexpr int below = floor - 1;
+    static_assert(floor == 65'536 && below == 65'535);
+
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+
+    const auto configure_peer = [](SRTSOCKET sock, unsigned id,
+                                    std::span<const std::byte> trusted,
+                                    int variant, int refresh,
+                                    bool refresh_first) {
+        const bool pwless = variant == 1;
+        const bool compat = variant == 2;
+        if (refresh_first) {
+            REQUIRE_EQ(srt_setsockflag(
+                           sock, SRTO_KMREFRESHRATE, &refresh, sizeof(refresh)),
+                0);
+        }
+        M1PeerGuard::configure_base(sock, id, trusted, pwless, !pwless, compat);
+        if (!refresh_first) {
+            REQUIRE_EQ(srt_setsockflag(
+                           sock, SRTO_KMREFRESHRATE, &refresh, sizeof(refresh)),
+                0);
+        }
+    };
+
+    // 1. Caller setup (srt_connect): 65,535 fails SRT_ESECFAIL and 65,536
+    //    succeeds in HYBRID_PSK, PASSWORDLESS, and COMPAT_NO_ACP1 under both
+    //    option-setting orders.
+    for (const int variant : {0, 1, 2}) {
+        const bool pwless = variant == 1;
+        const bool compat = variant == 2;
+        for (const bool refresh_first : {true, false}) {
+            // 65,535 refused at srt_connect with SRT_ESECFAIL.
+            {
+                M1PeerGuard g;
+                M1PeerGuard::configure_base(
+                    g.listener, 2, pub1, pwless, !pwless, false);
+                configure_peer(
+                    g.caller, 1, pub2, variant, below, refresh_first);
+                g.listen();
+                REQUIRE_EQ(g.connect(), SRT_ERROR);
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+            }
+            // 65,536 accepted and completes handshake + bidirectional DATA.
+            {
+                M1PeerGuard g;
+                M1PeerGuard::configure_base(
+                    g.listener, 2, pub1, pwless, !pwless, false);
+                if (compat) {
+                    const auto cb = [](void*, SRTSOCKET ns, int,
+                                        const sockaddr*, const char*) -> int {
+                        const int on = 1;
+                        return srt_setsockflag(ns,
+                            SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1, &on,
+                            sizeof(on));
+                    };
+                    REQUIRE_EQ(srt_listen_callback(g.listener, cb, nullptr), 0);
+                }
+                configure_peer(
+                    g.caller, 1, pub2, variant, floor, refresh_first);
+                g.listen();
+                REQUIRE_EQ(g.connect(), 0);
+                g.child = srt_accept(g.listener, nullptr, nullptr);
+                REQUIRE(g.child != SRT_INVALID_SOCK);
+                M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+            }
+        }
+    }
+
+    // 2. Listener setup (srt_listen): 65,535 fails SRT_ESECFAIL in all modes
+    //    and setting orders; 65,536 succeeds in HYBRID_PSK and PASSWORDLESS
+    //    (while whole-listener COMPAT_NO_ACP1 stays refused with SRT_ESECFAIL).
+    for (const int variant : {0, 1, 2}) {
+        const bool pwless = variant == 1;
+        const bool compat = variant == 2;
+        for (const bool refresh_first : {true, false}) {
+            {
+                M1PeerGuard g;
+                configure_peer(
+                    g.listener, 2, pub1, variant, below, refresh_first);
+                REQUIRE_EQ(srt_bind(g.listener,
+                               reinterpret_cast<const sockaddr*>(&g.address),
+                               sizeof(g.address)),
+                    0);
+                REQUIRE_EQ(srt_listen(g.listener, 8), SRT_ERROR);
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+            }
+            {
+                M1PeerGuard g;
+                configure_peer(
+                    g.listener, 2, pub1, variant, floor, refresh_first);
+                REQUIRE_EQ(srt_bind(g.listener,
+                               reinterpret_cast<const sockaddr*>(&g.address),
+                               sizeof(g.address)),
+                    0);
+                if (compat) {
+                    REQUIRE_EQ(srt_listen(g.listener, 8), SRT_ERROR);
+                    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+                } else {
+                    REQUIRE_EQ(srt_listen(g.listener, 8), 0);
+                    int size = sizeof(g.address);
+                    REQUIRE_EQ(
+                        srt_getsockname(g.listener,
+                            reinterpret_cast<sockaddr*>(&g.address), &size),
+                        0);
+                    M1PeerGuard::configure_base(
+                        g.caller, 1, pub2, pwless, !pwless, false);
+                    REQUIRE_EQ(g.connect(), 0);
+                    g.child = srt_accept(g.listener, nullptr, nullptr);
+                    REQUIRE(g.child != SRT_INVALID_SOCK);
+                    M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+                }
+            }
+        }
+    }
+
+    // 3. Listener provisional child (end of srt_listen_callback): 65,535 fails
+    //    with SRT_ESECFAIL / SRT_REJ_UNSECURE and 65,536 succeeds in
+    //    HYBRID_PSK, PASSWORDLESS, and COMPAT_NO_ACP1 across both callback
+    //    option-setting orders and listener-inherited refresh rate.
+    struct ChildFloorConfig {
+        int variant;
+        int refresh;
+        int order; // 0 = refresh before PEERAUTH, 1 = PEERAUTH before refresh,
+        // 2 = inherited from OFF listener
+        std::array<std::byte, 64> trusted_caller;
+        std::atomic<unsigned> calls {0};
+    };
+    const auto child_cb = [](void* opaque, SRTSOCKET ns, int, const sockaddr*,
+                              const char*) -> int {
+        auto* cfg = static_cast<ChildFloorConfig*>(opaque);
+        cfg->calls.fetch_add(1U, std::memory_order_relaxed);
+        const bool pwless = cfg->variant == 1;
+        const bool compat = cfg->variant == 2;
+        const int gcm = 2;
+        const int required = ROBOTWEAX_SRT_EXTENSION_REQUIRED;
+        const int mode = pwless ? ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS
+                                : ROBOTWEAX_SRT_PEERAUTH_MODE_HYBRID_PSK;
+        const int session_auth = pwless ? 0 : 1;
+        const int compat_on = 1;
+        if (cfg->order == 0
+            && srt_setsockflag(
+                   ns, SRTO_KMREFRESHRATE, &cfg->refresh, sizeof(cfg->refresh))
+                != 0)
+            return -1;
+        if (srt_setsockflag(ns, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)) != 0)
+            return -1;
+        if (!pwless) {
+            constexpr std::string_view pass = "m1 strategy test passphrase";
+            if (srt_setsockflag(ns, SRTO_PASSPHRASE, pass.data(),
+                    static_cast<int>(pass.size()))
+                != 0)
+                return -1;
+        }
+        if (srt_setsockflag(ns, SRTO_ROBOTWEAX_SESSIONAUTH, &session_auth,
+                sizeof(session_auth))
+                != 0
+            || srt_setsockflag(
+                   ns, SRTO_ROBOTWEAX_PEERAUTH_KEY, scalar(2).data(), 32)
+                != 0
+            || srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                   cfg->trusted_caller.data(), 64)
+                != 0
+            || srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &required,
+                   sizeof(required))
+                != 0
+            || srt_setsockflag(
+                   ns, SRTO_ROBOTWEAX_PEERAUTH_MODE, &mode, sizeof(mode))
+                != 0)
+            return -1;
+        if (compat
+            && srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                   &compat_on, sizeof(compat_on))
+                != 0)
+            return -1;
+        if (cfg->order == 1
+            && srt_setsockflag(
+                   ns, SRTO_KMREFRESHRATE, &cfg->refresh, sizeof(cfg->refresh))
+                != 0)
+            return -1;
+        return 0;
+    };
+
+    for (const int variant : {0, 1, 2}) {
+        const bool pwless = variant == 1;
+        const bool compat = variant == 2;
+        for (const int order : {0, 1, 2}) {
+            for (const int refresh : {below, floor}) {
+                M1PeerGuard g;
+                const int timeout_ms = 1200;
+                REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_CONNTIMEO,
+                               &timeout_ms, sizeof(timeout_ms)),
+                    0);
+                REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_RCVTIMEO,
+                               &timeout_ms, sizeof(timeout_ms)),
+                    0);
+                REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_SNDTIMEO,
+                               &timeout_ms, sizeof(timeout_ms)),
+                    0);
+                if (order == 2) {
+                    REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_KMREFRESHRATE,
+                                   &refresh, sizeof(refresh)),
+                        0);
+                }
+                ChildFloorConfig cfg {variant, refresh, order, pub1};
+                REQUIRE_EQ(srt_listen_callback(g.listener, child_cb, &cfg), 0);
+                M1PeerGuard::configure_base(
+                    g.caller, 1, pub2, pwless, !pwless, compat);
+                g.listen();
+                if (refresh == below) {
+                    REQUIRE_EQ(g.connect(), SRT_ERROR);
+                    REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+                    REQUIRE_EQ(srt_getrejectreason(g.caller), SRT_REJ_UNSECURE);
+                    REQUIRE_EQ(cfg.calls.load(), 1U);
+                    const bool nonblocking = false;
+                    REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_RCVSYN,
+                                   &nonblocking, sizeof(nonblocking)),
+                        0);
+                    REQUIRE_EQ(srt_accept(g.listener, nullptr, nullptr),
+                        SRT_INVALID_SOCK);
+                } else {
+                    REQUIRE_EQ(g.connect(), 0);
+                    REQUIRE_EQ(cfg.calls.load(), 1U);
+                    g.child = srt_accept(g.listener, nullptr, nullptr);
+                    REQUIRE(g.child != SRT_INVALID_SOCK);
+                    M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+                }
+            }
+        }
+    }
+
+    // 4. CryptoSession defense-in-depth: start_peer_authentication refuses
+    //    65,535 and accepts 65,536 in HYBRID_PSK too.
+    {
+        Pair p;
+        p.configure();
+        p.offer(16U);
+        p.response();
+        p.confirmation();
+        REQUIRE_EQ(
+            p.listener.accept_confirmation(p.m3, passphrase()), Error::none);
+        CryptoSession rejected(
+            CryptoConfiguration {
+                .passphrase = "runtime test passphrase",
+                .mode = CryptoMode::aes_gcm,
+                .enable_aes_gcm = true,
+                .key_length = 16,
+                .refresh_rate_packets = minimum_peer_auth_key_refresh_rate - 1U,
+                .preannouncement_packets = default_key_preannouncement,
+            },
+            p.cp);
+        REQUIRE_EQ(
+            rejected.start_peer_authentication(p.caller), Error::invalid_state);
+
+        CryptoSession accepted(
+            CryptoConfiguration {
+                .passphrase = "runtime test passphrase",
+                .mode = CryptoMode::aes_gcm,
+                .enable_aes_gcm = true,
+                .key_length = 16,
+                .refresh_rate_packets = minimum_peer_auth_key_refresh_rate,
+                .preannouncement_packets = default_key_preannouncement,
+            },
+            p.cp);
+        REQUIRE_EQ(accepted.start_peer_authentication(p.caller), Error::none);
     }
 }

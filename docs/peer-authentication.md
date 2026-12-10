@@ -747,15 +747,25 @@ key that wraps the traffic keys inside it.
   the MAC label is the 16-byte `label` above; domain bytes, role byte, counter
   rules and retry rules are those of version 2. Bare KMREQ and KMRSP are
   ignored.
-- Rotation follows `SRTO_KMREFRESHRATE` and `SRTO_KMPREANNOUNCE` unchanged
-  (bounds `SRTO_KMREFRESHRATE >= 3` and
-  `SRTO_KMPREANNOUNCE <= (refresh - 1) / 2` remain enforced in `PASSWORDLESS`
+- Rotation follows `SRTO_KMREFRESHRATE` and `SRTO_KMPREANNOUNCE` with a
+  mandatory `PEERAUTH` refresh floor of `65,536` (`2^16`) packets enforced at
+  setup (`srt_connect`, `srt_listen`, and end of `srt_listen_callback` on
+  provisional children) across `HYBRID_PSK`, `PASSWORDLESS`, and
+  `COMPAT_NO_ACP1` in either option-setting order (`SRT_ESECFAIL` below
+  `65,536`; `SRTO_KMREFRESHRATE = 0` resolves to the `2^24` default, and
+  `SRTO_KMPREANNOUNCE <= (refresh - 1) / 2` remains enforced in `PASSWORDLESS`
   mode despite the empty passphrase). Each directional KEK (`key(5)` / `key(6)`)
   enforces an inclusive policy cap of `2^24` (`16,777,216`) wraps/unwraps per
   direction: the initial setup wrap is generation `1`, rotations are generations
   `2..2^24`, and wrap/unwrap attempt `#(2^24 + 1)` fails closed with
   `Error::cryptographic_failure` before invoking AES Key Wrap/Unwrap and
-  terminates the connection cleanly. Idempotent cached KMREQ retries consume
+  terminates the connection cleanly. The sender prepares a successor key
+  before the refresh boundary. With timely acknowledgements and contiguous
+  DATA, a sending direction at the `2^16` refresh floor reaches its first
+  refused wrap after `2^40` sequence positions minus the effective
+  preannouncement interval. This models exhaustion of the wrap budget.
+  Connection duration depends on packet rate, and converting a bit rate to a
+  packet rate requires the packet size. Idempotent cached KMREQ retries consume
   zero wrap/unwrap budget at both peers. Every inbound `KMREQ` must pass the
   outer `0x7f05` gate (when `ACP1_CONTROLS` is active) and the inner `0x7f03`
   `key(4)` gate before unwrap; any `unwrap_key()` or post-unwrap validation
