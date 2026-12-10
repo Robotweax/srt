@@ -18,7 +18,7 @@ require the conventional libsrt package identity:
 
 | Metadata | Version field | Purpose |
 | --- | --- | --- |
-| `robotweax-srt.pc` | Robotweax release, currently `0.3.5` | Canonical Robotweax package discovery |
+| `robotweax-srt.pc` | Robotweax release, currently `0.4.0` | Canonical Robotweax package discovery |
 | `srt.pc` | Compatible SRT API, currently `1.5.7` | Opt-in FFmpeg/libsrt-compatible discovery |
 
 The compatibility metadata also exposes `robotweax_release` and
@@ -93,19 +93,37 @@ After building FFmpeg, verify all three layers:
    SRT dependency to the intended Robotweax installation.
 
 Do not replace the SRT shared library underneath a prebuilt FFmpeg binary.
-Robotweax 0.3 uses its own shared-library ABI and SONAME line. Rebuild FFmpeg
+Robotweax 0.4 uses its own shared-library ABI and SONAME line. Rebuild FFmpeg
 against the matching Robotweax headers and library.
 
 ## Qualified MVP profile
 
 The automated smoke gate exercises:
 
-- FFmpeg caller and listener endpoints over IPv4 loopback;
+- FFmpeg caller and listener endpoints over IPv4 loopback in both directions
+  (Caller sends to Listener and Listener sends to Caller);
+- optional cross-implementation mode when `run_smoke.sh` receives a second
+  reference FFmpeg binary covering all eight Caller/Listener combinations;
 - Live/Message transport with a 1,316-byte MPEG-TS payload setting;
 - nonblocking SRT epoll readiness as used by libavformat;
 - an unencrypted transfer;
 - an AES-CTR transfer with a 128-bit key; and
 - byte-for-byte comparison of the extracted MPEG-2 elementary stream.
+
+> **Non-blocking close and `SRTO_LINGER`:** FFmpeg's `libavformat/libsrt.c`
+> sets `SRTO_SNDSYN=0` and invokes `srt_close()` immediately followed by
+> `srt_cleanup()` on stream EOF. `srt_cleanup()` waits for deferred
+> non-blocking lingering sockets to complete Live TSBPD drain (up to their
+> configured `SRTO_LINGER` deadline) before emitting `UMSG_SHUTDOWN`, matching
+> blocking `srt_close()` behavior across `tests/ffmpeg/run_smoke.sh` (including
+> cross-Haivision `v1.5.7` runs).
+
+> **Upstream FFmpeg `3acec0a1` Rendezvous boundary:** `libavformat/libsrt.c`
+> at this pinned revision exposes no `localaddr`/`localport`/`adapter` URL
+> option and calls `srt_bind()` on the remote URL address. Rendezvous mode
+> therefore fails identically on both Haivision SRT `1.5.7` and Robotweax
+> Transport `0.4.0` (`Can't assign requested address` for non-local peers, or
+> self-dial cookie failure on loopback).
 
 The gate pins the FFmpeg source revision in `.github/workflows/ci.yml`. Update
 that pin deliberately and let the complete gate pass before claiming support

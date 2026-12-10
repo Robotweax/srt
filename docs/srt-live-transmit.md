@@ -123,11 +123,12 @@ probe. The application also checks the interpreted connection mode, including
 Rendezvous selected indirectly through `adapter`.
 
 For a Listener sender and Caller receiver, the receiving Caller must request
-the matching packet filter. The supplied tests exercise this reversed role.
+the matching packet filter. The supplied tests exercise this reversed role as
+well as standard (non-ARQ-first) Live Rendezvous mode (cleartext and
+AES-256-CTR, both self and optionally against a Haivision reference binary).
 The application's bonding frontend is disabled (`ENABLE_BONDING=0`); use the
 native [group tools](connection-groups.md) for group workflows. No broader
-File, Rendezvous or application-feature qualification is implied by this Live
-profile.
+File or application-feature qualification is implied by this Live profile.
 
 The adapted application's normal and verbose diagnostics omit URI query
 values and redact passphrases and stream IDs in option output. Command-line
@@ -144,6 +145,9 @@ The harness sends 128 ordered, byte-identical 1,316-byte datagrams per case:
 | ARQ-first loss | Cleartext, eight original DATA packets dropped |
 | ARQ-first encrypted loss | AES-256-CTR, eight original DATA packets dropped |
 | Listener sender | Reversed Caller/Listener roles, eight originals dropped |
+| Rendezvous clear | Receiver-first and sender-first loopback Rendezvous (without `arqfirst`) |
+| Rendezvous encrypted | AES-256-CTR Rendezvous with passphrase redaction check |
+| Cross-Haivision (optional `--reference-binary`) | All eight Caller/Listener orientations and all four Rendezvous combinations (cleartext and AES-256-CTR) against a pinned Haivision `srt-live-transmit` binary |
 
 It checks read-back policy, tail probe off, exact delivery, proxy drop counts
 and zero proxy queue overflow. Invalid configurations must fail promptly,

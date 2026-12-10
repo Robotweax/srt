@@ -67,16 +67,24 @@ plugin selection remains separately hash-guarded.
 
 ## Runtime evidence
 
-The Windows smoke test exercises two production paths:
+The Windows smoke harness (`tests/obs/run_windows_smoke.py`) exercises:
 
-1. A synthetic moving I420 source with stereo audio is encoded by OBS x264/AAC
-   and sent through the native SRT MPEG-TS output as a Robotweax Caller. The
-   separately loaded reference `srt.dll` receives as Listener. The captured
-   result must contain at least 100 MPEG-TS packets with at least 95 percent
-   sync-byte alignment.
-2. The reference provider sends that capture as an encrypted AES-CTR Caller to
-   the OBS FFmpeg media source in Listener mode. OBS must report moving decoded
-   video and non-silent decoded audio before normal shutdown.
+1. A synthetic moving I420 source with stereo audio encoded by OBS x264/AAC
+   and sent through the native SRT MPEG-TS output as both a Robotweax Caller
+   and a Robotweax Listener (with the separately loaded reference `srt.dll`
+   acting as Listener and Caller respectively), plus native SRT output in
+   Rendezvous mode across dual loopback `127.0.0.1`↔`127.0.0.2` on a shared
+   UDP port (required by upstream OBS `32.2.2` `obs-ffmpeg-srt.h:511` ignoring
+   parsed `localport`). Each captured result must contain at least 100 MPEG-TS
+   packets with at least 95 percent sync-byte alignment.
+2. The reference provider sending that capture as an encrypted AES-CTR Caller
+   to the OBS FFmpeg media source in Listener mode, and as an encrypted
+   Listener to the OBS FFmpeg media source in Caller mode. OBS must report
+   moving decoded video and non-silent decoded audio before normal shutdown.
+
+The original Caller-output and Listener-input cases are verified by `v0.4.0`
+Windows CI; the newly added Listener-output, Caller-input, and native-output
+Rendezvous cases are unit-tested and pending Windows CI runner execution.
 
 The reference DLL is the original SRT provider from the immutable OBS dependency
 archive. Its executable and DLL reside outside the OBS runtime directory, and
@@ -85,7 +93,8 @@ synthetic fixtures, not credentials.
 
 This initial profile does not qualify the Windows Qt frontend, installers,
 ARM64, hardware encoders, capture devices, Stream ID authorization, AES-GCM,
-Rendezvous, adverse networks, quantitative A/V synchronization, or long-duration
+FFmpeg media-source Rendezvous (unsupported upstream in FFmpeg `3acec0a1`),
+adverse networks, quantitative A/V synchronization, or long-duration
 operation. Those claims require separate evidence.
 
 OBS, FFmpeg, x264 and the reference SRT binary retain their upstream licenses.

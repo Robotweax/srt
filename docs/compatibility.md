@@ -168,12 +168,12 @@ installed binaries. See [0.2.5 release acceptance](release-notes-0.2.5.md#qualif
 
 | Application | Platform / backend | Qualified profile | Required adjustment / boundary |
 | --- | --- | --- | --- |
-| [srt-live-transmit 1.5.7 recipe](srt-live-transmit.md) | Apple Silicon macOS locally; CI matrix Linux/macOS/Windows | Installed-SDK Live UDP↔SRT, Caller/Listener, Matrix FEC, ARQ-first, AES-CTR and invalid-option checks | Optional external application; source/hash guarded. JSON evidence only; no app redistribution or broader mode qualification. |
-| [GStreamer 1.28.7](gstreamer-integration.md) | Linux / OpenSSL | IPv4 Live, Caller/Listener in both directions, cleartext/AES-128-CTR, byte/media checks, listener reconnect and rejection tests | Unmodified plugin; namespaced Robotweax selected by opt-in `srt.pc`. macOS recipe is not a current macOS CI gate; Windows not qualified. No lossless abrupt EOF claim. |
-| [VLC 3.0.24-rc1 pin](vlc-integration.md) | Linux headless / OpenSSL | IPv4 Live MPEG-TS/MPEG-2 video, input Caller/Listener, output Caller, cleartext/AES-128-CTR, media and reconnect checks | Hash-guarded obsolete payload-option removal. No GUI, audio, Windows or macOS qualification. |
-| [OBS 32.2.2 Linux](obs-integration.md), [desktop](obs-desktop.md) | Linux Xvfb/Mesa / OpenSSL | Modules and Qt frontend, H.264/AAC, cleartext/AES-128-CTR, both module roles, desktop duplex/reconnect and short soak | Restricted plugins/FFmpeg; pinned lifecycle fix for desktop only. |
-| [OBS 32.2.2 Windows](obs-windows.md), [desktop](obs-windows-desktop.md) | Windows x64 / BCrypt | Modules and Qt frontend, native Caller output and Listener media input, encrypted duplex/reconnect and normal exit | One isolated legacy `srt.dll`, pinned dependency FFmpeg. No OpenSSL-SDK-in-OBS or Windows ARM64 claim. |
-| [OBS 32.2.2 macOS](obs-macos.md), [desktop](obs-macos-desktop.md) | Apple Silicon / OpenSSL | Modules and Qt frontend, encrypted native output/media input, duplex/reconnect and normal exit | Locally built app; pinned desktop lifecycle fix. No Intel, signing/notarization or distributable app claim. |
+| [srt-live-transmit 1.5.7 recipe](srt-live-transmit.md) | Apple Silicon macOS locally; CI matrix Linux/macOS/Windows | Installed-SDK Live UDP↔SRT, Caller/Listener, Rendezvous (self and cross-Haivision), Matrix FEC, ARQ-first, AES-CTR and invalid-option checks | Optional external application; source/hash guarded. `arqfirst=yes` rejects explicit/implicit Rendezvous. JSON evidence only; no app redistribution or broader mode qualification. |
+| [GStreamer 1.28.7](gstreamer-integration.md) | Linux / OpenSSL | IPv4 Live, Caller/Listener in both directions and Rendezvous (self and cross-Haivision), cleartext/AES-128-CTR, byte/media checks, listener reconnect and rejection tests | Unmodified plugin; namespaced Robotweax selected by opt-in `srt.pc`. macOS recipe is not a current macOS CI gate; Windows not qualified. No lossless abrupt EOF claim. |
+| [VLC 3.0.24-rc1 pin](vlc-integration.md) | Linux headless / OpenSSL | IPv4 Live MPEG-TS/MPEG-2 video, input Caller/Listener, output Caller, cleartext/AES-128-CTR, media and reconnect checks | Hash-guarded obsolete payload-option removal. Upstream lacks Rendezvous and output Listener. No GUI, audio, Windows or macOS qualification. |
+| [OBS 32.2.2 Linux](obs-integration.md), [desktop](obs-desktop.md) | Linux Xvfb/Mesa / OpenSSL | Modules and Qt frontend, H.264/AAC, cleartext/AES-128-CTR, both module roles, desktop duplex/reconnect and short soak; dual-loopback native-output Rendezvous added in CI harness (pending CI execution) | Restricted plugins/FFmpeg; pinned lifecycle fix for desktop only. Upstream `obs-ffmpeg-srt.h:511` ignores parsed `localport` in Rendezvous mode. |
+| [OBS 32.2.2 Windows](obs-windows.md), [desktop](obs-windows-desktop.md) | Windows x64 / BCrypt | Modules and Qt frontend, encrypted duplex/reconnect and normal exit; 4/4 Caller/Listener symmetry and dual-loopback native-output Rendezvous added in CI harness (pending CI execution) | One isolated legacy `srt.dll`, pinned dependency FFmpeg. No OpenSSL-SDK-in-OBS or Windows ARM64 claim. |
+| [OBS 32.2.2 macOS](obs-macos.md), [desktop](obs-macos-desktop.md) | Apple Silicon / OpenSSL | Modules and Qt frontend, encrypted native output/media input, duplex/reconnect and normal exit; 4/4 Caller/Listener symmetry added in CI harness (pending CI execution) | Locally built app; pinned desktop lifecycle fix. Single-host Rendezvous blocked on stock macOS by upstream `obs-ffmpeg-srt.h:511`. No Intel, signing/notarization or distributable app claim. |
 
 Immutable application source pins:
 
@@ -189,11 +189,17 @@ The [Windows preview](obs-windows-preview.md) is a manual development recipe,
 not a CI-produced or official release artifact. Third-party licenses continue
 to apply to adapted application builds.
 
-IPv6, Rendezvous, groups, FEC, AES-GCM, device capture, hardware encoders,
-physical-network resilience, long-duration operation and quantitative A/V sync
-are not established by this matrix. Existing core support for a feature does
-not extend the application's qualification. Reconnect checks demonstrate media
-resuming, not preservation of every frame during interruption.
+IPv6, groups, FEC (outside `srt-live-transmit`), AES-GCM, device capture,
+hardware encoders, physical-network resilience, long-duration operation and
+quantitative A/V sync are not established by this matrix. Rendezvous is
+qualified only for the specific ecosystem profiles that explicitly list it
+above (`srt-live-transmit` and GStreamer, plus TSDuck in the
+[Interoperability matrix](interoperability-matrix.md); OBS Linux/Windows
+Rendezvous harness cases are pending CI execution, and upstream FFmpeg and VLC
+do not provide usable Rendezvous support at the pinned revisions). Existing
+core support for a feature does not extend the application's qualification.
+Reconnect checks demonstrate media resuming, not preservation of every frame
+during interruption.
 
 ## Optional session authentication (since 0.2.8)
 
