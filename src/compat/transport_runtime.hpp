@@ -1280,8 +1280,22 @@ private:
     struct ConnectionMutex {
         std::mutex protocol;
         lks::Mutex<lks::Kind::runtime> state;
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+        void (*contention_hook)(void*) noexcept = nullptr;
+        void* contention_context = nullptr;
+#endif
         void lock()
         {
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+            if (contention_hook != nullptr) {
+                if (!protocol.try_lock()) {
+                    contention_hook(contention_context);
+                    protocol.lock();
+                }
+                state.lock();
+                return;
+            }
+#endif
             protocol.lock();
             state.lock();
         }
@@ -1300,6 +1314,9 @@ private:
             return false;
         }
     };
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+    friend struct ProtocolLockTestAccess;
+#endif
     mutable ConnectionMutex mutex_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::Conclusions> hybrid_conclusions_;

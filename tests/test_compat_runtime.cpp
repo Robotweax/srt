@@ -11893,11 +11893,25 @@ TEST(compat_runtime_persistent_transient_send_error_expires_retry_window)
     REQUIRE_EQ(after_failure.system_error, temporary_buffer_error);
 }
 
-#ifndef ROBOTWEAX_SRT_EXPERIMENTAL_UDP_BATCHING
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+namespace robotweax::srt::compat {
+struct ProtocolLockTestAccess {
+    static void watch_contention(
+        ConnectionRuntime& runtime, std::counting_semaphore<>& waiting)
+    {
+        runtime.mutex_.contention_context = &waiting;
+        runtime.mutex_.contention_hook = [](void* context) noexcept {
+            static_cast<std::counting_semaphore<>*>(context)->release();
+        };
+    }
+};
+} // namespace robotweax::srt::compat
+
 TEST(compat_runtime_plain_data_admits_writer_but_orders_ack_and_close)
 {
     using namespace std::chrono_literals;
     for (const bool close_during_send : {false, true}) {
+        std::counting_semaphore<> protocol_waiting {0};
         BackpressureFixture fixture;
         auto& runtime = *fixture.runtime;
         struct PausedSend {
@@ -11930,9 +11944,9 @@ TEST(compat_runtime_plain_data_admits_writer_but_orders_ack_and_close)
         });
         REQUIRE(paused.entered.try_acquire_for(2s));
 
-        std::binary_semaphore event_started {0};
+        // The poll has already acquired the lock and is paused in UDP.
+        ProtocolLockTestAccess::watch_contention(runtime, protocol_waiting);
         auto event = std::async(std::launch::async, [&] {
-            event_started.release();
             if (close_during_send) {
                 runtime.close();
                 return;
@@ -11949,7 +11963,7 @@ TEST(compat_runtime_plain_data_admits_writer_but_orders_ack_and_close)
                     .payload = std::span {bytes}.first(ack.bytes_written)},
                 fixture.peer);
         });
-        event_started.acquire();
+        const bool event_waiting = protocol_waiting.try_acquire_for(2s);
         auto writer = std::async(std::launch::async, [&] {
             const std::array payload {std::byte {'y'}};
             const auto result =
@@ -11958,10 +11972,11 @@ TEST(compat_runtime_plain_data_admits_writer_but_orders_ack_and_close)
                 && runtime.sender_buffer_status().packets == 2;
         });
         const auto writer_status = writer.wait_for(2s);
-        const auto event_status = event.wait_for(10ms);
+        const auto event_status = event.wait_for(0s);
         paused.resume.release();
         (void)poll.get();
         event.get();
+        REQUIRE(event_waiting);
         REQUIRE_EQ(writer_status, std::future_status::ready);
         REQUIRE(writer.get());
         REQUIRE_EQ(event_status, std::future_status::timeout);
