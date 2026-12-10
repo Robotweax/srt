@@ -32,4 +32,11 @@ if(DEFINED ROBOTWEAX_NATIVE_SOURCE AND NOT DEFINED HAIVISION_SOURCE)
     target_compile_features(peer_authentication_wire PRIVATE cxx_std_20)
     target_include_directories(peer_authentication_wire PRIVATE "${ROBOTWEAX_NATIVE_SOURCE}/include")
     target_link_libraries(peer_authentication_wire PRIVATE RobotweaxSRT::srt)
+
+    add_executable(peer_authentication_kek_probe kek_probe.cpp)
+    target_compile_features(peer_authentication_kek_probe PRIVATE cxx_std_20)
+    target_include_directories(peer_authentication_kek_probe PRIVATE
+        "${ROBOTWEAX_NATIVE_SOURCE}/include"
+        "${ROBOTWEAX_NATIVE_SOURCE}/src")
+    target_link_libraries(peer_authentication_kek_probe PRIVATE RobotweaxSRT::srt)
 endif()

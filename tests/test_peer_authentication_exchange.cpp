@@ -15622,3 +15622,382 @@ TEST(peer_auth_m1_km_retry_outer_replay_handoff_and_corrupted_unwrap)
         REQUIRE_EQ(st, SRTS_BROKEN);
     }
 }
+
+namespace {
+bool mutate_peer_auth_record_byte(std::span<std::byte> datagram,
+    std::size_t record_offset, std::byte replacement) noexcept
+{
+    for (std::size_t off = packet_header_size + handshake_size;
+        off + 8U <= datagram.size();) {
+        const std::uint16_t ext_type = static_cast<std::uint16_t>(
+            (std::to_integer<unsigned>(datagram[off]) << 8U)
+            | std::to_integer<unsigned>(datagram[off + 1U]));
+        const std::uint16_t ext_words = static_cast<std::uint16_t>(
+            (std::to_integer<unsigned>(datagram[off + 2U]) << 8U)
+            | std::to_integer<unsigned>(datagram[off + 3U]));
+        const std::size_t ext_bytes = static_cast<std::size_t>(ext_words) * 4U;
+        if (ext_type == pa::record_type) {
+            if (record_offset >= ext_bytes
+                || off + 4U + record_offset >= datagram.size())
+                return false;
+            datagram[off + 4U + record_offset] = replacement;
+            return true;
+        }
+        off += 4U + ext_bytes;
+    }
+    return false;
+}
+} // namespace
+
+TEST(peer_auth_m1_flags_mutation_m2_and_m3_fail_closed)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+
+    struct MutationCase {
+        bool passwordless;
+        bool mutate_m3;
+        std::uint8_t replacement_flags;
+    };
+    for (const auto& tc : {
+             MutationCase {false, false, 0x00U},
+             MutationCase {false, false, 0x03U},
+             MutationCase {true, false, 0x01U},
+             MutationCase {false, true, 0x00U},
+             MutationCase {false, true, 0x03U},
+             MutationCase {true, true, 0x01U},
+         }) {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, tc.passwordless, !tc.passwordless, false, 700);
+        M1PeerGuard::configure_base(
+            g.caller, 1, pub2, tc.passwordless, !tc.passwordless, false, 700);
+        g.listen();
+
+        const auto listener_ep =
+            IpEndpoint::loopback(ntohs(g.address.sin_port));
+        UdpSocket relay;
+        REQUIRE_EQ(relay.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto relay_ep = relay.local_endpoint();
+        REQUIRE(relay_ep);
+        g.address.sin_port = htons(relay_ep.endpoint.port);
+
+        std::atomic<bool> mutated {false};
+        std::jthread mitm([&](std::stop_token stop) {
+            IpEndpoint caller_ep {};
+            bool have_caller = false;
+            std::array<std::byte, 1500> wire {};
+            while (!stop.stop_requested()) {
+                if (!relay.wait_readable(10).ready)
+                    continue;
+                const auto rx = relay.receive_from(wire);
+                if (!rx)
+                    return;
+                const bool from_listener = rx.peer == listener_ep;
+                if (!from_listener) {
+                    caller_ep = rx.peer;
+                    have_caller = true;
+                }
+                if (!have_caller)
+                    continue;
+                auto bytes = std::span {wire}.first(rx.bytes_transferred);
+                const auto hs = decode_handshake_datagram(bytes);
+                if (hs && hs.message.has_peer_authentication) {
+                    const bool target_m2 = !tc.mutate_m3 && from_listener
+                        && hs.message.packet.request
+                            == HandshakeRequest::conclusion;
+                    const bool target_m3 = tc.mutate_m3 && !from_listener
+                        && hs.message.packet.request
+                            == HandshakeRequest::agreement;
+                    if ((target_m2 || target_m3)
+                        && mutate_peer_auth_record_byte(bytes, 3U,
+                            static_cast<std::byte>(tc.replacement_flags))) {
+                        mutated.store(true);
+                    }
+                }
+                (void)relay.send_to(
+                    bytes, from_listener ? caller_ep : listener_ep);
+            }
+        });
+
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE(mutated.load());
+        if (!tc.mutate_m3)
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+        const bool nonblocking = false;
+        REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_RCVSYN, &nonblocking,
+                       sizeof(nonblocking)),
+            0);
+        REQUIRE_EQ(srt_accept(g.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
+
+    // Exchange-level determinism check for mutated M2 and M3 Flags bytes.
+    for (const std::uint8_t flags : {pa::flag_acp1_controls,
+             static_cast<std::uint8_t>(
+                 pa::flag_acp1_controls | pa::flag_passwordless)}) {
+        const auto secret = (flags & pa::flag_passwordless) != 0U
+            ? std::span<const std::byte> {}
+            : passphrase();
+        {
+            Pair p;
+            REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+                Error::none);
+            REQUIRE_EQ(
+                p.listener.configure(scalar(2), public_key(1), {}, flags),
+                Error::none);
+            p.offer();
+            p.response();
+            auto bad_m2 = p.m2;
+            bad_m2[55] = std::byte {0x00};
+            pa::Record r;
+            REQUIRE_EQ(p.caller.prepare_confirmation(bad_m2, r),
+                Error::authentication_failure);
+            REQUIRE(p.caller.failed());
+            REQUIRE(p.caller.session_key().empty());
+            REQUIRE(p.caller.control_key(true).empty());
+            REQUIRE(p.caller.control_key(false).empty());
+        }
+        {
+            Pair p;
+            REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+                Error::none);
+            REQUIRE_EQ(
+                p.listener.configure(scalar(2), public_key(1), {}, flags),
+                Error::none);
+            p.offer();
+            p.response();
+            pa::Record r;
+            REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, r), Error::none);
+            p.m3 = packet(r);
+            REQUIRE_EQ(p.caller.seal_confirmation(p.m3, secret), Error::none);
+            auto bad_m3 = p.m3;
+            bad_m3[55] = std::byte {0x00};
+            REQUIRE_EQ(p.listener.accept_confirmation(bad_m3, secret),
+                Error::authentication_failure);
+            REQUIRE(!p.listener.ready_for_key_exchange());
+            REQUIRE(p.listener.session_key().empty());
+            REQUIRE(p.listener.control_key(true).empty());
+            REQUIRE(p.listener.control_key(false).empty());
+        }
+    }
+}
+
+TEST(peer_auth_m1_high_s_and_forged_signature_skip_pbkdf2)
+{
+    const auto flags = pa::flag_acp1_controls;
+
+    // 1. M2 high-S signature with attacker-recomputed confirm_L tag: rejected
+    //    before ECDSA verification and before any PBKDF2 passphrase derivation.
+    {
+        Pair p;
+        p.lp.fixed_ephemeral = 4;
+        REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+            Error::none);
+        REQUIRE_EQ(p.listener.configure(scalar(2), public_key(1), {}, flags),
+            Error::none);
+        p.offer();
+        p.response();
+        pa::Record offer {}, response {};
+        REQUIRE_EQ(pa::decode_record(std::span {p.m1}.subspan(52), offer),
+            Error::none);
+        REQUIRE_EQ(pa::decode_record(std::span {p.m2}.subspan(52), response),
+            Error::none);
+        negate_s(response.signature);
+        REQUIRE(!pa::canonical_signature(response.signature));
+        std::unique_ptr<P256Key> attacker;
+        REQUIRE_EQ(p.lp.real.import_p256_key(scalar(4), attacker), Error::none);
+        pa::Digest shared {}, hash {};
+        REQUIRE_EQ(attacker->agree(offer.public_key, shared), Error::none);
+        REQUIRE_EQ(
+            pa::listener_transcript(p.lp.real, p.m1, p.m2, hash), Error::none);
+        pa::KeySchedule attack(p.lp.real);
+        REQUIRE_EQ(attack.start(shared, hash), Error::none);
+        REQUIRE_EQ(attack.listener_confirmation(
+                       response.signature, response.confirmation),
+            Error::none);
+        std::size_t n = 0;
+        REQUIRE_EQ(pa::encode_record(response, std::span {p.m2}.subspan(52), n),
+            Error::none);
+        pa::Record confirmation {};
+        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.cp.verifications, 0U);
+        REQUIRE_EQ(p.cp.derivations, 0U);
+        REQUIRE(p.caller.failed());
+    }
+
+    // 2. M2 forged canonical signature with attacker-recomputed confirm_L tag:
+    //    ECDSA verification fails and PBKDF2 invocation count remains 0.
+    {
+        Pair p;
+        p.lp.fixed_ephemeral = 4;
+        REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+            Error::none);
+        REQUIRE_EQ(p.listener.configure(scalar(2), public_key(1), {}, flags),
+            Error::none);
+        p.offer();
+        p.response();
+        pa::Record offer {}, response {};
+        REQUIRE_EQ(pa::decode_record(std::span {p.m1}.subspan(52), offer),
+            Error::none);
+        REQUIRE_EQ(pa::decode_record(std::span {p.m2}.subspan(52), response),
+            Error::none);
+        response.signature[0] ^= std::byte {0x01};
+        REQUIRE(pa::canonical_signature(response.signature));
+        std::unique_ptr<P256Key> attacker;
+        REQUIRE_EQ(p.lp.real.import_p256_key(scalar(4), attacker), Error::none);
+        pa::Digest shared {}, hash {};
+        REQUIRE_EQ(attacker->agree(offer.public_key, shared), Error::none);
+        REQUIRE_EQ(
+            pa::listener_transcript(p.lp.real, p.m1, p.m2, hash), Error::none);
+        pa::KeySchedule attack(p.lp.real);
+        REQUIRE_EQ(attack.start(shared, hash), Error::none);
+        REQUIRE_EQ(attack.listener_confirmation(
+                       response.signature, response.confirmation),
+            Error::none);
+        std::size_t n = 0;
+        REQUIRE_EQ(pa::encode_record(response, std::span {p.m2}.subspan(52), n),
+            Error::none);
+        pa::Record confirmation {};
+        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.cp.verifications, 1U);
+        REQUIRE_EQ(p.cp.derivations, 0U);
+        REQUIRE(p.caller.failed());
+    }
+
+    // 3. M3 high-S signature and M3 forged canonical signature: listener
+    //    rejects both before Stage 2 with PBKDF2 invocation count == 0, while
+    //    genuine M3 still succeeds afterwards with PBKDF2 count == 1.
+    {
+        Pair p;
+        REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+            Error::none);
+        REQUIRE_EQ(p.listener.configure(scalar(2), public_key(1), {}, flags),
+            Error::none);
+        p.offer();
+        p.response();
+        p.confirmation();
+        REQUIRE_EQ(p.cp.derivations, 1U);
+        REQUIRE_EQ(p.lp.derivations, 0U);
+
+        // High-S M3: rejected before ECDSA verify and before PBKDF2.
+        auto high_s_m3 = p.m3;
+        negate_s(std::span<std::byte, 64>(high_s_m3.data() + 60, 64));
+        const auto verifications_before = p.lp.verifications;
+        REQUIRE_EQ(p.listener.accept_confirmation(high_s_m3, passphrase()),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.lp.verifications, verifications_before);
+        REQUIRE_EQ(p.lp.derivations, 0U);
+        REQUIRE(!p.listener.ready_for_key_exchange());
+
+        // Forged canonical M3: ECDSA verify fails, PBKDF2 still 0.
+        auto forged_m3 = p.m3;
+        forged_m3[60] ^= std::byte {0x01};
+        REQUIRE(pa::canonical_signature(
+            std::span<const std::byte, 64>(forged_m3.data() + 60, 64)));
+        REQUIRE_EQ(p.listener.accept_confirmation(forged_m3, passphrase()),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.lp.verifications, verifications_before + 1U);
+        REQUIRE_EQ(p.lp.derivations, 0U);
+        REQUIRE(!p.listener.ready_for_key_exchange());
+
+        // Genuine M3 completes cleanly and runs PBKDF2 exactly once.
+        REQUIRE_EQ(
+            p.listener.accept_confirmation(p.m3, passphrase()), Error::none);
+        REQUIRE_EQ(p.lp.derivations, 1U);
+        REQUIRE(p.listener.ready_for_key_exchange());
+    }
+}
+
+TEST(peer_auth_m1_reserved_suite_two_refused_decode_and_live)
+{
+    // 1. Decode rejects reserved suite ID 2 (P-256 + ML-KEM) across all
+    //    messages and all allowlisted M1 Flags values.
+    for (const auto msg : {pa::Message::offer, pa::Message::response,
+             pa::Message::confirmation}) {
+        for (const std::uint8_t flags :
+            {std::uint8_t {0x00}, pa::flag_acp1_controls,
+                static_cast<std::uint8_t>(
+                    pa::flag_acp1_controls | pa::flag_passwordless)}) {
+            pa::Record r {};
+            r.message = msg;
+            r.flags = flags;
+            r.key_length = 16;
+            r.nonce.fill(std::byte {0x11});
+            r.public_key.fill(std::byte {0x22});
+            r.key_identifier.fill(std::byte {0x33});
+            r.signature.fill(std::byte {0x44});
+            r.confirmation.fill(std::byte {0x55});
+            std::array<std::byte, pa::maximum_payload_size> wire {};
+            std::size_t n = 0;
+            REQUIRE_EQ(pa::encode_record(r, wire, n), Error::none);
+            REQUIRE_EQ(wire[2], std::byte {1});
+            wire[2] = std::byte {2};
+            pa::Record decoded {};
+            REQUIRE_EQ(pa::decode_record(std::span {wire}.first(n), decoded),
+                Error::invalid_extension);
+        }
+    }
+
+    // 2. Live handshake refuses suite ID 2 in M1 (caller -> listener) and M2
+    //    (listener -> caller) without publishing on either side.
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+    for (const bool mutate_m2 : {false, true}) {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, false, true, false, 700);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true, false, 700);
+        g.listen();
+
+        const auto listener_ep =
+            IpEndpoint::loopback(ntohs(g.address.sin_port));
+        UdpSocket relay;
+        REQUIRE_EQ(relay.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto relay_ep = relay.local_endpoint();
+        REQUIRE(relay_ep);
+        g.address.sin_port = htons(relay_ep.endpoint.port);
+
+        std::atomic<bool> mutated {false};
+        std::jthread mitm([&](std::stop_token stop) {
+            IpEndpoint caller_ep {};
+            bool have_caller = false;
+            std::array<std::byte, 1500> wire {};
+            while (!stop.stop_requested()) {
+                if (!relay.wait_readable(10).ready)
+                    continue;
+                const auto rx = relay.receive_from(wire);
+                if (!rx)
+                    return;
+                const bool from_listener = rx.peer == listener_ep;
+                if (!from_listener) {
+                    caller_ep = rx.peer;
+                    have_caller = true;
+                }
+                if (!have_caller)
+                    continue;
+                auto bytes = std::span {wire}.first(rx.bytes_transferred);
+                const auto hs = decode_handshake_datagram(bytes);
+                if (hs && hs.message.has_peer_authentication
+                    && hs.message.packet.request == HandshakeRequest::conclusion
+                    && from_listener == mutate_m2
+                    && mutate_peer_auth_record_byte(bytes, 2U, std::byte {2})) {
+                    mutated.store(true);
+                }
+                (void)relay.send_to(
+                    bytes, from_listener ? caller_ep : listener_ep);
+            }
+        });
+
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        const int err = srt_getlasterror(nullptr);
+        REQUIRE(err == SRT_ESECFAIL || err == SRT_ENOSERVER);
+        REQUIRE(mutated.load());
+        const bool nonblocking = false;
+        REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_RCVSYN, &nonblocking,
+                       sizeof(nonblocking)),
+            0);
+        REQUIRE_EQ(srt_accept(g.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
+}
