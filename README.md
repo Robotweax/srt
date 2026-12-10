@@ -8,7 +8,7 @@ It provides documented backward compatibility with the **SRT 1.5.7** wire protoc
 
 - **Permissive MIT License** — Embed cleanly in commercial broadcast appliances, SDKs, and cross-platform applications without copyleft constraints.
 - **Clean-Room C++20 Architecture** — Built from scratch with bounded protocol state, explicit compatibility boundaries, and reproducible automated tests (not a fork of `libsrt`).
-- **Backwards Compatible with SRT 1.5.7** — Familiar public C API (`<srt/srt.h>`), IPv4/IPv6 Caller/Listener/Rendezvous over HSv5, LiveCC/FileCC, packet-filter FEC, and Broadcast/Backup connection groups.
+- **Backwards Compatible with SRT 1.5.7** — Familiar public C API (`<srt/srt.h>`), IPv4/IPv6 Caller/Listener/Rendezvous over HSv5, LiveCC/FileCC, and packet-filter FEC. Broadcast and Backup connection groups are built in. Only listener admission is disabled by default.
 - **Extended Security & Crypto Flexibility** — Default AES-CTR plus opt-in **AES-GCM** authenticated payloads, selectable crypto backends (**OpenSSL 3.x**, **Mbed TLS 3.6**, and native **Windows x64 BCrypt**), path MTU / Don't-Fragment reporting, and active engineering toward **full peer/group authentication and post-quantum-safe transport**.
 - **Verified Ecosystem Adoption** — Used as the default Windows transport backend in **TSDuck** (`v3.45-4798+`), with documented CI build profiles for FFmpeg, GStreamer, VLC, and OBS Studio.
 
@@ -22,8 +22,8 @@ implementation without depending on implementation-specific C++ internals.
 Version **0.4.0** aligns more API results with Haivision SRT 1.5.7, adds
 Don't-Fragment and path MTU reporting, and fixes Live timing, close and epoll
 behavior. The shared-library ABI moves to 0.4: the `srt_connect_callback`
-contract and closed-socket epoll reporting changed. Connection groups default
-to off. See the [release notes](docs/release-notes-0.4.0.md) for details.
+contract and closed-socket epoll reporting changed. Connection group admission
+is disabled by default on listeners. See the [release notes](docs/release-notes-0.4.0.md) for details.
 
 | Axis | Robotweax Transport 0.4.0 |
 | --- | --- |
