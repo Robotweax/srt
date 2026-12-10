@@ -133,7 +133,9 @@ fields require a fresh authentication context and fresh peer setup.
 
 Version 7 accepts only the provisional inner recovery-control subtype `0x7f16`,
 inside the existing `0x7f05` ACP1 envelope. Local namespace review found no prior
-use of `0x7f16`; it is not a registered or stable wire assignment. Existing ACP1
+use of `0x7f16` in the inner control-subtype namespace (distinct from the
+`0x7f16` peer-authentication CONFIG handshake extension); it is not a registered
+or stable wire assignment. Existing ACP1
 versions reject that subtype. Version 7 refuses ordinary controls, KM and FEC;
 it cannot substitute for those profiles. Outer and inner socket identity,
 timestamp, direction, tag and the existing 64-packet cryptographic replay window
