@@ -6,6 +6,9 @@
 #include "robotweax/srt/crypto.hpp"
 #include "robotweax/srt/session_authentication.hpp"
 #include "srt/srt.h"
+#ifdef ROBOTWEAX_SRT_PEERAUTH_TEST_HOOKS
+#error "PEERAUTH test hooks must not be defined in non-test or installed builds"
+#endif
 
 #include <array>
 #include <chrono>

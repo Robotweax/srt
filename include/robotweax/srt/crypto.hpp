@@ -46,6 +46,12 @@ inline constexpr std::uint32_t effective_key_refresh_cap = 1U << 30U;
 inline constexpr std::uint64_t maximum_sequences_per_key =
     static_cast<std::uint64_t>(SequenceNumber::mask);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+// Minimum SRTO_KMREFRESHRATE enforced on every PEERAUTH socket at setup
+// (2^16 packets). Together with the 2^24 directional KEK wrap cap, every
+// continuous PEERAUTH connection carries at least 2^40 packets (>= 14 days at
+// 10 Gb/s).
+inline constexpr std::uint32_t minimum_peer_auth_key_refresh_rate =
+    std::uint32_t {1} << 16U;
 // Inclusive directional wrapping-key budget under PEERAUTH (setup wrap =
 // generation 1; wrap #2^24 succeeds; wrap #(2^24 + 1) fails closed before
 // invoking AES-KW). Keeps worst-case AES-ECB calls <= 48 * 2^24 per direction.

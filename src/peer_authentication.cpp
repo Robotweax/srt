@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "peer_authentication.hpp"
+#include "peer_authentication_test_hooks.hpp"
 #include "robotweax/srt/socket_options.hpp"
 #include <cstring>
 
@@ -1361,7 +1362,9 @@ Error SocketOptions::validate_peer_authentication_setup(
         || experimental_acp1_ || maximum_segment_size_ < 512)
         return Error::invalid_state;
     const auto crypto_cfg = crypto_configuration();
-    if (crypto_cfg.refresh_rate_packets < 3U
+    const std::uint32_t minimum_refresh =
+        effective_peer_auth_minimum_refresh_rate();
+    if (crypto_cfg.refresh_rate_packets < minimum_refresh
         || crypto_cfg.refresh_rate_packets > maximum_key_refresh_rate
         || crypto_cfg.preannouncement_packets == 0U
         || crypto_cfg.preannouncement_packets

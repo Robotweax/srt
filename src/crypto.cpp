@@ -5,6 +5,7 @@
 #include "robotweax/srt/codec.hpp"
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "peer_authentication.hpp"
+#include "peer_authentication_test_hooks.hpp"
 #endif
 
 #include <algorithm>
@@ -277,6 +278,7 @@ Error CryptoSession::start_peer_authentication(
 #endif
     if (!exchange.ready_for_key_exchange()
         || configuration_error_ != Error::none
+        || refresh_rate_packets_ < effective_peer_auth_minimum_refresh_rate()
         || exchange.passwordless() != peer_authentication_passwordless_
         || (!peer_authentication_passwordless_ && passphrase_size_ == 0U)
         || peer_authentication_ || session_authentication_
@@ -632,11 +634,16 @@ Error CryptoSession::validate_configuration() const noexcept
     if (shared_handshake_key_ && configured_mode_ == CryptoMode::aes_gcm) {
         return Error::unsupported;
     }
+    const std::uint32_t minimum_refresh =
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        passwordless_peer_auth ? effective_peer_auth_minimum_refresh_rate() :
+#endif
+                               3U;
     if ((!passwordless_peer_auth
             && (passphrase_size_ < minimum_passphrase_size
                 || passphrase_size_ > maximum_passphrase_size))
         || !valid_aes_key_size(configured_key_length_)
-        || refresh_rate_packets_ < 3U
+        || refresh_rate_packets_ < minimum_refresh
         || refresh_rate_packets_ > maximum_key_refresh_rate
         || preannouncement_packets_ == 0U
         || preannouncement_packets_ > (refresh_rate_packets_ - 1U) / 2U) {

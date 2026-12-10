@@ -5,6 +5,9 @@
 #else
 #include "srt/srt.h"
 #endif
+#ifdef ROBOTWEAX_SRT_PEERAUTH_TEST_HOOKS
+#error "PEERAUTH test hooks must not be defined in non-test or installed builds"
+#endif
 #include <array>
 #include <chrono>
 #include <cstdio>
