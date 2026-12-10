@@ -1843,8 +1843,13 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
                     && (options.group_connect
                         || socket.group_id != SRT_INVALID_SOCK)))
                 return invalid_parameter();
-            return set_native(socket.native_options,
-                SocketOption::peer_authentication_policy, parsed);
+            if (set_native(socket.native_options,
+                    SocketOption::peer_authentication_policy, parsed)
+                == SRT_ERROR)
+                return SRT_ERROR;
+            options.maximum_payload_size = static_cast<std::int32_t>(
+                socket.native_options.maximum_payload_size());
+            return 0;
         }
         const auto bytes = std::span {static_cast<const std::byte*>(value),
             static_cast<std::size_t>(value_size)};

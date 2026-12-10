@@ -17,8 +17,9 @@ keys stay in provider-owned handles with no raw private-key export.
 The native runtime can now import a completed exchange into a fresh
 `CryptoSession`: key 4 authenticates KM and FEC using the peer-authentication
 label, and keys 5/6 wrap the caller/listener transmit material without further
-PBKDF2 work. Both directions generate fresh AES-GCM material and wait for KM
-confirmation. Legacy handshake proofs, optional-encryption fallback and shared
+PBKDF2 work. Keys 7/8 authenticate the two directions of ACP1 runtime controls
+when ACP1 is active. Both directions generate fresh AES-GCM material and wait
+for KM confirmation. Legacy handshake proofs, optional-encryption fallback and shared
 group schedules are rejected for imported sessions. The runtime erases its
 passphrase copy on import; the exchange owner still owns its cached flights
 and must destroy the exchange on completion or failure.
@@ -59,10 +60,11 @@ and process after handoff. Invalid tags cannot consume valid receive sequence st
 The native-UDP/public-listener tests cover delayed final key acknowledgement,
 early DATA, bidirectional encrypted traffic, wrong passwords and untrusted keys.
 
-A listen callback can read OFFERED from a provisional child after cookie
-admission. It exposes only the claimed key identifier, clears after the callback,
-and is unavailable outside that callback. PEER returns the authenticated public
-key only on a connected, nonterminal runtime; close clears it. REQUIRED listeners
+A listen callback can read OFFERED and OFFERED_FLAGS from a provisional child
+after cookie admission. They expose the claimed key identifier and proposed
+mode flags, respectively, and are available only during that callback.
+PEER returns the authenticated public key only on a connected, nonterminal
+runtime. Close clears it. REQUIRED listeners
 need complete credentials and cannot be downgraded by a callback.
 
 The production caller now uses the same bounded work executor for public-key
@@ -85,8 +87,9 @@ publication and application sends remain blocked.
 
 This is an implementation milestone, not a security qualification. Independent
 cryptographic review remains outstanding. The profile remains default-off,
-OpenSSL-only for P-256, and unsupported for groups/rendezvous; ordinary runtime
-controls are not authenticated by this profile. `Exchange::ready_for_key_exchange()`
+OpenSSL-only for P-256, and unsupported for public groups and rendezvous.
+Caller/listener PEERAUTH authenticates runtime controls with ACP1 by default.
+`Exchange::ready_for_key_exchange()`
 alone is never permission to publish a connection or release DATA.
 
 Build and exercise the experimental components with:
@@ -113,14 +116,12 @@ initialization. SHA-256 is implemented for each backend; platform qualification 
 applies. The protocol components use bounded
 storage and are not compiled into builds with the option off.
 
-**Scope of version 1: it authenticates the handshake and key establishment,
-not the runtime.** AES-GCM, which version 1 requires, authenticates source
-DATA. Runtime controls such as `SHUTDOWN`, `ACK`, `NAK`, `DROPREQ`, and
-`KEEPALIVE` are not authenticated in version 1 or in the experimental AG1
-group profile: an off-path or on-path spoofer who can inject packets can end
-members, drop unacknowledged data, and use a forged `DROPREQ` to skip the
-shared group receive position. Closing that gap by composing with ACP1 is the
-[first follow-up](#first-follow-up-authenticated-runtime-controls).
+Caller/listener PEERAUTH authenticates the handshake and key establishment.
+AES-GCM authenticates source DATA in every mode. [ACP1](experimental-acp1.md)
+authenticates post-proof runtime controls in the default `HYBRID_PSK` mode and
+in `PASSWORDLESS`. Ordinary runtime controls remain unauthenticated when
+`HYBRID_PSK` explicitly selects 0.4.0 compatibility, and in the separate
+experimental AG1 group profile.
 
 Peer authentication adds two properties that
 [session authentication](session-authentication.md) and
@@ -137,13 +138,13 @@ Goals, against an attacker who controls the network and may hold the shared
 passphrase:
 
 - **Per-peer identity.** Each side verifies a signature made with a private key
-  whose public key the application pinned. Holding the passphrase is no longer
-  enough to impersonate a peer, and holding a pinned identity key without the
-  passphrase is not enough either.
-- **No passphrase guessing by strangers.** Nothing an endpoint sends depends
-  on the passphrase until the other side has proven a pinned identity. The
-  [residual exposure](#what-each-proof-establishes) is limited to holders of a
-  stolen identity key.
+  whose public key the application pinned. `HYBRID_PSK` requires proof of both
+  the private key and the shared passphrase. `PASSWORDLESS` relies on the
+  pinned identity key and ephemeral key agreement.
+- **No passphrase guessing by strangers.** In `HYBRID_PSK`, nothing an endpoint
+  sends depends on the passphrase until the other side has proven a pinned
+  identity. The [residual exposure](#what-each-proof-establishes) is limited
+  to holders of a stolen identity key.
 - **Forward secrecy per connection.** Compromise of the passphrase and of both
   identity private keys after a connection has closed does not reveal that
   connection's traffic keys.
@@ -158,10 +159,9 @@ passphrase:
 
 Non-goals and limits that remain:
 
-- Runtime controls (ACK, NAK, DROPREQ, KEEPALIVE, SHUTDOWN and others) stay
-  unauthenticated. Only key-material controls and FEC parity are authenticated,
-  as in session authentication version 2. A forged SHUTDOWN still closes the
-  connection and a forged DROPREQ still discards data.
+- In explicit 0.4.0 compatibility mode, ordinary runtime controls are
+  unauthenticated. Key-material controls and FEC parity keep their
+  PEERAUTH-derived authentication.
 - AES-CTR is not available with peer authentication. AES-GCM keeps its
   documented limits: the retransmission bit is outside its authenticated header
   ([AES-GCM contract](aes-gcm-contract.md)).
@@ -226,10 +226,12 @@ example by Stream ID, and the caller's offer must match that final value in
 both directions. The callback's choice is explicit application policy, not
 negotiation.
 
-Prerequisites are `SRTO_ROBOTWEAX_SESSIONAUTH=true`, a passphrase, enforced
-encryption and an explicit `SRTO_CRYPTOMODE=2` (AES-GCM) on both peers,
-following the ACP1 precedent that a stronger profile does not enable its
-prerequisites implicitly. Missing prerequisites fail connect or listen with
+Both peers must configure enforced encryption and explicitly select
+`SRTO_CRYPTOMODE=2` (AES-GCM). The default `HYBRID_PSK` mode also requires a
+nonempty passphrase and `SRTO_ROBOTWEAX_SESSIONAUTH=true` on both peers.
+Explicit `PASSWORDLESS` requires an empty passphrase and allows the standalone
+SESSIONAUTH setting to stay off. PEERAUTH itself still authenticates key
+material and FEC parity. Missing prerequisites fail connect or listen with
 `SRT_ESECFAIL`; AUTO and AES-CTR are not accepted.
 
 AES-GCM is required because proving who the peer is has little value if the
@@ -463,8 +465,9 @@ connections.
 ### Key schedule
 
 The schedule has two stages. The first depends only on the ephemeral secret.
-The second adds the passphrase, and neither side computes it until the other
-has proven a pinned identity.
+The second mixes in the passphrase in `HYBRID_PSK` or uses a zero input in
+`PASSWORDLESS`. Each side computes it only after verifying the peer's pinned
+identity.
 
 ```text
 hs      = HKDF-Extract(salt = 32 zero bytes, IKM = Z)
@@ -656,20 +659,18 @@ generator.
 | `sig_L` | The listener holds a pinned identity key and signed M1 and M2 | No |
 | `confirm_L` | That signer derived `Z`, which binds its identity to this key agreement | No |
 | `sig_C` | The caller holds a pinned identity key and signed M1, M2 as received and M3 | No |
-| `confirm_C` | The caller derived `Z` and holds the passphrase | Yes |
-| First authenticated KMREQ or KMRSP from the listener | The listener holds the passphrase | Yes |
+| `confirm_C` | The caller derived `Z` and, in `HYBRID_PSK`, holds the passphrase | `HYBRID_PSK` only |
+| First authenticated KMREQ or KMRSP from the listener | The listener derived the runtime authentication key and, in `HYBRID_PSK`, holds the passphrase | `HYBRID_PSK` only |
 
 Both key identifiers are inside the transcript, so a third pinned peer cannot
 re-sign another peer's exchange as its own.
 
-The handshake has three messages, so the listener cannot prove knowledge of
-the passphrase inside it without reintroducing the exposure this schedule
-removes. The caller obtains that proof from the first key-material control,
-whose tag needs `key(4)`. No DATA is released and no traffic key is installed
-before it. *Proposed:* a connection whose first authenticated key exchange has
-not completed within the connect timeout is closed.
+In `HYBRID_PSK`, the caller obtains the listener's passphrase proof from the
+first key-material control, whose tag needs `key(4)`. Both modes require
+authenticated key exchange in both directions before releasing DATA. Setup
+fails if key exchange is incomplete at the connect timeout.
 
-Residual passphrase-guessing exposure:
+Residual passphrase-guessing exposure in `HYBRID_PSK`:
 
 - **No identity key.** None. M1 and M2 are independent of the passphrase, a
   caller sends M3 only to a listener whose signature it verified, and a
@@ -767,8 +768,9 @@ key that wraps the traffic keys inside it.
   controls and bare subtype-`3`/`4` `KMREQ`/`KMRSP` are dropped unconditionally,
   including in `PASSWORDLESS` mode when `SRTO_ROBOTWEAX_SESSIONAUTH` is left
   `false`.
-- The first exchange in each direction also completes the passphrase proof
-  described under [What each proof establishes](#what-each-proof-establishes).
+- In `HYBRID_PSK`, the first exchange in each direction also completes the
+  passphrase proof described under
+  [What each proof establishes](#what-each-proof-establishes).
 - On setup failure, timeout, cancellation or close, both peers must erase all
   remaining per-connection secrets: the ephemeral private key, `Z`, `hs`,
   every `hkey(n)`, `psk`, `master`, every `key(n)` and all traffic keys,
@@ -954,8 +956,8 @@ curve fails the setter with `SRT_EINVPARAM`. Connected sockets reject changes.
 
 ```c
 int policy = ROBOTWEAX_SRT_EXTENSION_REQUIRED;
-/* Check every return value. Session authentication, a passphrase, enforced
-   encryption and SRTO_CRYPTOMODE=2 must be configured as well. */
+/* Check every return value. Default HYBRID_PSK also requires session
+   authentication, a passphrase, enforced encryption and SRTO_CRYPTOMODE=2. */
 srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_KEY, private_key, 32);
 srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED, peer_public_key, 64);
 srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &policy, sizeof(policy));
@@ -997,32 +999,28 @@ generator and be stored like any other long-term secret.
   already place SRT inside another secured tunnel; this draft is for
   deployments that cannot.
 
-## First follow-up: authenticated runtime controls
+## Authenticated runtime controls
 
-Version 1 leaves a connection between two authenticated peers open to forged
-runtime controls. The first follow-up is therefore the composition with
-[ACP1](experimental-acp1.md), ahead of Rendezvous and groups:
+The transcript-bound flags in the `0x7f16` record select how caller/listener
+PEERAUTH uses [ACP1](experimental-acp1.md). Both endpoints must select the same
+flags across M1, M2 and M3.
 
-- ACP1's two direction keys would be expanded from `master` with further key
-  numbers, in place of its expansion from the PBKDF2 session root. Its
-  envelope, counters and replay window would be unchanged.
-- ACP1 is selected today by the version number in the `0x7f10` record, which
-  peer authentication does not emit. The composition needs its own selector,
-  for example a flag in the `0x7f16` prefix, covered by the transcript.
-- ACP1's protocol properties are machine-checked in ProVerif
-  ([issue #190](https://github.com/Robotweax/transport/issues/190)), but composing
-  ACP1 with peer authentication needs its own combined ProVerif model and
-  negative mutation suite rather than being assumed from the two parts.
+| Mode | Flags | Runtime controls |
+| --- | --- | --- |
+| Default `HYBRID_PSK` | `0x01` | ACP1 authenticates post-proof runtime controls, including SHUTDOWN, ACK, NAK and DROPREQ. |
+| Explicit `PASSWORDLESS` | `0x03` | ACP1 provides the same runtime-control protection. The listener's provisional child must have exactly one pinned key. |
+| Explicit 0.4.0 compatibility in `HYBRID_PSK` | `0x00` | Both endpoints set `SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1`. The listener sets it in the callback on a provisional child with exactly one pinned key. Key-material controls and FEC parity stay authenticated. Ordinary runtime controls have no ACP1 envelope. |
 
-Until it exists, applications that need protection against forged SHUTDOWN,
-ACK, NAK or DROPREQ must not rely on peer authentication for it.
+With ACP1 active, PEERAUTH derives both `0x7f05` control MAC keys from
+`master` as `key(7)` and `key(8)`. The ACP1 envelope, counters and replay
+window are unchanged.
 
 ## Implemented version 1 decisions
 
-- REQUIRED and OFF are the only policies. REQUIRED needs a passphrase,
-  SESSIONAUTH, enforced encryption and explicit AES-GCM; there is no fallback.
-- M1 exposes the caller's claimed key identifier for callback lookup and early
-  pin rejection. OFFERED does not identify an authenticated peer.
+- REQUIRED and OFF are the only policies. REQUIRED uses the configured mode
+  and its prerequisites, with no fallback if the peer's flags differ.
+- M1 exposes the caller's claimed key identifier and flags for callback policy
+  selection and early pin rejection. Identity is established by the proofs.
 - The minimum MSS is 512 and the pinned set holds at most sixteen public keys.
 - Signatures are canonical low-S in both directions; a non-canonical signature
   is an invalid signature.
@@ -1037,11 +1035,10 @@ ACK, NAK or DROPREQ must not rely on peer authentication for it.
   AES traffic keys continue rotating through authenticated KMREQ/KMRSP.
 - The default-off `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH` option gates
   the protocol, socket integration and provider interface additions.
-- Exact M1/M2/M3 payloads are retained for transcripts and retries. Ordinary
-  runtime ACK/NAK/drop controls remain outside this profile's authentication.
+- Exact M1/M2/M3 payloads are retained for transcripts and retries.
 
-Deferred work includes passwordless operation, IF_OFFERED policy, hardware-key
-callbacks and key-management helpers, connection-lifetime wrapping-key renewal,
+Deferred work includes IF_OFFERED policy, hardware-key callbacks and
+key-management helpers, connection-lifetime wrapping-key renewal,
 additional crypto backends, and groups/rendezvous/multicast. Admission weighting,
 precomputed shares and portable cost measurements still need evaluation;
 bounded-queue tests are not a throughput benchmark. These are not prerequisites

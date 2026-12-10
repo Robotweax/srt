@@ -14562,6 +14562,51 @@ struct M1PeerGuard {
 };
 } // namespace
 
+TEST(peer_auth_m1_policy_updates_fec_payload_size_readback)
+{
+    M1PeerGuard g;
+    constexpr int gcm = 2;
+    constexpr int mss = 1500;
+    constexpr int requested = 1420;
+    constexpr int authenticated_size = mss - ipv4_srt_packet_overhead
+        - srt_gcm_authentication_tag_size - fec_filter_header_size
+        - authenticated_fec_overhead;
+    constexpr int required = ROBOTWEAX_SRT_EXTENSION_REQUIRED;
+    constexpr int off = ROBOTWEAX_SRT_EXTENSION_OFF;
+    constexpr std::string_view filter = "fec,cols:4,rows:1,arq:never";
+
+    REQUIRE_EQ(
+        srt_setsockflag(g.caller, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
+    REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_MSS, &mss, sizeof(mss)), 0);
+    REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_PACKETFILTER, filter.data(),
+                   static_cast<int>(filter.size())),
+        0);
+    REQUIRE_EQ(srt_setsockflag(
+                   g.caller, SRTO_PAYLOADSIZE, &requested, sizeof(requested)),
+        0);
+    const auto payload_size = [&] {
+        int size = 0;
+        int length = sizeof(size);
+        REQUIRE_EQ(
+            srt_getsockflag(g.caller, SRTO_PAYLOADSIZE, &size, &length), 0);
+        return size;
+    };
+    REQUIRE_EQ(payload_size(), requested);
+
+    REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                   &required, sizeof(required)),
+        0);
+    REQUIRE_EQ(payload_size(), authenticated_size);
+    REQUIRE_EQ(srt_setsockflag(
+                   g.caller, SRTO_PAYLOADSIZE, &requested, sizeof(requested)),
+        SRT_ERROR);
+
+    REQUIRE_EQ(srt_setsockflag(
+                   g.caller, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &off, sizeof(off)),
+        0);
+    REQUIRE_EQ(payload_size(), requested);
+}
+
 TEST(peer_auth_m1_flags_compat_matrix_and_authenticated_controls)
 {
     const auto pub1 = public_key(1);
