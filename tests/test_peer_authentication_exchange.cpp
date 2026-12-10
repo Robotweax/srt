@@ -14437,6 +14437,24 @@ TEST(peer_auth_in_memory_listener_mixed_policy_rejected_and_non_peerauth)
     finish_peerauth(pending_caller, pending_peer, m2_p);
 }
 
+namespace robotweax::srt::compat {
+struct PeerAuthenticationRuntimeTestAccess {
+    template <typename Operation>
+    static auto with_crypto(SocketRecord& record, Operation operation)
+    {
+        std::shared_ptr<ConnectionRuntime> runtime;
+        {
+            std::lock_guard lock(record.mutex);
+            runtime = record.runtime;
+        }
+        REQUIRE(runtime != nullptr);
+        std::lock_guard lock(runtime->mutex_);
+        REQUIRE(runtime->crypto_ != nullptr);
+        return operation(*runtime->crypto_);
+    }
+};
+} // namespace robotweax::srt::compat
+
 namespace {
 struct M1PeerGuard {
     SRTSOCKET listener = SRT_INVALID_SOCK;
@@ -15487,11 +15505,12 @@ TEST(peer_auth_m1_km_retry_outer_replay_handoff_and_corrupted_unwrap)
         // Verify listener performed exactly 1 setup unwrap (retry used cache!).
         const auto child_rec = compat::SocketRegistry::instance().find(g.child);
         REQUIRE(child_rec != nullptr);
-        {
-            std::lock_guard lock(child_rec->mutex);
-            REQUIRE(child_rec->crypto != nullptr);
-            REQUIRE_EQ(child_rec->crypto->peer_auth_rx_kek_unwraps(), 1U);
-        }
+        REQUIRE_EQ(
+            compat::PeerAuthenticationRuntimeTestAccess::with_crypto(*child_rec,
+                [](const CryptoSession& crypto) {
+                    return crypto.peer_auth_rx_kek_unwraps();
+                }),
+            1U);
 
         // Re-inject exact captured setup 0x7f05(0x7f03) after handoff: must be
         // silently dropped by outer 0x7f05 replay window (0 budget impact).
@@ -15525,15 +15544,16 @@ TEST(peer_auth_m1_km_retry_outer_replay_handoff_and_corrupted_unwrap)
         const auto caller_rec =
             compat::SocketRegistry::instance().find(g.caller);
         REQUIRE(caller_rec != nullptr);
-        std::uint64_t caller_wraps = 0, listener_unwraps = 0;
-        {
-            std::lock_guard lock(caller_rec->mutex);
-            caller_wraps = caller_rec->crypto->peer_auth_tx_kek_wraps();
-        }
-        {
-            std::lock_guard lock(child_rec->mutex);
-            listener_unwraps = child_rec->crypto->peer_auth_rx_kek_unwraps();
-        }
+        const auto caller_wraps =
+            compat::PeerAuthenticationRuntimeTestAccess::with_crypto(
+                *caller_rec, [](const CryptoSession& crypto) {
+                    return crypto.peer_auth_tx_kek_wraps();
+                });
+        const auto listener_unwraps =
+            compat::PeerAuthenticationRuntimeTestAccess::with_crypto(
+                *child_rec, [](const CryptoSession& crypto) {
+                    return crypto.peer_auth_rx_kek_unwraps();
+                });
         REQUIRE(caller_wraps >= 2U);
         REQUIRE_EQ(listener_unwraps, caller_wraps);
     }
@@ -15561,51 +15581,54 @@ TEST(peer_auth_m1_km_retry_outer_replay_handoff_and_corrupted_unwrap)
         std::size_t outer_size = 0;
         IpEndpoint peer_ep {};
         std::shared_ptr<compat::DatagramChannel> channel;
+        std::uint32_t peer_socket_id = 0;
         {
             std::lock_guard lock(caller_rec->mutex);
-            REQUIRE(caller_rec->crypto != nullptr);
-            auto* auth = caller_rec->crypto->session_authentication();
-            REQUIRE(auth != nullptr);
-            std::array<std::byte, srt_salt_size> salt_bytes {};
-            salt_bytes[0] = std::byte {0x11};
-            std::array<std::byte, 24> bad_wrapped {};
-            bad_wrapped.fill(std::byte {0x5a});
-            KeyMaterialView km {};
-            km.keys = EncryptionKey::odd;
-            km.cipher = KeyMaterialCipher::aes_gcm;
-            km.authentication = KeyMaterialAuthentication::aes_gcm;
-            km.key_length = 16;
-            km.salt = salt_bytes;
-            km.wrapped_keys = bad_wrapped;
-            std::array<std::byte, maximum_key_material_size> raw_km {};
-            const auto enc_km = encode_key_material(km, raw_km);
-            REQUIRE(enc_km);
-            std::array<std::byte,
-                maximum_key_material_size + authenticated_key_overhead>
-                inner_payload {};
-            std::size_t inner_payload_size = 0;
-            REQUIRE_EQ(auth->seal(false,
-                           std::span {raw_km}.first(enc_km.bytes_written),
-                           inner_payload, inner_payload_size),
-                Error::none);
-            MutablePacketView inner_pkt {};
-            inner_pkt.kind = PacketKind::control;
-            inner_pkt.control.type = ControlType::user_defined;
-            inner_pkt.control.subtype = authenticated_key_request_subtype;
-            inner_pkt.control.destination_socket_id =
-                caller_rec->peer_protocol_socket_id;
-            inner_pkt.payload =
-                std::span {inner_payload}.first(inner_payload_size);
-            std::array<std::byte, 256> inner_wire {};
-            const auto enc_inner = encode_packet(inner_pkt, inner_wire);
-            REQUIRE(enc_inner);
-            REQUIRE_EQ(auth->seal_control(std::span {inner_wire}.first(
-                                              enc_inner.bytes_written),
-                           outer_wire, outer_size),
-                Error::none);
+            peer_socket_id = caller_rec->peer_protocol_socket_id;
             peer_ep = caller_rec->peer_endpoint;
             channel = caller_rec->channel;
         }
+        compat::PeerAuthenticationRuntimeTestAccess::with_crypto(
+            *caller_rec, [&](CryptoSession& crypto) {
+                auto* auth = crypto.session_authentication();
+                REQUIRE(auth != nullptr);
+                std::array<std::byte, srt_salt_size> salt_bytes {};
+                salt_bytes[0] = std::byte {0x11};
+                std::array<std::byte, 24> bad_wrapped {};
+                bad_wrapped.fill(std::byte {0x5a});
+                KeyMaterialView km {};
+                km.keys = EncryptionKey::odd;
+                km.cipher = KeyMaterialCipher::aes_gcm;
+                km.authentication = KeyMaterialAuthentication::aes_gcm;
+                km.key_length = 16;
+                km.salt = salt_bytes;
+                km.wrapped_keys = bad_wrapped;
+                std::array<std::byte, maximum_key_material_size> raw_km {};
+                const auto enc_km = encode_key_material(km, raw_km);
+                REQUIRE(enc_km);
+                std::array<std::byte,
+                    maximum_key_material_size + authenticated_key_overhead>
+                    inner_payload {};
+                std::size_t inner_payload_size = 0;
+                REQUIRE_EQ(auth->seal(false,
+                               std::span {raw_km}.first(enc_km.bytes_written),
+                               inner_payload, inner_payload_size),
+                    Error::none);
+                MutablePacketView inner_pkt {};
+                inner_pkt.kind = PacketKind::control;
+                inner_pkt.control.type = ControlType::user_defined;
+                inner_pkt.control.subtype = authenticated_key_request_subtype;
+                inner_pkt.control.destination_socket_id = peer_socket_id;
+                inner_pkt.payload =
+                    std::span {inner_payload}.first(inner_payload_size);
+                std::array<std::byte, 256> inner_wire {};
+                const auto enc_inner = encode_packet(inner_pkt, inner_wire);
+                REQUIRE(enc_inner);
+                REQUIRE_EQ(auth->seal_control(std::span {inner_wire}.first(
+                                                  enc_inner.bytes_written),
+                               outer_wire, outer_size),
+                    Error::none);
+            });
         REQUIRE(channel != nullptr);
         REQUIRE(channel->socket.send_to(
             std::span {outer_wire}.first(outer_size), peer_ep));

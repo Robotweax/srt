@@ -979,6 +979,7 @@ private:
     friend class DatagramChannel;
     friend struct ConnectionRuntimeTestAccess;
     friend struct KeyRotationTestAccess;
+    friend struct PeerAuthenticationRuntimeTestAccess;
     friend struct MulticastIngressTestAccess;
     friend class GroupRuntimeAdmission;
     friend struct GroupRuntimeAdmissionTestAccess;
