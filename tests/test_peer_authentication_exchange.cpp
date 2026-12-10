@@ -14562,7 +14562,7 @@ struct M1PeerGuard {
 };
 } // namespace
 
-TEST(peer_auth_m1_flags_compat_matrix_and_acp1_active)
+TEST(peer_auth_m1_flags_compat_matrix_and_authenticated_controls)
 {
     const auto pub1 = public_key(1);
     const auto pub2 = public_key(2);
@@ -14759,7 +14759,7 @@ TEST(peer_auth_m1_flags_compat_matrix_and_acp1_active)
     }
 }
 
-TEST(peer_auth_m1_offered_flags_and_compat_no_acp1_contracts)
+TEST(peer_auth_m1_offered_flags_and_compat_no_controls_contracts)
 {
     const auto pub1 = public_key(1);
     const auto pub2 = public_key(2);

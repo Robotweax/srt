@@ -1333,8 +1333,9 @@ void set_key_material_state_response(
         || !agreed_flags.has_value()
         || !peer_authentication::valid_flags(*agreed_flags))
         return false;
-    const auto expected_flags = ag1 ? std::optional<std::uint8_t> {0}
-                                    : options.peer_authentication_wire_flags();
+    const auto expected_flags = ag1
+        ? std::optional<std::uint8_t> {std::uint8_t {0}}
+        : options.peer_authentication_wire_flags();
     if (!expected_flags || *agreed_flags != *expected_flags)
         return false;
     const auto trusted = options.peer_authentication_trusted();
@@ -6454,7 +6455,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
     if (!policy_rejected && peer_enabled) {
         peer_authentication::Record offered;
         const auto expected_flags = ag1_binding.has_value()
-            ? std::optional<std::uint8_t> {0}
+            ? std::optional<std::uint8_t> {std::uint8_t {0}}
             : native_options.peer_authentication_wire_flags();
         if (!expected_flags
             || peer_authentication::decode_record(

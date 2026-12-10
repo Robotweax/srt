@@ -67,8 +67,8 @@ let CallerSharedCtrlKey(sk_c: skey, pinned_vk_l: vkey) =
     let m1 = (cid, flag_03, nc, dh(g, x)) in
     out(io, m1);
 
-    in(io, (m2_core: bitstring, sig_l: bitstring, tag_l: bitstring));
-    let (=expected_lid, =flag_03, nl: nonce, eph_l: point) = m2_core in
+    in(io, ((=expected_lid, =flag_03, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_03, nl, eph_l) in
     let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
     let hs = hmac_extract_zero(dh(eph_l, x)) in
     let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
@@ -94,8 +94,8 @@ let CallerSharedCtrlKey(sk_c: skey, pinned_vk_l: vkey) =
 let ListenerSharedCtrlKey(sk_l: skey, pinned_vk_c: vkey) =
     let lid = sha256_id(vk(sk_l)) in
     let expected_cid = sha256_id(pinned_vk_c) in
-    in(io, m1: bitstring);
-    let (=expected_cid, =flag_03, nc: nonce, eph_c: point) = m1 in
+    in(io, (=expected_cid, =flag_03, nc: nonce, eph_c: point));
+    let m1 = (expected_cid, flag_03, nc, eph_c) in
     new y: scalar;
     new nl: nonce;
     let m2_core = (lid, flag_03, nl, dh(g, y)) in
@@ -106,8 +106,8 @@ let ListenerSharedCtrlKey(sk_l: skey, pinned_vk_c: vkey) =
     let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
     let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
     out(io, m2_full);
-    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
-    if m3_core = (expected_cid, lid, flag_03, nc, nl) then
+    in(io, ((=expected_cid, =lid, =flag_03, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_03, nc, nl) in
     let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
     if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
     let master = hmac_extract(chain, zero_ikm) in

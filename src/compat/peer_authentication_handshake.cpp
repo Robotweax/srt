@@ -575,7 +575,7 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         // claim before importing the identity key or doing any P-256 work.
         pa::Record offered;
         const auto expected_flags = ag1_
-            ? std::optional<std::uint8_t> {0}
+            ? std::optional<std::uint8_t> {std::uint8_t {0}}
             : options_.peer_authentication_wire_flags();
         if (!expected_flags
             || pa::decode_record(message.peer_authentication.view(), offered)

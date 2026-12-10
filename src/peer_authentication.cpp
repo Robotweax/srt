@@ -1396,13 +1396,17 @@ Error SocketOptions::validate_peer_authentication_setup(
 Error SocketOptions::configure_peer_authentication(
     peer_authentication::Exchange& exchange) const noexcept
 {
+    if (!peer_authentication_required_)
+        return Error::invalid_state;
     const bool ag1 = exchange.is_ag1();
     const bool listener_child = !exchange.is_caller() && !ag1;
     const auto valid = validate_peer_authentication_setup(listener_child, ag1);
     if (valid != Error::none)
         return valid;
-    const auto flags =
-        ag1 ? std::uint8_t {0} : *peer_authentication_wire_flags();
+    const auto wire_flags = peer_authentication_wire_flags();
+    if (!ag1 && !wire_flags)
+        return Error::invalid_state;
+    const auto flags = ag1 ? std::uint8_t {0} : *wire_flags;
     return peer_authentication_credentials_.configure(exchange, flags);
 }
 } // namespace robotweax::srt

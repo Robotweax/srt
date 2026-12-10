@@ -19,6 +19,7 @@ type sigctx.
 type keynum.
 type role.
 type domain.
+type flag.
 
 const g: point [data].
 fun dh(point, scalar): point.
@@ -35,6 +36,10 @@ const ctx_ord_caller: sigctx [data].
 const ctx_ord_listener: sigctx [data].
 const ctx_ag1_caller: sigctx [data].
 const ctx_ag1_listener: sigctx [data].
+
+const flag_00: flag [data].
+const flag_01: flag [data].
+const flag_03: flag [data].
 
 const k_1: keynum [data].
 const k_2: keynum [data].
@@ -75,18 +80,18 @@ query attacker(pfs_secret_passwordless_l2c).
 query attacker(pfs_secret_ag1_c2l).
 query attacker(pfs_secret_ag1_l2c).
 
-let CallerPfs(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring,
-              passwordless: bool, lbl: label, c_ctx: sigctx, l_ctx: sigctx,
-              payload: bitstring) =
+let CallerPfsPsk(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring,
+                 fl: flag, lbl: label, c_ctx: sigctx, l_ctx: sigctx,
+                 payload: bitstring) =
     let cid = sha256_id(vk(sk_c)) in
     let expected_lid = sha256_id(pinned_vk_l) in
     new x: scalar;
     new nc: nonce;
-    let m1 = (cid, passwordless, nc, dh(g, x)) in
+    let m1 = (cid, fl, nc, dh(g, x)) in
     out(io, m1);
 
-    in(io, (m2_core: bitstring, sig_l: bitstring, tag_l: bitstring));
-    let (=expected_lid, =passwordless, nl: nonce, eph_l: point) = m2_core in
+    in(io, ((=expected_lid, =fl, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, fl, nl, eph_l) in
     let th_l = th_hash(lbl, (m1, m2_core)) in
     let hs = hmac_extract_zero(dh(eph_l, x)) in
     let l_key = hkdf_expand(hs, lbl, k_1, th_l) in
@@ -94,11 +99,9 @@ let CallerPfs(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring,
     if tag_l = confirm_tag(l_key, sig_l, th_l) then
     if verify(pinned_vk_l, (l_ctx, th_l), sig_l) = true then
     let m2_full = (m2_core, sig_l, tag_l) in
-    let m3_core = (cid, expected_lid, passwordless, nc, nl) in
+    let m3_core = (cid, expected_lid, fl, nc, nl) in
     let th_c = th_hash(lbl, (m1, m2_full, m3_core)) in
-    let ikm = (if passwordless = true then zero_ikm
-               else pbkdf2(passphrase, lbl, nc, nl)) in
-    let master = hmac_extract(chain, ikm) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl, nc, nl)) in
     let c_confirm_key = hkdf_expand(master, lbl, k_3, th_c) in
     let s_auth_key = hkdf_expand(master, lbl, k_4, th_c) in
     let wrap_c = hkdf_expand(master, lbl, k_5, th_c) in
@@ -110,21 +113,21 @@ let CallerPfs(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring,
     out(io, (km_c, session_mac(s_auth_key, lbl, dom_kmreq, role_caller, km_c)));
 
     in(io, (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring));
-    if km_l_mac = session_mac(s_auth_key, lbl, dom_kmreq, role_listener, km_l)
-       && kmrsp_c_mac = session_mac(s_auth_key, lbl, dom_kmrsp, role_listener, km_c) then
+    if km_l_mac = session_mac(s_auth_key, lbl, dom_kmreq, role_listener, km_l) then
+    if kmrsp_c_mac = session_mac(s_auth_key, lbl, dom_kmrsp, role_listener, km_c) then
     new iv: bitstring;
     out(io, (iv, aead_enc(sek_c, iv, (cid, expected_lid), payload))).
 
-let ListenerPfs(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring,
-                passwordless: bool, lbl: label, c_ctx: sigctx, l_ctx: sigctx,
-                payload: bitstring) =
+let ListenerPfsPsk(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring,
+                   fl: flag, lbl: label, c_ctx: sigctx, l_ctx: sigctx,
+                   payload: bitstring) =
     let lid = sha256_id(vk(sk_l)) in
     let expected_cid = sha256_id(pinned_vk_c) in
-    in(io, m1: bitstring);
-    let (=expected_cid, =passwordless, nc: nonce, eph_c: point) = m1 in
+    in(io, (=expected_cid, =fl, nc: nonce, eph_c: point));
+    let m1 = (expected_cid, fl, nc, eph_c) in
     new y: scalar;
     new nl: nonce;
-    let m2_core = (lid, passwordless, nl, dh(g, y)) in
+    let m2_core = (lid, fl, nl, dh(g, y)) in
     let th_l = th_hash(lbl, (m1, m2_core)) in
     let hs = hmac_extract_zero(dh(eph_c, y)) in
     let l_key = hkdf_expand(hs, lbl, k_1, th_l) in
@@ -133,13 +136,11 @@ let ListenerPfs(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring,
     let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
     out(io, m2_full);
 
-    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
-    if m3_core = (expected_cid, lid, passwordless, nc, nl) then
+    in(io, ((=expected_cid, =lid, =fl, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, fl, nc, nl) in
     let th_c = th_hash(lbl, (m1, m2_full, m3_core)) in
     if verify(pinned_vk_c, (c_ctx, th_c), sig_c) = true then
-    let ikm = (if passwordless = true then zero_ikm
-               else pbkdf2(passphrase, lbl, nc, nl)) in
-    let master = hmac_extract(chain, ikm) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl, nc, nl)) in
     if tag_c = confirm_tag(hkdf_expand(master, lbl, k_3, th_c), sig_c, th_c) then
     let s_auth_key = hkdf_expand(master, lbl, k_4, th_c) in
     let wrap_l = hkdf_expand(master, lbl, k_6, th_c) in
@@ -154,6 +155,77 @@ let ListenerPfs(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring,
     new iv: bitstring;
     out(io, (iv, aead_enc(sek_l, iv, (expected_cid, lid), payload))).
 
+let CallerPfsPasswordless(sk_c: skey, pinned_vk_l: vkey, payload: bitstring) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_03, nc, dh(g, x)) in
+    out(io, m1);
+
+    in(io, ((=expected_lid, =flag_03, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_03, nl, eph_l) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_03, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, zero_ikm) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ordinary, k_5, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    out(io, (m3_core, sig_c, confirm_tag(c_confirm_key, sig_c, th_c)));
+
+    new sek_c: key;
+    let km_c = aes_wrap(wrap_c, sek_c) in
+    out(io, (km_c, session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c)));
+
+    in(io, (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring));
+    if km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l) then
+    if kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) then
+    new iv: bitstring;
+    out(io, (iv, aead_enc(sek_c, iv, (cid, expected_lid), payload))).
+
+let ListenerPfsPasswordless(sk_l: skey, pinned_vk_c: vkey, payload: bitstring) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_03, nc: nonce, eph_c: point));
+    let m1 = (expected_cid, flag_03, nc, eph_c) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_03, nl, dh(g, y)) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    out(io, m2_full);
+
+    in(io, ((=expected_cid, =lid, =flag_03, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_03, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, zero_ikm) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
+
+    in(io, (km_c: bitstring, km_c_mac: bitstring));
+    if km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) then
+    new sek_l: key;
+    let km_l = aes_wrap(wrap_l, sek_l) in
+    out(io, (km_l,
+             session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l),
+             session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c)));
+    new iv: bitstring;
+    out(io, (iv, aead_enc(sek_l, iv, (expected_cid, lid), payload))).
+
 process
     new sk_caller: skey;
     new sk_listener: skey;
@@ -162,12 +234,12 @@ process
     let vk_listener = vk(sk_listener) in
     out(io, (vk_caller, vk_listener));
     (
-        (!CallerPfs(sk_caller, vk_listener, shared_passphrase, false, lbl_ordinary, ctx_ord_caller, ctx_ord_listener, pfs_secret_ordinary_c2l))
-      | (!ListenerPfs(sk_listener, vk_caller, shared_passphrase, false, lbl_ordinary, ctx_ord_caller, ctx_ord_listener, pfs_secret_ordinary_l2c))
-      | (!CallerPfs(sk_caller, vk_listener, shared_passphrase, true, lbl_ordinary, ctx_ord_caller, ctx_ord_listener, pfs_secret_passwordless_c2l))
-      | (!ListenerPfs(sk_listener, vk_caller, shared_passphrase, true, lbl_ordinary, ctx_ord_caller, ctx_ord_listener, pfs_secret_passwordless_l2c))
-      | (!CallerPfs(sk_caller, vk_listener, shared_passphrase, false, lbl_ag1, ctx_ag1_caller, ctx_ag1_listener, pfs_secret_ag1_c2l))
-      | (!ListenerPfs(sk_listener, vk_caller, shared_passphrase, false, lbl_ag1, ctx_ag1_caller, ctx_ag1_listener, pfs_secret_ag1_l2c))
+        (!CallerPfsPsk(sk_caller, vk_listener, shared_passphrase, flag_01, lbl_ordinary, ctx_ord_caller, ctx_ord_listener, pfs_secret_ordinary_c2l))
+      | (!ListenerPfsPsk(sk_listener, vk_caller, shared_passphrase, flag_01, lbl_ordinary, ctx_ord_caller, ctx_ord_listener, pfs_secret_ordinary_l2c))
+      | (!CallerPfsPasswordless(sk_caller, vk_listener, pfs_secret_passwordless_c2l))
+      | (!ListenerPfsPasswordless(sk_listener, vk_caller, pfs_secret_passwordless_l2c))
+      | (!CallerPfsPsk(sk_caller, vk_listener, shared_passphrase, flag_00, lbl_ag1, ctx_ag1_caller, ctx_ag1_listener, pfs_secret_ag1_c2l))
+      | (!ListenerPfsPsk(sk_listener, vk_caller, shared_passphrase, flag_00, lbl_ag1, ctx_ag1_caller, ctx_ag1_listener, pfs_secret_ag1_l2c))
       (* Phase 1: total compromise of both long-term ECDSA scalars AND passphrase *)
       | (phase 1; out(io, (sk_caller, sk_listener, shared_passphrase)))
     )

@@ -73,8 +73,7 @@ let CallerBuggy(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring) =
     let eph_c = dh(g, x) in
     out(io, (cid, flag_01, nc, eph_c));
 
-    in(io, (m2_core: bitstring, sig_l: bitstring, tag_l: bitstring));
-    let (=expected_lid, =flag_01, nl: nonce, eph_l: point) = m2_core in
+    in(io, ((=expected_lid, =flag_01, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
     (* BUG: transcript omits Flags byte *)
     let th_l = th_hash(lbl_ordinary, (cid, nc, eph_c, expected_lid, nl, eph_l)) in
     let hs = hmac_extract_zero(dh(eph_l, x)) in
