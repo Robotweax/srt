@@ -16,8 +16,9 @@ PASSPHRASE = 'synthetic-local-test-only'
 
 
 class Smoke:
-    def __init__(self, binary: Path, artifacts: Path):
+    def __init__(self, binary: Path, artifacts: Path, reference_binary: Path | None = None):
         self.binary = binary.resolve()
+        self.reference_binary = reference_binary.resolve() if reference_binary else None
         self.artifacts = artifacts.resolve()
         self.artifacts.mkdir(parents=True, exist_ok=True)
         self.allocated: set[int] = set()
@@ -161,6 +162,200 @@ class Smoke:
             assert PASSPHRASE not in log.read_text(errors='replace'), 'application exposed a fixture passphrase'
         print(f'PASS {name}', flush=True)
 
+    def rendezvous_case(self, name: str, *, encrypted: bool = False,
+                        sender_first: bool = False,
+                        sender_binary: Path | None = None,
+                        receiver_binary: Path | None = None) -> None:
+        children: list[subprocess.Popen] = []
+        streams = []
+        feed = None
+        stop = threading.Event()
+        sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sink.bind(('127.0.0.1', 0))
+        sink.settimeout(.1)
+        udp_in, tx_port, rx_port = self.port(), self.port(), self.port()
+        secret = f'&passphrase={PASSPHRASE}&pbkeylen=32' if encrypted else ''
+        sender_uri = (f'srt://127.0.0.1:{rx_port}?mode=rendezvous&adapter=127.0.0.1'
+                      f'&port={tx_port}&latency=120' + secret)
+        receiver_uri = (f'srt://127.0.0.1:{tx_port}?mode=rendezvous&adapter=127.0.0.1'
+                        f'&port={rx_port}&latency=120' + secret)
+        tx_bin = sender_binary or self.binary
+        rx_bin = receiver_binary or self.binary
+        udp_source = f'udp://127.0.0.1:{udp_in}'
+        udp_target = f'udp://127.0.0.1:{sink.getsockname()[1]}'
+
+        def start(label, args):
+            log = self.artifacts / f'{name}-{label}.log'
+            stream = log.open('w')
+            streams.append(stream)
+            process = subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT)
+            children.append(process)
+            return process, log
+
+        tx_args = [str(tx_bin), '-v', '-a:no', '-c:1316', udp_source, sender_uri]
+        rx_args = [str(rx_bin), '-v', '-a:no', '-c:1316', receiver_uri, udp_target]
+
+        try:
+            if sender_first:
+                sender_proc, sender_log = start('sender', tx_args)
+                time.sleep(0.15)
+                receiver_proc, receiver_log = start('receiver', rx_args)
+            else:
+                receiver_proc, receiver_log = start('receiver', rx_args)
+                time.sleep(0.15)
+                sender_proc, sender_log = start('sender', tx_args)
+            self.wait(sender_proc, sender_log, 'SRT target connected')
+            payloads = [i.to_bytes(4, 'big') + bytes((i + j) % 256 for j in range(1312)) for i in range(128)]
+            received = []
+
+            def send():
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source:
+                    for payload in payloads:
+                        if stop.is_set():
+                            return
+                        source.sendto(payload, ('127.0.0.1', udp_in))
+                        stop.wait(.005)
+
+            feed = threading.Thread(target=send)
+            feed.start()
+            deadline = time.monotonic() + 8
+            while len(received) < len(payloads) and time.monotonic() < deadline:
+                try:
+                    received.append(sink.recv(2048))
+                except socket.timeout:
+                    pass
+            feed.join(timeout=2)
+            assert not feed.is_alive(), 'UDP feeder did not finish'
+            assert received == payloads, f'{name}: received {len(received)}/128 exact ordered datagrams'
+            self.results.append({'name': name, 'mode': 'rendezvous', 'received': 128,
+                'expected': 128, 'exact_payloads': True, 'encrypted': encrypted,
+                'sender_first': sender_first})
+        except Exception:
+            for process, stream in zip(children, streams):
+                stream.flush()
+                log = Path(stream.name)
+                diagnostic = log.read_text(errors='replace')[-6000:].replace(PASSPHRASE, '<redacted>')
+                print(f'Failure diagnostic: {log.name}; exit={process.poll()}\n{diagnostic}',
+                      file=sys.stderr, flush=True)
+            raise
+        finally:
+            stop.set()
+            if feed:
+                feed.join(timeout=2)
+            for child in reversed(children):
+                if child.poll() is None:
+                    child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=3)
+            for stream in streams:
+                stream.close()
+            sink.close()
+        for log in self.artifacts.glob(f'{name}-*.log'):
+            # Check Robotweax logs for passphrase redaction (unmodified upstream
+            # Haivision srt-live-transmit prints raw URIs in verbose mode).
+            if ((log.name.endswith('-sender.log') and tx_bin == self.binary) or
+                    (log.name.endswith('-receiver.log') and rx_bin == self.binary)):
+                assert PASSPHRASE not in log.read_text(errors='replace'), 'application exposed a fixture passphrase'
+        print(f'PASS {name}', flush=True)
+
+    def cross_caller_listener_case(self, name: str, *, listener_sender: bool,
+                                   encrypted: bool, sender_binary: Path,
+                                   receiver_binary: Path) -> None:
+        children: list[subprocess.Popen] = []
+        streams = []
+        feed = None
+        stop = threading.Event()
+        sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sink.bind(('127.0.0.1', 0))
+        sink.settimeout(.1)
+        udp_in, srt_port = self.port(), self.port()
+        secret = f'&passphrase={PASSPHRASE}&pbkeylen=32' if encrypted else ''
+        sender_uri = (f'srt://127.0.0.1:{srt_port}'
+                      f'?mode={"listener" if listener_sender else "caller"}&latency=120' + secret)
+        receiver_uri = (f'srt://127.0.0.1:{srt_port}'
+                        f'?mode={"caller" if listener_sender else "listener"}&latency=120' + secret)
+        udp_source = f'udp://127.0.0.1:{udp_in}'
+        udp_target = f'udp://127.0.0.1:{sink.getsockname()[1]}'
+
+        def start(label, args):
+            log = self.artifacts / f'{name}-{label}.log'
+            stream = log.open('w')
+            streams.append(stream)
+            process = subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT)
+            children.append(process)
+            return process, log
+
+        tx_args = [str(sender_binary), '-v', '-a:no', '-c:1316', udp_source, sender_uri]
+        rx_args = [str(receiver_binary), '-v', '-a:no', '-c:1316', receiver_uri, udp_target]
+
+        try:
+            if listener_sender:
+                sender_proc, sender_log = start('sender', tx_args)
+                self.wait(sender_proc, sender_log, 'Opening SRT target listener')
+                receiver_proc, receiver_log = start('receiver', rx_args)
+                self.wait(sender_proc, sender_log, 'Accepted SRT target connection')
+            else:
+                receiver_proc, receiver_log = start('receiver', rx_args)
+                self.wait(receiver_proc, receiver_log, 'Opening SRT source listener')
+                sender_proc, sender_log = start('sender', tx_args)
+                self.wait(sender_proc, sender_log, 'SRT target connected')
+            payloads = [i.to_bytes(4, 'big') + bytes((i + j) % 256 for j in range(1312)) for i in range(128)]
+            received = []
+
+            def send():
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source:
+                    for payload in payloads:
+                        if stop.is_set():
+                            return
+                        source.sendto(payload, ('127.0.0.1', udp_in))
+                        stop.wait(.005)
+
+            feed = threading.Thread(target=send)
+            feed.start()
+            deadline = time.monotonic() + 8
+            while len(received) < len(payloads) and time.monotonic() < deadline:
+                try:
+                    received.append(sink.recv(2048))
+                except socket.timeout:
+                    pass
+            feed.join(timeout=2)
+            assert not feed.is_alive(), 'UDP feeder did not finish'
+            assert received == payloads, f'{name}: received {len(received)}/128 exact ordered datagrams'
+            self.results.append({'name': name, 'mode': 'caller-listener', 'received': 128,
+                'expected': 128, 'exact_payloads': True, 'encrypted': encrypted,
+                'listener_sender': listener_sender, 'cross_implementation': True})
+        except Exception:
+            for process, stream in zip(children, streams):
+                stream.flush()
+                log = Path(stream.name)
+                diagnostic = log.read_text(errors='replace')[-6000:].replace(PASSPHRASE, '<redacted>')
+                print(f'Failure diagnostic: {log.name}; exit={process.poll()}\n{diagnostic}',
+                      file=sys.stderr, flush=True)
+            raise
+        finally:
+            stop.set()
+            if feed:
+                feed.join(timeout=2)
+            for child in reversed(children):
+                if child.poll() is None:
+                    child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=3)
+            for stream in streams:
+                stream.close()
+            sink.close()
+        for log in self.artifacts.glob(f'{name}-*.log'):
+            if ((log.name.endswith('-sender.log') and sender_binary == self.binary) or
+                    (log.name.endswith('-receiver.log') and receiver_binary == self.binary)):
+                assert PASSPHRASE not in log.read_text(errors='replace'), 'application exposed a fixture passphrase'
+        print(f'PASS {name}', flush=True)
+
     def negative(self) -> list[dict]:
         results = []
         cases = [
@@ -275,6 +470,34 @@ class Smoke:
         self.case('arqfirst-clear-loss', drop=16)
         self.case('arqfirst-ctr-loss', encrypted=True, drop=16)
         self.case('arqfirst-listener-loss', listener_sender=True, drop=16)
+        self.rendezvous_case('rendezvous-clear-receiver-first', sender_first=False)
+        self.rendezvous_case('rendezvous-clear-sender-first', sender_first=True)
+        self.rendezvous_case('rendezvous-ctr', encrypted=True, sender_first=False)
+        if self.reference_binary is not None:
+            for encrypted in (False, True):
+                enc = 'ctr' if encrypted else 'clear'
+                self.cross_caller_listener_case(
+                    f'rw-caller-to-ref-listener-{enc}', listener_sender=False,
+                    encrypted=encrypted, sender_binary=self.binary,
+                    receiver_binary=self.reference_binary)
+                self.cross_caller_listener_case(
+                    f'rw-listener-to-ref-caller-{enc}', listener_sender=True,
+                    encrypted=encrypted, sender_binary=self.binary,
+                    receiver_binary=self.reference_binary)
+                self.cross_caller_listener_case(
+                    f'ref-caller-to-rw-listener-{enc}', listener_sender=False,
+                    encrypted=encrypted, sender_binary=self.reference_binary,
+                    receiver_binary=self.binary)
+                self.cross_caller_listener_case(
+                    f'ref-listener-to-rw-caller-{enc}', listener_sender=True,
+                    encrypted=encrypted, sender_binary=self.reference_binary,
+                    receiver_binary=self.binary)
+                self.rendezvous_case(
+                    f'rw-to-ref-rendezvous-{enc}', encrypted=encrypted,
+                    sender_binary=self.binary, receiver_binary=self.reference_binary)
+                self.rendezvous_case(
+                    f'ref-to-rw-rendezvous-{enc}', encrypted=encrypted,
+                    sender_binary=self.reference_binary, receiver_binary=self.binary)
         negative = self.negative()
         (self.artifacts / 'results.json').write_text(json.dumps(
             {'version': version, 'positive': self.results, 'negative': negative, 'passed': True},
@@ -286,8 +509,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--artifacts', type=Path, required=True)
+    parser.add_argument('--reference-binary', type=Path)
     args = parser.parse_args()
-    Smoke(args.binary, args.artifacts).run()
+    Smoke(args.binary, args.artifacts, reference_binary=args.reference_binary).run()
 
 
 if __name__ == '__main__':

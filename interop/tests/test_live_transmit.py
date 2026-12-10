@@ -100,6 +100,16 @@ class LiveTransmitSourceTests(unittest.TestCase):
         self.assertTrue(pkg.live_transmit)
         self.assertEqual(platforms(pkg), ['ubuntu-26.04', 'macos-latest', 'windows-latest'])
 
+    def test_smoke_harness_includes_rendezvous_and_optional_reference_matrix(self):
+        smoke_source = (DIRECTORY / 'run_smoke.py').read_text()
+        self.assertIn("def rendezvous_case(", smoke_source)
+        self.assertIn("'rendezvous-clear-receiver-first'", smoke_source)
+        self.assertIn("'rendezvous-clear-sender-first'", smoke_source)
+        self.assertIn("'rendezvous-ctr'", smoke_source)
+        self.assertIn("'--reference-binary'", smoke_source)
+        # arqfirst=yes with Rendezvous must remain rejected in negative checks.
+        self.assertIn("('rendezvous', 'arqfirst=yes&mode=rendezvous', 'arqfirst requires')", smoke_source)
+
 
 if __name__ == '__main__':
     unittest.main()

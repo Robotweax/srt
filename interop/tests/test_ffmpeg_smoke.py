@@ -13,23 +13,37 @@ SMOKE = Path(__file__).resolve().parents[2] / "tests/ffmpeg/run_smoke.sh"
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX shell")
 class FFmpegSmokeCleanupTests(unittest.TestCase):
-    def run_smoke(self, *, fail=False, keep=False):
+    def run_smoke(self, *, fail=False, keep=False, with_reference=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        ffmpeg = root / "ffmpeg"
-        ffmpeg.write_text(
+        fake_body = (
             "#!/bin/sh\n"
             'if [ "$1" = "-version" ]; then echo fake-ffmpeg; exit 0; fi\n'
-            + ("echo injected-fixture-failure >&2; exit 17\n" if fail else
-               'for last do :; done\n'
-               'case "$last" in srt://*) exit 0;; esac\n'
-               'printf "synthetic payload" > "$last"\n'
-               # Keep the fake listener alive until the caller-start check.
-               'case "$*" in *"-i srt://"*) sleep 1;; esac\n'),
-            encoding="utf-8",
+            + (
+                "echo injected-fixture-failure >&2; exit 17\n"
+                if fail
+                else (
+                    'for last do :; done\n'
+                    # Keep fake listeners alive past the caller-start liveness check.
+                    'case "$last" in\n'
+                    '  srt://*mode=listener*) sleep 1; exit 0;;\n'
+                    '  srt://*) exit 0;;\n'
+                    'esac\n'
+                    'printf "synthetic payload" > "$last"\n'
+                    'case "$*" in *"-i srt://"*"mode=listener"*) sleep 1;; esac\n'
+                )
+            )
         )
+        ffmpeg = root / "ffmpeg"
+        ffmpeg.write_text(fake_body, encoding="utf-8")
         ffmpeg.chmod(0o755)
+        command = ["bash", str(SMOKE), str(ffmpeg)]
+        if with_reference:
+            reference = root / "reference-ffmpeg"
+            reference.write_text(fake_body, encoding="utf-8")
+            reference.chmod(0o755)
+            command.append(str(reference))
         port_helper = root / "python3"
         port_helper.write_text("#!/bin/sh\necho 9000\n", encoding="utf-8")
         port_helper.chmod(0o755)
@@ -49,11 +63,11 @@ class FFmpegSmokeCleanupTests(unittest.TestCase):
             ROBOTWEAX_FFMPEG_KEEP_ARTIFACTS="1" if keep else "0",
         )
         result = subprocess.run(
-            ["bash", str(SMOKE), str(ffmpeg)],
+            command,
             env=environment,
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=30,
             check=False,
         )
         return result, list(root.glob("robotweax-ffmpeg.*"))
@@ -77,7 +91,30 @@ class FFmpegSmokeCleanupTests(unittest.TestCase):
         result, directories = self.run_smoke(keep=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(directories), 1)
-        self.assertTrue((directories[0] / "actual-aes-ctr.m2v").is_file())
+        for profile in (
+            "unencrypted",
+            "aes-ctr",
+            "unencrypted-listener-sender",
+            "aes-ctr-listener-sender",
+        ):
+            self.assertTrue((directories[0] / f"actual-{profile}.m2v").is_file(), profile)
+
+    def test_optional_reference_binary_runs_cross_implementation_matrix(self):
+        result, directories = self.run_smoke(keep=True, with_reference=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(directories), 1)
+        self.assertTrue((directories[0] / "reference-ffmpeg-version.log").is_file())
+        for profile in (
+            "rw-caller-to-ref-listener-unencrypted",
+            "rw-caller-to-ref-listener-aes-ctr",
+            "rw-listener-to-ref-caller-unencrypted",
+            "rw-listener-to-ref-caller-aes-ctr",
+            "ref-caller-to-rw-listener-unencrypted",
+            "ref-caller-to-rw-listener-aes-ctr",
+            "ref-listener-to-rw-caller-unencrypted",
+            "ref-listener-to-rw-caller-aes-ctr",
+        ):
+            self.assertTrue((directories[0] / f"actual-{profile}.m2v").is_file(), profile)
 
 
 if __name__ == "__main__":
