@@ -508,9 +508,9 @@ The signed message follows the framing of RFC 8446 section 4.4.3, which exists
 to stop a signature from being reused in another protocol or role:
 
 ```text
-signed_L  = 64 bytes of 0x20 || "Robotweax Transport peer authentication 1, listener"
+signed_L  = 64 bytes of 0x20 || "Robotweax SRT peer authentication 1, listener"
             || 0x00 || th_L
-signed_C  = 64 bytes of 0x20 || "Robotweax Transport peer authentication 1, caller"
+signed_C  = 64 bytes of 0x20 || "Robotweax SRT peer authentication 1, caller"
             || 0x00 || th_C
 sig_L     = low-S(ECDSA-P256-SHA256(listener identity key, signed_L))
 sig_C     = low-S(ECDSA-P256-SHA256(caller identity key, signed_C))
@@ -528,9 +528,12 @@ replaces the ordinary label with its AG1 counterpart:
 | Transcript hash `label` | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
 | `HKDF-Expand` info prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
 | PBKDF2 salt prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
-| Listener signing context | `Robotweax Transport peer authentication 1, listener` | `Robotweax Transport AG1 peer authentication 1, listener` |
-| Caller signing context | `Robotweax Transport peer authentication 1, caller` | `Robotweax Transport AG1 peer authentication 1, caller` |
+| Listener signing context | `Robotweax SRT peer authentication 1, listener` | `Robotweax SRT AG1 peer authentication 1, listener` |
+| Caller signing context | `Robotweax SRT peer authentication 1, caller` | `Robotweax SRT AG1 peer authentication 1, caller` |
 | KM and FEC MAC header prefix | `RWSRT-PEERAUTH-1` (16 bytes) | `RWSRT-AG1-PEERAUTH-1` (20 bytes) |
+
+Wire signing contexts and `RWSRT-*` protocol labels retain the historical
+`Robotweax SRT` naming for wire compatibility with released `0.4.0` binaries.
 
 **Canonical signatures.** For every ECDSA signature `(r, s)`, `(r, n - s)`
 verifies as well, where `n` is the P-256 group order. The wire carries only the
