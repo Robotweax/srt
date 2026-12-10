@@ -1904,6 +1904,111 @@ Error CryptoSession::prepare_data_packet(std::uint64_t position) noexcept
     return prepare_rotation();
 }
 
+std::optional<std::uint64_t>
+CryptoSession::idle_skip_rotation_threshold() const noexcept
+{
+    if (!enabled() || shared_schedule_ != nullptr || directional_key_pending_
+        || !prepared_sequence_position_known_) {
+        return std::nullopt;
+    }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U) {
+        return std::nullopt;
+    }
+#endif
+    const std::uint64_t refresh = effective_refresh_rate();
+    if (unacknowledged_sending_) {
+        return packets_on_active_key_ < refresh
+            ? refresh - packets_on_active_key_
+            : 1U;
+    }
+    if (sender_state_ != CryptoState::secured
+        && sender_state_ != CryptoState::securing) {
+        return std::nullopt;
+    }
+    if (!rotation_prepared_) {
+        const std::uint64_t announcement_at =
+            refresh - effective_preannouncement();
+        return packets_on_active_key_ < announcement_at
+            ? announcement_at - packets_on_active_key_
+            : 1U;
+    }
+    if (packets_on_active_key_ < refresh) {
+        return refresh - packets_on_active_key_;
+    }
+    if (pending_acknowledged_) {
+        return 1U;
+    }
+    // Rotation is already announced past the refresh boundary; keep waiting on
+    // peer KMRSP via poll() retries instead of re-stepping on every packet.
+    return std::nullopt;
+}
+
+Error CryptoSession::note_idle_sequence_skip(
+    std::uint64_t next_sequence_position) noexcept
+{
+    if (!enabled() || shared_schedule_ != nullptr || directional_key_pending_
+        || !prepared_sequence_position_known_) {
+        return Error::none;
+    }
+    const std::uint64_t consumed_end =
+        prepared_sequence_position_ + (prepared_packet_sent_ ? 1U : 0U);
+    if (next_sequence_position < consumed_end) {
+        return Error::cryptographic_failure;
+    }
+    const std::uint64_t skipped = next_sequence_position - consumed_end;
+    if (skipped == 0U) {
+        return Error::none;
+    }
+    // Fail closed before one key could cover a sequence number twice.
+    if (skipped >= maximum_sequences_per_key
+        || packets_on_active_key_ >= maximum_sequences_per_key - skipped) {
+        return Error::cryptographic_failure;
+    }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U) {
+        if (skipped >= single_key_limit_
+            || packets_on_active_key_ >= single_key_limit_ - skipped) {
+            return Error::cryptographic_failure;
+        }
+        packets_on_active_key_ += skipped;
+        prepared_sequence_position_ = next_sequence_position - 1U;
+        prepared_packet_sent_ = true;
+        return Error::none;
+    }
+#endif
+    packets_on_active_key_ += skipped;
+    if (packets_on_active_key_ >= effective_refresh_rate()) {
+        if (unacknowledged_sending_) {
+            const Error generated = generate_next_sender_key();
+            if (generated != Error::none) {
+                return generated;
+            }
+            active_sender_key_ = other_key(active_sender_key_);
+            packets_on_active_key_ = 0;
+            prepared_sequence_position_known_ = false;
+            prepared_packet_sent_ = false;
+            return Error::none;
+        }
+        if (rotation_prepared_ && pending_acknowledged_) {
+            active_sender_key_ = other_key(active_sender_key_);
+            packets_on_active_key_ = 0;
+            rotation_prepared_ = false;
+            pending_acknowledged_ = false;
+            sender_state_ = CryptoState::secured;
+            // The fresh key has encrypted zero packets; clear the anchor so
+            // further idle skips do not burn its sequence budget or rotate it
+            // before DATA resumes on this path.
+            prepared_sequence_position_known_ = false;
+            prepared_packet_sent_ = false;
+            return Error::none;
+        }
+    }
+    prepared_sequence_position_ = next_sequence_position - 1U;
+    prepared_packet_sent_ = true;
+    return prepare_rotation();
+}
+
 Error CryptoSession::note_sequences_consumed(std::uint64_t count) noexcept
 {
     // Fail closed before one key could cover a sequence number twice: the IV

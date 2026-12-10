@@ -2846,6 +2846,63 @@ MessageIoResult ConnectionRuntime::retire_group_prefix(
         .next_sequence = confirmed_sequence};
 }
 
+void ConnectionRuntime::sync_backup_standby(
+    SequenceNumber confirmed_sequence) noexcept
+{
+    std::unique_lock lock(mutex_);
+    if (locally_closed_ || peer_closed_ || broken_) {
+        return;
+    }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (live_ag1_) {
+        return;
+    }
+#endif
+    if (session_.send_buffer().size() != 0U) {
+        return;
+    }
+    const std::int32_t lag = confirmed_sequence.distance_from(
+        session_.send_buffer().next_sequence());
+    if (lag <= 0) {
+        return;
+    }
+    // Keep idle standby anchors far below the 2^29 DROPREQ horizon (and safe
+    // across 2^31 rollover), and step earlier when an active key on this path
+    // approaches its pre-announcement or refresh boundary.
+    constexpr std::uint32_t max_standby_lag = 1U << 23U;
+    std::uint32_t watermark = max_standby_lag;
+    if (crypto_ != nullptr) {
+        if (const auto threshold = crypto_->idle_skip_rotation_threshold()) {
+            watermark = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                max_standby_lag, std::max<std::uint64_t>(1U, *threshold)));
+        }
+    }
+    if (static_cast<std::uint32_t>(lag) < watermark) {
+        return;
+    }
+    const Error retired = session_.retire_group_prefix(confirmed_sequence);
+    if (retired == Error::buffer_too_small) {
+        lock.unlock();
+        notify_channel_send_work();
+        return;
+    }
+    if (retired != Error::none) {
+        return;
+    }
+    if (crypto_ != nullptr && crypto_->enabled()
+        && !crypto_->has_shared_transmit_schedule()) {
+        const std::uint64_t position =
+            session_.send_buffer().next_sequence_position();
+        observe_key_sequence_position(position, now_microseconds());
+        if (crypto_->note_idle_sequence_skip(position) != Error::none) {
+            break_locked(0);
+            return;
+        }
+    }
+    lock.unlock();
+    notify_channel_send_work();
+}
+
 MessageIoResult ConnectionRuntime::receive_message(
     std::span<std::byte> destination, bool blocking,
     std::int32_t timeout_milliseconds, ShortMessageBuffer short_buffer) noexcept

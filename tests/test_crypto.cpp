@@ -5481,3 +5481,159 @@ TEST(
         REQUIRE(*seq < SequenceNumber::mask);
     }
 }
+
+TEST(crypto_session_idle_sequence_skip_rotates_and_clears_anchor)
+{
+    using namespace robotweax::srt;
+
+    const CryptoConfiguration cfg {
+        .passphrase = "idle-sequence-skip-rotation-test",
+        .mode = CryptoMode::aes_ctr,
+        .enable_aes_gcm = false,
+        .key_length = 16,
+        .refresh_rate_packets = 16,
+        .preannouncement_packets = 4,
+    };
+
+    // 1. Fresh initiator with no DATA prepared yet never rotates while idle.
+    {
+        CryptoSession sender {cfg};
+        CryptoSession receiver {cfg};
+        REQUIRE_EQ(sender.start_initiator(), Error::none);
+        REQUIRE_EQ(
+            receiver.accept_key_material(sender.pending_key_material(), false),
+            Error::none);
+        REQUIRE_EQ(sender.acknowledge_key_material(
+                       receiver.key_material_response(), false),
+            Error::none);
+        REQUIRE(!sender.idle_skip_rotation_threshold().has_value());
+        REQUIRE_EQ(sender.note_idle_sequence_skip(100U), Error::none);
+        REQUIRE(sender.pending_key_material().empty());
+        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::even);
+
+        // Encrypt one DATA packet at position 0 (announcement_at = 16 - 4 = 12).
+        REQUIRE_EQ(sender.prepare_data_packet(0U), Error::none);
+        REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+        REQUIRE_EQ(sender.idle_skip_rotation_threshold(),
+            std::optional<std::uint64_t> {11U});
+
+        // Partial skip below pre-announcement window.
+        REQUIRE_EQ(sender.note_idle_sequence_skip(6U), Error::none);
+        REQUIRE(sender.pending_key_material().empty());
+        REQUIRE_EQ(sender.idle_skip_rotation_threshold(),
+            std::optional<std::uint64_t> {6U});
+        REQUIRE_EQ(sender.refresh_overrun_positions(), 0U);
+
+        // Skip to exact pre-announcement boundary (12): prepares KMREQ.
+        REQUIRE_EQ(sender.note_idle_sequence_skip(12U), Error::none);
+        REQUIRE(!sender.pending_key_material().empty());
+        REQUIRE_EQ(sender.sender_state(), CryptoState::securing);
+        REQUIRE_EQ(sender.idle_skip_rotation_threshold(),
+            std::optional<std::uint64_t> {4U});
+
+        // Peer confirms successor key.
+        REQUIRE_EQ(
+            receiver.accept_key_material(sender.pending_key_material(), false),
+            Error::none);
+        REQUIRE_EQ(sender.acknowledge_key_material(
+                       receiver.key_material_response(), false),
+            Error::none);
+        REQUIRE_EQ(sender.sender_state(), CryptoState::secured);
+        REQUIRE_EQ(sender.idle_skip_rotation_threshold(),
+            std::optional<std::uint64_t> {4U});
+
+        // Skip to refresh boundary (16): switches to fresh odd key, clears
+        // anchor, counts zero encrypted overrun, and stops idle rotations.
+        REQUIRE_EQ(sender.note_idle_sequence_skip(16U), Error::none);
+        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
+        REQUIRE_EQ(sender.refresh_overrun_positions(), 0U);
+        REQUIRE(!sender.idle_skip_rotation_threshold().has_value());
+
+        // Subsequent idle skips burn zero key material on the unused key.
+        REQUIRE_EQ(sender.note_idle_sequence_skip(1'000U), Error::none);
+        REQUIRE(sender.pending_key_material().empty());
+        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
+
+        // Next DATA at position 1000 re-anchors cleanly with zero double-count.
+        REQUIRE_EQ(sender.prepare_data_packet(1'000U), Error::none);
+        REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+        REQUIRE_EQ(sender.idle_skip_rotation_threshold(),
+            std::optional<std::uint64_t> {11U});
+
+        // Backward position and >= 2^31-1 skip fail closed.
+        REQUIRE_EQ(sender.note_idle_sequence_skip(1'000U),
+            Error::cryptographic_failure);
+        REQUIRE_EQ(
+            sender.note_idle_sequence_skip(1'001U + maximum_sequences_per_key),
+            Error::cryptographic_failure);
+    }
+
+    // 2. Late KMRSP arriving past refresh_rate switches cleanly on next skip.
+    {
+        CryptoSession sender {cfg};
+        CryptoSession receiver {cfg};
+        REQUIRE_EQ(sender.start_initiator(), Error::none);
+        REQUIRE_EQ(
+            receiver.accept_key_material(sender.pending_key_material(), false),
+            Error::none);
+        REQUIRE_EQ(sender.acknowledge_key_material(
+                       receiver.key_material_response(), false),
+            Error::none);
+
+        REQUIRE_EQ(sender.prepare_data_packet(0U), Error::none);
+        REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+        REQUIRE_EQ(sender.note_idle_sequence_skip(12U), Error::none);
+        REQUIRE(!sender.pending_key_material().empty());
+
+        // Cross refresh boundary before KMRSP arrives: threshold pauses while
+        // poll() retries KMREQ, and zero overrun is counted for idle skips.
+        REQUIRE_EQ(sender.note_idle_sequence_skip(16U), Error::none);
+        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::even);
+        REQUIRE(!sender.idle_skip_rotation_threshold().has_value());
+        REQUIRE_EQ(sender.refresh_overrun_positions(), 0U);
+
+        // Late KMRSP arrives: threshold drops to 1 so next skip completes switch.
+        REQUIRE_EQ(
+            receiver.accept_key_material(sender.pending_key_material(), false),
+            Error::none);
+        REQUIRE_EQ(sender.acknowledge_key_material(
+                       receiver.key_material_response(), false),
+            Error::none);
+        REQUIRE_EQ(sender.idle_skip_rotation_threshold(),
+            std::optional<std::uint64_t> {1U});
+
+        REQUIRE_EQ(sender.note_idle_sequence_skip(17U), Error::none);
+        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
+        REQUIRE(!sender.idle_skip_rotation_threshold().has_value());
+        REQUIRE_EQ(sender.refresh_overrun_positions(), 0U);
+    }
+
+    // 3. Deferred directional key (listener side before first send) stays quiet.
+    {
+        CryptoSession caller {cfg};
+        CryptoSession listener {cfg};
+        REQUIRE_EQ(caller.start_initiator(), Error::none);
+        REQUIRE_EQ(
+            listener.accept_key_material(caller.pending_key_material(), true),
+            Error::none);
+        REQUIRE(listener.directional_key_pending());
+        REQUIRE(!listener.idle_skip_rotation_threshold().has_value());
+        REQUIRE_EQ(listener.note_idle_sequence_skip(100U), Error::none);
+        REQUIRE(listener.directional_key_pending());
+    }
+
+    // 4. Unacknowledged optional encryption rotates locally without KMREQ.
+    {
+        CryptoSession sender {cfg};
+        REQUIRE_EQ(sender.continue_without_peer_key(CryptoState::no_secret),
+            Error::none);
+        REQUIRE_EQ(sender.prepare_data_packet(0U), Error::none);
+        REQUIRE_EQ(sender.note_data_packet_sent(), Error::none);
+        REQUIRE_EQ(sender.idle_skip_rotation_threshold(),
+            std::optional<std::uint64_t> {15U});
+        REQUIRE_EQ(sender.note_idle_sequence_skip(16U), Error::none);
+        REQUIRE_EQ(sender.active_sender_key(), EncryptionKey::odd);
+        REQUIRE(sender.pending_key_material().empty());
+        REQUIRE(!sender.idle_skip_rotation_threshold().has_value());
+    }
+}
