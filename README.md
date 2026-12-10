@@ -1,15 +1,21 @@
 # Robotweax Transport
 
-Robotweax Transport is an independent, open-source implementation of the Secure Reliable Transport
-(SRT) protocol. Haivision created, open-sourced, and maintains the SRT protocol.
-Robotweax Transport provides the familiar public SRT C API, reliable low-latency UDP
-transport, encryption, rendezvous connections, File/Stream mode, packet
-filtering, and connection groups in a portable C++20 library.
+**Robotweax Transport** is an independent, MIT-licensed C++20 live media transport library engineered for broadcast, video streaming, and real-time networking.
+
+It provides documented backward compatibility with the **SRT 1.5.7** wire protocol (HSv5) and public C API (`<srt/srt.h>`), allowing teams to interoperate with existing SRT endpoints (FFmpeg, GStreamer, VLC, OBS Studio, TSDuck, and hardware encoders) while adopting a clean-room codebase built for modern security and broadcast requirements.
+
+## Why Robotweax Transport?
+
+- **Permissive MIT License** — Embed cleanly in commercial broadcast appliances, SDKs, and cross-platform applications without copyleft constraints.
+- **Clean-Room C++20 Architecture** — Built from scratch with bounded protocol state, explicit compatibility boundaries, and reproducible automated tests (not a fork of `libsrt`).
+- **Backwards Compatible with SRT 1.5.7** — Familiar public C API (`<srt/srt.h>`), IPv4/IPv6 Caller/Listener/Rendezvous over HSv5, LiveCC/FileCC, packet-filter FEC, and Broadcast/Backup connection groups.
+- **Extended Security & Crypto Flexibility** — Default AES-CTR plus opt-in **AES-GCM** authenticated payloads, selectable crypto backends (**OpenSSL 3.x**, **Mbed TLS 3.6**, and native **Windows x64 BCrypt**), path MTU / Don't-Fragment reporting, and active engineering toward **full peer/group authentication and post-quantum-safe transport**.
+- **Verified Ecosystem Adoption** — Used as the default Windows transport backend in **TSDuck** (`v3.45-4798+`), with documented CI build profiles for FFmpeg, GStreamer, VLC, and OBS Studio.
 
 The project favors explicit compatibility boundaries, bounded protocol state,
-and reproducible tests. It is suitable for developers who want to embed SRT,
-build transport tools, or evaluate an alternative implementation without
-depending on implementation-specific C++ internals.
+and reproducible tests. It is suitable for developers who want to embed
+SRT-compatible transport, build live media tools, or evaluate an independent
+implementation without depending on implementation-specific C++ internals.
 
 ## Release status
 
@@ -256,4 +262,4 @@ The development tree also contains a default-off
 runtime controls. It requires explicit build and socket opt-in on both peers
 and is outside the supported security and interoperability profiles.
 
-SRT is a registered trademark of Haivision Systems Inc. [SRT Alliance trademark terms](https://srtalliance.org/membership-terms/).
+Haivision created, open-sourced, and maintains the SRT protocol. SRT is a registered trademark of Haivision Systems Inc. [SRT Alliance trademark terms](https://srtalliance.org/membership-terms/).
