@@ -16,10 +16,10 @@ def hmac256(key: bytes, message: bytes) -> bytes:
     return hmac.digest(key, message, "sha256")
 
 
-def message(kind: int) -> bytes:
+def message(kind: int, flags: int = 0) -> bytes:
     size = {1: 136, 2: 232, 3: 104}[kind]
     content = bytearray(size)
-    content[:8] = bytes([1, kind, 1, 0, 2, 16, 0, 0])
+    content[:8] = bytes([1, kind, 1, flags, 2, 16, 0, 0])
     if kind != 3:
         content[8:40] = b"\x01" * 32
         content[40:104] = b"\x02" * 64
@@ -43,19 +43,22 @@ def expand(root: bytes, number: int, transcript_hash: bytes) -> bytes:
     return hmac256(root, LABEL + bytes([number]) + transcript_hash + b"\x01")
 
 
-def main() -> None:
-    m1, m2, m3 = (message(kind) for kind in (1, 2, 3))
+def compute(flags: int) -> list[tuple[str, bytes]]:
+    m1, m2, m3 = (message(kind, flags) for kind in (1, 2, 3))
     m2_zero = m2[:-96] + bytes(96)
     m3_zero = m3[:-96] + bytes(96)
     th_l = hashlib.sha256(LABEL + frame(m1) + frame(m2_zero)).digest()
     th_c = hashlib.sha256(LABEL + frame(m1) + frame(m2) + frame(m3_zero)).digest()
     hs = hmac256(bytes(32), bytes(range(32)))
     hkey1, hkey2 = (expand(hs, number, th_l) for number in (1, 2))
-    psk = hashlib.pbkdf2_hmac(
-        "sha1", b"fixture passphrase", LABEL + b"\x01" * 32 + b"\x02" * 32,
-        2048, 32,
-    )
-    master = hmac256(hkey2, psk)
+    if flags & 0x02:
+        ikm = bytes(32)
+    else:
+        ikm = hashlib.pbkdf2_hmac(
+            "sha1", b"fixture passphrase", LABEL + b"\x01" * 32 + b"\x02" * 32,
+            2048, 32,
+        )
+    master = hmac256(hkey2, ikm)
     vectors = [
         ("th_L", th_l),
         ("th_C", th_c),
@@ -64,8 +67,16 @@ def main() -> None:
         ("confirm_C", hmac256(expand(master, 3, th_c), th_c + b"\x04" * 64)),
     ]
     vectors.extend((f"key{number}", expand(master, number, th_c)) for number in (4, 5, 6))
-    for name, value in vectors:
-        print(name, value.hex())
+    if flags & 0x01:
+        vectors.extend((f"key{number}", expand(master, number, th_c)) for number in (7, 8))
+    return vectors
+
+
+def main() -> None:
+    for flags, label in ((0x00, "flags_0x00"), (0x01, "flags_0x01"), (0x03, "flags_0x03")):
+        print(f"# {label}")
+        for name, value in compute(flags):
+            print(name, value.hex())
 
 
 if __name__ == "__main__":

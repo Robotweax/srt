@@ -77,9 +77,10 @@ public:
         std::uint8_t version = session_authentication_version) noexcept;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     // Experimental Caller/Listener v3, Rendezvous v4, group member v5,
-    // or group Rendezvous member v6.
+    // or group Rendezvous member v6, plus PEERAUTH with ACP1_CONTROLS (0x01).
     // Full serialized controls, bounded to 1500
     // bytes, with independent directional keys and a 64-packet replay window.
+    [[nodiscard]] bool acp1_controls_active() const noexcept;
     [[nodiscard]] Error seal_control(std::span<const std::byte> packet,
         std::span<std::byte> output, std::size_t& written) noexcept;
     [[nodiscard]] bool open_control(
@@ -162,9 +163,12 @@ private:
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     friend class CryptoSession;
     [[nodiscard]] Error import_peer_key(bool caller,
-        std::span<const std::byte, 32> key, bool ag1 = false) noexcept;
+        std::span<const std::byte, 32> key, bool ag1 = false,
+        std::span<const std::byte> caller_control_key = {},
+        std::span<const std::byte> listener_control_key = {}) noexcept;
     bool peer_authentication_ = false;
     bool peer_authentication_ag1_ = false;
+    bool peer_authentication_acp1_ = false;
 #endif
     void prepare_mac_contexts() noexcept;
     void clear_mac_contexts() noexcept;

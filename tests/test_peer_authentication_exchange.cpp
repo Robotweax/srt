@@ -97,6 +97,31 @@ std::vector<std::byte> packet(const pa::Record& record)
     const auto payload = decoded.message.peer_authentication_payload.view();
     return {payload.begin(), payload.end()};
 }
+std::optional<PacketView> inspect_control_packet(
+    std::span<const std::byte> datagram, bool* wrapped = nullptr) noexcept
+{
+    if (wrapped != nullptr)
+        *wrapped = false;
+    const auto decoded = decode_packet(datagram);
+    if (!decoded || decoded.packet.kind != PacketKind::control)
+        return std::nullopt;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    if (decoded.packet.control.type == ControlType::user_defined
+        && decoded.packet.control.subtype == authenticated_control_subtype
+        && decoded.packet.payload.size()
+            >= 12U + packet_header_size + 4U + 32U) {
+        const auto inner_bytes = decoded.packet.payload.subspan(
+            12U, decoded.packet.payload.size() - 44U);
+        const auto inner = decode_packet(inner_bytes);
+        if (inner && inner.packet.kind == PacketKind::control) {
+            if (wrapped != nullptr)
+                *wrapped = true;
+            return inner.packet;
+        }
+    }
+#endif
+    return decoded.packet;
+}
 class TrackingProvider final : public CryptoProvider {
 public:
     CryptoProvider& real = default_crypto_provider();
@@ -1312,8 +1337,7 @@ TEST(peer_auth_configuration_dependency_order_and_missing_credentials)
     options.clear_peer_authentication();
     REQUIRE_EQ(copied.configure_peer_authentication(missing), Error::none);
     for (auto [option, value] :
-        {std::pair {SocketOption::session_authentication, 0},
-            {SocketOption::enforced_encryption, 0},
+        {std::pair {SocketOption::enforced_encryption, 0},
             {SocketOption::crypto_mode, 0}, {SocketOption::crypto_mode, 1},
             {SocketOption::maximum_segment_size, 511},
             {SocketOption::rendezvous, 1},
@@ -1326,7 +1350,43 @@ TEST(peer_auth_configuration_dependency_order_and_missing_credentials)
             REQUIRE_EQ(reverse.set(SocketOption::peer_authentication_policy, 1),
                 Error::invalid_state);
     }
-    REQUIRE_EQ(copied.set_passphrase({}), Error::invalid_state);
+    // Setting order between SESSIONAUTH, PASSPHRASE, and MODE is deferred to
+    // atomic setup validation so callers and listener callbacks can switch to
+    // PASSWORDLESS in either order while HYBRID_PSK still rejects missing
+    // prerequisites.
+    {
+        auto no_session_auth = copied;
+        REQUIRE_EQ(no_session_auth.set(SocketOption::session_authentication, 0),
+            Error::none);
+        REQUIRE_EQ(
+            no_session_auth.validate_peer_authentication_setup(false, false),
+            Error::invalid_state);
+        pa::Exchange rejected(default_crypto_provider(), true);
+        REQUIRE_EQ(no_session_auth.configure_peer_authentication(rejected),
+            Error::invalid_state);
+    }
+    {
+        auto empty_passphrase = copied;
+        REQUIRE_EQ(empty_passphrase.set_passphrase({}), Error::none);
+        REQUIRE_EQ(
+            empty_passphrase.validate_peer_authentication_setup(false, false),
+            Error::invalid_state);
+        pa::Exchange rejected(default_crypto_provider(), true);
+        REQUIRE_EQ(empty_passphrase.configure_peer_authentication(rejected),
+            Error::invalid_state);
+        REQUIRE_EQ(empty_passphrase.set(SocketOption::peer_authentication_mode,
+                       ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS),
+            Error::none);
+        REQUIRE_EQ(
+            empty_passphrase.validate_peer_authentication_setup(false, false),
+            Error::none);
+        REQUIRE_EQ(
+            empty_passphrase.set(SocketOption::session_authentication, 0),
+            Error::none);
+        REQUIRE_EQ(
+            empty_passphrase.validate_peer_authentication_setup(false, false),
+            Error::none);
+    }
     copied.clear_peer_authentication();
     REQUIRE_EQ(copied.set_passphrase({}), Error::none);
     REQUIRE(!copied.encryption_enabled());
@@ -1846,7 +1906,9 @@ TEST(
         auto action = actions.values[0];
         REQUIRE_EQ(action.kind, HandshakeActionKind::send);
         pa::Exchange exchange(default_crypto_provider(), true);
-        REQUIRE_EQ(exchange.configure(scalar(1), pin), Error::none);
+        REQUIRE_EQ(
+            exchange.configure(scalar(1), pin, {}, pa::flag_acp1_controls),
+            Error::none);
         pa::Record record;
         REQUIRE_EQ(exchange.prepare_offer(16, record), Error::none);
         action.has_peer_authentication = true;
@@ -2677,12 +2739,20 @@ TEST(peer_auth_public_listener_waits_for_both_keys_and_retains_early_data)
                 std::chrono::steady_clock::now());
         REQUIRE(!result.failed);
         for (std::size_t i = 0; i < result.size; ++i) {
-            const auto packet = decode_packet(result.outgoing[i].view());
-            REQUIRE(packet);
-            if (packet.packet.control.subtype == 0x7f04)
+            bool wrapped = false;
+            const auto packet =
+                inspect_control_packet(result.outgoing[i].view(), &wrapped);
+            REQUIRE(packet.has_value());
+            if (packet->control.type == ControlType::user_defined
+                && packet->control.subtype == 0x7f04) {
+                REQUIRE(wrapped);
                 held_ack = result.outgoing[i];
-            else
+            } else {
+                if (packet->control.type == ControlType::user_defined
+                    && packet->control.subtype == 0x7f03)
+                    REQUIRE(wrapped);
                 REQUIRE(udp.send_to(result.outgoing[i].view(), destination));
+            }
         }
     }
     REQUIRE(held_ack.size != 0);
@@ -3811,12 +3881,18 @@ TEST(
                 held_confirmation.assign(bytes.begin(), bytes.end());
                 continue;
             }
-            const bool key_request = packet.packet.kind == PacketKind::control
-                && packet.packet.control.type == ControlType::user_defined
-                && packet.packet.control.subtype == 0x7f03;
-            const bool key_response = packet.packet.kind == PacketKind::control
-                && packet.packet.control.type == ControlType::user_defined
-                && packet.packet.control.subtype == 0x7f04;
+            bool wrapped = false;
+            const auto control = inspect_control_packet(bytes, &wrapped);
+            const bool key_request = control.has_value()
+                && control->control.type == ControlType::user_defined
+                && control->control.subtype == 0x7f03;
+            const bool key_response = control.has_value()
+                && control->control.type == ControlType::user_defined
+                && control->control.subtype == 0x7f04;
+            if ((key_request || key_response) && !wrapped) {
+                io_failed = true;
+                return;
+            }
             if (key_response && !dropped_ack[from_listener]) {
                 dropped_ack[from_listener] = true;
                 ++faults;
@@ -3916,10 +3992,11 @@ TEST(peer_auth_public_caller_gates_publication_without_shifting_receive_clock)
                 const auto bytes =
                     std::span {wire}.first(received.bytes_transferred);
                 const auto packet = decode_packet(bytes);
-                if (from_listener && packet
-                    && packet.packet.kind == PacketKind::control
-                    && packet.packet.control.type == ControlType::user_defined
-                    && packet.packet.control.subtype == 0x7f04 && !release) {
+                bool wrapped = false;
+                const auto control = inspect_control_packet(bytes, &wrapped);
+                if (from_listener && control.has_value() && wrapped
+                    && control->control.type == ControlType::user_defined
+                    && control->control.subtype == 0x7f04 && !release) {
                     held_ack.assign(bytes.begin(), bytes.end());
                     if (!notified) {
                         notified = true;
@@ -12826,10 +12903,10 @@ TEST(peer_auth_kmreq_long_horizon_replay_preserves_key_and_data)
             IpEndpoint destination, void* context) noexcept
         {
             auto* self = static_cast<WireHook*>(context);
-            const auto decoded = decode_packet(datagram);
-            if (decoded && decoded.packet.kind == PacketKind::control
-                && decoded.packet.control.type == ControlType::user_defined) {
-                const auto sub = decoded.packet.control.subtype;
+            const auto control = inspect_control_packet(datagram);
+            if (control.has_value()
+                && control->control.type == ControlType::user_defined) {
+                const auto sub = control->control.subtype;
                 if (sub == authenticated_key_request_subtype
                     || sub == authenticated_key_response_subtype) {
                     std::lock_guard lock(self->mutex);
@@ -14358,4 +14435,1592 @@ TEST(peer_auth_in_memory_listener_mixed_policy_rejected_and_non_peerauth)
 
     finish_peerauth(second_caller, second_peer, m2_s);
     finish_peerauth(pending_caller, pending_peer, m2_p);
+}
+
+namespace robotweax::srt::compat {
+struct PeerAuthenticationRuntimeTestAccess {
+    template <typename Operation>
+    static auto with_crypto(SocketRecord& record, Operation operation)
+    {
+        std::shared_ptr<ConnectionRuntime> runtime;
+        {
+            std::lock_guard lock(record.mutex);
+            runtime = record.runtime;
+        }
+        REQUIRE(runtime != nullptr);
+        std::lock_guard lock(runtime->mutex_);
+        REQUIRE(runtime->crypto_ != nullptr);
+        return operation(*runtime->crypto_);
+    }
+};
+} // namespace robotweax::srt::compat
+
+namespace {
+struct M1PeerGuard {
+    SRTSOCKET listener = SRT_INVALID_SOCK;
+    SRTSOCKET caller = SRT_INVALID_SOCK;
+    SRTSOCKET child = SRT_INVALID_SOCK;
+    sockaddr_in address {};
+
+    M1PeerGuard()
+    {
+        (void)public_key(1);
+        REQUIRE_EQ(srt_startup(), 0);
+        listener = srt_create_socket();
+        caller = srt_create_socket();
+        REQUIRE(listener != SRT_INVALID_SOCK && caller != SRT_INVALID_SOCK);
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    ~M1PeerGuard()
+    {
+        if (child != SRT_INVALID_SOCK)
+            (void)srt_close(child);
+        if (caller != SRT_INVALID_SOCK)
+            (void)srt_close(caller);
+        if (listener != SRT_INVALID_SOCK)
+            (void)srt_close(listener);
+        (void)srt_cleanup();
+    }
+
+    static void configure_base(SRTSOCKET socket, unsigned local_id,
+        std::span<const std::byte> trusted, bool passwordless,
+        bool set_session_auth, bool compat_no_acp1 = false,
+        int timeout_ms = 1200)
+    {
+        const int gcm = 2;
+        const int required = ROBOTWEAX_SRT_EXTENSION_REQUIRED;
+        const int mode = passwordless ? ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS
+                                      : ROBOTWEAX_SRT_PEERAUTH_MODE_HYBRID_PSK;
+        const int session_auth = set_session_auth ? 1 : 0;
+        const int compat = compat_no_acp1 ? 1 : 0;
+        REQUIRE_EQ(
+            srt_setsockflag(socket, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
+        if (!passwordless) {
+            constexpr std::string_view pass = "m1 strategy test passphrase";
+            REQUIRE_EQ(srt_setsockflag(socket, SRTO_PASSPHRASE, pass.data(),
+                           static_cast<int>(pass.size())),
+                0);
+        }
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_SESSIONAUTH,
+                       &session_auth, sizeof(session_auth)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_KEY,
+                       scalar(local_id).data(), 32),
+            0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED,
+                       trusted.data(), static_cast<int>(trusted.size())),
+            0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                       &required, sizeof(required)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_MODE, &mode,
+                       sizeof(mode)),
+            0);
+        if (compat_no_acp1) {
+            REQUIRE_EQ(
+                srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                    &compat, sizeof(compat)),
+                0);
+        }
+        REQUIRE_EQ(srt_setsockflag(
+                       socket, SRTO_CONNTIMEO, &timeout_ms, sizeof(timeout_ms)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(
+                       socket, SRTO_RCVTIMEO, &timeout_ms, sizeof(timeout_ms)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(
+                       socket, SRTO_SNDTIMEO, &timeout_ms, sizeof(timeout_ms)),
+            0);
+    }
+
+    void listen()
+    {
+        REQUIRE_EQ(
+            srt_bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                sizeof(address)),
+            0);
+        REQUIRE_EQ(srt_listen(listener, 8), 0);
+        int size = sizeof(address);
+        REQUIRE_EQ(srt_getsockname(
+                       listener, reinterpret_cast<sockaddr*>(&address), &size),
+            0);
+    }
+
+    int connect()
+    {
+        return srt_connect(caller, reinterpret_cast<const sockaddr*>(&address),
+            sizeof(address));
+    }
+
+    static bool acp1_active(SRTSOCKET socket)
+    {
+        bool active = false;
+        int size = sizeof(active);
+        REQUIRE_EQ(
+            srt_getsockflag(socket, SRTO_ROBOTWEAX_ACP1_ACTIVE, &active, &size),
+            0);
+        REQUIRE_EQ(size, static_cast<int>(sizeof(active)));
+        return active;
+    }
+
+    static void verify_bidirectional_data(SRTSOCKET a, SRTSOCKET b)
+    {
+        std::array<char, 1500> buf {};
+        REQUIRE_EQ(srt_sendmsg(a, "m1-caller", 9, -1, 0), 9);
+        REQUIRE_EQ(srt_recvmsg(b, buf.data(), static_cast<int>(buf.size())), 9);
+        REQUIRE_EQ(
+            std::string_view(buf.data(), 9), std::string_view("m1-caller"));
+        REQUIRE_EQ(srt_sendmsg(b, "m1-listener", 11, -1, 0), 11);
+        REQUIRE_EQ(
+            srt_recvmsg(a, buf.data(), static_cast<int>(buf.size())), 11);
+        REQUIRE_EQ(
+            std::string_view(buf.data(), 11), std::string_view("m1-listener"));
+    }
+};
+} // namespace
+
+TEST(peer_auth_m1_policy_updates_fec_payload_size_readback)
+{
+    M1PeerGuard g;
+    constexpr int gcm = 2;
+    constexpr int mss = 1500;
+    constexpr int requested = 1420;
+    constexpr int authenticated_size = mss - ipv4_srt_packet_overhead
+        - srt_gcm_authentication_tag_size - fec_filter_header_size
+        - authenticated_fec_overhead;
+    constexpr int required = ROBOTWEAX_SRT_EXTENSION_REQUIRED;
+    constexpr int off = ROBOTWEAX_SRT_EXTENSION_OFF;
+    constexpr std::string_view filter = "fec,cols:4,rows:1,arq:never";
+
+    REQUIRE_EQ(
+        srt_setsockflag(g.caller, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
+    REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_MSS, &mss, sizeof(mss)), 0);
+    REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_PACKETFILTER, filter.data(),
+                   static_cast<int>(filter.size())),
+        0);
+    REQUIRE_EQ(srt_setsockflag(
+                   g.caller, SRTO_PAYLOADSIZE, &requested, sizeof(requested)),
+        0);
+    const auto payload_size = [&] {
+        int size = 0;
+        int length = sizeof(size);
+        REQUIRE_EQ(
+            srt_getsockflag(g.caller, SRTO_PAYLOADSIZE, &size, &length), 0);
+        return size;
+    };
+    REQUIRE_EQ(payload_size(), requested);
+
+    REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                   &required, sizeof(required)),
+        0);
+    REQUIRE_EQ(payload_size(), authenticated_size);
+    REQUIRE_EQ(srt_setsockflag(
+                   g.caller, SRTO_PAYLOADSIZE, &requested, sizeof(requested)),
+        SRT_ERROR);
+
+    REQUIRE_EQ(srt_setsockflag(
+                   g.caller, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &off, sizeof(off)),
+        0);
+    REQUIRE_EQ(payload_size(), requested);
+}
+
+TEST(peer_auth_m1_flags_compat_matrix_and_authenticated_controls)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+
+    // 1. 0x01 <-> 0x01 (default HYBRID_PSK + ACP1_CONTROLS).
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, false, true);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true);
+        g.listen();
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        REQUIRE(M1PeerGuard::acp1_active(g.caller));
+        REQUIRE(M1PeerGuard::acp1_active(g.child));
+        M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+    }
+
+    // 2. 0x03 <-> 0x03 (PASSWORDLESS + ACP1_CONTROLS, SESSIONAUTH left false).
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false);
+        g.listen();
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        REQUIRE(M1PeerGuard::acp1_active(g.caller));
+        REQUIRE(M1PeerGuard::acp1_active(g.child));
+        M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+    }
+
+    // 3. 0x00 <-> 0x00 (COMPAT_NO_ACP1 on caller + callback-selected child).
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, false, true);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true, true);
+        struct Ctx {
+            std::atomic<bool> saw_zero {false};
+        } ctx;
+        const auto cb = [](void* opaque, SRTSOCKET ns, int, const sockaddr*,
+                            const char*) -> int {
+            auto* c = static_cast<Ctx*>(opaque);
+            std::uint32_t flags = 0xffU;
+            int size = sizeof(flags);
+            if (srt_getsockflag(
+                    ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS, &flags, &size)
+                    != 0
+                || flags != 0U)
+                return -1;
+            c->saw_zero.store(true);
+            const int compat = 1;
+            return srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                &compat, sizeof(compat));
+        };
+        REQUIRE_EQ(srt_listen_callback(g.listener, cb, &ctx), 0);
+        g.listen();
+        REQUIRE_EQ(g.connect(), 0);
+        REQUIRE(ctx.saw_zero.load());
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        REQUIRE(!M1PeerGuard::acp1_active(g.caller));
+        REQUIRE(!M1PeerGuard::acp1_active(g.child));
+        M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+    }
+
+    // 4. Every mismatched flag pair fails closed (0x01 vs 0x00, 0x00 vs 0x01,
+    //    0x03 vs 0x00, 0x00 vs 0x03, 0x01 vs 0x03, 0x03 vs 0x01).
+    struct MismatchCase {
+        bool caller_pwless;
+        bool caller_compat;
+        bool listener_pwless;
+        bool listener_compat;
+    };
+    for (const auto& tc : {
+             MismatchCase {false, false, false, true},
+             MismatchCase {false, true, false, false},
+             MismatchCase {true, false, false, true},
+             MismatchCase {false, true, true, false},
+             MismatchCase {false, false, true, false},
+             MismatchCase {true, false, false, false},
+         }) {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, tc.listener_pwless,
+            !tc.listener_pwless, false, 600);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, tc.caller_pwless,
+            !tc.caller_pwless, tc.caller_compat, 600);
+        if (tc.listener_compat) {
+            const auto cb = [](void*, SRTSOCKET ns, int, const sockaddr*,
+                                const char*) -> int {
+                const int compat = 1;
+                return srt_setsockflag(ns,
+                    SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1, &compat,
+                    sizeof(compat));
+            };
+            REQUIRE_EQ(srt_listen_callback(g.listener, cb, nullptr), 0);
+        }
+        g.listen();
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+
+    // 5. On-path Flags stripping (0x01 -> 0x00 in M1) against a compat child
+    //    cannot downgrade an upgraded caller: caller rejects M2 and fails closed.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, false, true, false, 800);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true, false, 800);
+        const auto cb = [](void*, SRTSOCKET ns, int, const sockaddr*,
+                            const char*) -> int {
+            std::uint32_t flags = 0xffU;
+            int size = sizeof(flags);
+            if (srt_getsockflag(
+                    ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS, &flags, &size)
+                != 0)
+                return -1;
+            if (flags == 0U) {
+                const int compat = 1;
+                return srt_setsockflag(ns,
+                    SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1, &compat,
+                    sizeof(compat));
+            }
+            return 0;
+        };
+        REQUIRE_EQ(srt_listen_callback(g.listener, cb, nullptr), 0);
+        g.listen();
+        const auto listener_ep =
+            IpEndpoint::loopback(ntohs(g.address.sin_port));
+        UdpSocket relay;
+        REQUIRE_EQ(relay.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto relay_ep = relay.local_endpoint();
+        REQUIRE(relay_ep);
+        g.address.sin_port = htons(relay_ep.endpoint.port);
+        std::atomic<bool> stripped {false};
+        std::jthread mitm([&](std::stop_token stop) {
+            IpEndpoint caller_ep {};
+            bool have_caller = false;
+            std::array<std::byte, 1500> wire {};
+            while (!stop.stop_requested()) {
+                if (!relay.wait_readable(10).ready)
+                    continue;
+                const auto rx = relay.receive_from(wire);
+                if (!rx)
+                    return;
+                const bool from_listener = rx.peer == listener_ep;
+                if (!from_listener) {
+                    caller_ep = rx.peer;
+                    have_caller = true;
+                }
+                if (!have_caller)
+                    continue;
+                auto bytes = std::span {wire}.first(rx.bytes_transferred);
+                if (!from_listener) {
+                    const auto hs = decode_handshake_datagram(bytes);
+                    if (hs && hs.message.has_peer_authentication
+                        && hs.message.packet.request
+                            == HandshakeRequest::conclusion) {
+                        // Locate 0x7f16 extension header in datagram and clear
+                        // byte 3 (Flags) of record content from 0x01 to 0x00.
+                        for (std::size_t off =
+                                 packet_header_size + handshake_size;
+                            off + 8 <= bytes.size();) {
+                            const std::uint16_t ext_type =
+                                static_cast<std::uint16_t>(
+                                    (std::to_integer<unsigned>(bytes[off])
+                                        << 8U)
+                                    | std::to_integer<unsigned>(
+                                        bytes[off + 1]));
+                            const std::uint16_t ext_words =
+                                static_cast<std::uint16_t>(
+                                    (std::to_integer<unsigned>(bytes[off + 2])
+                                        << 8U)
+                                    | std::to_integer<unsigned>(
+                                        bytes[off + 3]));
+                            if (ext_type == pa::record_type
+                                && off + 8 <= bytes.size()) {
+                                bytes[off + 7] = std::byte {0};
+                                stripped.store(true);
+                                break;
+                            }
+                            off +=
+                                4U + static_cast<std::size_t>(ext_words) * 4U;
+                        }
+                    }
+                }
+                (void)relay.send_to(
+                    bytes, from_listener ? caller_ep : listener_ep);
+            }
+        });
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+        REQUIRE(stripped.load());
+    }
+}
+
+TEST(peer_auth_m1_offered_flags_and_compat_no_controls_contracts)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+
+    // 1. OFFERED_FLAGS is read-only and unavailable outside listen callback.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, false, true);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true);
+        std::uint32_t flags = 0;
+        int size = sizeof(flags);
+        REQUIRE_EQ(srt_getsockflag(g.listener,
+                       SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS, &flags, &size),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+        REQUIRE_EQ(
+            srt_setsockflag(g.listener, SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS,
+                &flags, sizeof(flags)),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+
+        // Invalid MODE values rejected with SRT_EINVPARAM.
+        for (const int bad_mode : {-1, 2, 99}) {
+            REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_ROBOTWEAX_PEERAUTH_MODE,
+                           &bad_mode, sizeof(bad_mode)),
+                SRT_ERROR);
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVPARAM);
+        }
+
+        // COMPAT_NO_ACP1 rejected at srt_listen() with SRT_ESECFAIL.
+        const int compat_on = 1, compat_off = 0;
+        REQUIRE_EQ(
+            srt_setsockflag(g.listener, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                &compat_on, sizeof(compat_on)),
+            0);
+        REQUIRE_EQ(
+            srt_bind(g.listener, reinterpret_cast<const sockaddr*>(&g.address),
+                sizeof(g.address)),
+            0);
+        REQUIRE_EQ(srt_listen(g.listener, 8), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+        REQUIRE_EQ(
+            srt_setsockflag(g.listener, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                &compat_off, sizeof(compat_off)),
+            0);
+
+        struct Observed {
+            std::atomic<std::uint32_t> flags {0xffU};
+            std::atomic<int> child_compat {-1};
+            std::atomic<int> write_err {0};
+        } obs;
+        const auto cb = [](void* opaque, SRTSOCKET ns, int, const sockaddr*,
+                            const char*) -> int {
+            auto* o = static_cast<Observed*>(opaque);
+            std::uint32_t f = 0xffU;
+            int sz = sizeof(f);
+            if (srt_getsockflag(
+                    ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS, &f, &sz)
+                == 0)
+                o->flags.store(f);
+            bool c = true;
+            sz = sizeof(c);
+            if (srt_getsockflag(
+                    ns, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1, &c, &sz)
+                    == 0
+                && sz == static_cast<int>(sizeof(c)))
+                o->child_compat.store(c ? 1 : 0);
+            if (srt_setsockflag(
+                    ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS, &f, sizeof(f))
+                == SRT_ERROR)
+                o->write_err.store(srt_getlasterror(nullptr));
+            return 0;
+        };
+        REQUIRE_EQ(srt_listen_callback(g.listener, cb, &obs), 0);
+        REQUIRE_EQ(srt_listen(g.listener, 8), 0);
+        int addr_size = sizeof(g.address);
+        REQUIRE_EQ(srt_getsockname(g.listener,
+                       reinterpret_cast<sockaddr*>(&g.address), &addr_size),
+            0);
+        REQUIRE_EQ(g.connect(), 0);
+        REQUIRE_EQ(obs.flags.load(), 1U);
+        REQUIRE_EQ(obs.child_compat.load(), 0);
+        REQUIRE_EQ(obs.write_err.load(), SRT_EINVOP);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        // Unavailable on connected socket as well.
+        size = sizeof(flags);
+        REQUIRE_EQ(srt_getsockflag(g.child,
+                       SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS, &flags, &size),
+            SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_EINVOP);
+    }
+
+    // 2. Flags = 0x02 (PASSWORDLESS + COMPAT_NO_ACP1) banned at setup on both
+    //    caller and listener provisional child.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false, true);
+        g.listen();
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, true, false, false, 600);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false, false, 600);
+        const auto cb = [](void*, SRTSOCKET ns, int, const sockaddr*,
+                            const char*) -> int {
+            const int compat = 1;
+            return srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                &compat, sizeof(compat));
+        };
+        REQUIRE_EQ(srt_listen_callback(g.listener, cb, nullptr), 0);
+        g.listen();
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+}
+
+TEST(peer_auth_m1_one_pin_listener_child_vs_caller_multi_pin_rollover)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+    const auto pub3 = public_key(3);
+    std::array<std::byte, 128> two_pins_1_3 {};
+    std::copy(pub1.begin(), pub1.end(), two_pins_1_3.begin());
+    std::copy(pub3.begin(), pub3.end(), two_pins_1_3.begin() + 64);
+    std::array<std::byte, 128> two_pins_3_2 {};
+    std::copy(pub3.begin(), pub3.end(), two_pins_3_2.begin());
+    std::copy(pub2.begin(), pub2.end(), two_pins_3_2.begin() + 64);
+
+    // 1. Listener provisional child with 2 pins in PASSWORDLESS fails closed.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, two_pins_1_3, true, false, false, 600);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false, false, 600);
+        g.listen();
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+
+    // 2. Listener provisional child with 2 pins in COMPAT_NO_ACP1 fails closed.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, two_pins_1_3, false, true, false, 600);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true, true, 600);
+        const auto cb = [](void*, SRTSOCKET ns, int, const sockaddr*,
+                            const char*) -> int {
+            const int compat = 1;
+            return srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                &compat, sizeof(compat));
+        };
+        REQUIRE_EQ(srt_listen_callback(g.listener, cb, nullptr), 0);
+        g.listen();
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+
+    // 3. Valid key #3 attempting PASSWORDLESS against a child pinned to key #1
+    //    fails closed.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, true, false, false, 600);
+        M1PeerGuard::configure_base(g.caller, 3, pub2, true, false, false, 600);
+        g.listen();
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+
+    // 4. Denied mode for valid pinned peer: key #1 is authorized only for
+    //    HYBRID_PSK, offers 0x03 or 0x00. Test both (a) leaving child at
+    //    HYBRID_PSK (library rejects with SRT_ESECFAIL / SRT_REJ_UNSECURE) and
+    //    (b) callback actively denying with custom rejection code (SRT_ECONNREJ).
+    for (const bool offer_pwless : {true, false}) {
+        for (const bool explicit_callback_deny : {false, true}) {
+            M1PeerGuard g;
+            M1PeerGuard::configure_base(
+                g.listener, 2, pub1, false, true, false, 600);
+            M1PeerGuard::configure_base(g.caller, 1, pub2, offer_pwless,
+                !offer_pwless, !offer_pwless, 600);
+            struct DenyCtx {
+                bool explicit_deny;
+            } dctx {.explicit_deny = explicit_callback_deny};
+            const auto cb = [](void* opaque, SRTSOCKET ns, int, const sockaddr*,
+                                const char*) -> int {
+                const auto* ctx = static_cast<const DenyCtx*>(opaque);
+                std::uint32_t flags = 0xffU;
+                int size = sizeof(flags);
+                if (srt_getsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS,
+                        &flags, &size)
+                        != 0
+                    || flags != ROBOTWEAX_SRT_PEERAUTH_FLAG_ACP1_CONTROLS) {
+                    if (ctx->explicit_deny) {
+                        (void)srt_setrejectreason(
+                            ns, SRT_REJC_PREDEFINED + 403);
+                        return -1;
+                    }
+                    // Keep HYBRID_PSK & passphrase intact; library rejects
+                    // offered flag mismatch with SRT_REJ_UNSECURE.
+                    return 0;
+                }
+                return 0;
+            };
+            REQUIRE_EQ(srt_listen_callback(g.listener, cb, &dctx), 0);
+            g.listen();
+            REQUIRE_EQ(g.connect(), SRT_ERROR);
+            if (explicit_callback_deny) {
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ECONNREJ);
+                REQUIRE_EQ(
+                    srt_getrejectreason(g.caller), SRT_REJC_PREDEFINED + 403);
+            } else {
+                REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+                REQUIRE_EQ(srt_getrejectreason(g.caller), SRT_REJ_UNSECURE);
+            }
+        }
+    }
+
+    // 5. Caller with 2 pinned relay keys (old key #3 + active relay key #2)
+    //    succeeds in HYBRID_PSK, PASSWORDLESS, and COMPAT_NO_ACP1 (hitless
+    //    relay listener-key rollover).
+    for (const int variant : {0, 1, 2}) {
+        const bool pwless = variant == 1;
+        const bool compat = variant == 2;
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, pwless, !pwless, false);
+        M1PeerGuard::configure_base(
+            g.caller, 1, two_pins_3_2, pwless, !pwless, compat);
+        if (compat) {
+            const auto cb = [](void*, SRTSOCKET ns, int, const sockaddr*,
+                                const char*) -> int {
+                const int on = 1;
+                return srt_setsockflag(ns,
+                    SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1, &on, sizeof(on));
+            };
+            REQUIRE_EQ(srt_listen_callback(g.listener, cb, nullptr), 0);
+        }
+        g.listen();
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        std::array<std::byte, 64> peer {};
+        int sz = static_cast<int>(peer.size());
+        REQUIRE_EQ(srt_getsockflag(g.caller, SRTO_ROBOTWEAX_PEERAUTH_PEER,
+                       peer.data(), &sz),
+            0);
+        REQUIRE_EQ(peer, pub2);
+        M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+    }
+}
+
+TEST(peer_auth_m1_mixed_listener_passwordless_setting_orders_and_receive_only)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+    const auto pub3 = public_key(3);
+    std::array<std::byte, 128> listener_pins {};
+    std::copy(pub1.begin(), pub1.end(), listener_pins.begin());
+    std::copy(pub3.begin(), pub3.end(), listener_pins.begin() + 64);
+
+    // 1. Single mixed HYBRID_PSK listener (SESSIONAUTH=1 + passphrase + 2 pins)
+    //    serves HYBRID_PSK (key #1) AND PASSWORDLESS (key #3) under BOTH
+    //    callback option-setting orders (and with SESSIONAUTH kept 1 or set 0).
+    for (const int order : {0, 1, 2}) {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, listener_pins, false, true);
+        struct Policy {
+            int order;
+            std::array<std::byte, 64> pin1;
+            std::array<std::byte, 64> pin3;
+            pa::Digest id3;
+        } policy {.order = order, .pin1 = pub1, .pin3 = pub3, .id3 = {}};
+        REQUIRE_EQ(
+            default_crypto_provider().sha256(pub3, policy.id3), Error::none);
+        const auto cb = [](void* opaque, SRTSOCKET ns, int, const sockaddr*,
+                            const char*) -> int {
+            auto* p = static_cast<Policy*>(opaque);
+            pa::Digest offered {};
+            int sz = static_cast<int>(offered.size());
+            std::uint32_t flags = 0;
+            int fsz = sizeof(flags);
+            if (srt_getsockflag(
+                    ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED, offered.data(), &sz)
+                    != 0
+                || srt_getsockflag(
+                       ns, SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS, &flags, &fsz)
+                    != 0)
+                return -1;
+            if (offered == p->id3
+                && flags
+                    == (ROBOTWEAX_SRT_PEERAUTH_FLAG_ACP1_CONTROLS
+                        | ROBOTWEAX_SRT_PEERAUTH_FLAG_PASSWORDLESS)) {
+                const int pwless = ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS;
+                const int sa_off = 0;
+                if (srt_setsockflag(
+                        ns, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED, p->pin3.data(), 64)
+                    != 0)
+                    return -1;
+                if (p->order == 0) {
+                    // Order A: MODE first, then clear passphrase (keep SESSIONAUTH=1).
+                    if (srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_MODE,
+                            &pwless, sizeof(pwless))
+                            != 0
+                        || srt_setsockflag(ns, SRTO_PASSPHRASE, "", 0) != 0)
+                        return -1;
+                } else if (p->order == 1) {
+                    // Order B: clear passphrase first, then MODE (keep SESSIONAUTH=1).
+                    if (srt_setsockflag(ns, SRTO_PASSPHRASE, "", 0) != 0
+                        || srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_MODE,
+                               &pwless, sizeof(pwless))
+                            != 0)
+                        return -1;
+                } else {
+                    // Order C: turn SESSIONAUTH=0, clear passphrase, then MODE.
+                    if (srt_setsockflag(ns, SRTO_ROBOTWEAX_SESSIONAUTH, &sa_off,
+                            sizeof(sa_off))
+                            != 0
+                        || srt_setsockflag(ns, SRTO_PASSPHRASE, "", 0) != 0
+                        || srt_setsockflag(ns, SRTO_ROBOTWEAX_PEERAUTH_MODE,
+                               &pwless, sizeof(pwless))
+                            != 0)
+                        return -1;
+                }
+                return 0;
+            }
+            if (flags == ROBOTWEAX_SRT_PEERAUTH_FLAG_ACP1_CONTROLS) {
+                return srt_setsockflag(
+                    ns, SRTO_ROBOTWEAX_PEERAUTH_TRUSTED, p->pin1.data(), 64);
+            }
+            return -1;
+        };
+        REQUIRE_EQ(srt_listen_callback(g.listener, cb, &policy), 0);
+        g.listen();
+
+        // First: HYBRID_PSK caller (key #1).
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true);
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+        REQUIRE_EQ(srt_close(g.child), 0);
+        g.child = SRT_INVALID_SOCK;
+        REQUIRE_EQ(srt_close(g.caller), 0);
+        g.caller = srt_create_socket();
+        REQUIRE(g.caller != SRT_INVALID_SOCK);
+
+        // Second: PASSWORDLESS caller (key #3) on the exact same listener!
+        M1PeerGuard::configure_base(g.caller, 3, pub2, true, false);
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        REQUIRE(M1PeerGuard::acp1_active(g.caller));
+        REQUIRE(M1PeerGuard::acp1_active(g.child));
+        M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+    }
+
+    // 2. Non-empty passphrase with PASSWORDLESS fails setup (SRT_ESECFAIL).
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true);
+        const int pwless = ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS;
+        REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_ROBOTWEAX_PEERAUTH_MODE,
+                       &pwless, sizeof(pwless)),
+            0);
+        g.listen();
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+    }
+
+    // 3. PASSWORDLESS enforces SRTO_KMREFRESHRATE >= 3 even with empty passphrase.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false);
+        const int bad_refresh = 2;
+        REQUIRE_EQ(srt_setsockflag(g.caller, SRTO_KMREFRESHRATE, &bad_refresh,
+                       sizeof(bad_refresh)),
+            SRT_ERROR);
+    }
+
+    // 4. Receive-only PASSWORDLESS (SRTO_SENDER = 0, SESSIONAUTH = 0) completes
+    //    both directional KM exchanges before publication (#575 exemption).
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false);
+        const int recv_only = 0;
+        REQUIRE_EQ(srt_setsockflag(
+                       g.caller, SRTO_SENDER, &recv_only, sizeof(recv_only)),
+            0);
+        g.listen();
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        REQUIRE(M1PeerGuard::acp1_active(g.caller));
+        REQUIRE(M1PeerGuard::acp1_active(g.child));
+        // Both directions secured before publication despite SRTO_SENDER=0.
+        {
+            const auto rec = compat::SocketRegistry::instance().find(g.caller);
+            REQUIRE(rec != nullptr);
+            std::lock_guard lock(rec->mutex);
+            REQUIRE(rec->crypto != nullptr);
+            REQUIRE(rec->crypto->ready_to_send_data());
+            REQUIRE_EQ(rec->crypto->receiver_state(), CryptoState::secured);
+        }
+        std::array<char, 1500> buf {};
+        REQUIRE_EQ(srt_sendmsg(g.child, "rx-only-pwless", 14, -1, 0), 14);
+        REQUIRE_EQ(
+            srt_recvmsg(g.caller, buf.data(), static_cast<int>(buf.size())),
+            14);
+        REQUIRE_EQ(std::string_view(buf.data(), 14),
+            std::string_view("rx-only-pwless"));
+    }
+}
+
+TEST(peer_auth_m1_passwordless_sessionauth_off_km_and_fec_gates)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+    M1PeerGuard g;
+    M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+    M1PeerGuard::configure_base(g.caller, 1, pub2, true, false);
+    constexpr std::string_view filter = "fec,cols:4,rows:1,arq:never";
+    for (const auto sock : {g.listener, g.caller}) {
+        const int refresh = 16, preannounce = 4, latency = 80;
+        REQUIRE_EQ(srt_setsockflag(sock, SRTO_KMPREANNOUNCE, &preannounce,
+                       sizeof(preannounce)),
+            0);
+        REQUIRE_EQ(srt_setsockflag(
+                       sock, SRTO_KMREFRESHRATE, &refresh, sizeof(refresh)),
+            0);
+        REQUIRE_EQ(
+            srt_setsockflag(sock, SRTO_LATENCY, &latency, sizeof(latency)), 0);
+        REQUIRE_EQ(srt_setsockflag(sock, SRTO_PACKETFILTER, filter.data(),
+                       static_cast<int>(filter.size())),
+            0);
+    }
+    g.listen();
+    const auto listener_ep = IpEndpoint::loopback(ntohs(g.address.sin_port));
+    UdpSocket relay;
+    REQUIRE_EQ(relay.bind(IpEndpoint::loopback(0)), Error::none);
+    const auto relay_ep = relay.local_endpoint();
+    REQUIRE(relay_ep);
+    g.address.sin_port = htons(relay_ep.endpoint.port);
+
+    std::atomic<unsigned> wrapped_km {0}, bare_km_seen {0}, dropped_data {0},
+        forged_fec_sent {0}, genuine_fec_seen {0};
+    std::atomic<bool> injected_bare_km {false}, io_failed {false};
+    std::jthread forwarding([&](std::stop_token stop) {
+        IpEndpoint caller_ep {};
+        bool have_caller = false;
+        unsigned caller_data_seen = 0;
+        std::array<std::byte, 1500> wire {};
+        while (!stop.stop_requested()) {
+            if (!relay.wait_readable(10).ready)
+                continue;
+            const auto rx = relay.receive_from(wire);
+            if (!rx) {
+                io_failed = true;
+                return;
+            }
+            const bool from_listener = rx.peer == listener_ep;
+            if (!from_listener) {
+                caller_ep = rx.peer;
+                have_caller = true;
+            }
+            if (!have_caller)
+                continue;
+            const auto bytes = std::span {wire}.first(rx.bytes_transferred);
+            const auto dest = from_listener ? caller_ep : listener_ep;
+            bool wrapped = false;
+            const auto ctrl = inspect_control_packet(bytes, &wrapped);
+            if (ctrl.has_value()
+                && ctrl->control.type == ControlType::user_defined) {
+                const auto sub = ctrl->control.subtype;
+                if (sub == key_material_request_subtype
+                    || sub == key_material_response_subtype) {
+                    ++bare_km_seen;
+                } else if (sub == authenticated_key_request_subtype
+                    || sub == authenticated_key_response_subtype) {
+                    if (!wrapped)
+                        ++bare_km_seen;
+                    else
+                        ++wrapped_km;
+                }
+            }
+            const auto pkt = decode_packet(bytes);
+            if (pkt && pkt.packet.kind == PacketKind::data && !from_listener) {
+                if (pkt.packet.data.message_number != 0) {
+                    ++caller_data_seen;
+                    // Inject forged bare subtype-3 KMREQ and subtype-4 KMRSP
+                    // directly to listener and caller to verify unconditional
+                    // drop even when SRTO_ROBOTWEAX_SESSIONAUTH == false.
+                    if (!injected_bare_km.exchange(true)) {
+                        for (const std::uint16_t bare_sub :
+                            {key_material_request_subtype,
+                                key_material_response_subtype}) {
+                            std::array<std::byte, 32> fake_body {};
+                            fake_body[0] = std::byte {0x12};
+                            std::array<std::byte, 64> forged {};
+                            MutablePacketView v {};
+                            v.kind = PacketKind::control;
+                            v.control.type = ControlType::user_defined;
+                            v.control.subtype = bare_sub;
+                            v.control.destination_socket_id =
+                                pkt.packet.data.destination_socket_id;
+                            v.payload = fake_body;
+                            const auto enc = encode_packet(v, forged);
+                            if (enc) {
+                                (void)relay.send_to(
+                                    std::span {forged}.first(enc.bytes_written),
+                                    listener_ep);
+                            }
+                        }
+                    }
+                    if (caller_data_seen == 2U) {
+                        ++dropped_data;
+                        continue;
+                    }
+                } else {
+                    ++genuine_fec_seen;
+                    if (forged_fec_sent.load() == 0U) {
+                        // Flip MAC byte in FEC parity and inject forged copy
+                        // first; it must be dropped without poisoning recovery.
+                        wire[rx.bytes_transferred - 1] ^= std::byte {1};
+                        (void)relay.send_to(bytes, dest);
+                        wire[rx.bytes_transferred - 1] ^= std::byte {1};
+                        ++forged_fec_sent;
+                    }
+                }
+            }
+            if (!relay.send_to(bytes, dest)) {
+                io_failed = true;
+                return;
+            }
+        }
+    });
+
+    REQUIRE_EQ(g.connect(), 0);
+    g.child = srt_accept(g.listener, nullptr, nullptr);
+    REQUIRE(g.child != SRT_INVALID_SOCK);
+
+    // Send 20 packets across multiple FEC rows and at least one key rotation.
+    for (int i = 0; i < 20; ++i) {
+        std::array<char, 48> payload {};
+        payload.fill(static_cast<char>('A' + (i % 26)));
+        REQUIRE_EQ(srt_sendmsg(g.caller, payload.data(),
+                       static_cast<int>(payload.size()), -1, 0),
+            static_cast<int>(payload.size()));
+    }
+    for (int i = 0; i < 20; ++i) {
+        std::array<char, 48> expected {};
+        expected.fill(static_cast<char>('A' + (i % 26)));
+        std::array<char, 1500> got {};
+        REQUIRE_EQ(
+            srt_recvmsg(g.child, got.data(), static_cast<int>(got.size())),
+            static_cast<int>(expected.size()));
+        REQUIRE_EQ(
+            std::memcmp(got.data(), expected.data(), expected.size()), 0);
+    }
+    REQUIRE(!io_failed.load());
+    REQUIRE_EQ(bare_km_seen.load(), 0U);
+    REQUIRE(wrapped_km.load() >= 4U);
+    REQUIRE(injected_bare_km.load());
+    REQUIRE_EQ(dropped_data.load(), 1U);
+    REQUIRE_EQ(forged_fec_sent.load(), 1U);
+    REQUIRE(genuine_fec_seen.load() >= 1U);
+}
+
+TEST(peer_auth_m1_km_retry_outer_replay_handoff_and_corrupted_unwrap)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+
+    // Part A: Setup lost-KMRSP retry (fresh outer 0x7f05 around same inner
+    // 0x7f03), post-handoff outer 0x7f05 replay drop, AND post-handoff runtime
+    // rotation lost-KMRSP retry — all with zero extra KEK unwraps.
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false);
+        for (const auto sock : {g.listener, g.caller}) {
+            const int refresh = 8, preannounce = 2;
+            REQUIRE_EQ(srt_setsockflag(sock, SRTO_KMPREANNOUNCE, &preannounce,
+                           sizeof(preannounce)),
+                0);
+            REQUIRE_EQ(srt_setsockflag(
+                           sock, SRTO_KMREFRESHRATE, &refresh, sizeof(refresh)),
+                0);
+        }
+        g.listen();
+        const auto listener_ep =
+            IpEndpoint::loopback(ntohs(g.address.sin_port));
+        UdpSocket relay;
+        REQUIRE_EQ(relay.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto relay_ep = relay.local_endpoint();
+        REQUIRE(relay_ep);
+        g.address.sin_port = htons(relay_ep.endpoint.port);
+
+        std::mutex capture_mutex;
+        std::vector<std::byte> captured_setup_kmreq;
+        std::atomic<unsigned> setup_kmreq_seen {0};
+        std::atomic<unsigned> runtime_kmrsp_dropped {0};
+        std::atomic<bool> in_runtime {false};
+        std::atomic<bool> dropped_setup_kmrsp {false};
+        std::atomic<bool> io_failed {false};
+
+        std::jthread forwarding([&](std::stop_token stop) {
+            IpEndpoint caller_ep {};
+            bool have_caller = false;
+            std::array<std::byte, 1500> wire {};
+            while (!stop.stop_requested()) {
+                if (!relay.wait_readable(10).ready)
+                    continue;
+                const auto rx = relay.receive_from(wire);
+                if (!rx) {
+                    io_failed = true;
+                    return;
+                }
+                const bool from_listener = rx.peer == listener_ep;
+                if (!from_listener) {
+                    caller_ep = rx.peer;
+                    have_caller = true;
+                }
+                if (!have_caller)
+                    continue;
+                const auto bytes = std::span {wire}.first(rx.bytes_transferred);
+                const auto dest = from_listener ? caller_ep : listener_ep;
+                bool wrapped = false;
+                const auto ctrl = inspect_control_packet(bytes, &wrapped);
+                if (ctrl.has_value() && wrapped
+                    && ctrl->control.type == ControlType::user_defined) {
+                    if (!from_listener
+                        && ctrl->control.subtype
+                            == authenticated_key_request_subtype
+                        && !in_runtime.load()) {
+                        ++setup_kmreq_seen;
+                        std::lock_guard lock(capture_mutex);
+                        if (captured_setup_kmreq.empty())
+                            captured_setup_kmreq.assign(
+                                bytes.begin(), bytes.end());
+                    }
+                    if (from_listener
+                        && ctrl->control.subtype
+                            == authenticated_key_response_subtype) {
+                        if (!in_runtime.load()
+                            && !dropped_setup_kmrsp.exchange(true)) {
+                            // Force caller setup KMREQ retry with fresh 0x7f05!
+                            continue;
+                        }
+                        if (in_runtime.load()
+                            && runtime_kmrsp_dropped.load() == 0U) {
+                            ++runtime_kmrsp_dropped;
+                            // Force caller runtime rotation retry with fresh
+                            // outer 0x7f05 around same inner 0x7f03!
+                            continue;
+                        }
+                    }
+                }
+                if (!relay.send_to(bytes, dest)) {
+                    io_failed = true;
+                    return;
+                }
+            }
+        });
+
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        REQUIRE(dropped_setup_kmrsp.load());
+        // Caller retried setup KMREQ in a fresh 0x7f05 after lost KMRSP.
+        REQUIRE(setup_kmreq_seen.load() >= 2U);
+
+        // Verify listener performed exactly 1 setup unwrap (retry used cache!).
+        const auto child_rec = compat::SocketRegistry::instance().find(g.child);
+        REQUIRE(child_rec != nullptr);
+        REQUIRE_EQ(
+            compat::PeerAuthenticationRuntimeTestAccess::with_crypto(*child_rec,
+                [](const CryptoSession& crypto) {
+                    return crypto.peer_auth_rx_kek_unwraps();
+                }),
+            1U);
+
+        // Re-inject exact captured setup 0x7f05(0x7f03) after handoff: must be
+        // silently dropped by outer 0x7f05 replay window (0 budget impact).
+        {
+            std::vector<std::byte> old_envelope;
+            {
+                std::lock_guard lock(capture_mutex);
+                old_envelope = captured_setup_kmreq;
+            }
+            REQUIRE(!old_envelope.empty());
+            REQUIRE(relay.send_to(old_envelope, listener_ep));
+        }
+
+        // Now drive runtime rotations while dropping the first runtime KMRSP!
+        in_runtime.store(true);
+        std::array<char, 1500> rx_buf {};
+        for (int i = 0; i < 16; ++i) {
+            std::array<char, 32> msg {};
+            msg.fill(static_cast<char>('0' + (i % 10)));
+            REQUIRE_EQ(srt_sendmsg(g.caller, msg.data(),
+                           static_cast<int>(msg.size()), -1, 0),
+                static_cast<int>(msg.size()));
+            REQUIRE_EQ(srt_recvmsg(g.child, rx_buf.data(),
+                           static_cast<int>(rx_buf.size())),
+                static_cast<int>(msg.size()));
+            REQUIRE_EQ(std::memcmp(rx_buf.data(), msg.data(), msg.size()), 0);
+        }
+        REQUIRE(!io_failed.load());
+        REQUIRE_EQ(runtime_kmrsp_dropped.load(), 1U);
+        // Listener unwraps must match caller wraps (retries consumed 0 unwraps).
+        const auto caller_rec =
+            compat::SocketRegistry::instance().find(g.caller);
+        REQUIRE(caller_rec != nullptr);
+        const auto caller_wraps =
+            compat::PeerAuthenticationRuntimeTestAccess::with_crypto(
+                *caller_rec, [](const CryptoSession& crypto) {
+                    return crypto.peer_auth_tx_kek_wraps();
+                });
+        const auto listener_unwraps =
+            compat::PeerAuthenticationRuntimeTestAccess::with_crypto(
+                *child_rec, [](const CryptoSession& crypto) {
+                    return crypto.peer_auth_rx_kek_unwraps();
+                });
+        REQUIRE(caller_wraps >= 2U);
+        REQUIRE_EQ(listener_unwraps, caller_wraps);
+    }
+
+    // Part B: Authenticated 0x7f05(0x7f03) carrying corrupted RFC 3394 wrapped
+    // payload fails unwrap_key() and terminates the connection immediately
+    // (NIST SP 800-38F Appendix A.3).
+    {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(g.listener, 2, pub1, true, false);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, true, false);
+        g.listen();
+        REQUIRE_EQ(g.connect(), 0);
+        g.child = srt_accept(g.listener, nullptr, nullptr);
+        REQUIRE(g.child != SRT_INVALID_SOCK);
+        M1PeerGuard::verify_bidirectional_data(g.caller, g.child);
+
+        // Craft a structurally valid KMREQ with flipped wrapped-key bytes,
+        // authenticated under the live session's genuine key(4) and key(7).
+        const auto caller_rec =
+            compat::SocketRegistry::instance().find(g.caller);
+        const auto child_rec = compat::SocketRegistry::instance().find(g.child);
+        REQUIRE(caller_rec != nullptr && child_rec != nullptr);
+        std::array<std::byte, 512> outer_wire {};
+        std::size_t outer_size = 0;
+        IpEndpoint peer_ep {};
+        std::shared_ptr<compat::DatagramChannel> channel;
+        std::uint32_t peer_socket_id = 0;
+        {
+            std::lock_guard lock(caller_rec->mutex);
+            peer_socket_id = caller_rec->peer_protocol_socket_id;
+            peer_ep = caller_rec->peer_endpoint;
+            channel = caller_rec->channel;
+        }
+        compat::PeerAuthenticationRuntimeTestAccess::with_crypto(
+            *caller_rec, [&](CryptoSession& crypto) {
+                auto* auth = crypto.session_authentication();
+                REQUIRE(auth != nullptr);
+                std::array<std::byte, srt_salt_size> salt_bytes {};
+                salt_bytes[0] = std::byte {0x11};
+                std::array<std::byte, 24> bad_wrapped {};
+                bad_wrapped.fill(std::byte {0x5a});
+                KeyMaterialView km {};
+                km.keys = EncryptionKey::odd;
+                km.cipher = KeyMaterialCipher::aes_gcm;
+                km.authentication = KeyMaterialAuthentication::aes_gcm;
+                km.key_length = 16;
+                km.salt = salt_bytes;
+                km.wrapped_keys = bad_wrapped;
+                std::array<std::byte, maximum_key_material_size> raw_km {};
+                const auto enc_km = encode_key_material(km, raw_km);
+                REQUIRE(enc_km);
+                std::array<std::byte,
+                    maximum_key_material_size + authenticated_key_overhead>
+                    inner_payload {};
+                std::size_t inner_payload_size = 0;
+                REQUIRE_EQ(auth->seal(false,
+                               std::span {raw_km}.first(enc_km.bytes_written),
+                               inner_payload, inner_payload_size),
+                    Error::none);
+                MutablePacketView inner_pkt {};
+                inner_pkt.kind = PacketKind::control;
+                inner_pkt.control.type = ControlType::user_defined;
+                inner_pkt.control.subtype = authenticated_key_request_subtype;
+                inner_pkt.control.destination_socket_id = peer_socket_id;
+                inner_pkt.payload =
+                    std::span {inner_payload}.first(inner_payload_size);
+                std::array<std::byte, 256> inner_wire {};
+                const auto enc_inner = encode_packet(inner_pkt, inner_wire);
+                REQUIRE(enc_inner);
+                REQUIRE_EQ(auth->seal_control(std::span {inner_wire}.first(
+                                                  enc_inner.bytes_written),
+                               outer_wire, outer_size),
+                    Error::none);
+            });
+        REQUIRE(channel != nullptr);
+        REQUIRE(channel->socket.send_to(
+            std::span {outer_wire}.first(outer_size), peer_ep));
+
+        // Listener child must break immediately upon authenticated unwrap failure.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds {2};
+        SRT_SOCKSTATUS st = srt_getsockstate(g.child);
+        while (
+            st != SRTS_BROKEN && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+            st = srt_getsockstate(g.child);
+        }
+        REQUIRE_EQ(st, SRTS_BROKEN);
+    }
+}
+
+namespace {
+bool mutate_peer_auth_record_byte(std::span<std::byte> datagram,
+    std::size_t record_offset, std::byte replacement) noexcept
+{
+    for (std::size_t off = packet_header_size + handshake_size;
+        off + 8U <= datagram.size();) {
+        const std::uint16_t ext_type = static_cast<std::uint16_t>(
+            (std::to_integer<unsigned>(datagram[off]) << 8U)
+            | std::to_integer<unsigned>(datagram[off + 1U]));
+        const std::uint16_t ext_words = static_cast<std::uint16_t>(
+            (std::to_integer<unsigned>(datagram[off + 2U]) << 8U)
+            | std::to_integer<unsigned>(datagram[off + 3U]));
+        const std::size_t ext_bytes = static_cast<std::size_t>(ext_words) * 4U;
+        if (ext_type == pa::record_type) {
+            if (record_offset >= ext_bytes
+                || off + 4U + record_offset >= datagram.size())
+                return false;
+            datagram[off + 4U + record_offset] = replacement;
+            return true;
+        }
+        off += 4U + ext_bytes;
+    }
+    return false;
+}
+} // namespace
+
+TEST(peer_auth_m1_flags_mutation_m2_and_m3_fail_closed)
+{
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+
+    struct MutationCase {
+        bool passwordless;
+        bool mutate_m3;
+        std::uint8_t replacement_flags;
+    };
+    for (const auto& tc : {
+             MutationCase {false, false, 0x00U},
+             MutationCase {false, false, 0x03U},
+             MutationCase {true, false, 0x01U},
+             MutationCase {false, true, 0x00U},
+             MutationCase {false, true, 0x03U},
+             MutationCase {true, true, 0x01U},
+         }) {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, tc.passwordless, !tc.passwordless, false, 700);
+        M1PeerGuard::configure_base(
+            g.caller, 1, pub2, tc.passwordless, !tc.passwordless, false, 700);
+        g.listen();
+
+        const auto listener_ep =
+            IpEndpoint::loopback(ntohs(g.address.sin_port));
+        UdpSocket relay;
+        REQUIRE_EQ(relay.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto relay_ep = relay.local_endpoint();
+        REQUIRE(relay_ep);
+        g.address.sin_port = htons(relay_ep.endpoint.port);
+
+        std::atomic<bool> mutated {false};
+        std::jthread mitm([&](std::stop_token stop) {
+            IpEndpoint caller_ep {};
+            bool have_caller = false;
+            std::array<std::byte, 1500> wire {};
+            while (!stop.stop_requested()) {
+                if (!relay.wait_readable(10).ready)
+                    continue;
+                const auto rx = relay.receive_from(wire);
+                if (!rx)
+                    return;
+                const bool from_listener = rx.peer == listener_ep;
+                if (!from_listener) {
+                    caller_ep = rx.peer;
+                    have_caller = true;
+                }
+                if (!have_caller)
+                    continue;
+                auto bytes = std::span {wire}.first(rx.bytes_transferred);
+                const auto hs = decode_handshake_datagram(bytes);
+                if (hs && hs.message.has_peer_authentication) {
+                    const bool target_m2 = !tc.mutate_m3 && from_listener
+                        && hs.message.packet.request
+                            == HandshakeRequest::conclusion;
+                    const bool target_m3 = tc.mutate_m3 && !from_listener
+                        && hs.message.packet.request
+                            == HandshakeRequest::agreement;
+                    if ((target_m2 || target_m3)
+                        && mutate_peer_auth_record_byte(bytes, 3U,
+                            static_cast<std::byte>(tc.replacement_flags))) {
+                        mutated.store(true);
+                    }
+                }
+                (void)relay.send_to(
+                    bytes, from_listener ? caller_ep : listener_ep);
+            }
+        });
+
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        REQUIRE(mutated.load());
+        if (!tc.mutate_m3)
+            REQUIRE_EQ(srt_getlasterror(nullptr), SRT_ESECFAIL);
+        const bool nonblocking = false;
+        REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_RCVSYN, &nonblocking,
+                       sizeof(nonblocking)),
+            0);
+        REQUIRE_EQ(srt_accept(g.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
+
+    // Exchange-level determinism check for mutated M2 and M3 Flags bytes.
+    for (const std::uint8_t flags : {pa::flag_acp1_controls,
+             static_cast<std::uint8_t>(
+                 pa::flag_acp1_controls | pa::flag_passwordless)}) {
+        const auto secret = (flags & pa::flag_passwordless) != 0U
+            ? std::span<const std::byte> {}
+            : passphrase();
+        {
+            Pair p;
+            REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+                Error::none);
+            REQUIRE_EQ(
+                p.listener.configure(scalar(2), public_key(1), {}, flags),
+                Error::none);
+            p.offer();
+            p.response();
+            auto bad_m2 = p.m2;
+            bad_m2[55] = std::byte {0x00};
+            pa::Record r;
+            REQUIRE_EQ(p.caller.prepare_confirmation(bad_m2, r),
+                Error::authentication_failure);
+            REQUIRE(p.caller.failed());
+            REQUIRE(p.caller.session_key().empty());
+            REQUIRE(p.caller.control_key(true).empty());
+            REQUIRE(p.caller.control_key(false).empty());
+        }
+        {
+            Pair p;
+            REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+                Error::none);
+            REQUIRE_EQ(
+                p.listener.configure(scalar(2), public_key(1), {}, flags),
+                Error::none);
+            p.offer();
+            p.response();
+            pa::Record r;
+            REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, r), Error::none);
+            p.m3 = packet(r);
+            REQUIRE_EQ(p.caller.seal_confirmation(p.m3, secret), Error::none);
+            auto bad_m3 = p.m3;
+            bad_m3[55] = std::byte {0x00};
+            REQUIRE_EQ(p.listener.accept_confirmation(bad_m3, secret),
+                Error::authentication_failure);
+            REQUIRE(!p.listener.ready_for_key_exchange());
+            REQUIRE(p.listener.session_key().empty());
+            REQUIRE(p.listener.control_key(true).empty());
+            REQUIRE(p.listener.control_key(false).empty());
+        }
+    }
+}
+
+TEST(peer_auth_m1_high_s_and_forged_signature_skip_pbkdf2)
+{
+    const auto flags = pa::flag_acp1_controls;
+
+    // 1. M2 high-S signature with attacker-recomputed confirm_L tag: rejected
+    //    before ECDSA verification and before any PBKDF2 passphrase derivation.
+    {
+        Pair p;
+        p.lp.fixed_ephemeral = 4;
+        REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+            Error::none);
+        REQUIRE_EQ(p.listener.configure(scalar(2), public_key(1), {}, flags),
+            Error::none);
+        p.offer();
+        p.response();
+        pa::Record offer {}, response {};
+        REQUIRE_EQ(pa::decode_record(std::span {p.m1}.subspan(52), offer),
+            Error::none);
+        REQUIRE_EQ(pa::decode_record(std::span {p.m2}.subspan(52), response),
+            Error::none);
+        negate_s(response.signature);
+        REQUIRE(!pa::canonical_signature(response.signature));
+        std::unique_ptr<P256Key> attacker;
+        REQUIRE_EQ(p.lp.real.import_p256_key(scalar(4), attacker), Error::none);
+        pa::Digest shared {}, hash {};
+        REQUIRE_EQ(attacker->agree(offer.public_key, shared), Error::none);
+        REQUIRE_EQ(
+            pa::listener_transcript(p.lp.real, p.m1, p.m2, hash), Error::none);
+        pa::KeySchedule attack(p.lp.real);
+        REQUIRE_EQ(attack.start(shared, hash), Error::none);
+        REQUIRE_EQ(attack.listener_confirmation(
+                       response.signature, response.confirmation),
+            Error::none);
+        std::size_t n = 0;
+        REQUIRE_EQ(pa::encode_record(response, std::span {p.m2}.subspan(52), n),
+            Error::none);
+        pa::Record confirmation {};
+        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.cp.verifications, 0U);
+        REQUIRE_EQ(p.cp.derivations, 0U);
+        REQUIRE(p.caller.failed());
+    }
+
+    // 2. M2 forged canonical signature with attacker-recomputed confirm_L tag:
+    //    ECDSA verification fails and PBKDF2 invocation count remains 0.
+    {
+        Pair p;
+        p.lp.fixed_ephemeral = 4;
+        REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+            Error::none);
+        REQUIRE_EQ(p.listener.configure(scalar(2), public_key(1), {}, flags),
+            Error::none);
+        p.offer();
+        p.response();
+        pa::Record offer {}, response {};
+        REQUIRE_EQ(pa::decode_record(std::span {p.m1}.subspan(52), offer),
+            Error::none);
+        REQUIRE_EQ(pa::decode_record(std::span {p.m2}.subspan(52), response),
+            Error::none);
+        response.signature[0] ^= std::byte {0x01};
+        REQUIRE(pa::canonical_signature(response.signature));
+        std::unique_ptr<P256Key> attacker;
+        REQUIRE_EQ(p.lp.real.import_p256_key(scalar(4), attacker), Error::none);
+        pa::Digest shared {}, hash {};
+        REQUIRE_EQ(attacker->agree(offer.public_key, shared), Error::none);
+        REQUIRE_EQ(
+            pa::listener_transcript(p.lp.real, p.m1, p.m2, hash), Error::none);
+        pa::KeySchedule attack(p.lp.real);
+        REQUIRE_EQ(attack.start(shared, hash), Error::none);
+        REQUIRE_EQ(attack.listener_confirmation(
+                       response.signature, response.confirmation),
+            Error::none);
+        std::size_t n = 0;
+        REQUIRE_EQ(pa::encode_record(response, std::span {p.m2}.subspan(52), n),
+            Error::none);
+        pa::Record confirmation {};
+        REQUIRE_EQ(p.caller.prepare_confirmation(p.m2, confirmation),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.cp.verifications, 1U);
+        REQUIRE_EQ(p.cp.derivations, 0U);
+        REQUIRE(p.caller.failed());
+    }
+
+    // 3. M3 high-S signature and M3 forged canonical signature: listener
+    //    rejects both before Stage 2 with PBKDF2 invocation count == 0, while
+    //    genuine M3 still succeeds afterwards with PBKDF2 count == 1.
+    {
+        Pair p;
+        REQUIRE_EQ(p.caller.configure(scalar(1), public_key(2), {}, flags),
+            Error::none);
+        REQUIRE_EQ(p.listener.configure(scalar(2), public_key(1), {}, flags),
+            Error::none);
+        p.offer();
+        p.response();
+        p.confirmation();
+        REQUIRE_EQ(p.cp.derivations, 1U);
+        REQUIRE_EQ(p.lp.derivations, 0U);
+
+        // High-S M3: rejected before ECDSA verify and before PBKDF2.
+        auto high_s_m3 = p.m3;
+        negate_s(std::span<std::byte, 64>(high_s_m3.data() + 60, 64));
+        const auto verifications_before = p.lp.verifications;
+        REQUIRE_EQ(p.listener.accept_confirmation(high_s_m3, passphrase()),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.lp.verifications, verifications_before);
+        REQUIRE_EQ(p.lp.derivations, 0U);
+        REQUIRE(!p.listener.ready_for_key_exchange());
+
+        // Forged canonical M3: ECDSA verify fails, PBKDF2 still 0.
+        auto forged_m3 = p.m3;
+        forged_m3[60] ^= std::byte {0x01};
+        REQUIRE(pa::canonical_signature(
+            std::span<const std::byte, 64>(forged_m3.data() + 60, 64)));
+        REQUIRE_EQ(p.listener.accept_confirmation(forged_m3, passphrase()),
+            Error::authentication_failure);
+        REQUIRE_EQ(p.lp.verifications, verifications_before + 1U);
+        REQUIRE_EQ(p.lp.derivations, 0U);
+        REQUIRE(!p.listener.ready_for_key_exchange());
+
+        // Genuine M3 completes cleanly and runs PBKDF2 exactly once.
+        REQUIRE_EQ(
+            p.listener.accept_confirmation(p.m3, passphrase()), Error::none);
+        REQUIRE_EQ(p.lp.derivations, 1U);
+        REQUIRE(p.listener.ready_for_key_exchange());
+    }
+}
+
+TEST(peer_auth_m1_reserved_suite_two_refused_decode_and_live)
+{
+    // 1. Decode rejects reserved suite ID 2 (P-256 + ML-KEM) across all
+    //    messages and all allowlisted M1 Flags values.
+    for (const auto msg : {pa::Message::offer, pa::Message::response,
+             pa::Message::confirmation}) {
+        for (const std::uint8_t flags :
+            {std::uint8_t {0x00}, pa::flag_acp1_controls,
+                static_cast<std::uint8_t>(
+                    pa::flag_acp1_controls | pa::flag_passwordless)}) {
+            pa::Record r {};
+            r.message = msg;
+            r.flags = flags;
+            r.key_length = 16;
+            r.nonce.fill(std::byte {0x11});
+            r.public_key.fill(std::byte {0x22});
+            r.key_identifier.fill(std::byte {0x33});
+            r.signature.fill(std::byte {0x44});
+            r.confirmation.fill(std::byte {0x55});
+            std::array<std::byte, pa::maximum_payload_size> wire {};
+            std::size_t n = 0;
+            REQUIRE_EQ(pa::encode_record(r, wire, n), Error::none);
+            REQUIRE_EQ(wire[2], std::byte {1});
+            wire[2] = std::byte {2};
+            pa::Record decoded {};
+            REQUIRE_EQ(pa::decode_record(std::span {wire}.first(n), decoded),
+                Error::invalid_extension);
+        }
+    }
+
+    // 2. Live handshake refuses suite ID 2 in M1 (caller -> listener) and M2
+    //    (listener -> caller) without publishing on either side.
+    const auto pub1 = public_key(1);
+    const auto pub2 = public_key(2);
+    for (const bool mutate_m2 : {false, true}) {
+        M1PeerGuard g;
+        M1PeerGuard::configure_base(
+            g.listener, 2, pub1, false, true, false, 700);
+        M1PeerGuard::configure_base(g.caller, 1, pub2, false, true, false, 700);
+        g.listen();
+
+        const auto listener_ep =
+            IpEndpoint::loopback(ntohs(g.address.sin_port));
+        UdpSocket relay;
+        REQUIRE_EQ(relay.bind(IpEndpoint::loopback(0)), Error::none);
+        const auto relay_ep = relay.local_endpoint();
+        REQUIRE(relay_ep);
+        g.address.sin_port = htons(relay_ep.endpoint.port);
+
+        std::atomic<bool> mutated {false};
+        std::jthread mitm([&](std::stop_token stop) {
+            IpEndpoint caller_ep {};
+            bool have_caller = false;
+            std::array<std::byte, 1500> wire {};
+            while (!stop.stop_requested()) {
+                if (!relay.wait_readable(10).ready)
+                    continue;
+                const auto rx = relay.receive_from(wire);
+                if (!rx)
+                    return;
+                const bool from_listener = rx.peer == listener_ep;
+                if (!from_listener) {
+                    caller_ep = rx.peer;
+                    have_caller = true;
+                }
+                if (!have_caller)
+                    continue;
+                auto bytes = std::span {wire}.first(rx.bytes_transferred);
+                const auto hs = decode_handshake_datagram(bytes);
+                if (hs && hs.message.has_peer_authentication
+                    && hs.message.packet.request == HandshakeRequest::conclusion
+                    && from_listener == mutate_m2
+                    && mutate_peer_auth_record_byte(bytes, 2U, std::byte {2})) {
+                    mutated.store(true);
+                }
+                (void)relay.send_to(
+                    bytes, from_listener ? caller_ep : listener_ep);
+            }
+        });
+
+        REQUIRE_EQ(g.connect(), SRT_ERROR);
+        const int err = srt_getlasterror(nullptr);
+        REQUIRE(err == SRT_ESECFAIL || err == SRT_ENOSERVER);
+        REQUIRE(mutated.load());
+        const bool nonblocking = false;
+        REQUIRE_EQ(srt_setsockflag(g.listener, SRTO_RCVSYN, &nonblocking,
+                       sizeof(nonblocking)),
+            0);
+        REQUIRE_EQ(srt_accept(g.listener, nullptr, nullptr), SRT_INVALID_SOCK);
+    }
 }

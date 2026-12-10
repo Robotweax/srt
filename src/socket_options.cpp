@@ -77,19 +77,41 @@ Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
         if (!is_boolean(value)
             || (value != 0
                 && (rendezvous_ || experimental_acp1_
-                    || maximum_segment_size_ < 512 || !session_authentication_
-                    || !enforced_encryption_
-                    || crypto_mode_ != CryptoMode::aes_gcm
-                    || !encryption_enabled())))
+                    || packet_filter_configuration_.experimental()
+                    || maximum_segment_size_ < 512 || !enforced_encryption_
+                    || crypto_mode_ != CryptoMode::aes_gcm)))
             return Error::invalid_state;
+        if (value != 0 && packet_filter_configuration_.enabled) {
+            auto candidate = *this;
+            candidate.peer_authentication_required_ = true;
+            if (candidate.maximum_payload_size_limit() == 0U)
+                return Error::invalid_state;
+        }
         peer_authentication_required_ = value != 0;
+        maximum_payload_size_ = std::min(
+            requested_maximum_payload_size_, maximum_payload_size_limit());
+        return Error::none;
+    }
+    if (option == SocketOption::peer_authentication_mode) {
+        if (value
+                != static_cast<std::int64_t>(PeerAuthenticationMode::hybrid_psk)
+            && value
+                != static_cast<std::int64_t>(
+                    PeerAuthenticationMode::passwordless))
+            return Error::invalid_state;
+        peer_authentication_mode_ = static_cast<PeerAuthenticationMode>(value);
+        return Error::none;
+    }
+    if (option == SocketOption::peer_authentication_compat_no_acp1) {
+        if (!is_boolean(value))
+            return Error::invalid_state;
+        peer_authentication_compat_no_acp1_ = value != 0;
         return Error::none;
     }
     if (peer_authentication_required_
         && ((option == SocketOption::maximum_segment_size && value < 512)
             || (option == SocketOption::experimental_acp1 && value != 0)
             || (option == SocketOption::rendezvous && value != 0)
-            || (option == SocketOption::session_authentication && value != 1)
             || (option == SocketOption::enforced_encryption && value != 1)
             || (option == SocketOption::crypto_mode
                 && value != static_cast<std::int64_t>(CryptoMode::aes_gcm))))
@@ -98,6 +120,8 @@ Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
     switch (option) {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     case SocketOption::peer_authentication_policy:
+    case SocketOption::peer_authentication_mode:
+    case SocketOption::peer_authentication_compat_no_acp1:
         return Error::invalid_state; // handled above
 #endif
 
@@ -226,7 +250,8 @@ Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
                 default_maximum_segment_size)) {
             return Error::invalid_state;
         }
-        if (session_authentication_ && packet_filter_configuration_.enabled
+        if (effective_session_authentication()
+            && packet_filter_configuration_.enabled
             && static_cast<std::size_t>(value) <= packet_header_size_
                     + packet_filter_configuration_.extra_header_size()
                     + authenticated_fec_overhead
@@ -360,7 +385,7 @@ Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
             return Error::invalid_state;
         if (value != 0 && packet_filter_configuration_.enabled
             && maximum_payload_size_limit() <= authenticated_fec_overhead
-            && !session_authentication_)
+            && !effective_session_authentication())
             return Error::invalid_state;
         session_authentication_ = value != 0;
         maximum_payload_size_ = std::min(
@@ -518,7 +543,8 @@ Error SocketOptions::set(SocketOption option, std::int64_t value) noexcept
                 congestion_controller_, tsbpd_mode_, message_api_)) {
             return Error::invalid_state;
         }
-        if (session_authentication_ && packet_filter_configuration_.enabled
+        if (effective_session_authentication()
+            && packet_filter_configuration_.enabled
             && maximum_payload_size_limit(
                    value == static_cast<std::int64_t>(CryptoMode::aes_gcm)
                        ? CryptoMode::aes_gcm
@@ -540,6 +566,10 @@ SocketOptionResult SocketOptions::get(SocketOption option) const noexcept
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     case SocketOption::peer_authentication_policy:
         return {.value = peer_authentication_required_ ? 1 : 0};
+    case SocketOption::peer_authentication_mode:
+        return {.value = static_cast<std::int64_t>(peer_authentication_mode_)};
+    case SocketOption::peer_authentication_compat_no_acp1:
+        return {.value = peer_authentication_compat_no_acp1_ ? 1 : 0};
 #endif
 
     case SocketOption::input_bandwidth_bytes_per_second: return {.value = static_cast<std::int64_t>(input_bandwidth_)};
@@ -597,11 +627,6 @@ SocketOptionResult SocketOptions::get(SocketOption option) const noexcept
 Error SocketOptions::set_passphrase(
     std::string_view passphrase) noexcept
 {
-#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-    if (peer_authentication_required_ && passphrase.empty())
-        return Error::invalid_state;
-#endif
-
     if (!passphrase.empty() && packet_filter_configuration_.experimental())
         return Error::invalid_state;
     if (!passphrase.empty()
@@ -674,7 +699,7 @@ Error SocketOptions::set_packet_filter(
         return Error::invalid_state;
     }
 #endif
-    if (session_authentication_ && parsed.configuration.enabled) {
+    if (effective_session_authentication() && parsed.configuration.enabled) {
         auto candidate = *this;
         candidate.packet_filter_configuration_ = parsed.configuration;
         if (candidate.maximum_payload_size_limit() == 0U)
@@ -802,6 +827,9 @@ CryptoConfiguration SocketOptions::crypto_configuration() const noexcept
         .preannouncement_packets = key_preannouncement_packets_ == 0U
             ? default_key_preannouncement
             : key_preannouncement_packets_,
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        .peer_authentication_passwordless = peer_authentication_passwordless(),
+#endif
     };
 }
 

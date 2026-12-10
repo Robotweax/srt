@@ -325,6 +325,23 @@ typedef enum SRT_SOCKOPT {
      * clear-on-read. Reports whether Don't-Fragment is active on the bound
      * UDP socket and counts datagrams refused with EMSGSIZE (WSAEMSGSIZE). */
     SRTO_ROBOTWEAX_PMTU_STATS = 0x01000025,
+    /** PRE int32_t: fixed default ROBOTWEAX_SRT_PEERAUTH_MODE_HYBRID_PSK (0)
+     * or explicit ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS (1). Available only
+     * when built with ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH; returns
+     * SRT_EINVOP otherwise. Validated at setup time in either setting order;
+     * never inferred from passphrase presence. */
+    SRTO_ROBOTWEAX_PEERAUTH_MODE = 0x01000026,
+    /** Read-only uint32_t inside srt_listen_callback: caller's unauthenticated
+     * M1 0x7f16 Flags claim. Available only when built with
+     * ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH; returns SRT_EINVOP otherwise
+     * or outside the listen callback. */
+    SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS = 0x01000027,
+    /** PRE bool (default false): opt-out of 0x7f05 ACP1 runtime-control
+     * authentication for v0.4.0 peer-auth migration only. Requires HYBRID_PSK
+     * and non-group socket; on listeners settable only on provisional children
+     * with a single pinned key and never inherited. Returns SRT_EINVOP when
+     * built without ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH. */
+    SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1 = 0x01000028,
 #ifdef ENABLE_AEAD_API_PREVIEW
     SRTO_CRYPTOMODE = 62,
 #endif
@@ -406,6 +423,15 @@ typedef struct ROBOTWEAX_SRT_PeerHandshakeV1_ {
 #define ROBOTWEAX_SRT_EXTENSION_OFF 0
 #define ROBOTWEAX_SRT_EXTENSION_REQUIRED 1
 #define ROBOTWEAX_SRT_EXTENSION_IF_OFFERED 2
+
+/* Values of SRTO_ROBOTWEAX_PEERAUTH_MODE. */
+#define ROBOTWEAX_SRT_PEERAUTH_MODE_HYBRID_PSK 0
+#define ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS 1
+
+/* Wire Flags bits returned by SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS. */
+#define ROBOTWEAX_SRT_PEERAUTH_FLAG_ACP1_CONTROLS 0x01u
+#define ROBOTWEAX_SRT_PEERAUTH_FLAG_PASSWORDLESS 0x02u
+#define ROBOTWEAX_SRT_PEERAUTH_FLAG_GROUP_BOUND 0x04u
 
 #define ROBOTWEAX_SRT_IDENTITY_OFF 0
 #define ROBOTWEAX_SRT_IDENTITY_NAME 1

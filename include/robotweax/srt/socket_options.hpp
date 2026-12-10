@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 namespace robotweax::srt {
@@ -82,8 +83,17 @@ enum class SocketOption : std::uint16_t {
     sender_tail_probe,
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     peer_authentication_policy,
+    peer_authentication_mode,
+    peer_authentication_compat_no_acp1,
 #endif
 };
+
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+enum class PeerAuthenticationMode : std::uint8_t {
+    hybrid_psk = 0,
+    passwordless = 1,
+};
+#endif
 
 struct SocketOptionResult {
     Error error = Error::none;
@@ -108,11 +118,15 @@ public:
     ~PeerAuthenticationCredentials();
     [[nodiscard]] Error set_identity(std::span<const std::byte> key) noexcept;
     [[nodiscard]] Error set_trusted(std::span<const std::byte> keys) noexcept;
-    [[nodiscard]] Error configure(
-        peer_authentication::Exchange& exchange) const noexcept;
+    [[nodiscard]] Error configure(peer_authentication::Exchange& exchange,
+        std::uint8_t expected_flags = 0) const noexcept;
     [[nodiscard]] bool complete() const noexcept
     {
         return has_identity_ && trusted_size_ != 0;
+    }
+    [[nodiscard]] std::size_t trusted_count() const noexcept
+    {
+        return trusted_size_ / 64U;
     }
     [[nodiscard]] std::span<const std::byte> trusted() const noexcept
     {
@@ -149,11 +163,54 @@ public:
     {
         return peer_authentication_required_;
     }
+    [[nodiscard]] PeerAuthenticationMode
+    peer_authentication_mode() const noexcept
+    {
+        return peer_authentication_mode_;
+    }
+    [[nodiscard]] bool peer_authentication_passwordless() const noexcept
+    {
+        return peer_authentication_required_
+            && peer_authentication_mode_
+            == PeerAuthenticationMode::passwordless;
+    }
+    [[nodiscard]] bool peer_authentication_compat_no_acp1() const noexcept
+    {
+        return peer_authentication_compat_no_acp1_;
+    }
+    void clear_peer_authentication_compat_no_acp1() noexcept
+    {
+        peer_authentication_compat_no_acp1_ = false;
+    }
+    [[nodiscard]] bool peer_authentication_acp1_controls() const noexcept
+    {
+        return peer_authentication_required_
+            && !peer_authentication_compat_no_acp1_;
+    }
+    [[nodiscard]] std::optional<std::uint8_t>
+    peer_authentication_wire_flags() const noexcept
+    {
+        if (!peer_authentication_required_)
+            return std::nullopt;
+        if (peer_authentication_mode_ == PeerAuthenticationMode::passwordless) {
+            if (peer_authentication_compat_no_acp1_)
+                return std::nullopt; // 0x02 unconditionally forbidden
+            return std::uint8_t {0x03};
+        }
+        return peer_authentication_compat_no_acp1_ ? std::uint8_t {0x00}
+                                                   : std::uint8_t {0x01};
+    }
+    [[nodiscard]] std::size_t peer_authentication_pin_count() const noexcept
+    {
+        return peer_authentication_credentials_.trusted_count();
+    }
     [[nodiscard]] bool peer_authentication_configured() const noexcept
     {
         return peer_authentication_required_
             && peer_authentication_credentials_.complete();
     }
+    [[nodiscard]] Error validate_peer_authentication_setup(
+        bool listener_provisional_child, bool ag1 = false) const noexcept;
     [[nodiscard]] Error set_peer_authentication_key(
         std::span<const std::byte> key) noexcept
     {
@@ -183,6 +240,8 @@ public:
     void clear_peer_authentication() noexcept
     {
         peer_authentication_required_ = false;
+        peer_authentication_mode_ = PeerAuthenticationMode::hybrid_psk;
+        peer_authentication_compat_no_acp1_ = false;
         peer_authentication_credentials_.clear();
     }
 #endif
@@ -215,7 +274,11 @@ public:
     [[nodiscard]] CryptoConfiguration crypto_configuration() const noexcept;
     [[nodiscard]] bool encryption_enabled() const noexcept
     {
-        return passphrase_size_ != 0U || passphrase_forgotten_;
+        return passphrase_size_ != 0U || passphrase_forgotten_
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            || peer_authentication_passwordless()
+#endif
+            ;
     }
     [[nodiscard]] bool requires_authenticated_data() const noexcept
     {
@@ -230,6 +293,14 @@ public:
     [[nodiscard]] bool session_authentication() const noexcept
     {
         return session_authentication_;
+    }
+    [[nodiscard]] bool effective_session_authentication() const noexcept
+    {
+        return session_authentication_
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            || peer_authentication_required_
+#endif
+            ;
     }
     [[nodiscard]] bool experimental_acp1() const noexcept
     {
@@ -329,7 +400,7 @@ public:
         return make_crypto_payload_budget(effective_mode, maximum_segment_size_,
             packet_header_size_,
             packet_filter_configuration_.extra_header_size()
-                + (session_authentication_
+                + (effective_session_authentication()
                             && packet_filter_configuration_.enabled
                         ? authenticated_fec_overhead
                         : 0U));
@@ -368,7 +439,7 @@ public:
         return make_crypto_payload_budget(effective_mode, maximum_segment_size_,
             overhead,
             packet_filter_configuration_.extra_header_size()
-                + (session_authentication_
+                + (effective_session_authentication()
                             && packet_filter_configuration_.enabled
                         ? authenticated_fec_overhead
                         : 0U));
@@ -448,6 +519,9 @@ private:
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     PeerAuthenticationCredentials peer_authentication_credentials_;
     bool peer_authentication_required_ = false;
+    PeerAuthenticationMode peer_authentication_mode_ =
+        PeerAuthenticationMode::hybrid_psk;
+    bool peer_authentication_compat_no_acp1_ = false;
 #endif
     bool session_authentication_ = false;
     bool experimental_acp1_ = false;

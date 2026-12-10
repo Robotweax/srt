@@ -14,11 +14,20 @@ namespace robotweax::srt::peer_authentication {
 
 inline constexpr std::uint16_t record_type = 0x7f16;
 inline constexpr std::size_t maximum_payload_size = 1456;
+inline constexpr std::uint8_t flag_acp1_controls = 0x01;
+inline constexpr std::uint8_t flag_passwordless = 0x02;
+inline constexpr std::uint8_t flag_group_bound = 0x04;
+[[nodiscard]] constexpr bool valid_flags(std::uint8_t flags) noexcept
+{
+    return flags == 0x00 || flags == flag_acp1_controls
+        || flags == (flag_acp1_controls | flag_passwordless);
+}
 using Digest = std::array<std::byte, 32>;
 enum class Message : std::uint8_t { offer = 1, response = 2, confirmation = 3 };
 
 struct Record {
     Message message = Message::offer;
+    std::uint8_t flags = 0;
     std::uint8_t key_length = 0;
     Digest nonce {};
     std::array<std::byte, 64> public_key {};
@@ -116,14 +125,17 @@ public:
         std::span<const std::byte> passphrase,
         std::span<const std::byte, 32> caller_nonce,
         std::span<const std::byte, 32> listener_nonce,
-        std::span<const std::byte, 32> caller_hash,
-        std::uint8_t key_length) noexcept;
+        std::span<const std::byte, 32> caller_hash, std::uint8_t key_length,
+        std::uint8_t flags = 0) noexcept;
     [[nodiscard]] Error caller_confirmation(
         std::span<const std::byte, 64> signature,
         std::span<std::byte, 32> output) noexcept;
     [[nodiscard]] std::span<const std::byte> session_key() const noexcept;
     [[nodiscard]] std::span<const std::byte> wrapping_key(
         bool caller) const noexcept;
+    [[nodiscard]] std::span<const std::byte> control_key(
+        bool caller) const noexcept;
+    [[nodiscard]] std::uint8_t flags() const noexcept;
     void reset() noexcept;
 
 private:
@@ -132,9 +144,10 @@ private:
     bool ag1_ = false;
     State state_ = State::empty;
     std::uint8_t key_length_ = 0;
+    std::uint8_t flags_ = 0;
     Digest listener_hash_ {}, caller_hash_ {};
     Digest listener_key_ {}, chaining_salt_ {};
-    std::array<Digest, 4> keys_ {};
+    std::array<Digest, 6> keys_ {};
 };
 
 // One Caller/Listener exchange, independent of sockets. Cookie/admission budgets,
@@ -172,7 +185,8 @@ public:
     // identifiers, one per pin in order, and no per-attempt pin work is done.
     [[nodiscard]] Error configure(std::span<const std::byte, 32> identity,
         std::span<const std::byte> pinned_public_keys,
-        std::span<const Digest> validated_identifiers = {}) noexcept;
+        std::span<const Digest> validated_identifiers = {},
+        std::uint8_t expected_flags = 0) noexcept;
     [[nodiscard]] Error select_ag1(
         const Ag1Binding& binding, bool create = false) noexcept;
     [[nodiscard]] Error configure_ag1(std::span<const std::byte, 32> identity,
@@ -229,6 +243,11 @@ public:
     [[nodiscard]] std::span<const std::byte> session_key() const noexcept;
     [[nodiscard]] std::span<const std::byte> wrapping_key(
         bool caller) const noexcept;
+    [[nodiscard]] std::span<const std::byte> control_key(
+        bool caller) const noexcept;
+    [[nodiscard]] std::uint8_t agreed_flags() const noexcept;
+    [[nodiscard]] bool acp1_controls_enabled() const noexcept;
+    [[nodiscard]] bool passwordless() const noexcept;
     // Cancels even a partially completed exchange and destroys private handles.
     void abort() noexcept;
 
@@ -281,6 +300,7 @@ private:
     std::array<std::byte, 64> peer_ {};
     std::array<Flight, 3> flights_ {};
     Record offer_ {}, response_ {}, confirmation_ {};
+    std::uint8_t expected_flags_ = 0;
     unsigned invalid_confirmations_ = 0;
 };
 

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
 #include "peer_authentication.hpp"
+#include "robotweax/srt/crypto.hpp"
 #include "robotweax/srt/handshake.hpp"
+#include "robotweax/srt/handshake_datagram.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -440,4 +442,599 @@ TEST(peer_auth_confirmation_failure_erases_ready_keys)
     REQUIRE(zero(tag));
     REQUIRE(zero(retained));
     REQUIRE(schedule.session_key().empty());
+}
+
+TEST(peer_auth_record_flags_allowlist_and_rejection)
+{
+    for (auto message : {pa::Message::offer, pa::Message::response,
+             pa::Message::confirmation}) {
+        for (const std::uint8_t flags :
+            {std::uint8_t {0x00}, pa::flag_acp1_controls,
+                static_cast<std::uint8_t>(
+                    pa::flag_acp1_controls | pa::flag_passwordless)}) {
+            REQUIRE(pa::valid_flags(flags));
+            auto rec = record(message);
+            rec.flags = flags;
+            std::vector<std::byte> encoded(pa::content_size(message));
+            std::size_t written = 0;
+            REQUIRE_EQ(pa::encode_record(rec, encoded, written), Error::none);
+            REQUIRE_EQ(written, encoded.size());
+            REQUIRE_EQ(encoded[3], std::byte {flags});
+            pa::Record decoded {};
+            REQUIRE_EQ(pa::decode_record(encoded, decoded), Error::none);
+            REQUIRE_EQ(decoded.flags, flags);
+        }
+        for (unsigned raw = 0; raw < 256U; ++raw) {
+            const auto flags = static_cast<std::uint8_t>(raw);
+            if (flags == 0x00 || flags == 0x01 || flags == 0x03)
+                continue;
+            REQUIRE(!pa::valid_flags(flags));
+            auto rec = record(message);
+            rec.flags = flags;
+            std::array<std::byte, 232> out {};
+            std::size_t written = 1;
+            REQUIRE_EQ(
+                pa::encode_record(rec, out, written), Error::invalid_extension);
+            REQUIRE_EQ(written, 0U);
+            auto wire_content = content(message);
+            wire_content[3] = std::byte {flags};
+            pa::Record decoded {};
+            decoded.nonce.fill(std::byte {0xaa});
+            REQUIRE_EQ(pa::decode_record(wire_content, decoded),
+                Error::invalid_extension);
+            REQUIRE(zero(decoded.nonce));
+        }
+    }
+}
+
+TEST(peer_auth_m1_flags_transcript_and_key_schedule_vectors)
+{
+    const auto wire_with_flags = [](pa::Message message, std::uint8_t flags) {
+        auto rec = record(message);
+        rec.flags = flags;
+        std::vector<std::byte> body(pa::content_size(message));
+        std::size_t written = 0;
+        REQUIRE_EQ(pa::encode_record(rec, body, written), Error::none);
+        std::vector<std::byte> result(52 + body.size());
+        Handshake h;
+        h.extension_field = handshake_extension_flag_config;
+        h.request = message == pa::Message::confirmation
+            ? HandshakeRequest::agreement
+            : HandshakeRequest::conclusion;
+        REQUIRE_EQ(encode_handshake(h, result), Error::none);
+        result[48] = std::byte {0x7f};
+        result[49] = std::byte {0x16};
+        result[51] = std::byte(body.size() / 4);
+        std::copy(body.begin(), body.end(), result.begin() + 52);
+        return result;
+    };
+
+    struct Vector {
+        std::uint8_t flags;
+        bool passwordless;
+        pa::Digest th_l;
+        pa::Digest th_c;
+        pa::Digest confirm_l;
+        pa::Digest confirm_c;
+        pa::Digest key4;
+        pa::Digest key5;
+        pa::Digest key6;
+        pa::Digest key7;
+        pa::Digest key8;
+    };
+    const std::array<Vector, 2> vectors {
+        Vector {
+            .flags = pa::flag_acp1_controls,
+            .passwordless = false,
+            .th_l = hex("fda88c9f4fa733e1ef05e0b1cb8e2d15f0b85a2eaf18ad0cf356"
+                        "f82d0714004b"),
+            .th_c = hex("1bdd907cacf111648d47dea8b9f6fb8d0e4f0a8f2301c7c37933"
+                        "3690999cdfb5"),
+            .confirm_l = hex("1994172b49fee191efca541615ba6de0a7ddd3a4985cff55"
+                             "2ecfc4f3211aed0b"),
+            .confirm_c = hex("fedfd01947ba581e0564ebac4e6629e80d21fa877dadf596"
+                             "43fefce8bd08db05"),
+            .key4 = hex("2a33bab5dad31b813c1e82244cdad8a0ab1b99d90ab7d1425af4"
+                        "ab09c64362af"),
+            .key5 = hex("46286f382bc945ae019862d6a7fc4ca47490c8b86e065d31ab54"
+                        "0871c0c84da4"),
+            .key6 = hex("e6fa8267495f8f93c549bbae7c84b276b97c2f9b349119b218c9"
+                        "6d399dfa33da"),
+            .key7 = hex("0eefbab04668c7f356539ec5abe2747cdaaade7df6e0fbb8bb91"
+                        "eac3d0bfa42f"),
+            .key8 = hex("ea9f30d2a41e6a6825fe8f89965da1419cdabfe57f5eb49578aa"
+                        "2c9e47a39b52"),
+        },
+        Vector {
+            .flags = static_cast<std::uint8_t>(
+                pa::flag_acp1_controls | pa::flag_passwordless),
+            .passwordless = true,
+            .th_l = hex("fe507499cf3dbf6fb3b73842fd34236b3c41ec022824a44e075c"
+                        "556c34d4e2f9"),
+            .th_c = hex("45573c933a07b0f544b08e261e5306488dc14686b6db641252b3"
+                        "687d7ee9d9a9"),
+            .confirm_l = hex("881a05ceab90e6917a6cce8ca548816ca4232170d38437ef"
+                             "6087a4dd4cbae4bb"),
+            .confirm_c = hex("c35826cb306980e8eb0c18cafd04c93edc7aa83799ca1f11"
+                             "9e4dc21b24dc986b"),
+            .key4 = hex("417df6b6f3efc5e20a1097a7855e66c2f431a48c065275298035"
+                        "8deddc3933bb"),
+            .key5 = hex("20b9fdcb8c7ea2d137677b4e8204788b2c2f7c40083cb54794a3"
+                        "534660fbd0de"),
+            .key6 = hex("d8bc42c673b88cf4283b84459916974099ed00343e3af1228e6a"
+                        "30a0ba1823da"),
+            .key7 = hex("3f62298befa6564746ce59913a0b44c8584286ff9d9c142f45de"
+                        "68e630e0d930"),
+            .key8 = hex("4deee706b24723e54ed8d459faad80f397ee20bfa57a0a394d97"
+                        "f3d9d9b79f33"),
+        },
+    };
+
+    auto& real = default_crypto_provider();
+    pa::Digest c {}, l {};
+    c.fill(std::byte {1});
+    l.fill(std::byte {2});
+    const auto sig = record(pa::Message::response).signature;
+
+    for (const auto& vec : vectors) {
+        const auto m1 = wire_with_flags(pa::Message::offer, vec.flags);
+        const auto m2 = wire_with_flags(pa::Message::response, vec.flags);
+        const auto m3 = wire_with_flags(pa::Message::confirmation, vec.flags);
+        pa::Digest got_l {}, got_c {};
+        REQUIRE_EQ(pa::listener_transcript(real, m1, m2, got_l), Error::none);
+        REQUIRE_EQ(got_l, vec.th_l);
+        REQUIRE_EQ(pa::caller_transcript(real, m1, m2, m3, got_c), Error::none);
+        REQUIRE_EQ(got_c, vec.th_c);
+
+        // Mutating M2 listener proof leaves th_L intact but changes th_C.
+        auto m2_mut = m2;
+        m2_mut[m2_mut.size() - 1] ^= std::byte {1};
+        pa::Digest mut_l {}, mut_c {};
+        REQUIRE_EQ(
+            pa::listener_transcript(real, m1, m2_mut, mut_l), Error::none);
+        REQUIRE_EQ(mut_l, vec.th_l);
+        REQUIRE_EQ(
+            pa::caller_transcript(real, m1, m2_mut, m3, mut_c), Error::none);
+        REQUIRE(mut_c != vec.th_c);
+
+        for (const unsigned size : {16U, 24U, 32U}) {
+            ObservedProvider p;
+            pa::KeySchedule schedule(p);
+            REQUIRE_EQ(schedule.start(shared_secret(), vec.th_l), Error::none);
+            pa::Digest tag {};
+            REQUIRE_EQ(schedule.listener_confirmation(sig, tag), Error::none);
+            REQUIRE_EQ(tag, vec.confirm_l);
+            const auto pass = vec.passwordless ? std::span<const std::byte> {}
+                                               : bytes("fixture passphrase");
+            REQUIRE_EQ(schedule.derive_authenticated_keys(pass, c, l, vec.th_c,
+                           static_cast<std::uint8_t>(size), vec.flags),
+                Error::none);
+            REQUIRE_EQ(p.pbkdf_calls, vec.passwordless ? 0U : 1U);
+            REQUIRE_EQ(schedule.flags(), vec.flags);
+            REQUIRE_EQ(schedule.caller_confirmation(sig, tag), Error::none);
+            REQUIRE_EQ(tag, vec.confirm_c);
+            REQUIRE(std::equal(vec.key4.begin(), vec.key4.end(),
+                schedule.session_key().begin(), schedule.session_key().end()));
+            REQUIRE(std::equal(vec.key5.begin(), vec.key5.begin() + size,
+                schedule.wrapping_key(true).begin(),
+                schedule.wrapping_key(true).end()));
+            REQUIRE(std::equal(vec.key6.begin(), vec.key6.begin() + size,
+                schedule.wrapping_key(false).begin(),
+                schedule.wrapping_key(false).end()));
+            // key(7)/key(8) are always full 32 bytes regardless of AES key_len.
+            REQUIRE_EQ(schedule.control_key(true).size(), 32U);
+            REQUIRE_EQ(schedule.control_key(false).size(), 32U);
+            REQUIRE(std::equal(vec.key7.begin(), vec.key7.end(),
+                schedule.control_key(true).begin(),
+                schedule.control_key(true).end()));
+            REQUIRE(std::equal(vec.key8.begin(), vec.key8.end(),
+                schedule.control_key(false).begin(),
+                schedule.control_key(false).end()));
+            schedule.reset();
+            REQUIRE(schedule.control_key(true).empty());
+            REQUIRE(schedule.control_key(false).empty());
+        }
+    }
+
+    // Mode / passphrase mismatch and disallowed flags fail closed with 0 PBKDF2.
+    {
+        ObservedProvider p;
+        pa::KeySchedule schedule(p);
+        REQUIRE_EQ(schedule.start(shared_secret(), th_l), Error::none);
+        REQUIRE_EQ(schedule.derive_authenticated_keys(bytes("nonempty"), c, l,
+                       th_c, 16,
+                       static_cast<std::uint8_t>(
+                           pa::flag_acp1_controls | pa::flag_passwordless)),
+            Error::invalid_state);
+        REQUIRE_EQ(p.pbkdf_calls, 0U);
+        REQUIRE_EQ(schedule.start(shared_secret(), th_l), Error::none);
+        REQUIRE_EQ(schedule.derive_authenticated_keys(
+                       {}, c, l, th_c, 16, pa::flag_acp1_controls),
+            Error::invalid_state);
+        REQUIRE_EQ(p.pbkdf_calls, 0U);
+        REQUIRE_EQ(schedule.start(shared_secret(), th_l), Error::none);
+        REQUIRE_EQ(schedule.derive_authenticated_keys(
+                       {}, c, l, th_c, 16, pa::flag_passwordless),
+            Error::invalid_state);
+        REQUIRE_EQ(p.pbkdf_calls, 0U);
+    }
+
+    // Legacy 0x00 leaves control keys empty.
+    {
+        ObservedProvider p;
+        pa::KeySchedule schedule(p);
+        REQUIRE_EQ(schedule.start(shared_secret(), th_l), Error::none);
+        REQUIRE_EQ(derive(schedule, 16), Error::none);
+        REQUIRE(schedule.control_key(true).empty());
+        REQUIRE(schedule.control_key(false).empty());
+    }
+
+    // Provider failure during key(7)/key(8) expansion erases all keys.
+    for (unsigned failure = 1; failure <= 11; ++failure) {
+        ObservedProvider p;
+        p.fail_at = failure;
+        pa::KeySchedule schedule(p);
+        auto err = schedule.start(shared_secret(), vectors[0].th_l);
+        if (err == Error::none)
+            err =
+                schedule.derive_authenticated_keys(bytes("fixture passphrase"),
+                    c, l, vectors[0].th_c, 16, pa::flag_acp1_controls);
+        REQUIRE_EQ(err, Error::cryptographic_failure);
+        REQUIRE(schedule.session_key().empty());
+        REQUIRE(schedule.control_key(true).empty());
+        REQUIRE(schedule.control_key(false).empty());
+    }
+}
+
+namespace robotweax::srt {
+struct CryptoSessionTestAccess {
+    static void set_kek_counters(
+        CryptoSession& session, std::uint64_t tx, std::uint64_t rx) noexcept
+    {
+        session.tx_kek_wraps_ = tx;
+        session.rx_kek_unwraps_ = rx;
+    }
+    static Error configuration_error(const CryptoSession& session) noexcept
+    {
+        return session.configuration_error_;
+    }
+};
+} // namespace robotweax::srt
+
+namespace {
+class CountingWrapProvider final : public CryptoProvider {
+public:
+    CryptoProvider& real = default_crypto_provider();
+    std::uint64_t wrap_calls = 0;
+    std::uint64_t unwrap_calls = 0;
+
+    Error random_bytes(std::span<std::byte> output) noexcept override
+    {
+        return real.random_bytes(output);
+    }
+    Error pbkdf2_hmac_sha1(std::span<const std::byte> passphrase,
+        std::span<const std::byte> salt, std::uint32_t iterations,
+        std::span<std::byte> derived) noexcept override
+    {
+        return real.pbkdf2_hmac_sha1(passphrase, salt, iterations, derived);
+    }
+    Error hmac_sha256(std::span<const std::byte> key,
+        std::span<const std::byte> input,
+        std::span<std::byte, 32> output) noexcept override
+    {
+        return real.hmac_sha256(key, input, output);
+    }
+    Error sha256(std::span<const std::byte> input,
+        std::span<std::byte, 32> output) noexcept override
+    {
+        return real.sha256(input, output);
+    }
+    Error generate_p256_key(std::unique_ptr<P256Key>& output) noexcept override
+    {
+        return real.generate_p256_key(output);
+    }
+    Error import_p256_key(std::span<const std::byte, 32> private_scalar,
+        std::unique_ptr<P256Key>& output) noexcept override
+    {
+        return real.import_p256_key(private_scalar, output);
+    }
+    Error validate_p256_public_key(
+        std::span<const std::byte, 64> public_key) noexcept override
+    {
+        return real.validate_p256_public_key(public_key);
+    }
+    Error verify_p256_sha256(std::span<const std::byte, 64> public_key,
+        std::span<const std::byte> message,
+        std::span<const std::byte, 64> signature) noexcept override
+    {
+        return real.verify_p256_sha256(public_key, message, signature);
+    }
+    Error wrap_key(std::span<const std::byte> key_encryption_key,
+        std::span<const std::byte> plaintext, std::span<std::byte> wrapped,
+        std::size_t& bytes_written) noexcept override
+    {
+        ++wrap_calls;
+        return real.wrap_key(
+            key_encryption_key, plaintext, wrapped, bytes_written);
+    }
+    Error unwrap_key(std::span<const std::byte> key_encryption_key,
+        std::span<const std::byte> wrapped, std::span<std::byte> plaintext,
+        std::size_t& bytes_written) noexcept override
+    {
+        ++unwrap_calls;
+        return real.unwrap_key(
+            key_encryption_key, wrapped, plaintext, bytes_written);
+    }
+    Error make_aes_ctr_cipher(std::span<const std::byte> key,
+        std::unique_ptr<PayloadCipher>& cipher) noexcept override
+    {
+        return real.make_aes_ctr_cipher(key, cipher);
+    }
+    bool supports_aes_gcm() const noexcept override
+    {
+        return real.supports_aes_gcm();
+    }
+    Error make_aes_gcm_cipher(std::span<const std::byte> key,
+        std::unique_ptr<AuthenticatedPayloadCipher>& cipher) noexcept override
+    {
+        return real.make_aes_gcm_cipher(key, cipher);
+    }
+    void secure_erase(std::span<std::byte> buffer) noexcept override
+    {
+        real.secure_erase(buffer);
+    }
+};
+
+std::vector<std::byte> encode_peer_auth_flight(
+    const peer_authentication::Record& record)
+{
+    HandshakeAction action {.kind = HandshakeActionKind::send};
+    action.packet.extension_field = handshake_extension_flag_config;
+    action.packet.encryption_field = record.key_length / 8;
+    action.packet.request =
+        record.message == peer_authentication::Message::confirmation
+        ? HandshakeRequest::agreement
+        : HandshakeRequest::conclusion;
+    action.has_peer_authentication = true;
+    REQUIRE_EQ(
+        peer_authentication::encode_record(record,
+            action.peer_authentication.bytes, action.peer_authentication.size),
+        Error::none);
+    std::array<std::byte, 1500> wire {};
+    const auto encoded =
+        encode_handshake_datagram(action, PacketTimestamp {7}, 123, wire);
+    REQUIRE(encoded);
+    const auto decoded = decode_handshake_datagram(
+        std::span {wire}.first(encoded.bytes_written));
+    REQUIRE(decoded);
+    const auto payload = decoded.message.peer_authentication_payload.view();
+    return {payload.begin(), payload.end()};
+}
+} // namespace
+
+TEST(peer_auth_crypto_session_kek_cap_and_cached_retries)
+{
+    CountingWrapProvider caller_provider;
+    CountingWrapProvider listener_provider;
+    std::array<std::byte, 32> caller_scalar {}, listener_scalar {};
+    caller_scalar.back() = std::byte {1};
+    listener_scalar.back() = std::byte {2};
+    std::unique_ptr<P256Key> caller_key, listener_key;
+    const auto imported =
+        caller_provider.import_p256_key(caller_scalar, caller_key);
+    SKIP_UNLESS(imported != Error::unsupported,
+        "P-256 provider not implemented on this backend yet");
+    REQUIRE_EQ(imported, Error::none);
+    REQUIRE_EQ(listener_provider.import_p256_key(listener_scalar, listener_key),
+        Error::none);
+    std::array<std::byte, 64> caller_pub {}, listener_pub {};
+    REQUIRE_EQ(caller_key->public_key(caller_pub), Error::none);
+    REQUIRE_EQ(listener_key->public_key(listener_pub), Error::none);
+
+    const std::uint8_t flags = pa::flag_acp1_controls | pa::flag_passwordless;
+    pa::Exchange caller_ex(caller_provider, true);
+    pa::Exchange listener_ex(listener_provider, false);
+    REQUIRE_EQ(caller_ex.configure(caller_scalar, listener_pub, {}, flags),
+        Error::none);
+    REQUIRE_EQ(listener_ex.configure(listener_scalar, caller_pub, {}, flags),
+        Error::none);
+    pa::Record m1_rec {}, m2_rec {}, m3_rec {};
+    REQUIRE_EQ(caller_ex.prepare_offer(16, m1_rec), Error::none);
+    const auto m1 = encode_peer_auth_flight(m1_rec);
+    REQUIRE_EQ(caller_ex.bind_offer(m1), Error::none);
+    REQUIRE_EQ(listener_ex.prepare_response(m1, 16, m2_rec), Error::none);
+    auto m2 = encode_peer_auth_flight(m2_rec);
+    REQUIRE_EQ(listener_ex.seal_response(m2), Error::none);
+    REQUIRE_EQ(caller_ex.prepare_confirmation(m2, m3_rec), Error::none);
+    auto m3 = encode_peer_auth_flight(m3_rec);
+    REQUIRE_EQ(caller_ex.seal_confirmation(m3, {}), Error::none);
+    REQUIRE_EQ(listener_ex.accept_confirmation(m3, {}), Error::none);
+
+    const CryptoConfiguration cfg {
+        .mode = CryptoMode::aes_gcm,
+        .enable_aes_gcm = true,
+        .key_length = 16,
+        .refresh_rate_packets = 8,
+        .preannouncement_packets = 2,
+        .peer_authentication_passwordless = true,
+    };
+    CryptoSession caller(cfg, caller_provider);
+    CryptoSession listener(cfg, listener_provider);
+    REQUIRE_EQ(caller.start_peer_authentication(caller_ex), Error::none);
+    REQUIRE_EQ(listener.start_peer_authentication(listener_ex), Error::none);
+
+    // Setup wrap is generation 1 (1 wrap per sender, 0 unwraps yet).
+    REQUIRE_EQ(caller.peer_auth_tx_kek_wraps(), 1U);
+    REQUIRE_EQ(caller.peer_auth_rx_kek_unwraps(), 0U);
+    REQUIRE_EQ(caller_provider.wrap_calls, 1U);
+    REQUIRE_EQ(listener.peer_auth_tx_kek_wraps(), 1U);
+    REQUIRE_EQ(listener.peer_auth_rx_kek_unwraps(), 0U);
+    REQUIRE_EQ(listener_provider.wrap_calls, 1U);
+
+    // Exchange setup KMREQ/KMRSP in both directions.
+    std::vector<std::byte> setup_kmreq(caller.pending_key_material().begin(),
+        caller.pending_key_material().end());
+    REQUIRE_EQ(listener.accept_key_material(setup_kmreq, false), Error::none);
+    REQUIRE_EQ(caller.acknowledge_key_material(
+                   listener.key_material_response(), false),
+        Error::none);
+    REQUIRE_EQ(
+        caller.accept_key_material(listener.pending_key_material(), false),
+        Error::none);
+    REQUIRE_EQ(listener.acknowledge_key_material(
+                   caller.key_material_response(), false),
+        Error::none);
+    REQUIRE_EQ(listener.peer_auth_rx_kek_unwraps(), 1U);
+    REQUIRE_EQ(listener_provider.unwrap_calls, 1U);
+    REQUIRE_EQ(caller.peer_auth_rx_kek_unwraps(), 1U);
+    REQUIRE_EQ(caller_provider.unwrap_calls, 1U);
+
+    // Cached retry of setup KMREQ consumes zero unwraps.
+    REQUIRE_EQ(listener.accept_key_material(setup_kmreq, false), Error::none);
+    REQUIRE_EQ(listener.peer_auth_rx_kek_unwraps(), 1U);
+    REQUIRE_EQ(listener_provider.unwrap_calls, 1U);
+
+    // Jump directional counters to 2^24 - 1 (generation 16,777,215).
+    constexpr std::uint64_t limit = maximum_peer_auth_kek_wraps_per_direction;
+    CryptoSessionTestAccess::set_kek_counters(caller, limit - 1U, 1U);
+    CryptoSessionTestAccess::set_kek_counters(listener, 1U, limit - 1U);
+
+    // Send 6 packets to cross preannouncement (8 - 2 = 6) -> generation 2^24.
+    const std::array<std::byte, 8> plain {std::byte {1}, std::byte {2},
+        std::byte {3}, std::byte {4}, std::byte {5}, std::byte {6},
+        std::byte {7}, std::byte {8}};
+    std::array<std::byte, 8> cipher {};
+    std::array<std::byte, srt_gcm_authentication_tag_size> tag {};
+    std::array<std::byte, 8> opened {};
+    SequenceNumber seq {1};
+    const auto send_one = [&]() {
+        REQUIRE_EQ(caller.prepare_rotation(), Error::none);
+        DataHeader hdr {.sequence = seq,
+            .message_number = seq.value(),
+            .boundary = MessageBoundary::solo,
+            .encryption_key = caller.active_sender_key(),
+            .destination_socket_id = 42};
+        EncryptionKey selected {};
+        REQUIRE_EQ(caller.seal(hdr, plain, cipher, tag, selected), Error::none);
+        hdr.encryption_key = selected;
+        REQUIRE_EQ(listener.open(hdr, cipher, tag, opened), Error::none);
+        REQUIRE_EQ(opened, plain);
+        REQUIRE_EQ(caller.note_data_packet_sent(), Error::none);
+        seq = seq.next();
+    };
+    for (int i = 0; i < 6; ++i)
+        send_one();
+    REQUIRE_EQ(caller.prepare_rotation(), Error::none);
+    REQUIRE(!caller.pending_key_material().empty());
+    // Wrap #2^24 succeeds at sender and receiver.
+    REQUIRE_EQ(caller.peer_auth_tx_kek_wraps(), limit);
+    REQUIRE_EQ(caller_provider.wrap_calls, 2U);
+    std::vector<std::byte> final_kmreq(caller.pending_key_material().begin(),
+        caller.pending_key_material().end());
+    REQUIRE_EQ(listener.accept_key_material(final_kmreq, false), Error::none);
+    REQUIRE_EQ(listener.peer_auth_rx_kek_unwraps(), limit);
+    REQUIRE_EQ(listener_provider.unwrap_calls, 2U);
+    REQUIRE_EQ(caller.acknowledge_key_material(
+                   listener.key_material_response(), false),
+        Error::none);
+
+    // Cached retry at final generation 2^24 succeeds with zero extra unwraps.
+    REQUIRE_EQ(listener.accept_key_material(final_kmreq, false), Error::none);
+    REQUIRE_EQ(listener.peer_auth_rx_kek_unwraps(), limit);
+    REQUIRE_EQ(listener_provider.unwrap_calls, 2U);
+
+    // Finish active key (2 more packets -> switches to gen 2^24) and send 6 on
+    // gen 2^24 so the next rotation attempts wrap #(2^24 + 1).
+    for (int i = 0; i < 8; ++i)
+        send_one();
+    const std::uint64_t wraps_before = caller_provider.wrap_calls;
+    REQUIRE_EQ(caller.prepare_rotation(), Error::cryptographic_failure);
+    // Attempt #(2^24 + 1) failed closed BEFORE invoking wrap_key().
+    REQUIRE_EQ(caller_provider.wrap_calls, wraps_before);
+    REQUIRE_EQ(caller.peer_auth_tx_kek_wraps(), limit);
+
+    // Receiver at rx_kek_unwraps_ == 2^24 rejects fresh (2^24 + 1)-th KMREQ
+    // BEFORE invoking unwrap_key().
+    auto fresh_kmreq = final_kmreq;
+    fresh_kmreq.back() ^= std::byte {1};
+    const std::uint64_t unwraps_before = listener_provider.unwrap_calls;
+    REQUIRE_EQ(listener.accept_key_material(fresh_kmreq, false),
+        Error::cryptographic_failure);
+    REQUIRE_EQ(listener_provider.unwrap_calls, unwraps_before);
+    REQUIRE_EQ(listener.peer_auth_rx_kek_unwraps(), limit);
+}
+
+TEST(
+    peer_auth_crypto_session_passwordless_enforces_refresh_and_passphrase_bounds)
+{
+    // Valid PASSWORDLESS configuration with empty passphrase.
+    {
+        CryptoSession valid(CryptoConfiguration {
+            .mode = CryptoMode::aes_gcm,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+            .refresh_rate_packets = 3,
+            .preannouncement_packets = 1,
+            .peer_authentication_passwordless = true,
+        });
+        REQUIRE(valid.enabled());
+        REQUIRE_EQ(
+            CryptoSessionTestAccess::configuration_error(valid), Error::none);
+        REQUIRE_EQ(valid.start_initiator(), Error::invalid_state);
+        REQUIRE_EQ(
+            valid.start_session_authentication(true, 2), Error::invalid_state);
+    }
+    // Non-empty passphrase rejected in PASSWORDLESS mode.
+    {
+        CryptoSession bad(CryptoConfiguration {
+            .passphrase = "must be rejected",
+            .mode = CryptoMode::aes_gcm,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+            .refresh_rate_packets = 16,
+            .preannouncement_packets = 4,
+            .peer_authentication_passwordless = true,
+        });
+        REQUIRE_EQ(CryptoSessionTestAccess::configuration_error(bad),
+            Error::invalid_state);
+    }
+    // refresh_rate < 3 rejected even though passphrase is empty.
+    {
+        CryptoSession bad(CryptoConfiguration {
+            .mode = CryptoMode::aes_gcm,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+            .refresh_rate_packets = 2,
+            .preannouncement_packets = 1,
+            .peer_authentication_passwordless = true,
+        });
+        REQUIRE_EQ(CryptoSessionTestAccess::configuration_error(bad),
+            Error::invalid_state);
+    }
+    // preannounce > (refresh - 1) / 2 rejected even though passphrase is empty.
+    {
+        CryptoSession bad(CryptoConfiguration {
+            .mode = CryptoMode::aes_gcm,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+            .refresh_rate_packets = 8,
+            .preannouncement_packets = 4,
+            .peer_authentication_passwordless = true,
+        });
+        REQUIRE_EQ(CryptoSessionTestAccess::configuration_error(bad),
+            Error::invalid_state);
+    }
+    // AES-CTR rejected in PASSWORDLESS mode.
+    {
+        CryptoSession bad(CryptoConfiguration {
+            .mode = CryptoMode::aes_ctr,
+            .enable_aes_gcm = true,
+            .key_length = 16,
+            .refresh_rate_packets = 16,
+            .preannouncement_packets = 4,
+            .peer_authentication_passwordless = true,
+        });
+        REQUIRE_EQ(CryptoSessionTestAccess::configuration_error(bad),
+            Error::invalid_state);
+    }
 }

@@ -111,6 +111,7 @@ public:
     [[nodiscard]] std::shared_ptr<CryptoSession> release_crypto(
         Time now) noexcept;
     [[nodiscard]] std::span<const std::byte> peer_public_key(Time now) noexcept;
+    [[nodiscard]] std::optional<std::uint8_t> agreed_flags(Time now) noexcept;
     [[nodiscard]] const HandshakeMachine* transport(Time now) noexcept;
     [[nodiscard]] std::optional<peer_authentication::Digest>
     selected_local_identity() const noexcept

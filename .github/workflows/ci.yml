@@ -1323,6 +1323,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DBUILD_SHARED_LIBS=ON \
               -DENABLE_AEAD_API_PREVIEW=ON \
+              "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=$mode" \
               "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=$mode" \
               -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
               -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
@@ -1439,7 +1440,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.thread_sanitizer == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1459,6 +1460,11 @@ jobs:
         run: >-
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Debug
+          -DENABLE_AEAD_API_PREVIEW=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON
+          -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON
+          -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_P1=ON
+          -DROBOTWEAX_SRT_ENABLE_PRIVATE_AG1_LIVE=ON
           -DROBOTWEAX_SRT_BUILD_FILTER_CONTRACTS=ON
           -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
           -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
@@ -1502,6 +1508,14 @@ jobs:
           ./build/robotweax_srt_tests --include compat_readiness_signal_wakes_all_registered_waiters
           ./build/robotweax_srt_tests --include compat_channel_fairness_releases_route_lock_before_udp_submission
           ./build/robotweax_srt_tests --include compat_channel_receive_slice_invalidates_cache_when_route_changes
+      - name: Run PEERAUTH and ACP1 thread sanitizer suites
+        shell: bash
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          ./build/robotweax_srt_tests --include peer_auth_ --exclude peer_auth_public_ peer_auth_transport_ peer_auth_admission_ peer_auth_kmreq_
+          ./build/robotweax_srt_tests --include peer_auth_public_
+          ./build/robotweax_srt_tests --include acp1_ --exclude acp1_rendezvous acp1_groups acp1_group_rendezvous acp1_kmreq_long_horizon
 
   fuzz_smoke:
     name: Fuzz smoke
@@ -2571,14 +2585,21 @@ jobs:
             --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
             --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/acp1-proverif.json"
-      - name: Verify PEERAUTH and AG1 models and CRYPTO-03 non-vacuity mutant
+      - name: Verify PEERAUTH and AG1 models and non-vacuity mutants
         run: |
           python3 tools/run_proverif.py \
             --proverif proverif-tool/bin/proverif \
             --model formal/peer_authentication_ag1.pv \
+            --model formal/peer_authentication_m1_flags.pv \
+            --model formal/peer_authentication_acp1.pv \
+            --model formal/peer_authentication_passwordless.pv \
             --model formal/peer_authentication_pfs.pv \
+            --model formal/peer_authentication_passwordless_pfs.pv \
             --model formal/peer_authentication_weaksecret.pv \
             --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
+            --mutant formal/mutants/m1_flag_strip_mutant.pv \
+            --mutant formal/mutants/m1_flag_02_admission_mutant.pv \
+            --mutant formal/mutants/m1_shared_control_key_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/peerauth-proverif.json"
       - name: Preserve formal verification evidence
         if: always()
@@ -2761,6 +2782,30 @@ jobs:
             --legacy-peer "$RUNNER_TEMP/peerauth-ref-peer/peer_authentication_peer" \
             --legacy-revision "$REFERENCE_SRT_COMMIT" \
             --output "$RUNNER_TEMP/experimental-evidence/peerauth-reference.json"
+          git init -q "$RUNNER_TEMP/peerauth-v040-src"
+          git -C "$RUNNER_TEMP/peerauth-v040-src" fetch --depth 1 https://github.com/Robotweax/transport.git 31c0293bb99a0a25e6ff5ee3a71ed259913b56ab
+          git -C "$RUNNER_TEMP/peerauth-v040-src" checkout -q --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/peerauth-v040-src" -B "$RUNNER_TEMP/peerauth-v040-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON \
+            -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF
+          cmake --build "$RUNNER_TEMP/peerauth-v040-build" --parallel 4
+          cmake --install "$RUNNER_TEMP/peerauth-v040-build" --prefix "$RUNNER_TEMP/peerauth-v040-stage"
+          cmake -S "$RUNNER_TEMP/peerauth-v040-src/tests/peer_authentication_peer" \
+            -B "$RUNNER_TEMP/peerauth-v040-peer" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/peerauth-v040-stage"
+          cmake --build "$RUNNER_TEMP/peerauth-v040-peer" --target peer_authentication_peer --parallel 4
+          python3 interop/run_peer_authentication_compat.py \
+            --enabled-peer "$RUNNER_TEMP/exp-peer/peer_authentication_peer" \
+            --v040-peer "$RUNNER_TEMP/peerauth-v040-peer/peer_authentication_peer" \
+            --v040-revision 31c0293bb99a0a25e6ff5ee3a71ed259913b56ab \
+            --kek-probe "$RUNNER_TEMP/exp-peer/peer_authentication_kek_probe" \
+            --output "$RUNNER_TEMP/experimental-evidence/peerauth-v040-compat.json"
       - name: Qualify host-managed timer and Hybrid control gates (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -2917,6 +2962,7 @@ jobs:
           cmake -S . -B mbedtls-peerauth -DMbedTLS_ROOT="$PWD/mbedtls-dependency/install" \
             -DCMAKE_BUILD_TYPE=Release -DROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls \
             -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
             -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF
           cmake --build mbedtls-peerauth --config Release --parallel 4 --target robotweax_srt
       - name: Reject unsupported dependency versions and configurations
@@ -3017,6 +3063,7 @@ jobs:
           cmake -S . -B bcrypt-peerauth -A x64 \
             -DCMAKE_BUILD_TYPE=Release -DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt \
             -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
             -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF
           cmake --build bcrypt-peerauth --config Release --parallel 4 --target robotweax_srt
       - name: Static x64 BCrypt, differential comparison, and installed consumer

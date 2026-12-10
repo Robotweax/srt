@@ -45,6 +45,13 @@ inline constexpr std::uint32_t maximum_key_refresh_rate = SequenceNumber::mask;
 inline constexpr std::uint32_t effective_key_refresh_cap = 1U << 30U;
 inline constexpr std::uint64_t maximum_sequences_per_key =
     static_cast<std::uint64_t>(SequenceNumber::mask);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+// Inclusive directional wrapping-key budget under PEERAUTH (setup wrap =
+// generation 1; wrap #2^24 succeeds; wrap #(2^24 + 1) fails closed before
+// invoking AES-KW). Keeps worst-case AES-ECB calls <= 48 * 2^24 per direction.
+inline constexpr std::uint64_t maximum_peer_auth_kek_wraps_per_direction =
+    std::uint64_t {1} << 24U;
+#endif
 inline constexpr std::uint32_t default_key_preannouncement = 4'096;
 inline constexpr std::uint16_t key_material_request_subtype = 3;
 inline constexpr std::uint16_t key_material_response_subtype = 4;
@@ -366,6 +373,11 @@ struct CryptoConfiguration {
     // Use the handshake key for both directions, as the reference
     // implementation does, instead of announcing a separate transmit key.
     bool shared_handshake_key = false;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Enables AES-GCM refresh/preannouncement validation with an empty
+    // passphrase for explicit PASSWORDLESS peer authentication.
+    bool peer_authentication_passwordless = false;
+#endif
 };
 
 struct KeyMaterialBuffer {
@@ -518,6 +530,18 @@ public:
     // still required before the socket owner may publish the connection.
     [[nodiscard]] Error start_peer_authentication(
         const peer_authentication::Exchange& exchange) noexcept;
+    [[nodiscard]] bool peer_authentication_enabled() const noexcept
+    {
+        return peer_authentication_;
+    }
+    [[nodiscard]] std::uint64_t peer_auth_tx_kek_wraps() const noexcept
+    {
+        return tx_kek_wraps_;
+    }
+    [[nodiscard]] std::uint64_t peer_auth_rx_kek_unwraps() const noexcept
+    {
+        return rx_kek_unwraps_;
+    }
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     // One traffic key for the life of the session. No successor key is
@@ -761,7 +785,7 @@ public:
     {
         return passphrase_size_ != 0U
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-            || peer_authentication_
+            || peer_authentication_ || peer_authentication_passwordless_
 #endif
             ;
     }
@@ -956,7 +980,12 @@ private:
     void erase_slot(KeySlot& slot) noexcept;
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Defined only by tests; the library ships no definition.
+    friend struct CryptoSessionTestAccess;
     bool peer_authentication_ = false;
+    bool peer_authentication_passwordless_ = false;
+    std::uint64_t tx_kek_wraps_ = 0;
+    std::uint64_t rx_kek_unwraps_ = 0;
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     std::uint64_t single_key_limit_ = 0;
