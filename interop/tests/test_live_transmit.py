@@ -13,6 +13,9 @@ DIRECTORY = ROOT / 'tests/live_transmit'
 spec = importlib.util.spec_from_file_location('live_transmit_prepare', DIRECTORY / 'prepare_source.py')
 prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
+smoke_spec = importlib.util.spec_from_file_location('live_transmit_smoke', DIRECTORY / 'run_smoke.py')
+smoke_harness = importlib.util.module_from_spec(smoke_spec)
+smoke_spec.loader.exec_module(smoke_harness)
 
 
 class LiveTransmitSourceTests(unittest.TestCase):
@@ -99,6 +102,31 @@ class LiveTransmitSourceTests(unittest.TestCase):
         pkg = ci_changes.classify(['cmake/RobotweaxSRTConfig.cmake.in'])
         self.assertTrue(pkg.live_transmit)
         self.assertEqual(platforms(pkg), ['ubuntu-26.04', 'macos-latest', 'windows-latest'])
+
+    def test_smoke_harness_includes_rendezvous_and_optional_reference_matrix(self):
+        smoke_source = (DIRECTORY / 'run_smoke.py').read_text()
+        self.assertIn("def rendezvous_case(", smoke_source)
+        self.assertIn("'rendezvous-clear-receiver-first'", smoke_source)
+        self.assertIn("'rendezvous-clear-sender-first'", smoke_source)
+        self.assertIn("'rendezvous-ctr'", smoke_source)
+        self.assertIn("'--reference-binary'", smoke_source)
+        # arqfirst=yes with Rendezvous must remain rejected in negative checks.
+        self.assertIn("('rendezvous', 'arqfirst=yes&mode=rendezvous', 'arqfirst requires')", smoke_source)
+
+    def test_reference_provider_is_checked_before_running_payload_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            robotweax = root / 'srt-live-transmit'
+            reference = root / 'reference'
+            smoke = smoke_harness.Smoke(robotweax, root, reference_binary=reference)
+            with (patch.object(smoke, 'version'),
+                  patch.object(smoke, 'case') as case,
+                  patch.object(smoke_harness, 'verify_pair',
+                               side_effect=RuntimeError('unexpected provider')) as verify,
+                  self.assertRaisesRegex(RuntimeError, 'unexpected provider')):
+                smoke.run()
+            verify.assert_called_once_with(robotweax.resolve(), reference.resolve())
+            case.assert_not_called()
 
 
 if __name__ == '__main__':

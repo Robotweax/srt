@@ -87,6 +87,7 @@ jobs:
       experimental_platforms: ${{ steps.classify.outputs.experimental_platforms }}
       experimental_interop: ${{ steps.classify.outputs.experimental_interop }}
       gosrt: ${{ steps.classify.outputs.gosrt }}
+      srtgo: ${{ steps.classify.outputs.srtgo }}
       benchmark: ${{ steps.classify.outputs.benchmark }}
       timing: ${{ steps.classify.outputs.timing }}
       interop: ${{ steps.classify.outputs.interop }}
@@ -2888,6 +2889,40 @@ jobs:
           --robotweax-peer build-gosrt/robotweax_srt_interop_peer
           --gosrt-peer "$RUNNER_TEMP/gosrt_peer"
 
+  srtgo_interop:
+    name: zsiec/srtgo 0.4.0 caller, listener, and rendezvous
+    needs: changes
+    if: needs.changes.outputs.srtgo == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/compiler-cache
+        with:
+          key-suffix: release
+      - name: Configure and build Robotweax peer
+        run: |
+          cmake -S . -B build-srtgo -DCMAKE_BUILD_TYPE=Release \
+            -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=ON
+          cmake --build build-srtgo --parallel 4 --target robotweax_srt_interop_peer
+      - name: Build pinned zsiec/srtgo peer
+        working-directory: interop/srtgo
+        env:
+          GOFLAGS: -mod=readonly
+        run: |
+          go version
+          go build -o "$RUNNER_TEMP/srtgo_peer" .
+      - name: Live transfers across caller, listener, and rendezvous modes
+        run: >-
+          python3 interop/run_srtgo_interop.py
+          --robotweax-peer build-srtgo/robotweax_srt_interop_peer
+          --srtgo-peer "$RUNNER_TEMP/srtgo_peer"
+
   mbedtls_backend:
     name: Mbed TLS 3.6 (${{ matrix.os }})
     needs: changes
@@ -3333,6 +3368,7 @@ jobs:
       - formal_verification
       - experimental_qualification
       - gosrt_interop
+      - srtgo_interop
       - mbedtls_backend
       - windows_bcrypt
       - multicast_qualification
@@ -3376,6 +3412,7 @@ jobs:
           FORMAL_VERIFICATION: ${{ needs.formal_verification.result }}
           EXPERIMENTAL_QUALIFICATION: ${{ needs.experimental_qualification.result }}
           GOSRT_INTEROP: ${{ needs.gosrt_interop.result }}
+          SRTGO_INTEROP: ${{ needs.srtgo_interop.result }}
           MBEDTLS_BACKEND: ${{ needs.mbedtls_backend.result }}
           WINDOWS_BCRYPT: ${{ needs.windows_bcrypt.result }}
           MULTICAST_QUALIFICATION: ${{ needs.multicast_qualification.result }}
@@ -3412,6 +3449,7 @@ jobs:
           EXPECT_formal_verification: ${{ needs.changes.outputs.formal == 'true' }}
           EXPECT_experimental_qualification: ${{ needs.changes.outputs.experimental == 'true' }}
           EXPECT_gosrt_interop: ${{ needs.changes.outputs.gosrt == 'true' }}
+          EXPECT_srtgo_interop: ${{ needs.changes.outputs.srtgo == 'true' }}
         run: |
           set -euo pipefail
           failed=0
@@ -3444,6 +3482,7 @@ jobs:
             "formal-verification=$FORMAL_VERIFICATION" \
             "experimental-qualification=$EXPERIMENTAL_QUALIFICATION" \
             "gosrt-interop=$GOSRT_INTEROP" \
+            "srtgo-interop=$SRTGO_INTEROP" \
             "mbedtls-backend=$MBEDTLS_BACKEND" \
             "windows-bcrypt=$WINDOWS_BCRYPT" \
             "multicast-qualification=$MULTICAST_QUALIFICATION" \

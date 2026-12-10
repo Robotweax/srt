@@ -40,6 +40,9 @@ namespace {
 
 constexpr auto deferred_close_poll_interval =
     std::chrono::milliseconds{10};
+// Leave room for a 400 ms Live TSBPD tail and its playout grace without
+// making final cleanup depend on user-configured linger deadlines.
+constexpr auto cleanup_live_linger_budget = std::chrono::milliseconds {500};
 
 struct RuntimeLifecycle {
     ::robotweax::srt::compat::lks::Mutex<> mutex;
@@ -65,6 +68,7 @@ struct DeferredClose {
     std::shared_ptr<ConnectionRuntime> runtime;
     std::uint32_t protocol_socket_id = 0;
     std::chrono::steady_clock::time_point deadline{};
+    bool live_linger = false;
     bool retire_idle_channel = false;
     std::uint64_t close_generation = 0;
     RetiredGroupMemberStatistics group_statistics;
@@ -254,6 +258,7 @@ public:
         for (;;) {
             DeferredClose close;
             bool found = false;
+            bool became_empty = false;
             {
                 std::lock_guard lock(mutex_);
                 for (auto entry = closes_.begin();
@@ -265,6 +270,7 @@ public:
                         close = std::move(*entry);
                         closes_.erase(entry);
                         found = true;
+                        became_empty = closes_.empty();
                         break;
                     }
                 }
@@ -273,6 +279,9 @@ public:
                 return completed;
             }
             finish_close(std::move(close));
+            if (became_empty) {
+                changed_.notify_all();
+            }
             ++completed;
         }
     }
@@ -309,6 +318,37 @@ public:
             }
             finish_close(std::move(close));
         }
+    }
+
+    void drain_live_and_finish_all() noexcept
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto cutoff = Clock::now() + cleanup_live_linger_budget;
+        for (;;) {
+            const auto now = Clock::now();
+            if (now >= cutoff)
+                break;
+            (void)service(now);
+            std::unique_lock lock(mutex_);
+            if (stopping_
+                || std::none_of(closes_.begin(), closes_.end(),
+                    [](const DeferredClose& entry) {
+                        return entry.live_linger;
+                    })) {
+                break;
+            }
+            auto next_wake =
+                std::min(cutoff, now + deferred_close_poll_interval);
+            for (const auto& entry : closes_) {
+                if (entry.live_linger && entry.deadline < next_wake) {
+                    next_wake = entry.deadline;
+                }
+            }
+            (void)changed_.wait_until(lock, next_wake, [this] {
+                return stopping_ || closes_.empty();
+            });
+        }
+        finish_all();
     }
 
     [[nodiscard]] bool set_limits_for_testing(
@@ -470,6 +510,7 @@ void shutdown_record(
 #endif
     bool synchronous_linger = false;
     bool asynchronous_linger = false;
+    bool live_linger = false;
     std::int32_t linger_seconds = 0;
     bool wait_only = false;
     {
@@ -488,6 +529,7 @@ void shutdown_record(
                 && !record->public_options.send_synchronous
                 && record->public_options.linger_enabled;
             linger_seconds = record->public_options.linger_seconds;
+            live_linger = record->public_options.transmission_type == SRTT_LIVE;
             // Publish a receive-only prefix before this socket disappears from
             // group resolution. The registry rechecks group/member generations;
             // no group metadata lock is held across the bounded runtime copy.
@@ -667,6 +709,7 @@ void shutdown_record(
             .protocol_socket_id = protocol_socket_id,
             .deadline = std::chrono::steady_clock::now()
                 + std::chrono::seconds {linger_seconds},
+            .live_linger = live_linger,
             .retire_idle_channel = broken_connection,
             .close_generation = close_generation,
             .group_statistics = group_statistics,
@@ -902,7 +945,7 @@ void SocketRegistry::close_failed(SRTSOCKET socket) noexcept
     shutdown_record(record, true, true);
 }
 
-void SocketRegistry::clear() noexcept
+void SocketRegistry::clear(bool drain_live_linger) noexcept
 {
     auto& close_manager = deferred_close_manager();
     close_manager.pause();
@@ -937,7 +980,11 @@ void SocketRegistry::clear() noexcept
             shutdown_record(entry.second, false, false);
         }
     }
-    close_manager.finish_all();
+    if (drain_live_linger) {
+        close_manager.drain_live_and_finish_all();
+    } else {
+        close_manager.finish_all();
+    }
     for (std::size_t i = 0; i < shard_count; ++i) {
         std::lock_guard lock(shards_[i].mutex);
         shards_[i].clearing = false;
@@ -1151,7 +1198,7 @@ void finish_runtime_cleanup() noexcept
         std::lock_guard lock(lifecycle.mutex);
     }
     GroupRegistry::instance().clear();
-    SocketRegistry::instance().clear();
+    SocketRegistry::instance().clear(true);
     stop_runtime_work_executor();
     stop_runtime_scheduler();
     clear_standby_rtt_service();

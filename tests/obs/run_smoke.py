@@ -313,6 +313,53 @@ def qualify(args, artifacts):
                     decoded_file(ffmpeg, output, artifacts, label)
                 print(f"PASS {label}", flush=True)
 
+    # Native OBS SRT output supports Rendezvous via localip/localport. OBS
+    # 32.2.2's obs-ffmpeg-srt.h binds localip on the URL's remote port (not the
+    # parsed localport), so loopback rendezvous uses two distinct loopback
+    # addresses sharing one UDP port.
+    for encrypted in (False, True):
+        label = f"send-{'aes' if encrypted else 'clear'}-rendezvous"
+        number = gst.dual_loopback_port()
+        obs_url = gst.uri(
+            number,
+            "rendezvous",
+            encrypted,
+            ffmpeg=True,
+            host="127.0.0.2",
+            local_host="127.0.0.1",
+            local_port=number,
+        )
+        ref_url = gst.uri(
+            number,
+            "rendezvous",
+            encrypted,
+            host="127.0.0.1",
+            local_host="127.0.0.2",
+            local_port=number,
+        )
+        output = artifacts / f"{label}.ts"
+        obs_cmd = obs_command(
+            obs,
+            args.obs_prefix,
+            fixture,
+            obs_url,
+            local=True,
+            encrypted=encrypted,
+        )
+        ref_cmd = gst.gst_command(reference, False, ref_url, output, 200000)
+        obs_log, ref_log = (
+            artifacts / f"{label}-obs.log",
+            artifacts / f"{label}-reference.log",
+        )
+        with gst.process(*ref_cmd, ref_log) as ref:
+            with gst.process(*obs_cmd, obs_log) as ob:
+                gst.require_success(ref, label)
+                shutdown(ob, obs_log)
+        verify(obs_log)
+        require_media(obs_log)
+        decoded_file(ffmpeg, output, artifacts, label)
+        print(f"PASS {label}", flush=True)
+
     # Exercise both paths in ONE OBS process; independent reference peers at
     # either end prevent an accidental Robotweax-to-Robotweax-only assertion.
     incoming, outgoing = gst.port(), gst.port()

@@ -72,6 +72,10 @@ GOSRT_TOOLING_FILES = {
     "interop/run_gosrt_interop.py",
     "interop/tests/test_gosrt_interop.py",
 }
+SRTGO_TOOLING_FILES = {
+    "interop/run_srtgo_interop.py",
+    "interop/tests/test_srtgo_interop.py",
+}
 DOCUMENTATION_TOOLING_FILES = {
     "tests/package_consumer/check_documentation.py",
 }
@@ -204,6 +208,7 @@ GOSRT_TOKENS = (
     "srt_api",
     "socket_options",
 )
+SRTGO_TOKENS = GOSRT_TOKENS + ("rendezvous",)
 ACP1_TOKENS = (
     "acp1",
     "session_authentication",
@@ -387,6 +392,7 @@ class ChangeSet:
     experimental_windows: bool = False
     experimental_interop: bool = False
     gosrt: bool = False
+    srtgo: bool = False
     benchmark: bool = False
     timing: bool = False
     interop: bool = False
@@ -449,6 +455,7 @@ class ChangeSet:
         self.experimental = True
         self.experimental_interop = True
         self.gosrt = True
+        self.srtgo = True
         self.benchmark = True
         self.timing = True
         if include_formal:
@@ -692,6 +699,10 @@ def enable_cpp(change_set: ChangeSet, path: str) -> None:
         token in normalized for token in GOSRT_TOKENS
     ):
         change_set.gosrt = True
+    if path.startswith("include/") or any(
+        token in normalized for token in SRTGO_TOKENS
+    ):
+        change_set.srtgo = True
 
     if normalized.startswith(
         (
@@ -810,6 +821,7 @@ def enable_interop_profiles(change_set: ChangeSet, path: str) -> None:
         change_set.enable_all_interop()
         if any(token in normalized for token in ("interop_common", "api_peer")):
             change_set.gosrt = True
+        change_set.srtgo = True
         return
     if any(token in normalized for token in ("ipv6_mtu", "statistics")):
         change_set.interop = True
@@ -913,6 +925,14 @@ def classify(
         return change_set
 
     for path in normalized_paths:
+        if path == "tests/srt_provider.py":
+            change_set.docs_only = False
+            change_set.code = True
+            change_set.python = True
+            change_set.live_transmit = True
+            change_set.live_transmit_macos_windows = True
+            change_set.ffmpeg = True
+            continue
         if path.startswith("tests/live_transmit/") or path == "interop/tests/test_live_transmit.py":
             change_set.docs_only = False
             change_set.documentation = True
@@ -1018,6 +1038,12 @@ def classify(
         if path.startswith("interop/gosrt/") or path in GOSRT_TOOLING_FILES:
             change_set.code = True
             change_set.gosrt = True
+            if path.endswith(".py"):
+                change_set.python = True
+            continue
+        if path.startswith("interop/srtgo/") or path in SRTGO_TOOLING_FILES:
+            change_set.code = True
+            change_set.srtgo = True
             if path.endswith(".py"):
                 change_set.python = True
             continue
@@ -1195,6 +1221,7 @@ def main() -> int:
         result.live_transmit = False
         result.live_transmit_macos_windows = False
         result.gosrt = False
+        result.srtgo = False
     print("\n".join(result.output_lines()))
     return 0
 

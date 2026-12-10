@@ -210,7 +210,7 @@ public:
     // Called only after terminal state publication. In-flight shared owners
     // keep the object alive without retaining it in the public registry.
     void retire_closed(const std::shared_ptr<SocketRecord>& record) noexcept;
-    void clear() noexcept;
+    void clear(bool drain_live_linger = false) noexcept;
     void complete_deferred_callback_retire(SRTSOCKET socket) noexcept;
 
 private:

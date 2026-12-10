@@ -11893,13 +11893,108 @@ TEST(compat_runtime_persistent_transient_send_error_expires_retry_window)
     REQUIRE_EQ(after_failure.system_error, temporary_buffer_error);
 }
 
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+namespace robotweax::srt::compat {
+struct ProtocolLockTestAccess {
+    static void watch_contention(
+        ConnectionRuntime& runtime, std::counting_semaphore<>& waiting)
+    {
+        runtime.mutex_.contention_context = &waiting;
+        runtime.mutex_.contention_hook = [](void* context) noexcept {
+            static_cast<std::counting_semaphore<>*>(context)->release();
+        };
+    }
+};
+} // namespace robotweax::srt::compat
+
+TEST(compat_runtime_plain_data_admits_writer_but_orders_ack_and_close)
+{
+    using namespace std::chrono_literals;
+    for (const bool close_during_send : {false, true}) {
+        std::counting_semaphore<> protocol_waiting {0};
+        BackpressureFixture fixture;
+        auto& runtime = *fixture.runtime;
+        struct PausedSend {
+            std::binary_semaphore entered {0};
+            std::binary_semaphore resume {0};
+            bool original_intact = false;
+        } paused;
+        fixture.channel->set_send_hook_for_testing(
+            [](std::span<const std::byte> bytes, IpEndpoint,
+                void* context) noexcept {
+                auto& pause = *static_cast<PausedSend*>(context);
+                const auto packet = decode_packet(bytes);
+                if (packet && packet.packet.kind == PacketKind::data) {
+                    pause.entered.release();
+                    if (!pause.resume.try_acquire_for(5s))
+                        return UdpIoResult {.error = Error::io_error};
+                    const auto after = decode_packet(bytes);
+                    pause.original_intact = after
+                        && after.packet.data.sequence == SequenceNumber {700}
+                        && after.packet.payload.size() == 1
+                        && after.packet.payload.front() == std::byte {'x'};
+                }
+                return UdpIoResult {.bytes_transferred = bytes.size()};
+            },
+            &paused);
+        fixture.enqueue();
+        auto poll = std::async(std::launch::async, [&] {
+            std::size_t budget = 1;
+            return runtime.poll(budget, fixture.channel.get());
+        });
+        REQUIRE(paused.entered.try_acquire_for(2s));
+
+        // The poll has already acquired the lock and is paused in UDP.
+        ProtocolLockTestAccess::watch_contention(runtime, protocol_waiting);
+        auto event = std::async(std::launch::async, [&] {
+            if (close_during_send) {
+                runtime.close();
+                return;
+            }
+            std::array<std::byte, 32> bytes {};
+            const auto ack = encode_acknowledgement_payload(
+                {.kind = AcknowledgementKind::lite,
+                    .next_sequence = SequenceNumber {701}},
+                bytes);
+            REQUIRE(ack);
+            runtime.process_packet(
+                {.kind = PacketKind::control,
+                    .control = {.type = ControlType::acknowledgement},
+                    .payload = std::span {bytes}.first(ack.bytes_written)},
+                fixture.peer);
+        });
+        const bool event_waiting = protocol_waiting.try_acquire_for(2s);
+        auto writer = std::async(std::launch::async, [&] {
+            const std::array payload {std::byte {'y'}};
+            const auto result =
+                runtime.queue_message(payload, 0, true, false, 0);
+            return result.status == MessageIoStatus::success
+                && runtime.sender_buffer_status().packets == 2;
+        });
+        const auto writer_status = writer.wait_for(2s);
+        const auto event_status = event.wait_for(0s);
+        paused.resume.release();
+        (void)poll.get();
+        event.get();
+        REQUIRE(event_waiting);
+        REQUIRE_EQ(writer_status, std::future_status::ready);
+        REQUIRE(writer.get());
+        REQUIRE_EQ(event_status, std::future_status::timeout);
+        REQUIRE(paused.original_intact);
+        if (!close_during_send)
+            REQUIRE_EQ(runtime.sender_buffer_status().packets, 1U);
+    }
+}
+#endif
+
 TEST(compat_runtime_backpressure_retries_identical_data_without_busy_polling)
 {
     BackpressureFixture fixture;
     auto& runtime = *fixture.runtime;
     fixture.enqueue();
     fixture.enqueue();
-    const auto first_poll = runtime.poll();
+    std::size_t budget = 1;
+    const auto first_poll = runtime.poll(budget, fixture.channel.get());
     REQUIRE(!first_poll.immediate_work);
     REQUIRE(first_poll.next_work_delay.has_value());
     REQUIRE(!runtime.broken());
