@@ -163,16 +163,18 @@ The final cleanup:
 - interrupts connection workers;
 - closes listeners and queued accepted sockets;
 - stops encryption rotation;
-- cancels pending linger work; and
+- gives already-deferred Live closes a shared grace period, then cancels
+  any remaining linger work; and
 - performs ordered teardown before global dependencies disappear.
 
 Unlike the reference's `SRT_EINVSOCK` for an unknown handle, this implementation
 also treats closing an unknown handle as a successful no-op.
 
 `srt_close` is idempotent at the public boundary and continues to honor the
-configured linger contract during normal operation. The terminal process
-cleanup bypasses per-socket linger so shutdown time does not grow by one
-timeout per connection.
+configured linger contract during normal operation. Final cleanup skips File
+linger and gives already-deferred Live closes at most 500 ms in total, subject
+to their individual linger deadlines. It closes the rest of the sockets
+without waiting for their configured linger timeouts.
 
 After shutdown completes, the registry releases the full socket or group
 record. Operations that already acquired shared ownership may finish safely;

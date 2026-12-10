@@ -9,9 +9,11 @@ a network peer: interoperability alone does not mean VLC uses Robotweax internal
 
 The Linux qualification pins VLC commit
 `6de05adcbaf2e8b85fe86aad4169393098628119` from the 3.0.x line (3.0.24-rc1),
-not an unspecified installed VLC release. Its input supports Caller and
-Listener; its SRT output uses Caller. Older VLC releases must be qualified
-independently, particularly for listener support.
+not an unspecified installed VLC release. Its input (`modules/access/srt.c`)
+supports Caller and Listener only (no Rendezvous); its SRT output
+(`modules/access_output/srt.c`) supports Caller only (no Listener or
+Rendezvous). Older VLC releases must be qualified independently, particularly
+for listener support.
 
 The build uses the existing opt-in `srt.pc`, whose version describes the SRT
 API rather than the Robotweax release. It links to `librobotweax-srt` without

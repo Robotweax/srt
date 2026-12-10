@@ -8910,6 +8910,10 @@ void attach_livecc_send_test_runtime(SRTSOCKET socket)
     const bool blocking = false;
     REQUIRE_EQ(
         srt_setsockflag(socket, SRTO_SNDSYN, &blocking, sizeof(blocking)), 0);
+    const linger disable_linger {0, 0};
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_LINGER, &disable_linger,
+                   sizeof(disable_linger)),
+        0);
     const auto record =
         robotweax::srt::compat::SocketRegistry::instance().find(socket);
     REQUIRE(record != nullptr);

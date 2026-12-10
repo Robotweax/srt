@@ -22,8 +22,15 @@ For the Windows Qt frontend, see
 [OBS Windows desktop qualification](obs-windows-desktop.md).
 For the Apple Silicon module and media-path profile, see
 [OBS macOS integration](obs-macos.md).
-The profile does not qualify RIST, hardware encoders, Rendezvous, IPv6,
+The profile does not qualify RIST, hardware encoders, IPv6,
 AES-GCM, adverse-network performance, or quantitative A/V synchronization.
+Native SRT output Rendezvous checks have been added to `tests/obs/run_smoke.py`
+(cleartext and AES-128-CTR across dual loopback `127.0.0.1`↔`127.0.0.2` on a
+shared UDP port, because upstream OBS `32.2.2` `obs-ffmpeg-srt.h:511` parses
+`localport` but binds `htons(port)` to the remote URL port); live runtime
+verification of these newly added Rendezvous cases is pending CI runner
+execution. FFmpeg media-source Rendezvous remains unsupported upstream in
+FFmpeg `3acec0a1` (`libavformat/libsrt.c:488`).
 
 | Component | Immutable revision |
 | --- | --- |

@@ -1002,6 +1002,264 @@ TEST(compat_async_linger_bounds_count_and_payload_storage_and_releases_terminal)
     REQUIRE_EQ(deferred_close_usage_for_testing()[1], 0U);
 }
 
+TEST(compat_runtime_cleanup_bounds_deferred_live_linger)
+{
+    using namespace std::chrono_literals;
+    auto& registry = SocketRegistry::instance();
+    registry.clear();
+
+    const Ipv4Endpoint peer_endpoint {
+        .address = {192, 0, 2, 92},
+        .port = 20'092,
+    };
+    const auto has_shutdown = [](CapturedDatagrams& captured) {
+        const auto datagrams = take_datagrams(captured);
+        return std::any_of(
+            datagrams.begin(), datagrams.end(), [](const auto& datagram) {
+                const auto decoded = decode_packet(datagram);
+                return decoded && decoded.packet.kind == PacketKind::control
+                    && decoded.packet.control.type == ControlType::shutdown;
+            });
+    };
+
+    // 1. Live TSBPD non-blocking close followed immediately by srt_cleanup()
+    //    must wait for the peer TSBPD playout window before emitting SHUTDOWN,
+    //    without waiting the full linger timeout once drain completes.
+    {
+        REQUIRE_EQ(srt_startup(), 0);
+        const auto channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams output;
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+        const auto runtime = std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = channel,
+                .peer = peer_endpoint,
+                .peer_socket_id = 920U,
+                .initial_sequence = SequenceNumber {700},
+                .flow_window_packets = 256,
+                .negotiated_options = {.send_tsbpd = true,
+                    .peer_receive_delay_milliseconds = 150U},
+                .origin = ConnectionRuntime::Clock::now(),
+            });
+        const SRTSOCKET handle = registry.create();
+        REQUIRE(handle != SRT_INVALID_SOCK);
+        const auto record = registry.find(handle);
+        REQUIRE(record != nullptr);
+        {
+            std::lock_guard lock(record->mutex);
+            record->state = SRTS_CONNECTED;
+            record->channel = channel;
+            record->runtime = runtime;
+            record->public_options.transmission_type = SRTT_LIVE;
+            record->public_options.send_synchronous = false;
+            record->public_options.linger_enabled = true;
+            record->public_options.linger_seconds = 3;
+        }
+        REQUIRE(channel->register_connection(
+            static_cast<std::uint32_t>(handle), runtime));
+        const std::array payload {
+            std::byte {'t'}, std::byte {'a'}, std::byte {'i'}, std::byte {'l'}};
+        REQUIRE_EQ(runtime->queue_message(payload, 0, true, false, -1).status,
+            MessageIoStatus::success);
+        (void)runtime->poll();
+        REQUIRE(!take_datagrams(output).empty());
+
+        std::array<std::byte, 4> ack_payload {};
+        REQUIRE(encode_acknowledgement_payload(
+            {.kind = AcknowledgementKind::lite,
+                .next_sequence = SequenceNumber {701}},
+            ack_payload));
+        runtime->process_packet(
+            {.kind = PacketKind::control,
+                .control = {.type = ControlType::acknowledgement},
+                .payload = ack_payload},
+            peer_endpoint);
+        REQUIRE(runtime->wait_for_send_drain(0ms));
+
+        REQUIRE_EQ(srt_close(handle), 0);
+        REQUIRE_EQ(registry.state(handle), SRTS_CLOSING);
+        REQUIRE(!has_shutdown(output));
+
+        const auto before = std::chrono::steady_clock::now();
+        REQUIRE_EQ(srt_cleanup(), 0);
+        const auto elapsed = std::chrono::steady_clock::now() - before;
+        REQUIRE(elapsed >= 120ms);
+        REQUIRE(elapsed < 2000ms);
+        REQUIRE(has_shutdown(output));
+        {
+            std::lock_guard lock(record->mutex);
+            REQUIRE_EQ(record->state, SRTS_CLOSED);
+        }
+        REQUIRE_EQ(deferred_close_usage_for_testing()[0], 0U);
+        REQUIRE_EQ(deferred_close_usage_for_testing()[1], 0U);
+    }
+
+    // 2. A stalled Live close gets only the shared cleanup budget. A stalled
+    //    File close gives final cleanup no reason to wait.
+    for (const auto type : {SRTT_LIVE, SRTT_FILE}) {
+        REQUIRE_EQ(srt_startup(), 0);
+        SocketOptions options;
+        REQUIRE_EQ(options.set(SocketOption::transmission_type,
+                       static_cast<std::int64_t>(type == SRTT_LIVE
+                               ? TransmissionType::live
+                               : TransmissionType::file)),
+            Error::none);
+        const auto channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams output;
+        channel->set_send_hook_for_testing(capture_datagram, &output);
+        const auto runtime = std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = channel,
+                .peer = peer_endpoint,
+                .peer_socket_id = 921U,
+                .initial_sequence = SequenceNumber {800},
+                .flow_window_packets = 256,
+                .options = options,
+                .origin = ConnectionRuntime::Clock::now(),
+            });
+        const SRTSOCKET handle = registry.create();
+        REQUIRE(handle != SRT_INVALID_SOCK);
+        const auto record = registry.find(handle);
+        REQUIRE(record != nullptr);
+        {
+            std::lock_guard lock(record->mutex);
+            record->state = SRTS_CONNECTED;
+            record->channel = channel;
+            record->runtime = runtime;
+            record->public_options.transmission_type = type;
+            record->public_options.send_synchronous = false;
+            record->public_options.linger_enabled = true;
+            record->public_options.linger_seconds = 3;
+        }
+        REQUIRE(channel->register_connection(
+            static_cast<std::uint32_t>(handle), runtime));
+        const std::array payload {std::byte {'a'}, std::byte {'b'}};
+        const auto queued = type == SRTT_LIVE
+            ? runtime->queue_message(payload, 0, true, false, -1)
+            : runtime->queue_stream(payload, false, -1);
+        REQUIRE_EQ(queued.status, MessageIoStatus::success);
+
+        REQUIRE_EQ(srt_close(handle), 0);
+        REQUIRE_EQ(registry.state(handle), SRTS_CLOSING);
+
+        const auto before = std::chrono::steady_clock::now();
+        REQUIRE_EQ(srt_cleanup(), 0);
+        const auto elapsed = std::chrono::steady_clock::now() - before;
+        if (type == SRTT_LIVE) {
+            REQUIRE(elapsed >= 400ms);
+            REQUIRE(elapsed < 2000ms);
+        } else {
+            REQUIRE(elapsed < 400ms);
+        }
+        REQUIRE(has_shutdown(output));
+        {
+            std::lock_guard lock(record->mutex);
+            REQUIRE_EQ(record->state, SRTS_CLOSED);
+        }
+        REQUIRE_EQ(deferred_close_usage_for_testing()[0], 0U);
+        REQUIRE_EQ(deferred_close_usage_for_testing()[1], 0U);
+    }
+
+    // 3. Closing an unclosed same-process peer during srt_cleanup() wakes a
+    //    lingering sender immediately via peer SHUTDOWN without stalling for
+    //    the full linger window.
+    {
+        REQUIRE_EQ(srt_startup(), 0);
+        const auto sender_channel = std::make_shared<DatagramChannel>();
+        CapturedDatagrams sender_output;
+        sender_channel->set_send_hook_for_testing(
+            capture_datagram, &sender_output);
+        const auto sender_runtime = std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = sender_channel,
+                .peer = peer_endpoint,
+                .peer_socket_id = 922U,
+                .initial_sequence = SequenceNumber {900},
+                .flow_window_packets = 256,
+                .origin = ConnectionRuntime::Clock::now(),
+            });
+
+        struct ShutdownBridge {
+            std::weak_ptr<ConnectionRuntime> target;
+            Ipv4Endpoint source {};
+        } bridge {sender_runtime, peer_endpoint};
+        const auto peer_channel = std::make_shared<DatagramChannel>();
+        peer_channel->set_send_hook_for_testing(
+            [](std::span<const std::byte> bytes, Ipv4Endpoint,
+                void* context) noexcept -> UdpIoResult {
+                const auto* current =
+                    static_cast<const ShutdownBridge*>(context);
+                if (const auto target = current->target.lock()) {
+                    if (const auto decoded = decode_packet(bytes)) {
+                        target->process_packet(decoded.packet, current->source);
+                    }
+                }
+                return {.bytes_transferred = bytes.size()};
+            },
+            &bridge);
+        const auto peer_runtime = std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = peer_channel,
+                .peer = Ipv4Endpoint {{192, 0, 2, 91}, 20'091},
+                .peer_socket_id = 923U,
+                .initial_sequence = SequenceNumber {900},
+                .flow_window_packets = 256,
+                .origin = ConnectionRuntime::Clock::now(),
+            });
+
+        const SRTSOCKET sender_handle = registry.create();
+        const SRTSOCKET peer_handle = registry.create();
+        REQUIRE(sender_handle != SRT_INVALID_SOCK);
+        REQUIRE(peer_handle != SRT_INVALID_SOCK);
+        const auto sender_record = registry.find(sender_handle);
+        const auto peer_record = registry.find(peer_handle);
+        REQUIRE(sender_record != nullptr && peer_record != nullptr);
+        {
+            std::lock_guard lock(sender_record->mutex);
+            sender_record->state = SRTS_CONNECTED;
+            sender_record->channel = sender_channel;
+            sender_record->runtime = sender_runtime;
+            sender_record->public_options.transmission_type = SRTT_LIVE;
+            sender_record->public_options.send_synchronous = false;
+            sender_record->public_options.linger_enabled = true;
+            sender_record->public_options.linger_seconds = 5;
+        }
+        {
+            std::lock_guard lock(peer_record->mutex);
+            peer_record->state = SRTS_CONNECTED;
+            peer_record->channel = peer_channel;
+            peer_record->runtime = peer_runtime;
+            peer_record->public_options.transmission_type = SRTT_LIVE;
+        }
+        REQUIRE(sender_channel->register_connection(
+            static_cast<std::uint32_t>(sender_handle), sender_runtime));
+        REQUIRE(peer_channel->register_connection(
+            static_cast<std::uint32_t>(peer_handle), peer_runtime));
+
+        const std::array payload {std::byte {'w'}, std::byte {'k'}};
+        REQUIRE_EQ(
+            sender_runtime->queue_message(payload, 0, true, false, -1).status,
+            MessageIoStatus::success);
+        REQUIRE_EQ(srt_close(sender_handle), 0);
+        REQUIRE_EQ(registry.state(sender_handle), SRTS_CLOSING);
+
+        const auto before = std::chrono::steady_clock::now();
+        REQUIRE_EQ(srt_cleanup(), 0);
+        const auto elapsed = std::chrono::steady_clock::now() - before;
+        REQUIRE(elapsed < 400ms);
+        {
+            std::lock_guard lock(sender_record->mutex);
+            REQUIRE_EQ(sender_record->state, SRTS_CLOSED);
+        }
+        {
+            std::lock_guard lock(peer_record->mutex);
+            REQUIRE_EQ(peer_record->state, SRTS_CLOSED);
+        }
+        REQUIRE_EQ(deferred_close_usage_for_testing()[0], 0U);
+        REQUIRE_EQ(deferred_close_usage_for_testing()[1], 0U);
+    }
+}
+
 #ifndef _WIN32
 TEST(compat_file_destination_preserves_character_device_output)
 {

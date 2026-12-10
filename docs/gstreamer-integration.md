@@ -9,8 +9,9 @@ The current namespaced installation keeps `librobotweax-srt` and its headers
 separate from Haivision's `libsrt`. The opt-in `srt.pc` selects those Robotweax
 paths without renaming or replacing a system library.
 
-The initial qualification covers IPv4 Live/Message streaming, AES-CTR,
-Caller/Listener roles, and controlled application shutdown. Immediate sender
+The qualification covers IPv4 Live/Message streaming, AES-CTR,
+Caller/Listener roles, Rendezvous (self and cross-Haivision), and controlled
+application shutdown. Immediate sender
 teardown is **not** a lossless end-of-stream mechanism; see the shutdown
 boundary below before using this profile for finite media transfers.
 
@@ -131,7 +132,9 @@ builds FFmpeg against Robotweax, and invokes the installed-API test driver.
 It exercises:
 
 - Robotweax to Robotweax and both directions with Haivision, with either
-  source or sink listening, in cleartext and AES-CTR with a 128-bit key;
+  source or sink listening, plus Rendezvous mode across Robotweax-to-Robotweax,
+  Robotweax-to-Haivision, and Haivision-to-Robotweax, in cleartext and AES-CTR
+  with a 128-bit key;
 - byte-for-byte MPEG-TS comparison, including its final payload;
 - FFmpeg to GStreamer and GStreamer to FFmpeg, checking the extracted MPEG-2
   elementary stream in cleartext and AES-CTR;
@@ -167,7 +170,7 @@ Logs and plugin descriptions are retained under the qualification directory's
 build logs as an artifact. The harness returns nonzero for any failed required
 case and its result is included in the required CI gate.
 
-IPv6, Rendezvous, FEC, connection groups, AES-GCM properties, impaired-network
+IPv6, FEC, connection groups, AES-GCM properties, impaired-network
 and long-duration tests, and Windows packaging require separate qualification.
 The baseline does not infer their GStreamer support from the core SRT tests.
 

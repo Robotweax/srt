@@ -45,8 +45,15 @@ required CI job uses an Apple Silicon macOS runner and uploads only text
 diagnostics. It does not assemble or distribute a binary package.
 
 The scope is IPv4 loopback, AES-CTR with a 128-bit key, MPEG-TS, moving video,
-non-silent audio, OpenGL rendering, and clean shutdown. Only the required OBS
-module/renderer targets are built; the unrelated Metal renderer is not part of
-this profile. It does not qualify the OBS Qt frontend,
-physical-network reliability, hardware encoders, Rendezvous, IPv6, AES-GCM,
-performance, quantitative A/V sync, or a distributable macOS application.
+non-silent audio, OpenGL rendering, and clean shutdown. `tests/obs/run_macos_smoke.py`
+covers all four Caller/Listener combinations (native SRT output as Caller and
+Listener plus FFmpeg media source as Caller and Listener; the two newly added
+Listener combinations are unit-tested and pending macOS CI runner execution).
+Only the required OBS module/renderer targets are built; the unrelated Metal
+renderer is not part of this profile. It does not qualify the OBS Qt frontend,
+physical-network reliability, hardware encoders, Rendezvous (single-host
+Rendezvous requires two distinct IPv4 loopback addresses on one port due to
+upstream OBS `32.2.2` `obs-ffmpeg-srt.h:511` ignoring parsed `localport`,
+which returns `EADDRNOTAVAIL` on stock macOS without root `ifconfig lo0 alias`),
+IPv6, AES-GCM, performance, quantitative A/V sync, or a distributable macOS
+application.
