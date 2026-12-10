@@ -1105,7 +1105,8 @@ private:
         std::span<const std::byte> bytes) const noexcept;
     std::optional<std::uint64_t> last_acp1_handshake_replay_;
     [[nodiscard]] bool submit_datagram(std::span<const std::byte> bytes,
-        DatagramCompletion completion, std::uint64_t now) noexcept;
+        DatagramCompletion completion, std::uint64_t now,
+        bool writer_may_enter = false) noexcept;
     [[nodiscard]] bool complete_datagram(std::span<const std::byte> bytes,
         const DatagramCompletion& completion, std::uint64_t now) noexcept;
     [[nodiscard]] bool flush_pending_datagrams(std::uint64_t now) noexcept;
@@ -1144,7 +1145,7 @@ private:
 #endif
     [[nodiscard]] UdpIoResult send_budgeted_datagram(DatagramChannel&,
         std::span<const std::byte>, const DatagramCompletion&,
-        bool& budget_wait) noexcept;
+        bool& budget_wait, bool writer_may_enter = false) noexcept;
     [[nodiscard]] bool current_group_datagram(
         const DatagramCompletion&) const noexcept;
     [[nodiscard]] bool hold_group_budget_datagram(
@@ -1274,9 +1275,49 @@ private:
     void service_standby_rtt(std::uint64_t now) noexcept;
     void receive_standby_rtt(const PacketView&, std::uint64_t ingress) noexcept;
     [[nodiscard]] bool send_standby_rtt(const StandbyRttMessage&) noexcept;
-    mutable ::robotweax::srt::compat::lks::Mutex<
-        ::robotweax::srt::compat::lks::Kind::runtime>
-        mutex_;
+    // Protocol operations remain ordered across an in-flight DATA submission.
+    // The application writer and send-buffer status need only the state lock.
+    struct ConnectionMutex {
+        std::mutex protocol;
+        lks::Mutex<lks::Kind::runtime> state;
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+        void (*contention_hook)(void*) noexcept = nullptr;
+        void* contention_context = nullptr;
+#endif
+        void lock()
+        {
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+            if (contention_hook != nullptr) {
+                if (!protocol.try_lock()) {
+                    contention_hook(contention_context);
+                    protocol.lock();
+                }
+                state.lock();
+                return;
+            }
+#endif
+            protocol.lock();
+            state.lock();
+        }
+        void unlock()
+        {
+            state.unlock();
+            protocol.unlock();
+        }
+        bool try_lock()
+        {
+            if (!protocol.try_lock())
+                return false;
+            if (state.try_lock())
+                return true;
+            protocol.unlock();
+            return false;
+        }
+    };
+#ifdef ROBOTWEAX_SRT_PROTOCOL_LOCK_TEST_HOOK
+    friend struct ProtocolLockTestAccess;
+#endif
+    mutable ConnectionMutex mutex_;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     std::shared_ptr<const hybrid::Conclusions> hybrid_conclusions_;
     std::uint32_t hybrid_local_socket_id_ = 0;
@@ -1291,8 +1332,8 @@ private:
     std::uint64_t hybrid_membership_loss_at_ = 0;
     [[nodiscard]] bool hybrid_observation_current() const noexcept;
 #endif
-    ::robotweax::srt::compat::lks::ConditionVariable receive_ready_;
-    ::robotweax::srt::compat::lks::ConditionVariable send_ready_;
+    std::condition_variable_any receive_ready_;
+    std::condition_variable_any send_ready_;
     std::weak_ptr<DatagramChannel> channel_;
     DatagramChannel* const channel_raw_ = nullptr;
     DatagramChannel* active_channel_ = nullptr;
