@@ -462,6 +462,17 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
             ? std::optional<std::uint32_t> {replay_first->value()}
             : std::nullopt;
     }
+    for (const auto& member : members) {
+        if (member.terminal || member.runtime == nullptr) {
+            continue;
+        }
+        if ((member.id == active_id && member.generation == active_generation)
+            || (member.id == probe_id
+                && member.generation == probe_generation)) {
+            continue;
+        }
+        member.runtime->sync_backup_standby(acknowledged);
+    }
 }
 
 [[nodiscard]] MessageIoResult prepare_backup_member(

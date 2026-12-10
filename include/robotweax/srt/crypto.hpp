@@ -646,6 +646,19 @@ public:
     // the monotonic send-buffer sequence space. Repeated peeks are idempotent.
     [[nodiscard]] Error prepare_data_packet(
         std::uint64_t sequence_position) noexcept;
+    // Skipped sequence positions remaining before an idle path whose active
+    // key has already encrypted DATA should advance its anchor and service key
+    // rotation, or std::nullopt when no active key is in use or rotation is
+    // already waiting on peer acknowledgement past the refresh point.
+    [[nodiscard]] std::optional<std::uint64_t>
+    idle_skip_rotation_threshold() const noexcept;
+    // Account for sequence positions retired while this sender path was idle.
+    // Advances the active key's sequence count without counting encrypted
+    // overrun packets, switches to an acknowledged successor at the refresh
+    // boundary (clearing the anchor so the unused successor does not rotate
+    // while idle), and prepares rotation on entering pre-announcement.
+    [[nodiscard]] Error note_idle_sequence_skip(
+        std::uint64_t next_sequence_position) noexcept;
     [[nodiscard]] bool ready_to_send_data() const noexcept;
 
     [[nodiscard]] Error encrypt(

@@ -385,11 +385,16 @@ Error ReliabilitySession::skip_group_sequences(
             .last = next_sequence.advanced(SequenceNumber::mask),
         },
     };
+    const bool had_pending = send_buffer_.has_pending_drop_request();
     if (!send_buffer_.queue_range_drop_requests(skipped)) {
         return Error::buffer_too_small;
     }
     if (!send_buffer_.synchronize_empty(next_sequence)) {
         return Error::invalid_state;
+    }
+    if (!had_pending
+        && current.distance_from(peer_acknowledged_sequence_) > 0) {
+        peer_acknowledged_sequence_ = current;
     }
     prune_peer_window_sequence();
     return Error::none;
@@ -416,6 +421,7 @@ Error ReliabilitySession::retire_group_prefix(
             .last = confirmed_sequence.advanced(SequenceNumber::mask),
         },
     };
+    const bool had_pending = send_buffer_.has_pending_drop_request();
     if (!send_buffer_.queue_range_drop_requests(retired)) {
         return Error::buffer_too_small;
     }
@@ -424,6 +430,12 @@ Error ReliabilitySession::retire_group_prefix(
     (void)send_buffer_.acknowledge_before(current);
     if (!send_buffer_.synchronize_empty(confirmed_sequence)) {
         return Error::invalid_state;
+    }
+    // Keep the peer-ack floor inside the current sequence epoch across
+    // repeated idle retirements (past 2^30 / 2^31 rollover) without
+    // suppressing any still-queued or newly-queued DROPREQ range.
+    if (!had_pending && first.distance_from(peer_acknowledged_sequence_) > 0) {
+        peer_acknowledged_sequence_ = first;
     }
     prune_peer_window_sequence();
     return Error::none;

@@ -1061,6 +1061,63 @@ TEST(
     REQUIRE_EQ(session.send_buffer().size(), 0U);
 }
 
+TEST(
+    session_group_confirmed_prefix_retirement_emits_drop_requests_across_rollover)
+{
+    const SequenceNumber initial {10};
+    ReliabilitySession session {{
+        .local_initial_sequence = initial,
+        .peer_initial_sequence = SequenceNumber {20},
+        .peer_socket_id = 7,
+        .send_capacity_packets = 8,
+        .receive_capacity_packets = 8,
+        .maximum_payload_size = 16,
+    }};
+    // Advance in 2^28 steps across both 2^30 half-space and full 2^31 rollover
+    // with zero per-member ACKs arriving while idle: every step must emit its
+    // exact DROPREQ range without peer_acknowledged_sequence_ wrapping negative.
+    constexpr std::uint32_t step_packets = 1U << 28U;
+    SequenceNumber cursor = initial;
+    bool wrapped = false;
+    for (int step = 0; step < 10; ++step) {
+        const SequenceNumber next = cursor.advanced(step_packets);
+        if (next.value() < cursor.value()) {
+            wrapped = true;
+        }
+        REQUIRE_EQ(session.retire_group_prefix(next), Error::none);
+        const auto drops = session.take_pending_drop_requests();
+        REQUIRE_EQ(drops.size, 1U);
+        REQUIRE_EQ(drops.values[0].drop.message_number, 0U);
+        REQUIRE_EQ(drops.values[0].drop.sequences.first, cursor);
+        REQUIRE_EQ(drops.values[0].drop.sequences.last,
+            next.advanced(SequenceNumber::mask));
+        cursor = next;
+    }
+    REQUIRE(wrapped);
+
+    // After rollover, queueing DATA and receiving a peer ACK must advance the
+    // send buffer and peer ACK floor cleanly.
+    const std::array<std::byte, 4> payload {};
+    REQUIRE_EQ(
+        session.queue_group_message(payload, cursor, 1U, PacketTimestamp {1}),
+        Error::none);
+    const auto data = session.next_data_packet();
+    REQUIRE(data.has_value());
+    REQUIRE_EQ(data->header.sequence, cursor);
+
+    std::array<std::byte, 4> ack_payload {};
+    REQUIRE(encode_acknowledgement_payload(
+        {.kind = AcknowledgementKind::lite, .next_sequence = cursor.next()},
+        ack_payload));
+    PacketView ack;
+    ack.kind = PacketKind::control;
+    ack.control.type = ControlType::acknowledgement;
+    ack.payload = ack_payload;
+    REQUIRE(session.receive(ack, 100U));
+    REQUIRE_EQ(session.send_buffer().size(), 0U);
+    REQUIRE_EQ(session.send_buffer().first_sequence(), cursor.next());
+}
+
 TEST(session_live_drop_request_retains_received_and_in_flight_solo_packets)
 {
     ReliabilitySession receiver {{

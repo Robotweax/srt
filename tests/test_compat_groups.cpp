@@ -12,6 +12,7 @@
 #include "compat/transport_runtime.hpp"
 #include "robotweax/srt/codec.hpp"
 #include "robotweax/srt/control.hpp"
+#include "robotweax/srt/crypto.hpp"
 #include "srt/srt.h"
 
 #include <algorithm>
@@ -9780,4 +9781,510 @@ TEST(compat_group_io_snapshot_buffer_move_and_truncate_preserve_invariants)
     REQUIRE_EQ(small.size(), 0U);
     REQUIRE_EQ(moved.size(), 1U);
     REQUIRE_EQ(moved.view()[0], 42);
+}
+
+TEST(compat_backup_idle_standby_survives_quarter_space_and_rollover)
+{
+    using robotweax::srt::ControlType;
+    using robotweax::srt::PacketKind;
+
+    CapturedGroupDatagrams standby_captured;
+    BackupProbeDecisionFixture f {20, 10, true, 60};
+    constexpr std::uint64_t interval = 60'000;
+    f.clock.channel->set_send_hook_for_testing(
+        capture_group_datagram, &standby_captured);
+
+    // 1. Primary sends and acknowledges one initial packet.
+    f.send();
+    deliver_lite_ack(f.original_runtime, f.initial.advanced(1U));
+
+    // 2. Advance primary across both the 2^29 DROPREQ horizon and full 2^31
+    //    sequence rollover (10 steps of 2^28 = 2,684,354,560 > 2^31) in
+    //    confirmed steps while standby remains idle.
+    constexpr std::uint32_t step_packets = 1U << 28U;
+    SequenceNumber cursor = f.initial.advanced(1U);
+    bool saw_rollover = false;
+    std::size_t standby_drops = 0;
+    std::size_t standby_data_while_idle = 0;
+    for (int step = 0; step < 10; ++step) {
+        const SequenceNumber next_cursor = cursor.advanced(step_packets);
+        if (next_cursor.value() < cursor.value()) {
+            saw_rollover = true;
+        }
+        cursor = next_cursor;
+        REQUIRE_EQ(f.original_runtime->retire_group_prefix(cursor).status,
+            robotweax::srt::compat::MessageIoStatus::success);
+        {
+            std::lock_guard lock(f.record->mutex);
+            f.record->next_send_sequence = cursor.value();
+            f.record->replay_first_sequence.reset();
+        }
+        f.record->replay_history.acknowledge_before(cursor);
+
+        // Send and confirm one live packet on primary so acknowledge_backup_replay
+        // observes the confirmed step and advances idle standby incrementally.
+        constexpr char payload[] = "issue-609-rollover-step";
+        SRT_MSGCTRL ctrl = srt_msgctrl_default;
+        REQUIRE_EQ(srt_sendmsg2(f.group, payload,
+                       static_cast<int>(sizeof(payload)), &ctrl),
+            static_cast<int>(sizeof(payload)));
+        REQUIRE_EQ(ctrl.pktseq, static_cast<std::int32_t>(cursor.value()));
+        cursor = cursor.next();
+        deliver_lite_ack(f.original_runtime, cursor);
+
+        // Keep standby alive, trigger acknowledge_backup_replay() on the next
+        // send, and inspect standby's emitted datagrams (process_packet on
+        // respond() also flushes queued DROPREQs).
+        (void)take_group_datagrams(standby_captured);
+        f.respond(f.candidate_runtime);
+        SRT_MSGCTRL ctrl_ack = srt_msgctrl_default;
+        REQUIRE_EQ(srt_sendmsg2(f.group, payload,
+                       static_cast<int>(sizeof(payload)), &ctrl_ack),
+            static_cast<int>(sizeof(payload)));
+        REQUIRE_EQ(ctrl_ack.pktseq, static_cast<std::int32_t>(cursor.value()));
+        cursor = cursor.next();
+        deliver_lite_ack(f.original_runtime, cursor);
+
+        (void)f.candidate_runtime->poll();
+        for (const auto& raw : take_group_datagrams(standby_captured)) {
+            const auto dec = robotweax::srt::decode_packet(raw);
+            REQUIRE(dec);
+            if (dec.packet.kind == PacketKind::data) {
+                ++standby_data_while_idle;
+            } else if (dec.packet.control.type == ControlType::drop_request) {
+                ++standby_drops;
+            }
+        }
+        REQUIRE_EQ(f.candidate_runtime->sender_buffer_status().packets, 0U);
+        const std::int32_t lag = cursor.distance_from(
+            f.candidate_runtime->response_health().next_send_sequence);
+        REQUIRE(lag >= 0);
+        REQUIRE(lag < static_cast<std::int32_t>(1U << 23U));
+    }
+    REQUIRE(saw_rollover);
+    REQUIRE(standby_drops >= 10U);
+    REQUIRE_EQ(standby_data_while_idle, 0U);
+
+    // 3. Primary goes silent past stability interval and then times out from
+    //    peer idle while standby remains healthy: failover must succeed cleanly.
+    constexpr char failover_payload[] = "issue-609-failover-ok";
+    SRT_MSGCTRL ctrl_unacked = srt_msgctrl_default;
+    REQUIRE_EQ(srt_sendmsg2(f.group, failover_payload,
+                   static_cast<int>(sizeof(failover_payload)), &ctrl_unacked),
+        static_cast<int>(sizeof(failover_payload)));
+    f.clock.now_microseconds += interval + 1U;
+    f.respond(f.candidate_runtime);
+    SRT_MSGCTRL ctrl_probe = srt_msgctrl_default;
+    REQUIRE_EQ(srt_sendmsg2(f.group, failover_payload,
+                   static_cast<int>(sizeof(failover_payload)), &ctrl_probe),
+        static_cast<int>(sizeof(failover_payload)));
+    REQUIRE(f.candidate_runtime->sender_buffer_status().packets > 0U);
+
+    // Primary times out completely; standby carries subsequent sends with zero error.
+    f.clock.now_microseconds += 6'000'000U;
+    f.respond(f.candidate_runtime);
+    (void)f.original_runtime->poll();
+    SRT_MSGCTRL ctrl_after = srt_msgctrl_default;
+    REQUIRE_EQ(srt_sendmsg2(f.group, failover_payload,
+                   static_cast<int>(sizeof(failover_payload)), &ctrl_after),
+        static_cast<int>(sizeof(failover_payload)));
+    REQUIRE(f.candidate_runtime->sender_buffer_status().packets > 0U);
+}
+
+TEST(
+    compat_backup_encrypted_failback_standby_rotates_proactively_without_failover_pause)
+{
+    using robotweax::srt::ControlType;
+    using robotweax::srt::CryptoConfiguration;
+    using robotweax::srt::CryptoMode;
+    using robotweax::srt::CryptoSession;
+    using robotweax::srt::EncryptionKey;
+    using robotweax::srt::Error;
+    using robotweax::srt::PacketKind;
+
+    auto make_established_crypto =
+        [](std::shared_ptr<CryptoSession>& sender,
+            std::unique_ptr<CryptoSession>& receiver) {
+            CryptoConfiguration cfg {
+                .passphrase = "issue-609-backup-standby-repro",
+                .mode = CryptoMode::aes_ctr,
+                .enable_aes_gcm = false,
+                .key_length = 16,
+                .refresh_rate_packets = 16,
+                .preannouncement_packets = 4,
+            };
+            sender = std::make_shared<CryptoSession>(cfg);
+            receiver = std::make_unique<CryptoSession>(cfg);
+            REQUIRE_EQ(sender->start_initiator(), Error::none);
+            REQUIRE_EQ(receiver->accept_key_material(
+                           sender->pending_key_material(), false),
+                Error::none);
+            REQUIRE_EQ(sender->acknowledge_key_material(
+                           receiver->key_material_response(), false),
+                Error::none);
+            REQUIRE(sender->ready_to_send_data());
+        };
+
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BACKUP);
+    REQUIRE(group != SRT_INVALID_SOCK);
+    const std::int32_t min_stable_ms = 60;
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_GROUPMINSTABLETIMEO, &min_stable_ms,
+                   sizeof(min_stable_ms)),
+        0);
+
+    auto group_record = GroupRegistry::instance().find(group);
+    REQUIRE(group_record != nullptr);
+    const SequenceNumber initial {group_record->initial_sequence};
+
+    TestClock primary_clock {.now_microseconds = 10'000,
+        .channel = std::make_shared<robotweax::srt::compat::DatagramChannel>(),
+        .peer_receive_delay_milliseconds = 60};
+    primary_clock.channel->set_send_hook_for_testing(
+        accept_test_datagram, nullptr);
+
+    CapturedGroupDatagrams standby_captured;
+    TestClock standby_clock {.now_microseconds = 10'000,
+        .channel = std::make_shared<robotweax::srt::compat::DatagramChannel>(),
+        .peer_receive_delay_milliseconds = 60};
+    standby_clock.channel->set_send_hook_for_testing(
+        capture_group_datagram, &standby_captured);
+
+    std::shared_ptr<CryptoSession> primary_crypto;
+    std::unique_ptr<CryptoSession> primary_peer_crypto;
+    make_established_crypto(primary_crypto, primary_peer_crypto);
+
+    std::shared_ptr<CryptoSession> standby_crypto;
+    std::unique_ptr<CryptoSession> standby_peer_crypto;
+    make_established_crypto(standby_crypto, standby_peer_crypto);
+
+    auto attach_encrypted = [&](SRTSOCKET sock, std::uint16_t weight,
+                                TestClock* clock,
+                                const std::shared_ptr<CryptoSession>& crypto) {
+        robotweax::srt::SocketOptions options;
+        REQUIRE_EQ(options.set(robotweax::srt::SocketOption::tsbpd_mode, 1),
+            Error::none);
+        REQUIRE_EQ(
+            options.set(
+                robotweax::srt::SocketOption::key_refresh_rate_packets, 16),
+            Error::none);
+        REQUIRE_EQ(
+            options.set(
+                robotweax::srt::SocketOption::key_preannouncement_packets, 4),
+            Error::none);
+        const IpEndpoint peer = IpEndpoint::loopback(9'000);
+        auto runtime = std::make_shared<ConnectionRuntime>(
+            ConnectionRuntime::Configuration {
+                .channel = std::weak_ptr {clock->channel},
+                .peer = peer,
+                .peer_socket_id = 77,
+                .initial_sequence = initial,
+                .peer_initial_sequence = initial,
+                .has_distinct_peer_initial_sequence = true,
+                .options = options,
+                .negotiated_options = {.receive_tsbpd = true,
+                    .receive_delay_milliseconds = 60,
+                    .peer_receive_delay_milliseconds = 60},
+                .origin = ConnectionRuntime::Clock::now(),
+                .handshake_arrival_microseconds = clock->now_microseconds,
+                .crypto = crypto,
+                .now_function = read_test_clock,
+                .now_context = clock,
+            });
+        sockaddr_storage peer_storage {};
+        auto& peer4 = reinterpret_cast<sockaddr_in&>(peer_storage);
+        peer4.sin_family = AF_INET;
+        peer4.sin_port = htons(peer.port);
+        peer4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        std::uint64_t group_gen = 0;
+        std::uint64_t member_gen = 0;
+        REQUIRE(GroupRegistry::instance().add_member(
+            group, sock, peer_storage, weight, sock, group_gen, member_gen));
+        const auto rec = SocketRegistry::instance().find(sock);
+        REQUIRE(rec != nullptr);
+        {
+            std::lock_guard lock(rec->mutex);
+            rec->state = SRTS_CONNECTED;
+            rec->runtime = runtime;
+            rec->group_id = group;
+            rec->group_generation = group_gen;
+            rec->member_generation = member_gen;
+            rec->group_type = SRT_GTYPE_BACKUP;
+            rec->group_weight = weight;
+        }
+        GroupRegistry::instance().update_member(
+            group, group_gen, sock, member_gen, SRTS_CONNECTED, SRT_SUCCESS);
+        GroupRegistry::instance().mark_opened(group, group_gen);
+        return runtime;
+    };
+
+    const SRTSOCKET primary = srt_create_socket();
+    const SRTSOCKET standby = srt_create_socket();
+    auto primary_runtime =
+        attach_encrypted(primary, 20, &primary_clock, primary_crypto);
+    auto standby_runtime =
+        attach_encrypted(standby, 10, &standby_clock, standby_crypto);
+
+    auto send_ack_only = [](const std::shared_ptr<ConnectionRuntime>& runtime,
+                             SequenceNumber next_seq) {
+        std::array<std::byte, 4> payload {};
+        const auto encoded = robotweax::srt::encode_acknowledgement_payload(
+            {.kind = robotweax::srt::AcknowledgementKind::lite,
+                .next_sequence = next_seq},
+            payload);
+        REQUIRE(encoded);
+        robotweax::srt::PacketView packet;
+        packet.kind = PacketKind::control;
+        packet.control.type = ControlType::acknowledgement;
+        packet.payload = std::span {payload}.first(encoded.bytes_written);
+        runtime->process_packet(packet, IpEndpoint::loopback(9'000));
+    };
+
+    constexpr char payload[] = "issue-609-bug2-encrypted-payload";
+    std::uint32_t sent = 0;
+    auto send_group = [&]() {
+        SRT_MSGCTRL ctrl = srt_msgctrl_default;
+        REQUIRE_EQ(srt_sendmsg2(group, payload,
+                       static_cast<int>(sizeof(payload)), &ctrl),
+            static_cast<int>(sizeof(payload)));
+        REQUIRE_EQ(ctrl.pktseq,
+            static_cast<std::int32_t>(initial.advanced(sent).value()));
+        ++sent;
+    };
+    auto advance_both = [&](std::uint64_t delta_us) {
+        primary_clock.now_microseconds += delta_us;
+        standby_clock.now_microseconds += delta_us;
+    };
+
+    // Phase 1: Initial failover onto standby so standby encrypts and transmits
+    // DATA under its initial even key, followed by normal failback to primary.
+    send_group();
+    advance_both(70'000);
+    send_group();
+    (void)standby_runtime->poll();
+    advance_both(5'000);
+    (void)standby_runtime->poll();
+    {
+        const auto pkts = take_group_datagrams(standby_captured);
+        std::size_t data_pkts = 0;
+        for (const auto& raw : pkts) {
+            const auto dec = robotweax::srt::decode_packet(raw);
+            REQUIRE(dec);
+            if (dec.packet.kind == PacketKind::data)
+                ++data_pkts;
+        }
+        REQUIRE(data_pkts >= 2U);
+    }
+    send_ack_only(standby_runtime, initial.advanced(sent));
+    advance_both(70'000);
+    send_group();
+    (void)standby_runtime->poll();
+    send_ack_only(standby_runtime, initial.advanced(sent));
+
+    // Primary recovers and reclaims authority.
+    advance_both(5'000);
+    send_group();
+    (void)standby_runtime->poll();
+    send_ack_only(standby_runtime, initial.advanced(sent));
+    deliver_lite_ack(primary_runtime, initial.advanced(sent));
+    advance_both(70'000);
+    send_group();
+    (void)standby_runtime->poll();
+    send_ack_only(standby_runtime, initial.advanced(sent));
+    deliver_lite_ack(primary_runtime, initial.advanced(sent));
+    {
+        std::lock_guard lock(group_record->mutex);
+        REQUIRE_EQ(group_record->active_send_member, primary);
+        REQUIRE_EQ(group_record->probe_send_member, SRT_INVALID_SOCK);
+    }
+    REQUIRE_EQ(standby_runtime->sender_buffer_status().packets, 0U);
+    REQUIRE_EQ(standby_crypto->active_sender_key(), EncryptionKey::even);
+
+    // Phase 2: Primary runs cleanly for 64 packets (4 * refresh_rate) while
+    // standby stays idle. Standby must proactively rotate ONCE to a fresh odd
+    // key, emit zero DATA while idle, and stop emitting further KMREQs once on
+    // the fresh unused key.
+    (void)take_group_datagrams(standby_captured);
+    std::size_t idle_data = 0;
+    std::size_t idle_drops = 0;
+    std::size_t idle_kmreqs = 0;
+    for (int i = 0; i < 64; ++i) {
+        advance_both(2'000);
+        send_group();
+        deliver_lite_ack(primary_runtime, initial.advanced(sent));
+        (void)standby_runtime->poll();
+        for (const auto& raw : take_group_datagrams(standby_captured)) {
+            const auto dec = robotweax::srt::decode_packet(raw);
+            REQUIRE(dec);
+            if (dec.packet.kind == PacketKind::data) {
+                ++idle_data;
+            } else if (dec.packet.control.type == ControlType::drop_request) {
+                ++idle_drops;
+            } else if (dec.packet.control.type == ControlType::user_defined
+                && dec.packet.control.subtype
+                    == robotweax::srt::key_material_request_subtype) {
+                ++idle_kmreqs;
+                REQUIRE_EQ(standby_peer_crypto->accept_key_material(
+                               dec.packet.payload, false),
+                    Error::none);
+                robotweax::srt::PacketView kmrsp_packet;
+                kmrsp_packet.kind = PacketKind::control;
+                kmrsp_packet.control.type = ControlType::user_defined;
+                kmrsp_packet.control.subtype =
+                    robotweax::srt::key_material_response_subtype;
+                kmrsp_packet.payload =
+                    standby_peer_crypto->key_material_response();
+                standby_runtime->process_packet(
+                    kmrsp_packet, IpEndpoint::loopback(9'000));
+            }
+        }
+    }
+    REQUIRE_EQ(idle_data, 0U);
+    REQUIRE_EQ(idle_kmreqs, 1U);
+    REQUIRE(idle_drops >= 2U);
+    REQUIRE_EQ(standby_runtime->sender_buffer_status().packets, 0U);
+    REQUIRE_EQ(standby_crypto->active_sender_key(), EncryptionKey::odd);
+    REQUIRE_EQ(standby_crypto->refresh_overrun_positions(), 0U);
+    REQUIRE(standby_crypto->ready_to_send_data());
+    REQUIRE_EQ(
+        standby_crypto->sender_state(), robotweax::srt::CryptoState::secured);
+
+    // Phase 3: Primary becomes unresponsive; failover returns to standby.
+    // Standby must emit encrypted failover DATA immediately with zero KMREQ
+    // pause and decrypt cleanly at the peer under the proactively rotated key.
+    (void)take_group_datagrams(standby_captured);
+    advance_both(5'000);
+    send_group();
+    advance_both(70'000);
+    send_group();
+    REQUIRE(standby_runtime->sender_buffer_status().packets > 0U);
+
+    (void)standby_runtime->poll();
+    const auto failover_pkts = take_group_datagrams(standby_captured);
+    std::size_t data_before_kmrsp = 0;
+    std::size_t kmreq_on_failover = 0;
+    for (const auto& raw : failover_pkts) {
+        const auto dec = robotweax::srt::decode_packet(raw);
+        REQUIRE(dec);
+        if (dec.packet.kind == PacketKind::data) {
+            ++data_before_kmrsp;
+            REQUIRE_EQ(dec.packet.data.encryption_key, EncryptionKey::odd);
+            std::array<std::byte, sizeof(payload)> plain {};
+            REQUIRE_EQ(dec.packet.payload.size(), sizeof(payload));
+            REQUIRE_EQ(
+                standby_peer_crypto->decrypt(dec.packet.data.encryption_key,
+                    dec.packet.data.sequence, dec.packet.payload, plain),
+                Error::none);
+            REQUIRE_EQ(std::memcmp(plain.data(), payload, sizeof(payload)), 0);
+        } else if (dec.packet.control.type == ControlType::user_defined
+            && dec.packet.control.subtype
+                == robotweax::srt::key_material_request_subtype) {
+            ++kmreq_on_failover;
+        }
+    }
+    REQUIRE(data_before_kmrsp >= 1U);
+    REQUIRE_EQ(kmreq_on_failover, 0U);
+    REQUIRE(standby_crypto->ready_to_send_data());
+    REQUIRE_EQ(
+        standby_crypto->sender_state(), robotweax::srt::CryptoState::secured);
+    REQUIRE_EQ(standby_crypto->refresh_overrun_positions(), 0U);
+
+    REQUIRE_EQ(srt_close(group), 0);
+}
+
+TEST(compat_backup_idle_standby_dropreq_does_not_disturb_primary_receiver)
+{
+    using robotweax::srt::ControlType;
+    using robotweax::srt::PacketKind;
+
+    const SRTSOCKET group = srt_create_group(SRT_GTYPE_BACKUP);
+    REQUIRE(group != SRT_INVALID_SOCK);
+    auto group_record = GroupRegistry::instance().find(group);
+    REQUIRE(group_record != nullptr);
+    const SequenceNumber initial {group_record->initial_sequence};
+
+    TestClock clock {.now_microseconds = 1'000'000,
+        .channel = std::make_shared<robotweax::srt::compat::DatagramChannel>(),
+        .peer_receive_delay_milliseconds = 0};
+    clock.channel->set_send_hook_for_testing(accept_test_datagram, nullptr);
+
+    const SRTSOCKET primary = srt_create_socket();
+    const SRTSOCKET standby = srt_create_socket();
+    auto primary_runtime =
+        attach_group_runtime(group, primary, initial.value(), 20, &clock);
+    auto standby_runtime =
+        attach_group_runtime(group, standby, initial.value(), 10, &clock);
+
+    auto deliver_data = [&](const std::shared_ptr<ConnectionRuntime>& runtime,
+                            std::uint32_t offset, const char* text) {
+        robotweax::srt::PacketView packet;
+        packet.kind = PacketKind::data;
+        packet.data.sequence = initial.advanced(offset);
+        packet.data.message_number = offset + 1U;
+        packet.data.boundary = robotweax::srt::MessageBoundary::solo;
+        packet.data.in_order = true;
+        packet.data.timestamp =
+            robotweax::srt::PacketTimestamp {1'000U + offset};
+        packet.payload = std::as_bytes(std::span {text, std::strlen(text)});
+        runtime->process_packet(packet, IpEndpoint::loopback(9'000));
+    };
+
+    // 1. Primary delivers 10 messages via group receive; idle standby's receive
+    //    floor is advanced behind the scenes by discard_received_before().
+    std::array<char, SRT_LIVE_DEF_PLSIZE> buf {};
+    for (std::uint32_t i = 0; i < 10U; ++i) {
+        deliver_data(primary_runtime, i, "primary-msg");
+        SRT_MSGCTRL ctrl = srt_msgctrl_default;
+        REQUIRE_EQ(srt_recvmsg2(
+                       group, buf.data(), static_cast<int>(buf.size()), &ctrl),
+            11);
+        REQUIRE_EQ(ctrl.pktseq,
+            static_cast<std::int32_t>(initial.advanced(i).value()));
+    }
+    REQUIRE_EQ(
+        standby_runtime->receive_floor_sequence(), initial.advanced(10U));
+
+    // 2. Idle standby receives an ordered DROPREQ covering already-delivered
+    //    sequences [initial, initial + 9]: must not break standby, drop primary
+    //    packets, or inflate pktRcvDropTotal on standby or group.
+    std::array<std::byte, 8> drop_payload {};
+    const auto encoded_drop = robotweax::srt::encode_drop_request_payload(
+        {.message_number = 0U,
+            .sequences = {.first = initial, .last = initial.advanced(9U)}},
+        drop_payload);
+    REQUIRE(encoded_drop);
+    robotweax::srt::PacketView drop_packet;
+    drop_packet.kind = PacketKind::control;
+    drop_packet.control.type = ControlType::drop_request;
+    drop_packet.control.type_specific = 0U;
+    drop_packet.payload =
+        std::span {drop_payload}.first(encoded_drop.bytes_written);
+    standby_runtime->process_packet(drop_packet, IpEndpoint::loopback(9'000));
+
+    SRT_TRACEBSTATS group_stats {};
+    REQUIRE_EQ(srt_bstats(group, &group_stats, 0), 0);
+    REQUIRE_EQ(group_stats.pktRcvDropTotal, 0);
+    SRT_TRACEBSTATS standby_stats {};
+    REQUIRE_EQ(srt_bstats(standby, &standby_stats, 0), 0);
+    REQUIRE_EQ(standby_stats.pktRcvDropTotal, 0);
+    REQUIRE_EQ(srt_getsockstate(standby), SRTS_CONNECTED);
+
+    // 3. Primary continues delivering cleanly, and subsequent failover DATA on
+    //    standby delivers seamlessly in sequence.
+    deliver_data(primary_runtime, 10U, "primary-10");
+    SRT_MSGCTRL ctrl10 = srt_msgctrl_default;
+    REQUIRE_EQ(
+        srt_recvmsg2(group, buf.data(), static_cast<int>(buf.size()), &ctrl10),
+        10);
+    REQUIRE_EQ(std::memcmp(buf.data(), "primary-10", 10), 0);
+
+    deliver_data(standby_runtime, 11U, "standby-11");
+    SRT_MSGCTRL ctrl11 = srt_msgctrl_default;
+    REQUIRE_EQ(
+        srt_recvmsg2(group, buf.data(), static_cast<int>(buf.size()), &ctrl11),
+        10);
+    REQUIRE_EQ(std::memcmp(buf.data(), "standby-11", 10), 0);
+
+    REQUIRE_EQ(srt_bstats(group, &group_stats, 0), 0);
+    REQUIRE_EQ(group_stats.pktRcvDropTotal, 0);
+    REQUIRE_EQ(srt_close(group), 0);
 }
