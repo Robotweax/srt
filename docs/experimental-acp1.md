@@ -157,6 +157,24 @@ one another; there is no forward secrecy. The existing 2048-iteration PBKDF is
 not a password-storage recommendation. Do not use this experimental design as
 a replacement for a reviewed network security layer.
 
+**Passphrase assumption.** Standalone ACP1 authenticates both peers and all
+runtime controls only as strongly as its shared secret. Its handshake proofs
+are derived from the passphrase through PBKDF2-HMAC-SHA1 with 2,048 iterations
+over public nonces. Anyone who records a single handshake can therefore test
+candidate passphrases offline. With a provisioned random secret of 128 bits or
+more (for example 32 random bytes encoded as 64 hex characters, which fits the
+10–80 byte passphrase limit), offline guessing is infeasible. With a
+human-chosen passphrase, offline guessing is a practical attack, and standalone
+ACP1 then gives no better assurance than that passphrase. Human-chosen
+passphrases remain accepted for compatibility but are not a supported
+production configuration. Deployments that need human-memorable credentials or
+per-peer identity should use pinned-key
+[peer authentication](peer-authentication.md) (`0x7f16`), where the passphrase
+enters only after pinned-key authentication and ephemeral ECDH. Operators
+enforce the entropy assumption through provisioning (such as per-stream
+passphrase generation and policy bounds) and not through the library, which
+cannot measure passphrase entropy.
+
 ## Session negotiation and key separation
 
 All integers are network order. The existing `0x7f10` CONFIG extension remains
@@ -229,8 +247,13 @@ info16     = ASCII("RWSRT-ACP1-1") || four zero bytes
 ```
 
 For version 4, `K_caller` means Initiator and `K_listener` means Responder.
-The last byte is the Expand block index. No additional Extract is performed;
-review of using the PBKDF output directly as PRK is explicitly outstanding.
+The last byte is the Expand block index. No additional Extract is performed:
+under [RFC 5869 §§3.3–3.4](https://www.rfc-editor.org/rfc/rfc5869), using the
+32-byte PBKDF2 output directly as the `HKDF-Expand` PRK is suitable when the
+passphrase carries at least 128 bits of provisioned randomness (spreading
+uniform entropy across all 32 bytes), whereas an extra `HKDF-Extract` cannot
+increase the entropy of a human-chosen passphrase. External audit review of
+using the PBKDF2 output directly as PRK remains tracked for graduation.
 The direction keys are separate from DATA keys and from the root used by
 handshake/KM/FEC domains. They remain fixed for the connection lifetime and are
 securely erased with the session. Each new connection derives new keys from
