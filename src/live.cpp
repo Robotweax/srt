@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace robotweax::srt {
 namespace {
@@ -202,8 +203,33 @@ DriftSampler::DriftSampler(std::size_t samples_per_window,
 {
 }
 
-DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds) noexcept
+bool DriftSampler::TimedSample::compressed_to(TimedSample last) const noexcept
 {
+    if (last.source_microseconds <= source_microseconds
+        || last.drift_microseconds >= drift_microseconds) {
+        return false;
+    }
+    // The drift decrease is exactly how much shorter the arrival span is.
+    // Subtract as unsigned after ordering the signed endpoints.
+    const auto compression = static_cast<std::uint64_t>(drift_microseconds)
+        - static_cast<std::uint64_t>(last.drift_microseconds);
+    return compression > (last.source_microseconds - source_microseconds) / 8U;
+}
+
+DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds,
+    std::optional<std::uint64_t> source_microseconds) noexcept
+{
+    if (source_microseconds.has_value()) {
+        const TimedSample sample {*source_microseconds, drift_microseconds};
+        if (!first_timed_sample_) {
+            first_timed_sample_ = sample;
+        }
+        if (!midpoint_timed_sample_
+            && samples_ >= (samples_per_window_ - 1U) / 2U) {
+            midpoint_timed_sample_ = sample;
+        }
+        last_timed_sample_ = sample;
+    }
     if (lowest_count_ < reference_rank_
         || drift_microseconds < lowest_[lowest_count_ - 1U]) {
         std::size_t position = lowest_count_ < reference_rank_
@@ -224,10 +250,25 @@ DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds) noexcept
     samples_ = 0;
     lowest_count_ = 0;
 
+    const auto first = std::exchange(first_timed_sample_, std::nullopt);
+    const auto midpoint = std::exchange(midpoint_timed_sample_, std::nullopt);
+    if (first && midpoint && first->compressed_to(last_timed_sample_)
+        && midpoint->compressed_to(last_timed_sample_)) {
+        previous_window_microseconds_.reset();
+        return {
+            .window_complete = true,
+            .residual_drift_microseconds = residual_drift_microseconds_,
+            .window_discarded = true,
+        };
+    }
+
     const auto previous = previous_window_microseconds_;
     previous_window_microseconds_ = observed;
     if (!previous) {
-        return {.window_complete = true};
+        return {
+            .window_complete = true,
+            .residual_drift_microseconds = residual_drift_microseconds_,
+        };
     }
 
     // A rise is credible only if it persists into the next window.

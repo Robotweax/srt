@@ -90,6 +90,8 @@ struct DriftUpdate {
     bool window_complete = false;
     std::int64_t correction_microseconds = 0;
     std::int64_t residual_drift_microseconds = 0;
+    // The window caught up on a backlog and was not used (see DriftSampler).
+    bool window_discarded = false;
 };
 
 // Estimates receiver clock drift from (arrival - expected arrival) samples.
@@ -112,6 +114,12 @@ struct DriftUpdate {
 //   needs two windows of evidence, so one fully delayed window cannot
 //   change the phase target when the clock is stable.
 //
+// - Catch-up compresses the arrival span relative to the source span.
+//   Discard a window only when the compression exceeds an eighth both over
+//   the whole window and in its latter half. This keeps windows whose later
+//   samples recovered after a short stall. A discard clears the consecutive
+//   window evidence and preserves the established reference and correction.
+//
 // No RTT term is applied. The RTT measured on a live connection includes
 // both ends' ACK processing, which changes with load by milliseconds and
 // after a stall by seconds; half of such a change is not a path change. A
@@ -129,8 +137,11 @@ public:
         std::int64_t deadband_microseconds =
             default_deadband_microseconds) noexcept;
     // `drift_microseconds` is the local arrival minus the arrival the
-    // handshake mapping expects.
-    [[nodiscard]] DriftUpdate observe(std::int64_t drift_microseconds) noexcept;
+    // handshake mapping expects. `source_microseconds`, the sample's
+    // unwrapped source time, lets the sampler discard catch-up windows.
+    [[nodiscard]] DriftUpdate observe(std::int64_t drift_microseconds,
+        std::optional<std::uint64_t> source_microseconds =
+            std::nullopt) noexcept;
     [[nodiscard]] std::int64_t residual_drift_microseconds() const noexcept
     {
         return residual_drift_microseconds_;
@@ -143,6 +154,13 @@ public:
 private:
     static constexpr std::size_t maximum_reference_rank = 16;
 
+    struct TimedSample {
+        std::uint64_t source_microseconds = 0;
+        std::int64_t drift_microseconds = 0;
+
+        [[nodiscard]] bool compressed_to(TimedSample last) const noexcept;
+    };
+
     std::size_t samples_per_window_ = 1000;
     std::int64_t maximum_correction_microseconds_ = 5'000;
     std::int64_t deadband_microseconds_ = default_deadband_microseconds;
@@ -151,6 +169,9 @@ private:
     // The reference_rank_ smallest samples of the current window, ascending.
     std::array<std::int64_t, maximum_reference_rank> lowest_ {};
     std::size_t lowest_count_ = 0;
+    std::optional<TimedSample> first_timed_sample_;
+    std::optional<TimedSample> midpoint_timed_sample_;
+    TimedSample last_timed_sample_;
     std::optional<std::int64_t> previous_window_microseconds_;
     std::int64_t reference_microseconds_ = 0;
     std::int64_t estimated_drift_microseconds_ = 0;

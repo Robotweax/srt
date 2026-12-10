@@ -2,6 +2,9 @@
 
 #include "robotweax/srt/live.hpp"
 
+#include <algorithm>
+#include <utility>
+
 using namespace robotweax::srt;
 
 TEST(arrival_rate_estimator_reports_ack_rate_fields)
@@ -286,4 +289,128 @@ TEST(drift_sampler_corrects_a_lasting_path_delay_change_once)
     }
     REQUIRE_EQ(corrections, 1U);
     REQUIRE_EQ(total, 3'000);
+}
+
+TEST(drift_sampler_discards_windows_caught_up_on_a_backlog)
+{
+    // A 7 s receiver stall at 2.2 ms spacing (D-013 S2b C4c): about 3,200
+    // packets wait in the socket and are dispatched within a few ms. Every
+    // sample of three whole windows is late, so the lower envelope is late.
+    const auto run = [](bool with_source_time) {
+        DriftSampler sampler;
+        std::size_t corrections = 0;
+        std::size_t discarded = 0;
+        constexpr std::uint64_t spacing = 2'200;
+        constexpr std::uint64_t stall_start = 1'500;
+        constexpr std::uint64_t stall_packets = 3'200;
+        const std::uint64_t resume = (stall_start + stall_packets) * spacing;
+        for (std::uint64_t index = 0; index < 9'000; ++index) {
+            const std::uint64_t source = index * spacing;
+            std::int64_t sample =
+                400 + static_cast<std::int64_t>(index % 7) * 50;
+            if (index >= stall_start && index < stall_start + stall_packets) {
+                // Dispatched at the resume, 4 us apart.
+                const std::uint64_t arrival =
+                    resume + (index - stall_start) * 4;
+                sample += static_cast<std::int64_t>(arrival)
+                    - static_cast<std::int64_t>(source);
+            }
+            const auto update = with_source_time
+                ? sampler.observe(sample, source)
+                : sampler.observe(sample);
+            corrections += update.correction_microseconds != 0 ? 1U : 0U;
+            discarded += update.window_discarded ? 1U : 0U;
+        }
+        return std::pair {corrections, discarded};
+    };
+    const auto [guarded, discarded] = run(true);
+    REQUIRE_EQ(guarded, 0U);
+    REQUIRE(discarded >= 3U);
+    // Without source times the catch-up windows pass as two windows of
+    // evidence and move the clock by the 5 ms bound.
+    REQUIRE(run(false).first != 0U);
+}
+
+TEST(drift_sampler_keeps_windows_with_real_drift_and_idle_gaps)
+{
+    // 100 ppm drift and a 3 s sender idle gap (no samples) inside a window
+    // change the spans by far less than an eighth.
+    DriftSampler sampler;
+    std::int64_t total = 0;
+    std::uint64_t source = 0;
+    for (std::uint64_t index = 0; index < 12'000; ++index) {
+        source += index == 5'500U ? 3'000'000U : 2'200U;
+        const auto drift = static_cast<std::int64_t>(source / 10'000U);
+        const auto update = sampler.observe(400 + drift, source);
+        REQUIRE(!update.window_discarded);
+        total += update.correction_microseconds;
+    }
+    REQUIRE(total > 2'000);
+}
+
+TEST(drift_sampler_keeps_recovered_windows_after_short_stalls)
+{
+    DriftSampler sampler;
+    constexpr std::int64_t spacing = 500;
+    constexpr std::int64_t window_samples = 1'000;
+    std::int64_t correction = 0;
+    for (std::int64_t window = 0; window < 60; ++window) {
+        const auto start = window * window_samples * spacing;
+        for (std::int64_t index = 0; index < window_samples; ++index) {
+            const auto source = start + index * spacing;
+            const auto punctual = source + 400 + source / 10'000;
+            // After a 100 ms stall, queued samples are dispatched 4 us
+            // apart until the receiver catches up. The later samples still
+            // measure the real 100 ppm clock drift.
+            const auto arrival = window < 2
+                ? punctual
+                : std::max(
+                      punctual, start + 100'400 + start / 10'000 + index * 4);
+            const auto update = sampler.observe(
+                arrival - source, static_cast<std::uint64_t>(source));
+            REQUIRE(!update.window_discarded);
+            correction += update.correction_microseconds;
+        }
+    }
+    REQUIRE(correction > 2'000);
+}
+
+TEST(drift_sampler_discard_breaks_consecutive_window_evidence)
+{
+    DriftSampler sampler {4};
+    constexpr std::int64_t spacing = 10'000;
+    std::int64_t source = 0;
+    const auto observe_window = [&](std::int64_t offset, bool backlog = false) {
+        DriftUpdate update;
+        for (std::int64_t index = 0; index < 4; ++index) {
+            const auto sample =
+                backlog ? offset + (3 - index) * (spacing - 10) : offset;
+            update =
+                sampler.observe(sample, static_cast<std::uint64_t>(source));
+            source += spacing;
+        }
+        REQUIRE(update.window_complete);
+        return update;
+    };
+
+    observe_window(400);
+    observe_window(400);
+    REQUIRE(sampler.has_reference());
+    observe_window(1'400);
+    REQUIRE_EQ(observe_window(1'400).correction_microseconds, 1'000);
+    observe_window(1'500);
+    REQUIRE_EQ(observe_window(1'500).residual_drift_microseconds, 100);
+    REQUIRE_EQ(observe_window(8'400).correction_microseconds, 0);
+
+    const auto discarded = observe_window(1'400, true);
+    REQUIRE(discarded.window_discarded);
+    REQUIRE_EQ(discarded.residual_drift_microseconds, 100);
+    REQUIRE(sampler.has_reference());
+
+    const auto isolated = observe_window(8'400);
+    REQUIRE_EQ(isolated.correction_microseconds, 0);
+    REQUIRE_EQ(isolated.residual_drift_microseconds, 100);
+    REQUIRE_EQ(observe_window(1'400).correction_microseconds, 0);
+    REQUIRE_EQ(observe_window(8'400).correction_microseconds, 0);
+    REQUIRE_EQ(observe_window(8'400).correction_microseconds, 5'000);
 }
