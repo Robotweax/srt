@@ -114,13 +114,11 @@ struct DriftUpdate {
 //   needs two windows of evidence, so one fully delayed window cannot
 //   change the phase target when the clock is stable.
 //
-// - A window whose arrivals span clearly less time than its source
-//   timestamps (by more than an eighth) was caught up on a backlog: after
-//   a receiver stall, or a sender burst of old packets. When a backlog is
-//   longer than a window, every sample in it is late and the lower envelope
-//   is late too. Such a window is discarded: it neither sets the reference
-//   nor counts as evidence. Real drift changes the spans by parts per
-//   million.
+// - Catch-up compresses the arrival span relative to the source span.
+//   Discard a window only when the compression exceeds an eighth both over
+//   the whole window and in its latter half. This keeps windows whose later
+//   samples recovered after a short stall. A discard clears the consecutive
+//   window evidence and preserves the established reference and correction.
 //
 // No RTT term is applied. The RTT measured on a live connection includes
 // both ends' ACK processing, which changes with load by milliseconds and
@@ -156,6 +154,13 @@ public:
 private:
     static constexpr std::size_t maximum_reference_rank = 16;
 
+    struct TimedSample {
+        std::uint64_t source_microseconds = 0;
+        std::int64_t drift_microseconds = 0;
+
+        [[nodiscard]] bool compressed_to(TimedSample last) const noexcept;
+    };
+
     std::size_t samples_per_window_ = 1000;
     std::int64_t maximum_correction_microseconds_ = 5'000;
     std::int64_t deadband_microseconds_ = default_deadband_microseconds;
@@ -164,11 +169,9 @@ private:
     // The reference_rank_ smallest samples of the current window, ascending.
     std::array<std::int64_t, maximum_reference_rank> lowest_ {};
     std::size_t lowest_count_ = 0;
-    // First and last sample of the current window that carried a source time.
-    std::optional<std::uint64_t> first_source_microseconds_;
-    std::int64_t first_drift_microseconds_ = 0;
-    std::uint64_t last_source_microseconds_ = 0;
-    std::int64_t last_drift_microseconds_ = 0;
+    std::optional<TimedSample> first_timed_sample_;
+    std::optional<TimedSample> midpoint_timed_sample_;
+    TimedSample last_timed_sample_;
     std::optional<std::int64_t> previous_window_microseconds_;
     std::int64_t reference_microseconds_ = 0;
     std::int64_t estimated_drift_microseconds_ = 0;

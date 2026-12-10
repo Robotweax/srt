@@ -203,16 +203,32 @@ DriftSampler::DriftSampler(std::size_t samples_per_window,
 {
 }
 
+bool DriftSampler::TimedSample::compressed_to(TimedSample last) const noexcept
+{
+    if (last.source_microseconds <= source_microseconds
+        || last.drift_microseconds >= drift_microseconds) {
+        return false;
+    }
+    // The drift decrease is exactly how much shorter the arrival span is.
+    // Subtract as unsigned after ordering the signed endpoints.
+    const auto compression = static_cast<std::uint64_t>(drift_microseconds)
+        - static_cast<std::uint64_t>(last.drift_microseconds);
+    return compression > (last.source_microseconds - source_microseconds) / 8U;
+}
+
 DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds,
     std::optional<std::uint64_t> source_microseconds) noexcept
 {
     if (source_microseconds.has_value()) {
-        if (!first_source_microseconds_.has_value()) {
-            first_source_microseconds_ = source_microseconds;
-            first_drift_microseconds_ = drift_microseconds;
+        const TimedSample sample {*source_microseconds, drift_microseconds};
+        if (!first_timed_sample_) {
+            first_timed_sample_ = sample;
         }
-        last_source_microseconds_ = *source_microseconds;
-        last_drift_microseconds_ = drift_microseconds;
+        if (!midpoint_timed_sample_
+            && samples_ >= (samples_per_window_ - 1U) / 2U) {
+            midpoint_timed_sample_ = sample;
+        }
+        last_timed_sample_ = sample;
     }
     if (lowest_count_ < reference_rank_
         || drift_microseconds < lowest_[lowest_count_ - 1U]) {
@@ -234,27 +250,25 @@ DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds,
     samples_ = 0;
     lowest_count_ = 0;
 
-    // arrival span = source span + (last drift - first drift).
-    const auto first_source =
-        std::exchange(first_source_microseconds_, std::nullopt);
-    if (first_source.has_value() && last_source_microseconds_ > *first_source) {
-        const auto source_span = static_cast<std::int64_t>(
-            last_source_microseconds_ - *first_source);
-        const std::int64_t arrival_span =
-            source_span + last_drift_microseconds_ - first_drift_microseconds_;
-        if (arrival_span < source_span - source_span / 8) {
-            return {
-                .window_complete = true,
-                .residual_drift_microseconds = residual_drift_microseconds_,
-                .window_discarded = true,
-            };
-        }
+    const auto first = std::exchange(first_timed_sample_, std::nullopt);
+    const auto midpoint = std::exchange(midpoint_timed_sample_, std::nullopt);
+    if (first && midpoint && first->compressed_to(last_timed_sample_)
+        && midpoint->compressed_to(last_timed_sample_)) {
+        previous_window_microseconds_.reset();
+        return {
+            .window_complete = true,
+            .residual_drift_microseconds = residual_drift_microseconds_,
+            .window_discarded = true,
+        };
     }
 
     const auto previous = previous_window_microseconds_;
     previous_window_microseconds_ = observed;
     if (!previous) {
-        return {.window_complete = true};
+        return {
+            .window_complete = true,
+            .residual_drift_microseconds = residual_drift_microseconds_,
+        };
     }
 
     // A rise is credible only if it persists into the next window.

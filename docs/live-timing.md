@@ -249,16 +249,16 @@ process stall arrives seconds late. None of it is drift, so the estimator:
 - summarises each window of 1000 samples by its lower envelope (about the
   first percentile), which late samples cannot raise while the window still
   holds punctual packets;
-- takes the lower envelope of the first two completed windows as its reference.
-  A delay confined to one startup window leaves the reference unchanged;
+- takes the lower envelope of the first two consecutive usable windows as
+  its reference. A delay confined to one startup window leaves the reference
+  unchanged;
 - uses the lower of two consecutive window envelopes to estimate changes.
   A rise must persist across two windows before it can steer the clock;
-- discards a window whose arrivals span more than an eighth less time than
-  its source timestamps. Such a window was caught up on a backlog, after a
-  receiver stall or a sender burst of old packets. A backlog longer than a
-  window makes every sample in it late, including the lower envelope, and a
-  stall of a few seconds fills several windows. A discarded window neither
-  sets the reference nor counts as evidence; and
+- discards a window when its arrivals span more than an eighth less time than
+  its source timestamps, both across the full window and in its latter half.
+  A short stall can compress the full span while leaving usable samples once
+  dispatch recovers. A discard clears the previous-window evidence. The
+  established reference and correction continue to apply.
 - corrects changes relative to the reference once the remaining error exceeds
   250 µs. A smaller error is withheld, not discarded.
 
