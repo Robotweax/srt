@@ -158,6 +158,10 @@ For upgrades from 0.1, see the [0.2 migration guide](migration-0.2.md).
 
 ## Ecosystem build profiles
 
+For the consolidated 0.4.0 wire-interoperability and direct-replacement table
+across protocol implementations, media servers, applications, and language
+bindings, see the [Interoperability matrix](interoperability-matrix.md).
+
 These 0.2.5 source-build profiles use the existing upstream SRT interfaces.
 They qualify only the pinned, adapted builds and the cases below, not arbitrary
 installed binaries. See [0.2.5 release acceptance](release-notes-0.2.5.md#qualification-limits-and-release-acceptance).
