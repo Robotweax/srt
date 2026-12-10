@@ -254,6 +254,7 @@ public:
         for (;;) {
             DeferredClose close;
             bool found = false;
+            bool became_empty = false;
             {
                 std::lock_guard lock(mutex_);
                 for (auto entry = closes_.begin();
@@ -265,6 +266,7 @@ public:
                         close = std::move(*entry);
                         closes_.erase(entry);
                         found = true;
+                        became_empty = closes_.empty();
                         break;
                     }
                 }
@@ -273,6 +275,9 @@ public:
                 return completed;
             }
             finish_close(std::move(close));
+            if (became_empty) {
+                changed_.notify_all();
+            }
             ++completed;
         }
     }
@@ -309,6 +314,28 @@ public:
             }
             finish_close(std::move(close));
         }
+    }
+
+    void drain_and_finish_all() noexcept
+    {
+        for (;;) {
+            (void)service(std::chrono::steady_clock::now());
+            std::unique_lock lock(mutex_);
+            if (closes_.empty() || stopping_) {
+                break;
+            }
+            auto next_wake =
+                std::chrono::steady_clock::now() + deferred_close_poll_interval;
+            for (const auto& entry : closes_) {
+                if (entry.deadline < next_wake) {
+                    next_wake = entry.deadline;
+                }
+            }
+            (void)changed_.wait_until(lock, next_wake, [this] {
+                return stopping_ || closes_.empty();
+            });
+        }
+        finish_all();
     }
 
     [[nodiscard]] bool set_limits_for_testing(
@@ -902,7 +929,7 @@ void SocketRegistry::close_failed(SRTSOCKET socket) noexcept
     shutdown_record(record, true, true);
 }
 
-void SocketRegistry::clear() noexcept
+void SocketRegistry::clear(bool wait_for_deferred_linger) noexcept
 {
     auto& close_manager = deferred_close_manager();
     close_manager.pause();
@@ -937,7 +964,11 @@ void SocketRegistry::clear() noexcept
             shutdown_record(entry.second, false, false);
         }
     }
-    close_manager.finish_all();
+    if (wait_for_deferred_linger) {
+        close_manager.drain_and_finish_all();
+    } else {
+        close_manager.finish_all();
+    }
     for (std::size_t i = 0; i < shard_count; ++i) {
         std::lock_guard lock(shards_[i].mutex);
         shards_[i].clearing = false;
@@ -1151,7 +1182,7 @@ void finish_runtime_cleanup() noexcept
         std::lock_guard lock(lifecycle.mutex);
     }
     GroupRegistry::instance().clear();
-    SocketRegistry::instance().clear();
+    SocketRegistry::instance().clear(true);
     stop_runtime_work_executor();
     stop_runtime_scheduler();
     clear_standby_rtt_service();
