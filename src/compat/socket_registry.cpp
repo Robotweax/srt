@@ -40,6 +40,9 @@ namespace {
 
 constexpr auto deferred_close_poll_interval =
     std::chrono::milliseconds{10};
+// Leave room for a 400 ms Live TSBPD tail and its playout grace without
+// making final cleanup depend on user-configured linger deadlines.
+constexpr auto cleanup_live_linger_budget = std::chrono::milliseconds {500};
 
 struct RuntimeLifecycle {
     ::robotweax::srt::compat::lks::Mutex<> mutex;
@@ -65,6 +68,7 @@ struct DeferredClose {
     std::shared_ptr<ConnectionRuntime> runtime;
     std::uint32_t protocol_socket_id = 0;
     std::chrono::steady_clock::time_point deadline{};
+    bool live_linger = false;
     bool retire_idle_channel = false;
     std::uint64_t close_generation = 0;
     RetiredGroupMemberStatistics group_statistics;
@@ -316,18 +320,27 @@ public:
         }
     }
 
-    void drain_and_finish_all() noexcept
+    void drain_live_and_finish_all() noexcept
     {
+        using Clock = std::chrono::steady_clock;
+        const auto cutoff = Clock::now() + cleanup_live_linger_budget;
         for (;;) {
-            (void)service(std::chrono::steady_clock::now());
+            const auto now = Clock::now();
+            if (now >= cutoff)
+                break;
+            (void)service(now);
             std::unique_lock lock(mutex_);
-            if (closes_.empty() || stopping_) {
+            if (stopping_
+                || std::none_of(closes_.begin(), closes_.end(),
+                    [](const DeferredClose& entry) {
+                        return entry.live_linger;
+                    })) {
                 break;
             }
             auto next_wake =
-                std::chrono::steady_clock::now() + deferred_close_poll_interval;
+                std::min(cutoff, now + deferred_close_poll_interval);
             for (const auto& entry : closes_) {
-                if (entry.deadline < next_wake) {
+                if (entry.live_linger && entry.deadline < next_wake) {
                     next_wake = entry.deadline;
                 }
             }
@@ -497,6 +510,7 @@ void shutdown_record(
 #endif
     bool synchronous_linger = false;
     bool asynchronous_linger = false;
+    bool live_linger = false;
     std::int32_t linger_seconds = 0;
     bool wait_only = false;
     {
@@ -515,6 +529,7 @@ void shutdown_record(
                 && !record->public_options.send_synchronous
                 && record->public_options.linger_enabled;
             linger_seconds = record->public_options.linger_seconds;
+            live_linger = record->public_options.transmission_type == SRTT_LIVE;
             // Publish a receive-only prefix before this socket disappears from
             // group resolution. The registry rechecks group/member generations;
             // no group metadata lock is held across the bounded runtime copy.
@@ -694,6 +709,7 @@ void shutdown_record(
             .protocol_socket_id = protocol_socket_id,
             .deadline = std::chrono::steady_clock::now()
                 + std::chrono::seconds {linger_seconds},
+            .live_linger = live_linger,
             .retire_idle_channel = broken_connection,
             .close_generation = close_generation,
             .group_statistics = group_statistics,
@@ -929,7 +945,7 @@ void SocketRegistry::close_failed(SRTSOCKET socket) noexcept
     shutdown_record(record, true, true);
 }
 
-void SocketRegistry::clear(bool wait_for_deferred_linger) noexcept
+void SocketRegistry::clear(bool drain_live_linger) noexcept
 {
     auto& close_manager = deferred_close_manager();
     close_manager.pause();
@@ -964,8 +980,8 @@ void SocketRegistry::clear(bool wait_for_deferred_linger) noexcept
             shutdown_record(entry.second, false, false);
         }
     }
-    if (wait_for_deferred_linger) {
-        close_manager.drain_and_finish_all();
+    if (drain_live_linger) {
+        close_manager.drain_live_and_finish_all();
     } else {
         close_manager.finish_all();
     }

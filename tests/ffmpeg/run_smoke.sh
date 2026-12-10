@@ -51,6 +51,9 @@ trap 'exit 143' TERM
 "$ffmpeg" -version >"$test_directory/ffmpeg-version.log" 2>&1
 if [[ -n "$reference_ffmpeg" ]]; then
     "$reference_ffmpeg" -version >"$test_directory/reference-ffmpeg-version.log" 2>&1
+    script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    python3 "$script_directory/../srt_provider.py" "$ffmpeg" "$reference_ffmpeg" \
+        | tee "$test_directory/srt-providers.log"
 fi
 
 fixture="$test_directory/fixture.ts"

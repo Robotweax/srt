@@ -1002,8 +1002,7 @@ TEST(compat_async_linger_bounds_count_and_payload_storage_and_releases_terminal)
     REQUIRE_EQ(deferred_close_usage_for_testing()[1], 0U);
 }
 
-TEST(
-    compat_runtime_cleanup_drains_deferred_async_linger_until_ready_or_deadline)
+TEST(compat_runtime_cleanup_bounds_deferred_live_linger)
 {
     using namespace std::chrono_literals;
     auto& registry = SocketRegistry::instance();
@@ -1095,13 +1094,15 @@ TEST(
         REQUIRE_EQ(deferred_close_usage_for_testing()[1], 0U);
     }
 
-    // 2. Unacknowledged non-blocking close is still bounded by its linger
-    //    deadline when srt_cleanup() runs without peer progress.
-    {
+    // 2. A stalled Live close gets only the shared cleanup budget. A stalled
+    //    File close gives final cleanup no reason to wait.
+    for (const auto type : {SRTT_LIVE, SRTT_FILE}) {
         REQUIRE_EQ(srt_startup(), 0);
-        SocketOptions file_options;
-        REQUIRE_EQ(file_options.set(SocketOption::transmission_type,
-                       static_cast<std::int64_t>(TransmissionType::file)),
+        SocketOptions options;
+        REQUIRE_EQ(options.set(SocketOption::transmission_type,
+                       static_cast<std::int64_t>(type == SRTT_LIVE
+                               ? TransmissionType::live
+                               : TransmissionType::file)),
             Error::none);
         const auto channel = std::make_shared<DatagramChannel>();
         CapturedDatagrams output;
@@ -1113,7 +1114,7 @@ TEST(
                 .peer_socket_id = 921U,
                 .initial_sequence = SequenceNumber {800},
                 .flow_window_packets = 256,
-                .options = file_options,
+                .options = options,
                 .origin = ConnectionRuntime::Clock::now(),
             });
         const SRTSOCKET handle = registry.create();
@@ -1125,16 +1126,18 @@ TEST(
             record->state = SRTS_CONNECTED;
             record->channel = channel;
             record->runtime = runtime;
-            record->public_options.transmission_type = SRTT_FILE;
+            record->public_options.transmission_type = type;
             record->public_options.send_synchronous = false;
             record->public_options.linger_enabled = true;
-            record->public_options.linger_seconds = 1;
+            record->public_options.linger_seconds = 3;
         }
         REQUIRE(channel->register_connection(
             static_cast<std::uint32_t>(handle), runtime));
         const std::array payload {std::byte {'a'}, std::byte {'b'}};
-        REQUIRE_EQ(runtime->queue_stream(payload, false, -1).status,
-            MessageIoStatus::success);
+        const auto queued = type == SRTT_LIVE
+            ? runtime->queue_message(payload, 0, true, false, -1)
+            : runtime->queue_stream(payload, false, -1);
+        REQUIRE_EQ(queued.status, MessageIoStatus::success);
 
         REQUIRE_EQ(srt_close(handle), 0);
         REQUIRE_EQ(registry.state(handle), SRTS_CLOSING);
@@ -1142,8 +1145,12 @@ TEST(
         const auto before = std::chrono::steady_clock::now();
         REQUIRE_EQ(srt_cleanup(), 0);
         const auto elapsed = std::chrono::steady_clock::now() - before;
-        REQUIRE(elapsed >= 850ms);
-        REQUIRE(elapsed < 3000ms);
+        if (type == SRTT_LIVE) {
+            REQUIRE(elapsed >= 400ms);
+            REQUIRE(elapsed < 2000ms);
+        } else {
+            REQUIRE(elapsed < 400ms);
+        }
         REQUIRE(has_shutdown(output));
         {
             std::lock_guard lock(record->mutex);
@@ -1158,10 +1165,6 @@ TEST(
     //    the full linger window.
     {
         REQUIRE_EQ(srt_startup(), 0);
-        SocketOptions file_options;
-        REQUIRE_EQ(file_options.set(SocketOption::transmission_type,
-                       static_cast<std::int64_t>(TransmissionType::file)),
-            Error::none);
         const auto sender_channel = std::make_shared<DatagramChannel>();
         CapturedDatagrams sender_output;
         sender_channel->set_send_hook_for_testing(
@@ -1173,7 +1176,6 @@ TEST(
                 .peer_socket_id = 922U,
                 .initial_sequence = SequenceNumber {900},
                 .flow_window_packets = 256,
-                .options = file_options,
                 .origin = ConnectionRuntime::Clock::now(),
             });
 
@@ -1202,7 +1204,6 @@ TEST(
                 .peer_socket_id = 923U,
                 .initial_sequence = SequenceNumber {900},
                 .flow_window_packets = 256,
-                .options = file_options,
                 .origin = ConnectionRuntime::Clock::now(),
             });
 
@@ -1218,7 +1219,7 @@ TEST(
             sender_record->state = SRTS_CONNECTED;
             sender_record->channel = sender_channel;
             sender_record->runtime = sender_runtime;
-            sender_record->public_options.transmission_type = SRTT_FILE;
+            sender_record->public_options.transmission_type = SRTT_LIVE;
             sender_record->public_options.send_synchronous = false;
             sender_record->public_options.linger_enabled = true;
             sender_record->public_options.linger_seconds = 5;
@@ -1228,7 +1229,7 @@ TEST(
             peer_record->state = SRTS_CONNECTED;
             peer_record->channel = peer_channel;
             peer_record->runtime = peer_runtime;
-            peer_record->public_options.transmission_type = SRTT_FILE;
+            peer_record->public_options.transmission_type = SRTT_LIVE;
         }
         REQUIRE(sender_channel->register_connection(
             static_cast<std::uint32_t>(sender_handle), sender_runtime));
@@ -1236,7 +1237,8 @@ TEST(
             static_cast<std::uint32_t>(peer_handle), peer_runtime));
 
         const std::array payload {std::byte {'w'}, std::byte {'k'}};
-        REQUIRE_EQ(sender_runtime->queue_stream(payload, false, -1).status,
+        REQUIRE_EQ(
+            sender_runtime->queue_message(payload, 0, true, false, -1).status,
             MessageIoStatus::success);
         REQUIRE_EQ(srt_close(sender_handle), 0);
         REQUIRE_EQ(registry.state(sender_handle), SRTS_CLOSING);
@@ -1244,7 +1246,7 @@ TEST(
         const auto before = std::chrono::steady_clock::now();
         REQUIRE_EQ(srt_cleanup(), 0);
         const auto elapsed = std::chrono::steady_clock::now() - before;
-        REQUIRE(elapsed < 1000ms);
+        REQUIRE(elapsed < 400ms);
         {
             std::lock_guard lock(sender_record->mutex);
             REQUIRE_EQ(sender_record->state, SRTS_CLOSED);

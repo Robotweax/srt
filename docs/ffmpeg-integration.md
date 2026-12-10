@@ -102,8 +102,9 @@ The automated smoke gate exercises:
 
 - FFmpeg caller and listener endpoints over IPv4 loopback in both directions
   (Caller sends to Listener and Listener sends to Caller);
-- optional cross-implementation mode when `run_smoke.sh` receives a second
-  reference FFmpeg binary covering all eight Caller/Listener combinations;
+- optional cross-implementation mode on Linux and macOS, where `run_smoke.sh`
+  verifies the Robotweax and Haivision SRT providers using the loader and
+  `nm` before running the eight Caller/Listener combinations;
 - Live/Message transport with a 1,316-byte MPEG-TS payload setting;
 - nonblocking SRT epoll readiness as used by libavformat;
 - an unencrypted transfer;
@@ -112,11 +113,10 @@ The automated smoke gate exercises:
 
 > **Non-blocking close and `SRTO_LINGER`:** FFmpeg's `libavformat/libsrt.c`
 > sets `SRTO_SNDSYN=0` and invokes `srt_close()` immediately followed by
-> `srt_cleanup()` on stream EOF. `srt_cleanup()` waits for deferred
-> non-blocking lingering sockets to complete Live TSBPD drain (up to their
-> configured `SRTO_LINGER` deadline) before emitting `UMSG_SHUTDOWN`, matching
-> blocking `srt_close()` behavior across `tests/ffmpeg/run_smoke.sh` (including
-> cross-Haivision `v1.5.7` runs).
+> `srt_cleanup()` on stream EOF. Final cleanup gives already-deferred Live
+> closes up to 500 ms in total, while respecting each socket's
+> `SRTO_LINGER` deadline. A stream whose tail needs more time can still lose
+> trailing data when the application shuts down.
 
 > **Upstream FFmpeg `3acec0a1` Rendezvous boundary:** `libavformat/libsrt.c`
 > at this pinned revision exposes no `localaddr`/`localport`/`adapter` URL

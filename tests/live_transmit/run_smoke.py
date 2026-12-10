@@ -12,6 +12,9 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tests'))
+from srt_provider import verify_pair
+
 PASSPHRASE = 'synthetic-local-test-only'
 
 
@@ -466,6 +469,8 @@ class Smoke:
 
     def run(self) -> None:
         version = self.version()
+        providers = (verify_pair(self.binary, self.reference_binary)
+                     if self.reference_binary is not None else [])
         self.case('always-control', enabled=False)
         self.case('arqfirst-clear-loss', drop=16)
         self.case('arqfirst-ctr-loss', encrypted=True, drop=16)
@@ -500,7 +505,8 @@ class Smoke:
                     sender_binary=self.reference_binary, receiver_binary=self.binary)
         negative = self.negative()
         (self.artifacts / 'results.json').write_text(json.dumps(
-            {'version': version, 'positive': self.results, 'negative': negative, 'passed': True},
+            {'version': version, 'providers': providers, 'positive': self.results,
+             'negative': negative, 'passed': True},
             indent=2) + '\n')
         print(f'PASS: {len(self.results)} payload cases; {len(negative)} invalid configurations rejected')
 

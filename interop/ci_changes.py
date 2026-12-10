@@ -925,6 +925,14 @@ def classify(
         return change_set
 
     for path in normalized_paths:
+        if path == "tests/srt_provider.py":
+            change_set.docs_only = False
+            change_set.code = True
+            change_set.python = True
+            change_set.live_transmit = True
+            change_set.live_transmit_macos_windows = True
+            change_set.ffmpeg = True
+            continue
         if path.startswith("tests/live_transmit/") or path == "interop/tests/test_live_transmit.py":
             change_set.docs_only = False
             change_set.documentation = True

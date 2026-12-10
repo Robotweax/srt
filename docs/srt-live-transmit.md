@@ -147,7 +147,7 @@ The harness sends 128 ordered, byte-identical 1,316-byte datagrams per case:
 | Listener sender | Reversed Caller/Listener roles, eight originals dropped |
 | Rendezvous clear | Receiver-first and sender-first loopback Rendezvous (without `arqfirst`) |
 | Rendezvous encrypted | AES-256-CTR Rendezvous with passphrase redaction check |
-| Cross-Haivision (optional `--reference-binary`) | All eight Caller/Listener orientations and all four Rendezvous combinations (cleartext and AES-256-CTR) against a pinned Haivision `srt-live-transmit` binary |
+| Cross-Haivision (optional `--reference-binary`, Linux and macOS) | All eight Caller/Listener orientations and all four Rendezvous combinations (cleartext and AES-256-CTR) against a pinned Haivision `srt-live-transmit` binary. The harness verifies both linked SRT providers using the loader and `nm` before accepting cross-implementation evidence. |
 
 It checks read-back policy, tail probe off, exact delivery, proxy drop counts
 and zero proxy queue overflow. Invalid configurations must fail promptly,

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -13,7 +14,7 @@ SMOKE = Path(__file__).resolve().parents[2] / "tests/ffmpeg/run_smoke.sh"
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX shell")
 class FFmpegSmokeCleanupTests(unittest.TestCase):
-    def run_smoke(self, *, fail=False, keep=False, with_reference=False):
+    def run_smoke(self, *, fail=False, keep=False, reference_provider=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -39,14 +40,29 @@ class FFmpegSmokeCleanupTests(unittest.TestCase):
         ffmpeg.write_text(fake_body, encoding="utf-8")
         ffmpeg.chmod(0o755)
         command = ["bash", str(SMOKE), str(ffmpeg)]
-        if with_reference:
-            reference = root / "reference-ffmpeg"
+        if reference_provider is not None:
+            reference = root / f"{reference_provider}-ffmpeg"
             reference.write_text(fake_body, encoding="utf-8")
             reference.chmod(0o755)
             command.append(str(reference))
         port_helper = root / "python3"
-        port_helper.write_text("#!/bin/sh\necho 9000\n", encoding="utf-8")
+        port_helper.write_text(
+            '#!/bin/sh\nif [ "$1" = -c ]; then echo 9000; exit 0; fi\n'
+            'exec "$TEST_PYTHON" "$@"\n',
+            encoding="utf-8",
+        )
         port_helper.chmod(0o755)
+        nm = root / "nm"
+        nm.write_text(
+            '#!/bin/sh\nfor image do :; done\n'
+            'echo "00000100 T srt_startup"\n'
+            'case "$image" in\n'
+            '  */haivision-ffmpeg) echo "00000200 T srt::setlogstream(std::ostream&)";;\n'
+            '  *) echo "00000200 T robotweax_srt_epoll_wake";;\n'
+            'esac\n',
+            encoding="utf-8",
+        )
+        nm.chmod(0o755)
         # Bound any watchdog child inherited by capture_output after its shell
         # is stopped. Real FFmpeg timing is covered by the integration job.
         sleep_helper = root / "sleep"
@@ -60,6 +76,7 @@ class FFmpegSmokeCleanupTests(unittest.TestCase):
         environment.update(
             TMPDIR=str(root),
             PATH=str(root) + os.pathsep + environment.get("PATH", ""),
+            TEST_PYTHON=sys.executable,
             ROBOTWEAX_FFMPEG_KEEP_ARTIFACTS="1" if keep else "0",
         )
         result = subprocess.run(
@@ -100,10 +117,11 @@ class FFmpegSmokeCleanupTests(unittest.TestCase):
             self.assertTrue((directories[0] / f"actual-{profile}.m2v").is_file(), profile)
 
     def test_optional_reference_binary_runs_cross_implementation_matrix(self):
-        result, directories = self.run_smoke(keep=True, with_reference=True)
+        result, directories = self.run_smoke(keep=True, reference_provider="haivision")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(directories), 1)
         self.assertTrue((directories[0] / "reference-ffmpeg-version.log").is_file())
+        self.assertIn("Haivision:", (directories[0] / "srt-providers.log").read_text())
         for profile in (
             "rw-caller-to-ref-listener-unencrypted",
             "rw-caller-to-ref-listener-aes-ctr",
@@ -115,6 +133,12 @@ class FFmpegSmokeCleanupTests(unittest.TestCase):
             "ref-listener-to-rw-caller-aes-ctr",
         ):
             self.assertTrue((directories[0] / f"actual-{profile}.m2v").is_file(), profile)
+
+    def test_reference_using_robotweax_fails_before_media_transfer(self):
+        result, directories = self.run_smoke(reference_provider="robotweax")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("expected Haivision SRT, found Robotweax", result.stderr)
+        self.assertFalse((directories[0] / "fixture.ts").exists())
 
 
 if __name__ == "__main__":
