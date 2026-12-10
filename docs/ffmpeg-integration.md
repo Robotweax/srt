@@ -117,6 +117,8 @@ The automated smoke gate exercises:
 > closes up to 500 ms in total, while respecting each socket's
 > `SRTO_LINGER` deadline. A stream whose tail needs more time can still lose
 > trailing data when the application shuts down.
+> This Live fixture compares the extracted video. File-mode byte completeness
+> requires separate qualification.
 
 > **Upstream FFmpeg `3acec0a1` Rendezvous boundary:** `libavformat/libsrt.c`
 > at this pinned revision exposes no `localaddr`/`localport`/`adapter` URL
