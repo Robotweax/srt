@@ -8,8 +8,8 @@
 #include <cstdint>
 
 // Test-only override for the PEERAUTH SRTO_KMREFRESHRATE floor (2^16).
-// Compiled only when ROBOTWEAX_SRT_BUILD_TESTS=ON and BUILD_SHARED_LIBS=OFF;
-// completely absent from non-test and installed libraries. Never installed.
+// Only robotweax_srt_tests compiles the override. The library always uses the
+// fixed floor, and this header is never installed.
 namespace robotweax::srt::peer_auth_test {
 
 // Zero keeps minimum_peer_auth_key_refresh_rate (65,536). A value in

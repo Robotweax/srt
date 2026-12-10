@@ -759,11 +759,13 @@ key that wraps the traffic keys inside it.
   direction: the initial setup wrap is generation `1`, rotations are generations
   `2..2^24`, and wrap/unwrap attempt `#(2^24 + 1)` fails closed with
   `Error::cryptographic_failure` before invoking AES Key Wrap/Unwrap and
-  terminates the connection cleanly. With `SRTO_KMREFRESHRATE >= 65,536`
-  (`2^16`) and `2^24` directional wraps, every continuous `PEERAUTH` connection
-  carries at least `2^40` packets (`>= 14 days` at 10 Gb/s, `>= 140 days` at
-  1 Gb/s, `>= 19 years` at 20 Mb/s; `>= 9.8 years` at 10 Gb/s under the default
-  `2^24` refresh rate). Idempotent cached KMREQ retries consume
+  terminates the connection cleanly. The sender prepares a successor key
+  before the refresh boundary. With timely acknowledgements and contiguous
+  DATA, a sending direction at the `2^16` refresh floor reaches its first
+  refused wrap after `2^40` sequence positions minus the effective
+  preannouncement interval. This models exhaustion of the wrap budget.
+  Connection duration depends on packet rate, and converting a bit rate to a
+  packet rate requires the packet size. Idempotent cached KMREQ retries consume
   zero wrap/unwrap budget at both peers. Every inbound `KMREQ` must pass the
   outer `0x7f05` gate (when `ACP1_CONTROLS` is active) and the inner `0x7f03`
   `key(4)` gate before unwrap; any `unwrap_key()` or post-unwrap validation

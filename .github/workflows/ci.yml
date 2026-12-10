@@ -2706,6 +2706,11 @@ jobs:
         run: |
           set -euo pipefail
           cmake --install build-experimental --prefix "$RUNNER_TEMP/exp-stage"
+          nm "$RUNNER_TEMP/exp-stage/lib/librobotweax-srt.a" > "$RUNNER_TEMP/exp-stage-symbols.txt"
+          if grep -Fq minimum_refresh_rate_override "$RUNNER_TEMP/exp-stage-symbols.txt"; then
+            echo "Installed PEERAUTH archive contains the test refresh override" >&2
+            exit 1
+          fi
           cmake -S tests/peer_authentication_peer -B "$RUNNER_TEMP/exp-peer" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/exp-stage" \
