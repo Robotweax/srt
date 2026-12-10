@@ -90,6 +90,8 @@ struct DriftUpdate {
     bool window_complete = false;
     std::int64_t correction_microseconds = 0;
     std::int64_t residual_drift_microseconds = 0;
+    // The window caught up on a backlog and was not used (see DriftSampler).
+    bool window_discarded = false;
 };
 
 // Estimates receiver clock drift from (arrival - expected arrival) samples.
@@ -112,6 +114,14 @@ struct DriftUpdate {
 //   needs two windows of evidence, so one fully delayed window cannot
 //   change the phase target when the clock is stable.
 //
+// - A window whose arrivals span clearly less time than its source
+//   timestamps (by more than an eighth) was caught up on a backlog: after
+//   a receiver stall, or a sender burst of old packets. When a backlog is
+//   longer than a window, every sample in it is late and the lower envelope
+//   is late too. Such a window is discarded: it neither sets the reference
+//   nor counts as evidence. Real drift changes the spans by parts per
+//   million.
+//
 // No RTT term is applied. The RTT measured on a live connection includes
 // both ends' ACK processing, which changes with load by milliseconds and
 // after a stall by seconds; half of such a change is not a path change. A
@@ -129,8 +139,11 @@ public:
         std::int64_t deadband_microseconds =
             default_deadband_microseconds) noexcept;
     // `drift_microseconds` is the local arrival minus the arrival the
-    // handshake mapping expects.
-    [[nodiscard]] DriftUpdate observe(std::int64_t drift_microseconds) noexcept;
+    // handshake mapping expects. `source_microseconds`, the sample's
+    // unwrapped source time, lets the sampler discard catch-up windows.
+    [[nodiscard]] DriftUpdate observe(std::int64_t drift_microseconds,
+        std::optional<std::uint64_t> source_microseconds =
+            std::nullopt) noexcept;
     [[nodiscard]] std::int64_t residual_drift_microseconds() const noexcept
     {
         return residual_drift_microseconds_;
@@ -151,6 +164,11 @@ private:
     // The reference_rank_ smallest samples of the current window, ascending.
     std::array<std::int64_t, maximum_reference_rank> lowest_ {};
     std::size_t lowest_count_ = 0;
+    // First and last sample of the current window that carried a source time.
+    std::optional<std::uint64_t> first_source_microseconds_;
+    std::int64_t first_drift_microseconds_ = 0;
+    std::uint64_t last_source_microseconds_ = 0;
+    std::int64_t last_drift_microseconds_ = 0;
     std::optional<std::int64_t> previous_window_microseconds_;
     std::int64_t reference_microseconds_ = 0;
     std::int64_t estimated_drift_microseconds_ = 0;

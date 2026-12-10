@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace robotweax::srt {
 namespace {
@@ -202,8 +203,17 @@ DriftSampler::DriftSampler(std::size_t samples_per_window,
 {
 }
 
-DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds) noexcept
+DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds,
+    std::optional<std::uint64_t> source_microseconds) noexcept
 {
+    if (source_microseconds.has_value()) {
+        if (!first_source_microseconds_.has_value()) {
+            first_source_microseconds_ = source_microseconds;
+            first_drift_microseconds_ = drift_microseconds;
+        }
+        last_source_microseconds_ = *source_microseconds;
+        last_drift_microseconds_ = drift_microseconds;
+    }
     if (lowest_count_ < reference_rank_
         || drift_microseconds < lowest_[lowest_count_ - 1U]) {
         std::size_t position = lowest_count_ < reference_rank_
@@ -223,6 +233,23 @@ DriftUpdate DriftSampler::observe(std::int64_t drift_microseconds) noexcept
     const std::int64_t observed = lowest_[lowest_count_ - 1U];
     samples_ = 0;
     lowest_count_ = 0;
+
+    // arrival span = source span + (last drift - first drift).
+    const auto first_source =
+        std::exchange(first_source_microseconds_, std::nullopt);
+    if (first_source.has_value() && last_source_microseconds_ > *first_source) {
+        const auto source_span = static_cast<std::int64_t>(
+            last_source_microseconds_ - *first_source);
+        const std::int64_t arrival_span =
+            source_span + last_drift_microseconds_ - first_drift_microseconds_;
+        if (arrival_span < source_span - source_span / 8) {
+            return {
+                .window_complete = true,
+                .residual_drift_microseconds = residual_drift_microseconds_,
+                .window_discarded = true,
+            };
+        }
+    }
 
     const auto previous = previous_window_microseconds_;
     previous_window_microseconds_ = observed;

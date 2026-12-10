@@ -252,7 +252,13 @@ process stall arrives seconds late. None of it is drift, so the estimator:
 - takes the lower envelope of the first two completed windows as its reference.
   A delay confined to one startup window leaves the reference unchanged;
 - uses the lower of two consecutive window envelopes to estimate changes.
-  A rise must persist across two windows before it can steer the clock; and
+  A rise must persist across two windows before it can steer the clock;
+- discards a window whose arrivals span more than an eighth less time than
+  its source timestamps. Such a window was caught up on a backlog, after a
+  receiver stall or a sender burst of old packets. A backlog longer than a
+  window makes every sample in it late, including the lower envelope, and a
+  stall of a few seconds fills several windows. A discarded window neither
+  sets the reference nor counts as evidence; and
 - corrects changes relative to the reference once the remaining error exceeds
   250 µs. A smaller error is withheld, not discarded.
 
@@ -267,6 +273,8 @@ isolated delayed window leaves the sender's timeline and the forwarded
 within the same bounds. Earlier versions averaged the samples from the handshake mapping:
 the first window moved the clock by the mean dispatch delay (about 0.15 to
 0.85 ms per relay hop on one Linux host) and a 3 s stall by up to 5 ms.
+Version 0.4.0 still moved it by up to 5 ms after a receiver stall longer than
+two windows (7 s at 2.2 ms packet spacing, about 1 s at 20 Mb/s).
 
 ## Connection Group time base
 

@@ -655,7 +655,8 @@ DriftUpdate TsbpdClock::observe_arrival(PacketTimestamp timestamp,
     const auto expected_arrival =
         time_base_microseconds_ + static_cast<std::int64_t>(unwrapped);
     const auto update = drift_sampler_.observe(
-        static_cast<std::int64_t>(arrival_microseconds) - expected_arrival);
+        static_cast<std::int64_t>(arrival_microseconds) - expected_arrival,
+        unwrapped);
     if (update.window_complete) {
         target_drift_microseconds_ += update.correction_microseconds;
     }

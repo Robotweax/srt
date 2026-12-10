@@ -4,6 +4,15 @@ All notable project changes are recorded in this file. Robotweax Transport uses
 semantic project versions independently from the compatible Haivision SRT API
 version returned by `srt_getversion()`.
 
+## Unreleased
+
+- Live: the TSBPD drift tracer discards a sample window that was caught up on
+  a backlog (arrivals spanning more than an eighth less time than the source
+  timestamps). After a receiver stall longer than two windows, about 7 s at
+  2.2 ms packet spacing or 1 s at 20 Mb/s, every sample of those windows is
+  late, and 0.4.0 still moved the delivery clock by up to 5 ms and back.
+  Relays forwarding `srctime` passed that on.
+
 ## 0.4.0 — Haivision 1.5.7 alignment, path MTU and transport fixes
 
 - The shared-library ABI moves to 0.4 because several API results changed to
