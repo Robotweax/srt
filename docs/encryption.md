@@ -212,10 +212,11 @@ creates the initial key; the responder installs and acknowledges it during the
 HSv5 exchange. Before sending DATA, each Robotweax endpoint generates an
 independent transmit key and confirms it using the existing runtime
 KMREQ/KMRSP exchange. Unless `SRTO_SENDER=1` is configured (or session
-authentication / a shared multicast transmit schedule is active), a
-receive-only endpoint defers transmitting that initial directional KMREQ until
-its first outbound DATA send. This lets a receive-only connection use the
-peer's handshake key without triggering a key change on a single-key-state
+authentication, peer authentication, or a shared multicast transmit schedule is
+active), a receive-only endpoint defers transmitting that initial directional
+KMREQ until its first outbound DATA send. `SRTO_SENDER` set on a listening
+socket is inherited by accepted sockets. This lets a receive-only connection use
+the peer's handshake key without triggering a key change on a single-key-state
 peer. The request uses the selector the handshake key leaves free (normally
 odd) and keeps the handshake salt. In default mode, the handshake key is
 retained for receiving DATA from a legacy peer. Later rotations proceed
@@ -224,10 +225,12 @@ independently in each direction.
 After an encrypted connection is established, `SRTO_RCVKMSTATE` can report
 `SECURED` while `SRTO_SNDKMSTATE` reports `SECURING`. With deferred key exchange,
 `SRTO_SNDKMSTATE` stays `SECURING` until the application queues outbound DATA
-and the peer confirms the initial directional key. Applications can start
-receiving with `SRTO_RCVKMSTATE=SECURED` and can queue outbound DATA while the
-send key is still `SECURING`. Queued DATA is released after the matching
-response. Lost key messages are retried without changing the pending key,
+and the peer confirms the initial directional key. Applications checking
+encryption readiness before sending should require
+`SRTO_RCVKMSTATE=SECURED` and accept either `SECURED` or `SECURING` for
+`SRTO_SNDKMSTATE` (or set `SRTO_SENDER=1` on both endpoints). Queued DATA is
+held until the peer confirms the key, with no plaintext fallback. Lost key
+messages are retried without changing the pending key,
 and stale handshake acknowledgements cannot release DATA. After the encrypted handshake succeeds, a key-control error cannot
 downgrade this confirmation phase to plaintext. Wire formats, public options,
 and the C ABI are unchanged; the extra key exchange can add startup latency.

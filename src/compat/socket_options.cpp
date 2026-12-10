@@ -138,6 +138,8 @@ template <typename Value>
         || option == SRTO_ROBOTWEAX_PEERAUTH_KEY
         || option == SRTO_ROBOTWEAX_PEERAUTH_TRUSTED
         || option == SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP
+        || option == SRTO_ROBOTWEAX_PEERAUTH_MODE
+        || option == SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1
 #endif
         || option == SRTO_ROBOTWEAX_ACP1_REQUIRED
         || option == SRTO_ROBOTWEAX_MCAST_GROUP
@@ -718,6 +720,29 @@ int get_socket_option(
 #else
         return unsupported_option();
 #endif
+    case SRTO_ROBOTWEAX_PEERAUTH_MODE:
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        return write_value(value, value_size,
+            static_cast<std::int32_t>(
+                socket.native_options.peer_authentication_mode()));
+#else
+        return unsupported_option();
+#endif
+    case SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS:
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (socket.state == SRTS_CONNECTING && socket.listen_callback_active
+            && socket.has_incoming_peer_authentication)
+            return write_value(
+                value, value_size, socket.incoming_peer_authentication_flags);
+#endif
+        return unsupported_option();
+    case SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1:
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        return write_value(value, value_size,
+            socket.native_options.peer_authentication_compat_no_acp1());
+#else
+        return unsupported_option();
+#endif
     case SRTO_ROBOTWEAX_PEERAUTH_KEY:
         return unsupported_option();
     case SRTO_ROBOTWEAX_ACP1_REQUIRED:
@@ -731,15 +756,10 @@ int get_socket_option(
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
         return write_value(value, value_size,
             socket.state == SRTS_CONNECTED && socket.runtime != nullptr
-                && !socket.runtime->terminal()
-                && socket.native_options.experimental_acp1()
-                && socket.crypto != nullptr
+                && !socket.runtime->terminal() && socket.crypto != nullptr
                 && socket.crypto->session_authentication() != nullptr
-                && socket.crypto->session_authentication()->ready()
-                && is_acp1_session_version(
-                    socket.crypto->session_authentication()
-                        ->parameters()
-                        .version));
+                && socket.crypto->session_authentication()
+                    ->acp1_controls_active());
 #else
         return unsupported_option();
 #endif
@@ -1823,8 +1843,13 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
                     && (options.group_connect
                         || socket.group_id != SRT_INVALID_SOCK)))
                 return invalid_parameter();
-            return set_native(socket.native_options,
-                SocketOption::peer_authentication_policy, parsed);
+            if (set_native(socket.native_options,
+                    SocketOption::peer_authentication_policy, parsed)
+                == SRT_ERROR)
+                return SRT_ERROR;
+            options.maximum_payload_size = static_cast<std::int32_t>(
+                socket.native_options.maximum_payload_size());
+            return 0;
         }
         const auto bytes = std::span {static_cast<const std::byte*>(value),
             static_cast<std::size_t>(value_size)};
@@ -1839,8 +1864,39 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
 #endif
     }
     case SRTO_ROBOTWEAX_PEERAUTH_OFFERED:
+    case SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS:
     case SRTO_ROBOTWEAX_PEERAUTH_PEER:
         return unsupported_option();
+    case SRTO_ROBOTWEAX_PEERAUTH_MODE: {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (socket.state == SRTS_CLOSING || socket.state == SRTS_CLOSED)
+            return unsupported_option();
+        std::int32_t parsed = 0;
+        if (!read_value(value, value_size, parsed) || options.group_connect
+            || socket.group_id != SRT_INVALID_SOCK)
+            return invalid_parameter();
+        return set_native(socket.native_options,
+            SocketOption::peer_authentication_mode, parsed);
+#else
+        return unsupported_option();
+#endif
+    }
+    case SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1: {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (socket.state == SRTS_CLOSING || socket.state == SRTS_CLOSED)
+            return unsupported_option();
+        bool parsed = false;
+        if (!read_boolean(value, value_size, parsed)
+            || (parsed
+                && (options.group_connect
+                    || socket.group_id != SRT_INVALID_SOCK)))
+            return invalid_parameter();
+        return set_native(socket.native_options,
+            SocketOption::peer_authentication_compat_no_acp1, parsed ? 1 : 0);
+#else
+        return unsupported_option();
+#endif
+    }
     case SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP: {
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         if (socket.state == SRTS_CLOSING || socket.state == SRTS_CLOSED) {

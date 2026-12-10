@@ -87,21 +87,65 @@ def port():
         return sock.getsockname()[1]
 
 
-def uri(number, mode, encrypted=False, *, ffmpeg=False, streamid="robotweax-test"):
+def port_pair():
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second,
+    ):
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        return first.getsockname()[1], second.getsockname()[1]
+
+
+def dual_loopback_port(first_host="127.0.0.1", second_host="127.0.0.2"):
+    for _ in range(64):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first:
+            first.bind((first_host, 0))
+            number = first.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
+                try:
+                    second.bind((second_host, number))
+                    return number
+                except OSError:
+                    continue
+    raise RuntimeError(
+        f"unable to allocate shared UDP port across {first_host} and {second_host}"
+    )
+
+
+def uri(
+    number,
+    mode,
+    encrypted=False,
+    *,
+    ffmpeg=False,
+    streamid="robotweax-test",
+    host="127.0.0.1",
+    local_host="127.0.0.1",
+    local_port=None,
+):
     query = f"mode={mode}&streamid={streamid}"
     if ffmpeg:
         query += (
             "&latency=80000&payload_size=1316&linger=2"
-            "&timeout=5000000&connect_timeout=1500"
+            "&timeout=5000000&connect_timeout=5000"
         )
         if mode == "listener":
             query += "&listen_timeout=5000000"
     else:
-        query += "&latency=80&payloadsize=1316&conntimeo=1500"
+        timeout_ms = 5000 if mode == "rendezvous" else 1500
+        query += f"&latency=80&payloadsize=1316&conntimeo={timeout_ms}"
+    if mode == "rendezvous":
+        if local_port is None:
+            raise ValueError("rendezvous mode requires local_port")
+        if ffmpeg:
+            query += f"&localip={local_host}&localport={local_port}"
+        else:
+            query += f"&localaddress={local_host}&localport={local_port}"
     if encrypted:
         # Public fixture secret, never a deployment credential.
         query += "&passphrase=robotweax-gstreamer-test&pbkeylen=16"
-    return f"srt://127.0.0.1:{number}?{query}"
+    return f"srt://{host}:{number}?{query}"
 
 
 @contextmanager
@@ -203,6 +247,14 @@ def pair(
                 if not ffmpeg_receiver:
                     release_sender(tx)
                 require_success(tx, label + " sender")
+
+
+def rendezvous_pair(sender, receiver, artifacts, label):
+    with process(*receiver, artifacts / f"{label}-receiver.log") as rx:
+        with process(*sender, artifacts / f"{label}-sender.log") as tx:
+            require_success(rx, label + " receiver")
+            release_sender(tx)
+            require_success(tx, label + " sender")
 
 
 def extract(ffmpeg, source, target):
@@ -319,6 +371,26 @@ def qualify(args, artifacts):
                 if received.read_bytes() != payload:
                     raise RuntimeError(f"{label}: MPEG-TS bytes differ")
                 print(f"PASS {label}", flush=True)
+            label = f"{route}-{'aes' if encrypted else 'clear'}-rendezvous"
+            tx_port, rx_port = port_pair()
+            received = artifacts / f"{label}.ts"
+            sender = gst_command(
+                tx,
+                True,
+                uri(rx_port, "rendezvous", encrypted, local_port=tx_port),
+                fixture,
+            )
+            receiver = gst_command(
+                rx,
+                False,
+                uri(tx_port, "rendezvous", encrypted, local_port=rx_port),
+                received,
+                len(payload),
+            )
+            rendezvous_pair(sender, receiver, artifacts, label)
+            if received.read_bytes() != payload:
+                raise RuntimeError(f"{label}: MPEG-TS bytes differ")
+            print(f"PASS {label}", flush=True)
 
     for sending in (False, True):
         for encrypted in (False, True):

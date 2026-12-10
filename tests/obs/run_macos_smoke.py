@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import re
@@ -42,9 +43,25 @@ def run(command: list[str], *, env: dict[str, str] | None = None) -> str:
 
 
 def port() -> int:
-    with socket.socket() as probe:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+def wait_listener(child: subprocess.Popen, number: int, seconds: int = 15) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError(f"OBS listener exited before binding port {number}")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", number))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    return
+                raise
+        time.sleep(0.05)
+    raise RuntimeError(f"OBS listener did not bind port {number} within {seconds}s")
 
 
 @contextmanager
@@ -387,6 +404,103 @@ def qualify(args: argparse.Namespace) -> None:
     require_provider(obs_log, args.srt_prefix, args.ffmpeg_prefix, ffmpeg_plugin)
     require_media(obs_log)
     print("PASS independent encrypted SRT peer into OBS FFmpeg source", flush=True)
+
+    # Native OBS SRT output (Listener) -> independent Haivision caller.
+    number = port()
+    output = artifacts / "native-listener.ts"
+    obs_log = artifacts / "native-listener-obs.log"
+    caller_log = artifacts / "native-listener-reference.log"
+    obs = [
+        str(peer),
+        str(build),
+        str(fixture),
+        f"srt://127.0.0.1:{number}?mode=listener",
+        "local",
+    ]
+    with process(obs, obs_log, env) as child:
+        until(child, obs_log, "READY")
+        wait_listener(child, number)
+        caller = [
+            str(reference),
+            "receive",
+            "caller",
+            str(number),
+            SECRET,
+            str(output),
+            str(reference_dylib),
+        ]
+        with process(caller, caller_log, reference_env) as receiver:
+            until(receiver, caller_log, "BYTES", 40)
+            if receiver.wait(timeout=5):
+                raise RuntimeError("reference caller receiver failed")
+        tell(child, "quit")
+        try:
+            exit_code = child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            sample_process(child, artifacts / "native-listener-obs-stacks.txt")
+            raise
+        if exit_code or "SHUTDOWN" not in obs_log.read_text():
+            raise RuntimeError("native OBS listener output did not shut down cleanly")
+    require_provider(obs_log, args.srt_prefix, args.ffmpeg_prefix, ffmpeg_plugin)
+    require_media(obs_log)
+    decoded(ffmpeg, output, artifacts, "native-listener")
+    print(
+        "PASS native encrypted OBS listener output to independent SRT caller",
+        flush=True,
+    )
+
+    # Independent Haivision caller -> OBS FFmpeg media source (Listener).
+    number = port()
+    obs_log = artifacts / "source-listener-obs.log"
+    sender_log = artifacts / "source-listener-reference.log"
+    url = (
+        f"srt://127.0.0.1:{number}?mode=listener&transtype=live"
+        f"&passphrase={SECRET}&pbkeylen=16"
+    )
+    with process(
+        [str(peer), str(build), url, "-", "network"], obs_log, env
+    ) as child:
+        until(child, obs_log, "READY")
+        wait_listener(child, number)
+        sender = [
+            str(reference),
+            "send",
+            "caller",
+            str(number),
+            SECRET,
+            str(fixture),
+            str(reference_dylib),
+        ]
+        with process(sender, sender_log, reference_env) as source:
+            try:
+                until(source, sender_log, "QUEUED", 35)
+            except RuntimeError:
+                sample_process(child, artifacts / "source-listener-obs-stacks.txt")
+                sample_process(
+                    source, artifacts / "source-listener-reference-stacks.txt"
+                )
+                raise
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    require_media(obs_log)
+                    break
+                except RuntimeError:
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            tell(source, "quit")
+            if source.wait(timeout=10):
+                raise RuntimeError("reference caller sender failed")
+        tell(child, "quit")
+        if child.wait(timeout=10) or "SHUTDOWN" not in obs_log.read_text():
+            raise RuntimeError("OBS FFmpeg listener source did not shut down cleanly")
+    require_provider(obs_log, args.srt_prefix, args.ffmpeg_prefix, ffmpeg_plugin)
+    require_media(obs_log)
+    print(
+        "PASS independent encrypted SRT caller into OBS FFmpeg listener source",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

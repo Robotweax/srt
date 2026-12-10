@@ -1121,6 +1121,7 @@ class CiChangeClassifierTests(unittest.TestCase):
                 self.assertTrue(result.multicast)
                 self.assertTrue(result.experimental)
                 self.assertTrue(result.gosrt)
+                self.assertTrue(result.srtgo)
                 self.assertTrue(result.interop)
 
     def test_known_package_inputs_select_all_package_variants_not_protocols(self) -> None:
@@ -1289,8 +1290,25 @@ class CiChangeClassifierTests(unittest.TestCase):
 
         gosrt = ci_changes.classify(["interop/gosrt/main.go"])
         self.assertTrue(gosrt.gosrt)
+        self.assertFalse(gosrt.srtgo)
         self.assertFalse(gosrt.cpp)
         self.assertFalse(gosrt.interop)
+
+        srtgo = ci_changes.classify(["interop/srtgo/main.go"])
+        self.assertTrue(srtgo.srtgo)
+        self.assertFalse(srtgo.gosrt)
+        self.assertFalse(srtgo.cpp)
+        self.assertFalse(srtgo.interop)
+
+        srtgo_runner = ci_changes.classify(["interop/run_srtgo_interop.py"])
+        self.assertTrue(srtgo_runner.srtgo)
+        self.assertTrue(srtgo_runner.python)
+        self.assertFalse(srtgo_runner.cpp)
+        self.assertFalse(srtgo_runner.interop)
+
+        rendezvous_cpp = ci_changes.classify(["src/rendezvous.cpp"])
+        self.assertTrue(rendezvous_cpp.srtgo)
+        self.assertFalse(rendezvous_cpp.gosrt)
 
         bcrypt_only = ci_changes.classify(["src/crypto_bcrypt.cpp"])
         self.assertTrue(bcrypt_only.bcrypt)

@@ -20,12 +20,18 @@ struct EstablishedPair {
 };
 
 // Setup costs two 2,048-iteration PBKDF2-HMAC-SHA1 derivations per pair (eight
-// derivations across all four ACP1 versions), so the pairs derive and cache
-// their session and control keys once while resetting their send and receive
-// replay state before every fuzz input.
-std::array<EstablishedPair, 4>& established_pairs()
+// derivations across all four ACP1 versions, plus one PEERAUTH + ACP1 pair when
+// PEERAUTH is enabled), so the pairs derive and cache their session and control
+// keys once while resetting their send and receive replay state before every
+// fuzz input.
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+constexpr std::size_t fuzz_pair_count = 5U;
+#else
+constexpr std::size_t fuzz_pair_count = 4U;
+#endif
+std::array<EstablishedPair, fuzz_pair_count>& established_pairs()
 {
-    static std::array<EstablishedPair, 4> pairs {};
+    static std::array<EstablishedPair, fuzz_pair_count> pairs {};
     static const bool initialized = [] {
         constexpr std::array<std::uint8_t, 4> versions {acp1_session_version,
             acp1_rendezvous_session_version, acp1_group_session_version,
@@ -58,6 +64,21 @@ std::array<EstablishedPair, 4>& established_pairs()
                        binding)
                     == Error::none;
         }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        {
+            std::array<std::byte, 32> key4 {}, key7 {}, key8 {};
+            key4.fill(std::byte {0x44});
+            key7.fill(std::byte {0x77});
+            key8.fill(std::byte {0x88});
+            auto& pair = pairs[4];
+            pair.valid = SessionAuthenticationTestAccess::import_peer_key(
+                             pair.caller, true, key4, false, key7, key8)
+                    == Error::none
+                && SessionAuthenticationTestAccess::import_peer_key(
+                       pair.listener, false, key4, false, key7, key8)
+                    == Error::none;
+        }
+#endif
         return true;
     }();
     (void)initialized;

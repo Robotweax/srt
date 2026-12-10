@@ -75,6 +75,16 @@ public:
     [[nodiscard]] Error accept_key_control(bool response,
         std::span<const std::byte> input, std::span<std::byte> output,
         std::size_t& written, Time now) noexcept;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    [[nodiscard]] bool acp1_controls_enabled() const noexcept
+    {
+        return acp1_controls_;
+    }
+    [[nodiscard]] Error seal_control(std::span<const std::byte> packet,
+        std::span<std::byte> output, std::size_t& written, Time now) noexcept;
+    [[nodiscard]] bool open_control(
+        const PacketView& envelope, PacketView& packet, Time now) noexcept;
+#endif
 
     // Check a timer even when no input arrives. Any terminal error, cancellation
     // or destruction erases all owned secrets. The owner maps all proof failures
@@ -110,6 +120,7 @@ public:
     [[nodiscard]] std::shared_ptr<CryptoSession> release_crypto(
         Time now) noexcept;
     [[nodiscard]] std::span<const std::byte> peer_public_key(Time now) noexcept;
+    [[nodiscard]] std::optional<std::uint8_t> agreed_flags(Time now) noexcept;
     [[nodiscard]] std::optional<Digest> selected_local_identity() const noexcept
     {
         return selected_local_identity_;
@@ -164,6 +175,8 @@ private:
     std::optional<ObjectId> crypto_object_id_;
     std::array<Flight, 3> flights_ {};
     std::array<std::byte, 64> peer_ {};
+    std::optional<std::uint8_t> agreed_flags_;
+    bool acp1_controls_ = false;
 };
 
 } // namespace robotweax::srt::peer_authentication

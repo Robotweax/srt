@@ -5,6 +5,9 @@
 #else
 #include "srt/srt.h"
 #endif
+#ifdef ROBOTWEAX_SRT_PEERAUTH_TEST_HOOKS
+#error "PEERAUTH test hooks must not be defined in non-test or installed builds"
+#endif
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -58,8 +61,8 @@ int main(int argc, char** argv)
         return 64;
     const bool listener = std::string_view(argv[1]) == "listener";
     const std::string_view mode = argv[3];
-    if (mode != "legacy" && mode != "required" && mode != "session"
-        && mode != "unavailable")
+    if (mode != "legacy" && mode != "required" && mode != "compat"
+        && mode != "session" && mode != "unavailable")
         return 64;
     if (srt_startup() != 0)
         return 3;
@@ -75,7 +78,9 @@ int main(int argc, char** argv)
     if (mode == "unavailable") {
         if (socket == SRT_INVALID_SOCK)
             return finish(3);
-        for (unsigned option = 0x0100001d; option <= 0x01000021; ++option) {
+        for (unsigned option :
+            {0x0100001dU, 0x0100001eU, 0x0100001fU, 0x01000020U, 0x01000021U,
+                0x01000023U, 0x01000026U, 0x01000027U, 0x01000028U}) {
             std::array<unsigned char, 64> value {};
             value.back() = 1;
             int size = value.size();
@@ -84,9 +89,11 @@ int main(int argc, char** argv)
                     != SRT_ERROR
                 || srt_getlasterror(nullptr) != SRT_EINVOP)
                 return finish(3);
-            const int written_size = option == 0x0100001d ? 4
-                : option == 0x0100001e                    ? 32
-                                                          : 64;
+            const int written_size = option == 0x0100001eU ? 32
+                : (option == 0x0100001fU || option == 0x01000020U
+                      || option == 0x01000021U)
+                ? 64
+                : 4;
             if (srt_setsockflag(socket, static_cast<SRT_SOCKOPT>(option),
                     value.data(), written_size)
                     != SRT_ERROR
@@ -108,7 +115,7 @@ int main(int argc, char** argv)
         if (!set(static_cast<SRT_SOCKOPT>(0x01000003), 1))
             return finish(3);
     }
-    if (mode == "required") {
+    if (mode == "required" || mode == "compat") {
         std::array<unsigned char, 32> scalar {};
         scalar.back() = 1;
         if (srt_setsockflag(socket, static_cast<SRT_SOCKOPT>(0x0100001e),
@@ -118,6 +125,26 @@ int main(int argc, char** argv)
                    generator.data(), generator.size())
                 != 0
             || !set(static_cast<SRT_SOCKOPT>(0x0100001d), 1))
+            return finish(3);
+        if (mode == "compat" && !listener
+            && !set(static_cast<SRT_SOCKOPT>(0x01000028), 1))
+            return finish(3);
+    }
+    if (listener && mode == "compat") {
+        const auto cb = [](void*, SRTSOCKET ns, int, const sockaddr*,
+                            const char*) -> int {
+            unsigned flags = 0xffU;
+            int size = sizeof(flags);
+            if (srt_getsockflag(
+                    ns, static_cast<SRT_SOCKOPT>(0x01000027), &flags, &size)
+                    != 0
+                || size != static_cast<int>(sizeof(flags)) || flags != 0U)
+                return -1;
+            const int compat = 1;
+            return srt_setsockflag(ns, static_cast<SRT_SOCKOPT>(0x01000028),
+                &compat, sizeof(compat));
+        };
+        if (srt_listen_callback(socket, cb, nullptr) != 0)
             return finish(3);
     }
     sockaddr_in address {};
@@ -131,7 +158,8 @@ int main(int argc, char** argv)
             result == 0 ? 0 : srt_getlasterror(nullptr));
         if (result != 0)
             return finish(2);
-        if ((mode == "required" && !authenticated_identity(socket))
+        if (((mode == "required" || mode == "compat")
+                && !authenticated_identity(socket))
             || !exchange_payload(socket, true))
             return finish(3);
         return finish(0);
@@ -152,8 +180,8 @@ int main(int argc, char** argv)
         const auto child = srt_accept(socket, nullptr, nullptr);
         if (child != SRT_INVALID_SOCK) {
             std::puts("ACCEPTED");
-            const bool passed =
-                (mode != "required" || authenticated_identity(child))
+            const bool passed = ((mode != "required" && mode != "compat")
+                                    || authenticated_identity(child))
                 && exchange_payload(child, false);
             (void)srt_close(child);
             return finish(passed ? 0 : 3);

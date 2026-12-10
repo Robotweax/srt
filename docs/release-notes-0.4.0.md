@@ -25,6 +25,8 @@ The [changelog](../CHANGELOG.md) lists every change with its pull request.
 | Short message reads | LiveCC and TSBPD message receives need a buffer of at least the configured maximum payload; a smaller buffer returns `SRT_EINVALMSGAPI` and leaves the message queued. |
 | Live close with linger | With `SRTO_LINGER` enabled, a Live TSBPD sender allows time for peer playout after the final ACK, within the linger deadline. With `SRTO_SNDSYN=true` the close call waits. With `SRTO_SNDSYN=false` it can return in `SRTS_CLOSING` and the lifecycle worker waits. Live defaults to linger off. |
 | Static linking from C | The static `robotweax-srt.pc` lists the C++ runtime in `Libs.private`. Use `pkg-config --static --libs robotweax-srt`. |
+| Deferred send key ([#575](https://github.com/Robotweax/transport/pull/575)) | An encrypted socket that has not queued outbound DATA reports `SRTO_SNDKMSTATE == SRT_KM_S_SECURING` until its first send (unless `SRTO_SENDER=1`, session authentication, peer authentication, or a shared multicast transmit schedule is active; `SRTO_SENDER` set on a listener is inherited by accepted sockets). Require `SRTO_RCVKMSTATE == SRT_KM_S_SECURED` and accept `SRT_KM_S_SECURED` or `SRT_KM_S_SECURING` for `SRTO_SNDKMSTATE` (queued DATA is held until key confirmation with no plaintext fallback), or set `SRTO_SENDER=1` on both sides. |
+| Windows CMake target macros ([#494](https://github.com/Robotweax/transport/pull/494)) | The installed `RobotweaxSRT::srt` CMake target no longer exports `NOMINMAX` or `WIN32_LEAN_AND_MEAN` to consumers. `<srt/srt.h>` still defines both when included before `<winsock2.h>` / `<windows.h>`; Windows consumers that include Windows headers earlier must define them themselves. |
 
 ## Transport and interoperability
 

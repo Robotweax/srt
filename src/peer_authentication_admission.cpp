@@ -24,6 +24,8 @@ void Admission::abort() noexcept
     crypto_object_id_.reset();
     erase_passphrase();
     peer_.fill(std::byte {});
+    agreed_flags_.reset();
+    acp1_controls_ = false;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     provider_.secure_erase(initial_request_.bytes);
     initial_request_.size = 0;
@@ -55,8 +57,11 @@ Error Admission::configure(const SocketOptions& options, Time deadline,
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
-    if (deadline <= now || options.passphrase().empty()
-        || options.passphrase().size() > passphrase_.size()) {
+    const bool listener_child = !caller_ && ag1 == nullptr;
+    if (deadline <= now || options.passphrase().size() > passphrase_.size()
+        || options.validate_peer_authentication_setup(
+               listener_child, ag1 != nullptr)
+            != Error::none) {
         abort();
         return Error::invalid_state;
     }
@@ -81,8 +86,10 @@ Error Admission::configure(const SocketOptions& options, Time deadline,
     }
     selected_local_identity_ = exchange_.selected_local_identity();
     configuration_ = options.crypto_configuration();
-    std::copy(options.passphrase().begin(), options.passphrase().end(),
-        passphrase_.begin());
+    if (!options.passphrase().empty()) {
+        std::copy(options.passphrase().begin(), options.passphrase().end(),
+            passphrase_.begin());
+    }
     passphrase_size_ = options.passphrase().size();
     configuration_.passphrase = {passphrase_.data(), passphrase_size_};
     deadline_ = deadline;
@@ -171,6 +178,8 @@ Error Admission::install_keys() noexcept
     }
     const auto peer = exchange_.peer_public_key();
     std::copy(peer.begin(), peer.end(), peer_.begin());
+    agreed_flags_ = exchange_.agreed_flags();
+    acp1_controls_ = exchange_.acp1_controls_enabled();
     exchange_.abort();
     erase_passphrase();
     state_ = State::keys;
@@ -291,6 +300,30 @@ Error Admission::accept_key_control(bool response,
     update_ready();
     return Error::none;
 }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+Error Admission::seal_control(std::span<const std::byte> packet,
+    std::span<std::byte> output, std::size_t& written, Time now) noexcept
+{
+    written = 0;
+    if (!active(now) || !crypto_ || crypto_->session_authentication() == nullptr
+        || !acp1_controls_)
+        return Error::invalid_state;
+    const auto error = crypto_->session_authentication()->seal_control(
+        packet, output, written);
+    if (error != Error::none)
+        abort();
+    return error;
+}
+bool Admission::open_control(
+    const PacketView& envelope, PacketView& packet, Time now) noexcept
+{
+    packet = {};
+    if (!active(now) || !crypto_ || crypto_->session_authentication() == nullptr
+        || !acp1_controls_)
+        return false;
+    return crypto_->session_authentication()->open_control(envelope, packet);
+}
+#endif
 bool Admission::ready_to_publish(Time now) noexcept
 {
     return active(now) && state_ == State::ready;
@@ -300,6 +333,12 @@ std::span<const std::byte> Admission::peer_public_key(Time now) noexcept
     if (!ready_to_publish(now))
         return {};
     return peer_;
+}
+std::optional<std::uint8_t> Admission::agreed_flags(Time now) noexcept
+{
+    if (!ready_to_publish(now))
+        return std::nullopt;
+    return agreed_flags_;
 }
 std::shared_ptr<CryptoSession> Admission::release_crypto(Time now) noexcept
 {

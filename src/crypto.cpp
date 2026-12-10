@@ -5,6 +5,7 @@
 #include "robotweax/srt/codec.hpp"
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "peer_authentication.hpp"
+#include "peer_authentication_test_hooks.hpp"
 #endif
 
 #include <algorithm>
@@ -235,7 +236,13 @@ make_srt_gcm_additional_authenticated_data(const DataHeader& header) noexcept
 
 CryptoSession::CryptoSession(
     CryptoConfiguration configuration, CryptoProvider& provider) noexcept
-    : provider_(provider)
+    :
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    peer_authentication_passwordless_(
+        configuration.peer_authentication_passwordless)
+    ,
+#endif
+    provider_(provider)
     , configured_mode_(configuration.mode)
     , negotiation_context_(configuration.negotiation_context)
     , aes_gcm_enabled_(configuration.enable_aes_gcm)
@@ -270,7 +277,10 @@ Error CryptoSession::start_peer_authentication(
         schedule_attached, std::memory_order_release);
 #endif
     if (!exchange.ready_for_key_exchange()
-        || configuration_error_ != Error::none || !enabled()
+        || configuration_error_ != Error::none
+        || refresh_rate_packets_ < effective_peer_auth_minimum_refresh_rate()
+        || exchange.passwordless() != peer_authentication_passwordless_
+        || (!peer_authentication_passwordless_ && passphrase_size_ == 0U)
         || peer_authentication_ || session_authentication_
         || configured_mode_ != CryptoMode::aes_gcm || !aes_gcm_enabled_
         || negotiation_context_ != CryptoNegotiationContext::caller_listener
@@ -280,15 +290,22 @@ Error CryptoSession::start_peer_authentication(
     const auto transmit = exchange.wrapping_key(exchange.is_caller());
     const auto receive = exchange.wrapping_key(!exchange.is_caller());
     const auto root = exchange.session_key();
+    const auto caller_control = exchange.control_key(true);
+    const auto listener_control = exchange.control_key(false);
     if (!valid_aes_key_size(transmit.size())
-        || transmit.size() != receive.size() || root.size() != 32U)
+        || transmit.size() != receive.size() || root.size() != 32U
+        || (exchange.acp1_controls_enabled()
+            && (caller_control.size() != 32U || listener_control.size() != 32U))
+        || (!exchange.acp1_controls_enabled()
+            && (!caller_control.empty() || !listener_control.empty())))
         return Error::invalid_state;
     auto authentication = std::unique_ptr<SessionAuthentication>(
         new (std::nothrow) SessionAuthentication(provider_));
     if (!authentication)
         return Error::cryptographic_failure;
     const auto imported = authentication->import_peer_key(exchange.is_caller(),
-        std::span<const std::byte, 32>(root.data(), 32), exchange.is_ag1());
+        std::span<const std::byte, 32>(root.data(), 32), exchange.is_ag1(),
+        caller_control, listener_control);
     if (imported != Error::none)
         return imported;
     // Salt is IV material only in this profile, never input to a runtime PBKDF.
@@ -319,7 +336,11 @@ Error CryptoSession::start_peer_authentication(
 Error CryptoSession::start_session_authentication(
     bool caller, std::uint8_t version) noexcept
 {
-    if (session_authentication_ != nullptr || !enabled())
+    if (session_authentication_ != nullptr || !enabled()
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        || peer_authentication_ || peer_authentication_passwordless_
+#endif
+    )
         return Error::invalid_state;
     auto candidate = std::unique_ptr<SessionAuthentication>(
         new (std::nothrow) SessionAuthentication(provider_));
@@ -590,8 +611,19 @@ Error CryptoSession::validate_configuration() const noexcept
             && negotiation_context_ != CryptoNegotiationContext::rendezvous)) {
         return Error::invalid_state;
     }
-    if (passphrase_size_ == 0U) {
+    const bool passwordless_peer_auth =
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        peer_authentication_passwordless_;
+#else
+        false;
+#endif
+    if (passphrase_size_ == 0U && !passwordless_peer_auth) {
         return Error::none;
+    }
+    if (passwordless_peer_auth
+        && (passphrase_size_ != 0U || configured_mode_ != CryptoMode::aes_gcm
+            || shared_handshake_key_)) {
+        return Error::invalid_state;
     }
     if (configured_mode_ == CryptoMode::aes_gcm
         && (!aes_gcm_enabled_ || !provider_.supports_aes_gcm())) {
@@ -602,10 +634,16 @@ Error CryptoSession::validate_configuration() const noexcept
     if (shared_handshake_key_ && configured_mode_ == CryptoMode::aes_gcm) {
         return Error::unsupported;
     }
-    if (passphrase_size_ < minimum_passphrase_size
-        || passphrase_size_ > maximum_passphrase_size
+    const std::uint32_t minimum_refresh =
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        passwordless_peer_auth ? effective_peer_auth_minimum_refresh_rate() :
+#endif
+                               3U;
+    if ((!passwordless_peer_auth
+            && (passphrase_size_ < minimum_passphrase_size
+                || passphrase_size_ > maximum_passphrase_size))
         || !valid_aes_key_size(configured_key_length_)
-        || refresh_rate_packets_ < 3U
+        || refresh_rate_packets_ < minimum_refresh
         || refresh_rate_packets_ > maximum_key_refresh_rate
         || preannouncement_packets_ == 0U
         || preannouncement_packets_ > (refresh_rate_packets_ - 1U) / 2U) {
@@ -774,6 +812,10 @@ Error CryptoSession::derive_key_encryption_key(KeyEncryptionKeyUse use,
         }
         std::copy_n(cache.key.begin(), destination.size(), destination.begin());
         return Error::none;
+    }
+    if (peer_authentication_passwordless_) {
+        provider_.secure_erase(destination);
+        return Error::invalid_state;
     }
 #endif
     // Under passphrase mode (never PEERAUTH), KEK is a deterministic function
@@ -1272,6 +1314,11 @@ Error CryptoSession::start_initiator() noexcept
         }
         return configuration_error_;
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (peer_authentication_ || peer_authentication_passwordless_) {
+        return Error::invalid_state;
+    }
+#endif
     if (!enabled()) {
         sender_state_ = CryptoState::unsecured;
         receiver_state_ = CryptoState::unsecured;
@@ -1341,6 +1388,15 @@ Error CryptoSession::build_sender_key_material(
         pbkdf_salt, std::span {kek}.first(primary->key_length));
     std::array<std::byte, maximum_wrapped_key_size> wrapped{};
     std::size_t wrapped_size = 0;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (result == Error::none && peer_authentication_) {
+        if (tx_kek_wraps_ >= maximum_peer_auth_kek_wraps_per_direction) {
+            result = Error::cryptographic_failure;
+        } else {
+            ++tx_kek_wraps_;
+        }
+    }
+#endif
     if (result == Error::none) {
         result = provider_.wrap_key(
             std::span{kek}.first(primary->key_length),
@@ -1455,6 +1511,17 @@ Error CryptoSession::accept_key_material(
         pbkdf_salt, std::span {kek}.first(material.key_length), false);
     std::array<std::byte, maximum_aes_key_size * 2U> plaintext{};
     std::size_t plaintext_size = 0;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (result == Error::none && peer_authentication_) {
+        if (rx_kek_unwraps_ >= maximum_peer_auth_kek_wraps_per_direction) {
+            provider_.secure_erase(kek);
+            provider_.secure_erase(plaintext);
+            return reject(
+                Error::cryptographic_failure, CryptoState::bad_secret);
+        }
+        ++rx_kek_unwraps_;
+    }
+#endif
     if (result == Error::none) {
         result = provider_.unwrap_key(
             std::span{kek}.first(material.key_length),

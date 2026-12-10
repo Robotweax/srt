@@ -1109,7 +1109,59 @@ class ObsHarnessTests(unittest.TestCase):
                 child.log_file.close()
             self.assertEqual(popen.call_args.kwargs["cwd"], runtime)
             source = (ROOT / "tests/obs/run_windows_smoke.py").read_text()
-            self.assertEqual(source.count("cwd=obs_runtime,"), 2)
+            self.assertEqual(source.count("cwd=obs_runtime,"), 5)
+
+    def test_obs_harnesses_cover_caller_listener_symmetry_and_rendezvous_uris(self):
+        # Linux OBS rendezvous uses dual loopback IPs sharing one UDP port to
+        # match OBS 32.2.2 obs-ffmpeg-srt.h's localip bind on the URL port.
+        obs_rv = obs.gst.uri(
+            12345,
+            "rendezvous",
+            True,
+            ffmpeg=True,
+            host="127.0.0.2",
+            local_host="127.0.0.1",
+            local_port=12345,
+        )
+        self.assertIn("srt://127.0.0.2:12345?", obs_rv)
+        self.assertIn("mode=rendezvous", obs_rv)
+        self.assertIn("localip=127.0.0.1", obs_rv)
+        self.assertIn("localport=12345", obs_rv)
+        ref_rv = obs.gst.uri(
+            12345,
+            "rendezvous",
+            True,
+            host="127.0.0.1",
+            local_host="127.0.0.2",
+            local_port=12345,
+        )
+        self.assertIn("srt://127.0.0.1:12345?", ref_rv)
+        self.assertIn("localaddress=127.0.0.2", ref_rv)
+        self.assertIn("localport=12345", ref_rv)
+        win_rv = windows.uri(
+            12345,
+            "rendezvous",
+            False,
+            host="127.0.0.2",
+            local_host="127.0.0.1",
+            local_port=12345,
+        )
+        self.assertIn("srt://127.0.0.2:12345?", win_rv)
+        self.assertIn("mode=rendezvous", win_rv)
+        self.assertIn("localip=127.0.0.1", win_rv)
+        self.assertIn("localport=12345", win_rv)
+        with self.assertRaises(ValueError):
+            windows.uri(12345, "rendezvous", False)
+        linux_smoke = (ROOT / "tests/obs/run_smoke.py").read_text()
+        self.assertIn("send-{'aes' if encrypted else 'clear'}-rendezvous", linux_smoke)
+        macos_smoke = (ROOT / "tests/obs/run_macos_smoke.py").read_text()
+        self.assertIn("mode=listener", macos_smoke)
+        self.assertIn("native-listener-obs.log", macos_smoke)
+        self.assertIn("source-listener-obs.log", macos_smoke)
+        win_smoke = (ROOT / "tests/obs/run_windows_smoke.py").read_text()
+        self.assertIn("native-listener-obs.log", win_smoke)
+        self.assertIn("source-caller-obs.log", win_smoke)
+        self.assertIn("native-rendezvous-obs.log", win_smoke)
 
     def test_windows_reference_live_replay_waits_for_decoded_media(self):
         reference = (ROOT / "tests/obs/windows_reference_peer.c").read_text()

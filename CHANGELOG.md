@@ -20,9 +20,26 @@ version returned by `srt_getversion()`.
   match Haivision SRT 1.5.7. Rebuild applications and dependencies. The
   exported symbols are unchanged from 0.3.7. See the
   [release notes](docs/release-notes-0.4.0.md) for the migration checks.
-- Breaking behavior: `srt_connect_callback` no longer reports a successful
-  non-blocking connect or a local close, and a closed socket reports
-  `SRT_EPOLL_ERR` once instead of on every wait.
+- Breaking behavior:
+  - `srt_connect_callback` no longer reports a successful non-blocking connect
+    or a local close, and a closed socket reports `SRT_EPOLL_ERR` once instead
+    of on every wait.
+  - Deferred initial send key ([#575](https://github.com/Robotweax/transport/pull/575)):
+    an encrypted socket that has not queued outbound DATA reports
+    `SRTO_SNDKMSTATE == SRT_KM_S_SECURING` until its first send (unless
+    `SRTO_SENDER=1`, session authentication, peer authentication, or a shared
+    multicast transmit schedule is active; `SRTO_SENDER` set on a listener is
+    inherited by accepted sockets). Applications checking encryption readiness
+    before sending must require `SRTO_RCVKMSTATE == SRT_KM_S_SECURED` and accept
+    `SRT_KM_S_SECURED` or `SRT_KM_S_SECURING` for `SRTO_SNDKMSTATE` (queued DATA
+    is held until the peer confirms the send key, with no plaintext fallback),
+    or set `SRTO_SENDER=1` on both endpoints.
+  - Windows CMake target macros ([#494](https://github.com/Robotweax/transport/pull/494)):
+    the installed `RobotweaxSRT::srt` CMake target no longer exports `NOMINMAX`
+    or `WIN32_LEAN_AND_MEAN` to consumers. `<srt/srt.h>` still defines both if
+    included before `<winsock2.h>` / `<windows.h>`; Windows consumers that
+    include Windows headers earlier must define `NOMINMAX` and
+    `WIN32_LEAN_AND_MEAN` themselves.
 - Add `SRTO_ROBOTWEAX_DONTFRAG`, `SRTO_ROBOTWEAX_PMTU_STATS` and RTP framing
   in the UDP bridge. Rendezvous cookies are now keyed by a random secret.
 - Group Authentication (AG1) and hybrid control remain experimental and off by

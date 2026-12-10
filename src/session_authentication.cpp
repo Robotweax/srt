@@ -93,7 +93,12 @@ void SessionAuthentication::prepare_mac_contexts() noexcept
     clear_mac_contexts();
     (void)provider_.make_hmac_sha256(key_, mac_context_);
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
-    if (control_version(parameters_.version)) {
+    const bool controls = control_version(parameters_.version)
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        || peer_authentication_acp1_
+#endif
+        ;
+    if (controls) {
         (void)provider_.make_hmac_sha256(
             caller_control_key_, caller_control_mac_context_);
         (void)provider_.make_hmac_sha256(
@@ -123,11 +128,29 @@ SessionAuthentication::~SessionAuthentication()
     provider_.secure_erase(last_received_);
 }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-Error SessionAuthentication::import_peer_key(
-    bool caller, std::span<const std::byte, 32> key, bool ag1) noexcept
+Error SessionAuthentication::import_peer_key(bool caller,
+    std::span<const std::byte, 32> key, bool ag1,
+    std::span<const std::byte> caller_control_key,
+    std::span<const std::byte> listener_control_key) noexcept
 {
     if (started_)
         return Error::invalid_state;
+    const bool has_controls =
+        !caller_control_key.empty() || !listener_control_key.empty();
+    if (has_controls) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+        if (ag1 || caller_control_key.size() != 32U
+            || listener_control_key.size() != 32U)
+            return Error::invalid_state;
+        std::copy(caller_control_key.begin(), caller_control_key.end(),
+            caller_control_key_.begin());
+        std::copy(listener_control_key.begin(), listener_control_key.end(),
+            listener_control_key_.begin());
+        peer_authentication_acp1_ = true;
+#else
+        return Error::unsupported;
+#endif
+    }
     std::copy(key.begin(), key.end(), key_.begin());
     caller_ = caller;
     parameters_.version = session_authentication_version;
@@ -796,9 +819,25 @@ bool acp1_control(const PacketView& packet, std::uint8_t version) noexcept
     return packet.control.subtype == 0;
 }
 }
+bool SessionAuthentication::acp1_controls_active() const noexcept
+{
+    if (!ready_)
+        return false;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (peer_authentication_acp1_)
+        return true;
+#endif
+    return is_acp1_session_version(parameters_.version);
+}
 bool SessionAuthentication::control_ready() const noexcept
 {
-    if (!ready_ || !control_version(parameters_.version))
+    if (!ready_)
+        return false;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (peer_authentication_acp1_)
+        return true;
+#endif
+    if (!control_version(parameters_.version))
         return false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (hybrid_version(parameters_.version))

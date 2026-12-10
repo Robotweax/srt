@@ -159,6 +159,7 @@ struct SocketRecord {
     std::array<std::byte, 64> authenticated_peer {};
     bool has_incoming_peer_authentication = false;
     std::array<std::byte, 32> incoming_peer_authentication {};
+    std::uint32_t incoming_peer_authentication_flags = 0;
 #endif
     // Raw HSREQ admission observation; never inherited from listener options.
     ROBOTWEAX_SRT_PEER_HANDSHAKE_V1 incoming_peer_handshake {};
@@ -209,7 +210,7 @@ public:
     // Called only after terminal state publication. In-flight shared owners
     // keep the object alive without retaining it in the public registry.
     void retire_closed(const std::shared_ptr<SocketRecord>& record) noexcept;
-    void clear() noexcept;
+    void clear(bool drain_live_linger = false) noexcept;
     void complete_deferred_callback_retire(SRTSOCKET socket) noexcept;
 
 private:

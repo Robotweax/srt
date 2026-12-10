@@ -1128,7 +1128,9 @@ TEST(acp1_kmreq_long_horizon_rendezvous)
     std::uint32_t l2r_seq = 1, r2l_seq = 1;
     for (int round = 0; round < 40; ++round) {
         exchange_exact_payloads(left, right, 20, l2r_seq, 8);
+        wait_for_key_response(left, round);
         exchange_exact_payloads(right, left, 21, r2l_seq, 8);
+        wait_for_key_response(right, round);
     }
     REQUIRE(left_obs.unique_kmreq_count() >= 36U);
     REQUIRE(right_obs.unique_kmrsp_count() >= 36U);
@@ -1143,7 +1145,9 @@ TEST(acp1_kmreq_long_horizon_rendezvous)
     const auto rotations_before = left_obs.unique_kmreq_count();
     for (int round = 0; round < 6; ++round) {
         exchange_exact_payloads(left, right, 20, l2r_seq, 8);
+        wait_for_key_response(left, round);
         exchange_exact_payloads(right, left, 21, r2l_seq, 8);
+        wait_for_key_response(right, round);
     }
     REQUIRE(left_obs.unique_kmreq_count() >= rotations_before + 4U);
     require_clean_km_stats(left);
@@ -1205,6 +1209,8 @@ TEST(acp1_kmreq_long_horizon_groups_broadcast_and_backup)
         std::uint32_t seq = 1;
         for (int round = 0; round < 40; ++round) {
             exchange_exact_payloads(caller_group, accepted_group, 30, seq, 8);
+            wait_for_key_response(ep1.id, round);
+            wait_for_key_response(ep2.id, round);
         }
         auto& active_obs =
             m1_obs.unique_kmreq_count() >= m2_obs.unique_kmreq_count() ? m1_obs
@@ -1242,6 +1248,8 @@ TEST(acp1_kmreq_long_horizon_groups_broadcast_and_backup)
         const auto rotations_before = active_obs.unique_kmreq_count();
         for (int round = 0; round < 6; ++round) {
             exchange_exact_payloads(caller_group, accepted_group, 30, seq, 8);
+            wait_for_key_response(ep1.id, round);
+            wait_for_key_response(ep2.id, round);
         }
         REQUIRE(active_obs.unique_kmreq_count() >= rotations_before + 4U);
         require_clean_km_stats(ep1.id);
@@ -1314,6 +1322,7 @@ TEST(acp1_kmreq_long_horizon_group_rendezvous)
     std::uint32_t seq = 1;
     for (int round = 0; round < 40; ++round) {
         exchange_exact_payloads(left_group, right_group, 40, seq, 8);
+        wait_for_key_response(ep_left.id, round);
     }
     REQUIRE(left_obs.unique_kmreq_count() >= 36U);
     REQUIRE(right_obs.unique_kmrsp_count() >= 36U);
@@ -1326,6 +1335,7 @@ TEST(acp1_kmreq_long_horizon_group_rendezvous)
     const auto rotations_before = left_obs.unique_kmreq_count();
     for (int round = 0; round < 6; ++round) {
         exchange_exact_payloads(left_group, right_group, 40, seq, 8);
+        wait_for_key_response(ep_left.id, round);
     }
     REQUIRE(left_obs.unique_kmreq_count() >= rotations_before + 4U);
     require_clean_km_stats(ep_left.id);
