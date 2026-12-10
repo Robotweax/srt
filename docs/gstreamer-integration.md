@@ -9,11 +9,13 @@ The current namespaced installation keeps `librobotweax-srt` and its headers
 separate from Haivision's `libsrt`. The opt-in `srt.pc` selects those Robotweax
 paths without renaming or replacing a system library.
 
-The qualification covers IPv4 Live/Message streaming, AES-CTR,
-Caller/Listener roles, Rendezvous (self and cross-Haivision), and controlled
-application shutdown. Immediate sender
-teardown is **not** a lossless end-of-stream mechanism; see the shutdown
-boundary below before using this profile for finite media transfers.
+Release CI for Robotweax v0.4.0 (`31c0293b`) covered IPv4 Live/Message with
+Caller/Listener roles, cleartext and AES-128-CTR, and controlled shutdown.
+Rendezvous was verified separately on Robotweax `5730a3ec` with GStreamer
+1.28.7 on Ubuntu 24.04 aarch64. The six cases covered self-interoperability and
+both directions with Haivision SRT 1.5.7, each in cleartext and AES-128-CTR.
+See the shutdown boundary below before using this profile for finite media
+transfers.
 
 ## Reproducible build
 
@@ -168,7 +170,9 @@ No upstream transport implementation code was incorporated into Robotweax.
 Logs and plugin descriptions are retained under the qualification directory's
 `evidence/` folder. The GitHub job retains these diagnostics and both Meson
 build logs as an artifact. The harness returns nonzero for any failed required
-case and its result is included in the required CI gate.
+case. The required CI gate includes that result when the GStreamer integration
+job runs, such as in manual integration workflows and release-tag CI.
+Automatic pull request CI skips the GStreamer integration job.
 
 IPv6, FEC, connection groups, AES-GCM properties, impaired-network
 and long-duration tests, and Windows packaging require separate qualification.
