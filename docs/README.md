@@ -187,6 +187,9 @@ named as public contracts may change between pre-1.0 releases.
 - [Robotweax Transport 0.2.1 release notes](release-notes-0.2.1.md)
 - [Robotweax Transport 0.2.0 release notes](release-notes-0.2.0.md)
 - [Compatibility matrix](compatibility.md)
+- [Interoperability matrix](interoperability-matrix.md) — verified wire and
+  ecosystem interoperability across protocol peers, media servers, applications,
+  and language bindings for 0.4.0.
 - [Migrating from 0.1 to 0.2](migration-0.2.md)
 - [Project changelog](../CHANGELOG.md)
 
