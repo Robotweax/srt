@@ -2551,7 +2551,7 @@ MessageIoResult ConnectionRuntime::queue_message(
     if (live_ag1_ && live_ag1_->member)
         return {.status = MessageIoStatus::invalid_state};
 #endif
-    std::unique_lock lock(mutex_);
+    std::unique_lock lock(mutex_.state);
     if (group_send_state_ && !locally_closed_ && !peer_closed_ && !broken_)
         return {.status = MessageIoStatus::invalid_state};
     if (options_.control_profile() && ttl_milliseconds >= 0) {
@@ -3465,10 +3465,20 @@ std::span<const std::byte> ConnectionRuntime::queued_control_payload(
 
 UdpIoResult ConnectionRuntime::send_budgeted_datagram(DatagramChannel& channel,
     std::span<const std::byte> bytes, const DatagramCompletion& completion,
-    bool& budget_wait) noexcept
+    bool& budget_wait, bool writer_may_enter) noexcept
 {
     const auto send = [&]() noexcept {
-        auto sent = channel.send_datagram(bytes, peer_);
+        UdpIoResult sent;
+        if (writer_may_enter) {
+            // The caller owns the wire image. The poll retains protocol
+            // ownership through UDP submission and completion.
+            const auto destination = peer_;
+            mutex_.state.unlock();
+            sent = channel.send_datagram(bytes, destination);
+            mutex_.state.lock();
+        } else {
+            sent = channel.send_datagram(bytes, peer_);
+        }
         if (refused_for_size(sent)) {
             record_oversize_send_drop(bytes.size(), sent.system_error);
             sent = {.bytes_transferred = bytes.size()};
@@ -3666,7 +3676,8 @@ RuntimePollResult ConnectionRuntime::group_budget_poll_result(
 }
 
 bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
-    DatagramCompletion completion, std::uint64_t now) noexcept
+    DatagramCompletion completion, std::uint64_t now,
+    bool writer_may_enter) noexcept
 {
     if (pending_datagram_size_ != 0U && completion.kind == DatagramKind::control
         && completion.control == ControlType::keepalive) {
@@ -3716,8 +3727,8 @@ bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
     if (pending_datagram_size_ == 0U
         && (poll_send_budget_ == nullptr || *poll_send_budget_ != 0U)) {
         bool budget_wait = false;
-        const auto sent =
-            send_budgeted_datagram(*channel, bytes, completion, budget_wait);
+        const auto sent = send_budgeted_datagram(
+            *channel, bytes, completion, budget_wait, writer_may_enter);
         if (budget_wait) {
             if (completion.unicast_repeat_state) {
                 if (!unicast_repeat_wait_
@@ -4673,6 +4684,26 @@ bool ConnectionRuntime::send_data(
             || group_data_egress_.mode == GroupDataEgress::Mode::redirect)) {
         completion.unicast_repeat_state = group_data_egress_.transmit;
     }
+#ifndef ROBOTWEAX_SRT_EXPERIMENTAL_UDP_BATCHING
+    if (active_channel_ && poll_send_budget_ && *poll_send_budget_ != 0U
+        && pending_datagram_size_ == 0U && !group_readiness_source_
+        && !group_send_state_
+        && group_data_egress_.mode == GroupDataEgress::Mode::normal
+        && view.data.encryption_key == EncryptionKey::none
+        && !(crypto_ && crypto_->enabled()) && !fec_encoder_active()
+        && !options_.experimental_acp1()
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_FILTERS
+        && !experimental_filter_
+#endif
+        && datagram_size <= DatagramEnvelope::maximum_size) {
+        // Enqueue may change the send buffer while the syscall is in flight.
+        // Keep the bytes valid through both completion and deferred retry.
+        std::array<std::byte, DatagramEnvelope::maximum_size> owned;
+        std::copy_n(frame.begin(), datagram_size, owned.begin());
+        return submit_datagram(
+            std::span {owned}.first(datagram_size), completion, now, true);
+    }
+#endif
     return submit_datagram(frame.first(datagram_size), completion, now);
 }
 
@@ -8356,7 +8387,7 @@ RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
 
 SenderBufferStatus ConnectionRuntime::sender_buffer_status() noexcept
 {
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(mutex_.state);
     const auto& send_buffer = session_.send_buffer();
     return {
         .packets = send_buffer.size(),
