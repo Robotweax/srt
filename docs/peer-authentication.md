@@ -1056,8 +1056,11 @@ explicit provenance disclosure:
 
 1. **Machine-checked symbolic verification (ProVerif 2.05)**: Checksum-pinned CI
    runs (`tools/build_proverif.py`, `tools/run_proverif.py`) over
-   `formal/peer_authentication_ag1.pv`, `formal/peer_authentication_acp1.pv`,
-   `formal/peer_authentication_pfs.pv`, and
+   `formal/peer_authentication_ag1.pv`, `formal/peer_authentication_m1_flags.pv`,
+   `formal/peer_authentication_acp1.pv`,
+   `formal/peer_authentication_passwordless.pv`,
+   `formal/peer_authentication_pfs.pv`,
+   `formal/peer_authentication_passwordless_pfs.pv`, and
    `formal/peer_authentication_weaksecret.pv` (paired with negative
    non-vacuity mutants `formal/mutants/ag1_join_missing_key_id_mutant.pv`,
    `formal/mutants/m1_flag_strip_mutant.pv`,

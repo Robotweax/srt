@@ -2,7 +2,7 @@
 (* Negative mutant for M1 flag/mode downgrade: omits Flags from the transcript *)
 (* hash and relaxes exact-flag matching on the listener, letting an on-path    *)
 (* MITM strip 0x01 -> 0x00 on M1 and restore 0x00 -> 0x01 on M2 so Caller      *)
-(* establishes 0x01 while Listener establishes 0x00 (RESULT ... is false.).    *)
+(* confirms 0x01 while Listener challenged 0x00 (RESULT ... is false.).        *)
 
 free io: channel.
 
@@ -16,8 +16,6 @@ type nonce.
 type label.
 type sigctx.
 type keynum.
-type role.
-type domain.
 type flag.
 
 const g: point [data].
@@ -36,16 +34,9 @@ const ctx_ord_listener: sigctx [data].
 const k_1: keynum [data].
 const k_2: keynum [data].
 const k_3: keynum [data].
-const k_4: keynum [data].
-const k_5: keynum [data].
-const k_6: keynum [data].
 
 const flag_00: flag [data].
 const flag_01: flag [data].
-const role_caller: role [data].
-const role_listener: role [data].
-const dom_kmreq: domain [data].
-const dom_kmrsp: domain [data].
 
 fun th_hash(label, bitstring): bitstring.
 fun hmac_extract_zero(point): key.
@@ -53,17 +44,14 @@ fun hkdf_expand(key, label, keynum, bitstring): key.
 fun pbkdf2(bitstring, label, nonce, nonce): key.
 fun hmac_extract(key, key): key.
 fun confirm_tag(key, bitstring, bitstring): bitstring.
-fun session_mac(key, label, domain, role, bitstring): bitstring.
-fun aes_wrap(key, key): bitstring.
-reduc forall wk: key, sek: key; aes_unwrap(wk, aes_wrap(wk, sek)) = sek.
 
-event ListenerEstablishedM1(keyid, keyid, flag, bitstring, key).
-event CallerEstablishedM1(keyid, keyid, flag, bitstring, key).
+event ListenerChallengedM1(keyid, keyid, flag, bitstring).
+event CallerConfirmedM1(keyid, keyid, flag, bitstring, bitstring).
 
 (* Must evaluate to FALSE when Flags are omitted from the signed transcript *)
-query cid: keyid, lid: keyid, fl: flag, thc: bitstring, sekl: key;
-    inj-event(CallerEstablishedM1(cid, lid, fl, thc, sekl))
-        ==> inj-event(ListenerEstablishedM1(cid, lid, fl, thc, sekl)).
+query cid: keyid, lid: keyid, fl: flag, thl: bitstring, thc: bitstring;
+    inj-event(CallerConfirmedM1(cid, lid, fl, thl, thc))
+        ==> inj-event(ListenerChallengedM1(cid, lid, fl, thl)).
 
 let CallerBuggy(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring) =
     let cid = sha256_id(vk(sk_c)) in
@@ -84,26 +72,14 @@ let CallerBuggy(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring) =
     let th_c = th_hash(lbl_ordinary, (cid, nc, eph_c, expected_lid, nl, eph_l, sig_l, tag_l)) in
     let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
     let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
-    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
-    let wrap_c = hkdf_expand(master, lbl_ordinary, k_5, th_c) in
-    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
     let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
-    out(io, (cid, expected_lid, flag_01, nc, nl, sig_c, confirm_tag(c_confirm_key, sig_c, th_c)));
+    event CallerConfirmedM1(cid, expected_lid, flag_01, th_l, th_c);
+    out(io, (cid, expected_lid, flag_01, nc, nl, sig_c, confirm_tag(c_confirm_key, sig_c, th_c))).
 
-    new sek_c: key;
-    let km_c = aes_wrap(wrap_c, sek_c) in
-    out(io, (km_c, session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c)));
-    in(io, (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring));
-    if km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l)
-       && kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) then
-    let sek_l = aes_unwrap(wrap_l, km_l) in
-    event CallerEstablishedM1(cid, expected_lid, flag_01, th_c, sek_l).
-
-let ListenerBuggy(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring) =
+let ListenerBuggy(sk_l: skey, pinned_vk_c: vkey) =
     let lid = sha256_id(vk(sk_l)) in
     let expected_cid = sha256_id(pinned_vk_c) in
-    in(io, (=expected_cid, fl: flag, nc: nonce, eph_c: point));
-    if fl = flag_00 then
+    in(io, (=expected_cid, =flag_00, nc: nonce, eph_c: point));
     new y: scalar;
     new nl: nonce;
     let eph_l = dh(g, y) in
@@ -111,26 +87,10 @@ let ListenerBuggy(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring) =
     let th_l = th_hash(lbl_ordinary, (expected_cid, nc, eph_c, lid, nl, eph_l)) in
     let hs = hmac_extract_zero(dh(eph_c, y)) in
     let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
-    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
     let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
     let tag_l = confirm_tag(l_key, sig_l, th_l) in
-    out(io, ((lid, fl, nl, eph_l), sig_l, tag_l));
-
-    in(io, (=expected_cid, =lid, fl3: flag, =nc, =nl, sig_c: bitstring, tag_c: bitstring));
-    let th_c = th_hash(lbl_ordinary, (expected_cid, nc, eph_c, lid, nl, eph_l, sig_l, tag_l)) in
-    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
-    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
-    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
-    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
-    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
-    in(io, (km_c: bitstring, km_c_mac: bitstring));
-    if km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) then
-    new sek_l: key;
-    let km_l = aes_wrap(wrap_l, sek_l) in
-    event ListenerEstablishedM1(expected_cid, lid, fl, th_c, sek_l);
-    out(io, (km_l,
-             session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l),
-             session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c))).
+    event ListenerChallengedM1(expected_cid, lid, flag_00, th_l);
+    out(io, ((lid, flag_00, nl, eph_l), sig_l, tag_l)).
 
 process
     new sk_caller: skey;
@@ -141,5 +101,5 @@ process
     out(io, (vk_caller, vk_listener));
     (
         (!CallerBuggy(sk_caller, vk_listener, shared_passphrase))
-      | (!ListenerBuggy(sk_listener, vk_caller, shared_passphrase))
+      | (!ListenerBuggy(sk_listener, vk_caller))
     )

@@ -1,0 +1,251 @@
+(* SPDX-License-Identifier: MIT *)
+(* Formal Dolev-Yao model of Robotweax Transport M1 0x7f16 Flags agreement,    *)
+(* mode-downgrade immunity, and Flags = 0x02 allowlist rejection across all    *)
+(* allowlisted unicast modes {0x00, 0x01, 0x03} running concurrently under     *)
+(* identical pinned P-256 ECDSA keys and shared passphrase.                    *)
+
+free io: channel.
+
+type scalar.
+type point.
+type skey.
+type vkey.
+type keyid.
+type key.
+type nonce.
+type label.
+type sigctx.
+type keynum.
+type flag.
+
+(* P-256 ECDH group *)
+const g: point [data].
+fun dh(point, scalar): point.
+equation forall a: scalar, b: scalar; dh(dh(g, a), b) = dh(dh(g, b), a).
+
+(* ECDSA signatures & SHA-256 public-key identifier *)
+fun vk(skey): vkey.
+fun sha256_id(vkey): keyid.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(vk(sk), m, sign(sk, m)) = true.
+
+(* Protocol domain labels, contexts, key numbers, and M1 Flags *)
+const lbl_ordinary: label [data].
+const ctx_ord_caller: sigctx [data].
+const ctx_ord_listener: sigctx [data].
+
+const k_1: keynum [data].
+const k_2: keynum [data].
+const k_3: keynum [data].
+
+const flag_00: flag [data].  (* legacy_v040: HYBRID_PSK, no ACP1 *)
+const flag_01: flag [data].  (* hybrid_psk + ACP1_CONTROLS (default) *)
+const flag_02: flag [data].  (* disallowed: PASSWORDLESS without ACP1 *)
+const flag_03: flag [data].  (* passwordless + ACP1_CONTROLS *)
+
+const zero_ikm: key [data].
+
+(* Two-stage KeySchedule *)
+fun th_hash(label, bitstring): bitstring.
+fun hmac_extract_zero(point): key.
+fun hkdf_expand(key, label, keynum, bitstring): key.
+fun pbkdf2(bitstring, label, nonce, nonce): key.
+fun hmac_extract(key, key): key.
+fun confirm_tag(key, bitstring, bitstring): bitstring.
+
+(* Security events *)
+event AllowedFlag(flag).
+event ListenerAdmittedFlag(keyid, keyid, flag).
+event ListenerChallengedM1(keyid, keyid, flag, bitstring).
+event CallerConfirmedM1(keyid, keyid, flag, bitstring, bitstring).
+event ListenerConfirmedM1(keyid, keyid, flag, bitstring, bitstring).
+
+(* 1. Only allowlisted Flags {0x00, 0x01, 0x03} are ever admitted (0x02 banned) *)
+query cid: keyid, lid: keyid, fl: flag;
+    event(ListenerAdmittedFlag(cid, lid, fl))
+        ==> event(AllowedFlag(fl)).
+
+(* 2. Caller M2 verification agrees injectively on exact Flags and th_L *)
+query cid: keyid, lid: keyid, fl: flag, thl: bitstring, thc: bitstring;
+    inj-event(CallerConfirmedM1(cid, lid, fl, thl, thc))
+        ==> inj-event(ListenerChallengedM1(cid, lid, fl, thl)).
+
+(* 3. Listener M3 verification agrees injectively on exact Flags, th_L, and th_C *)
+query cid: keyid, lid: keyid, fl: flag, thl: bitstring, thc: bitstring;
+    inj-event(ListenerConfirmedM1(cid, lid, fl, thl, thc))
+        ==> inj-event(CallerConfirmedM1(cid, lid, fl, thl, thc)).
+
+(* Flags = 0x00: legacy v0.4.0 HYBRID_PSK without ACP1_CONTROLS *)
+let Compat00Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_00, nc, dh(g, x)) in
+    out(io, m1);
+
+    in(io, ((=expected_lid, =flag_00, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_00, nl, eph_l) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_00, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    event CallerConfirmedM1(cid, expected_lid, flag_00, th_l, th_c);
+    out(io, (m3_core, sig_c, confirm_tag(c_confirm_key, sig_c, th_c))).
+
+let Compat00Listener(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_00, nc: nonce, eph_c: point));
+    event ListenerAdmittedFlag(expected_cid, lid, flag_00);
+    let m1 = (expected_cid, flag_00, nc, eph_c) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_00, nl, dh(g, y)) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    event ListenerChallengedM1(expected_cid, lid, flag_00, th_l);
+    out(io, m2_full);
+
+    in(io, ((=expected_cid, =lid, =flag_00, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_00, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerConfirmedM1(expected_cid, lid, flag_00, th_l, th_c).
+
+(* Flags = 0x01: default HYBRID_PSK + ACP1_CONTROLS *)
+let Hybrid01Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_01, nc, dh(g, x)) in
+    out(io, m1);
+
+    in(io, ((=expected_lid, =flag_01, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_01, nl, eph_l) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_01, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    event CallerConfirmedM1(cid, expected_lid, flag_01, th_l, th_c);
+    out(io, (m3_core, sig_c, confirm_tag(c_confirm_key, sig_c, th_c))).
+
+let Hybrid01Listener(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_01, nc: nonce, eph_c: point));
+    event ListenerAdmittedFlag(expected_cid, lid, flag_01);
+    let m1 = (expected_cid, flag_01, nc, eph_c) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_01, nl, dh(g, y)) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    event ListenerChallengedM1(expected_cid, lid, flag_01, th_l);
+    out(io, m2_full);
+
+    in(io, ((=expected_cid, =lid, =flag_01, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_01, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerConfirmedM1(expected_cid, lid, flag_01, th_l, th_c).
+
+(* Flags = 0x03: PASSWORDLESS (zero_ikm) + ACP1_CONTROLS *)
+let Passwordless03Caller(sk_c: skey, pinned_vk_l: vkey) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_03, nc, dh(g, x)) in
+    out(io, m1);
+
+    in(io, ((=expected_lid, =flag_03, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_03, nl, eph_l) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_03, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, zero_ikm) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    event CallerConfirmedM1(cid, expected_lid, flag_03, th_l, th_c);
+    out(io, (m3_core, sig_c, confirm_tag(c_confirm_key, sig_c, th_c))).
+
+let Passwordless03Listener(sk_l: skey, pinned_vk_c: vkey) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_03, nc: nonce, eph_c: point));
+    event ListenerAdmittedFlag(expected_cid, lid, flag_03);
+    let m1 = (expected_cid, flag_03, nc, eph_c) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_03, nl, dh(g, y)) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    event ListenerChallengedM1(expected_cid, lid, flag_03, th_l);
+    out(io, m2_full);
+
+    in(io, ((=expected_cid, =lid, =flag_03, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_03, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, zero_ikm) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerConfirmedM1(expected_cid, lid, flag_03, th_l, th_c).
+
+process
+    event AllowedFlag(flag_00);
+    event AllowedFlag(flag_01);
+    event AllowedFlag(flag_03);
+    new sk_caller: skey;
+    new sk_listener: skey;
+    new shared_passphrase: bitstring;
+    let vk_caller = vk(sk_caller) in
+    let vk_listener = vk(sk_listener) in
+    out(io, (vk_caller, vk_listener));
+    (
+        (!Compat00Caller(sk_caller, vk_listener, shared_passphrase))
+      | (!Compat00Listener(sk_listener, vk_caller, shared_passphrase))
+      | (!Hybrid01Caller(sk_caller, vk_listener, shared_passphrase))
+      | (!Hybrid01Listener(sk_listener, vk_caller, shared_passphrase))
+      | (!Passwordless03Caller(sk_caller, vk_listener))
+      | (!Passwordless03Listener(sk_listener, vk_caller))
+    )

@@ -2576,8 +2576,11 @@ jobs:
           python3 tools/run_proverif.py \
             --proverif proverif-tool/bin/proverif \
             --model formal/peer_authentication_ag1.pv \
+            --model formal/peer_authentication_m1_flags.pv \
             --model formal/peer_authentication_acp1.pv \
+            --model formal/peer_authentication_passwordless.pv \
             --model formal/peer_authentication_pfs.pv \
+            --model formal/peer_authentication_passwordless_pfs.pv \
             --model formal/peer_authentication_weaksecret.pv \
             --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
             --mutant formal/mutants/m1_flag_strip_mutant.pv \

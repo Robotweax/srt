@@ -45,25 +45,43 @@ profiles, together with negative regression mutants that check non-vacuity.
      deferred listener passphrase confirmation (`0x7f03`/`0x7f04`
      `KMREQ`/`KMRSP`), cross-profile domain separation (`CRYPTO-11`), and
      same-principal `verified_key_id` enforcement on AG1 `JOIN` (`CRYPTO-03`).
-4. **`peer_authentication_acp1.pv`** (`8` secrecy, agreement, and control-authenticity queries):
-   - Models M1 `PEERAUTH` (`0x7f16`) composed with `ACP1_CONTROLS` (`0x7f05`,
-     `key(7)`/`key(8)`) across the allowlisted `Flags` values `{0x00, 0x01, 0x03}`
-     (`legacy_v040`, `hybrid_psk`, and explicit zero-IKM `passwordless`) running
-     concurrently under identical pinned P-256 ECDSA identities and passphrase.
+4. **`peer_authentication_m1_flags.pv`** (`3` agreement and allowlist queries):
+   - Runs all three allowlisted M1 `Flags` modes `{0x00, 0x01, 0x03}`
+     (`legacy_v040`, `hybrid_psk`, and explicit zero-IKM `passwordless`)
+     concurrently under identical pinned P-256 ECDSA identities and shared
+     passphrase.
+   - Proves exact `Flags` and transcript agreement across `M1..M3` (flag/mode
+     downgrade immunity) and rejection of disallowed `Flags = 0x02`
+     (`PASSWORDLESS` without `ACP1_CONTROLS`).
+5. **`peer_authentication_acp1.pv`** (`5` secrecy, agreement, and control-authenticity queries):
+   - Models M1 default `HYBRID_PSK + ACP1_CONTROLS` (`Flags = 0x01`, `0x7f05`
+     with directional `key(7)`/`key(8)`).
    - Proves confidentiality of both initial and rotated `AES-GCM` traffic keys
-     in `0x01` and `0x03`, exact `Flags` and transcript agreement across
-     `M1..M3` (flag/mode downgrade immunity), rejection of disallowed
-     `Flags = 0x02` (`PASSWORDLESS` without `ACP1`), and bidirectional `0x7f05`
-     runtime control authenticity with directional key separation between
-     `key(7)` (Caller -> Listener) and `key(8)` (Listener -> Caller).
-5. **`peer_authentication_pfs.pv`** (`6` two-phase forward-secrecy queries):
+     wrapped under `key(5)`, injective transcript and listener `SEK` agreement
+     through `0x7f05(0x7f03/0x7f04)`, and bidirectional `0x7f05` runtime control
+     authenticity with directional separation between `key(7)` (Caller ->
+     Listener) and `key(8)` (Listener -> Caller).
+6. **`peer_authentication_passwordless.pv`** (`5` secrecy, agreement, and control-authenticity queries):
+   - Models M1 explicit `PASSWORDLESS + ACP1_CONTROLS` (`Flags = 0x03`, zero-IKM
+     `HKDF-Extract` skipping `PBKDF2`, `0x7f05` with directional
+     `key(7)`/`key(8)`).
+   - Proves confidentiality of initial and rotated `AES-GCM` traffic keys
+     without a shared passphrase, injective transcript and listener `SEK`
+     agreement through `0x7f05(0x7f03/0x7f04)`, and bidirectional `0x7f05`
+     control authenticity with `key(7)`/`key(8)` directional separation.
+7. **`peer_authentication_pfs.pv`** (`4` two-phase forward-secrecy queries):
    - Models sessions established in `phase 0` followed by total compromise in
      `phase 1` of **both** peers' long-term ECDSA signing scalars **and** the
      shared passphrase (`out(io, (sk_caller, sk_listener, shared_passphrase))`).
    - Proves `not attacker_p1(...)` for both caller-to-listener and
-     listener-to-caller `AES-GCM` media in `HYBRID_PSK`, `PASSWORDLESS`, and
-     `AG1`.
-6. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
+     listener-to-caller `AES-GCM` media in `PEERAUTH` and `AG1`.
+8. **`peer_authentication_passwordless_pfs.pv`** (`2` two-phase forward-secrecy queries):
+   - Models M1 `PASSWORDLESS` (`Flags = 0x03`, zero-IKM) sessions established in
+     `phase 0` followed by compromise of both long-term ECDSA signing keys in
+     `phase 1` (`out(io, (sk_caller, sk_listener))`).
+   - Proves `not attacker_p1(...)` for both caller-to-listener and
+     listener-to-caller `AES-GCM` media.
+9. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
    - Declares `weaksecret weak_passphrase.` and proves in a single-session
      execution per profile that an active network adversary without a pinned
      ECDSA private key obtains **zero** offline dictionary / passphrase-guessing
@@ -147,8 +165,11 @@ python3 tools/run_proverif.py \
   --model formal/acp1_session_auth.pv \
   --model formal/acp1_rendezvous.pv \
   --model formal/peer_authentication_ag1.pv \
+  --model formal/peer_authentication_m1_flags.pv \
   --model formal/peer_authentication_acp1.pv \
+  --model formal/peer_authentication_passwordless.pv \
   --model formal/peer_authentication_pfs.pv \
+  --model formal/peer_authentication_passwordless_pfs.pv \
   --model formal/peer_authentication_weaksecret.pv \
   --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
   --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
