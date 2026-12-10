@@ -1,0 +1,286 @@
+(* SPDX-License-Identifier: MIT *)
+(* Formal Dolev-Yao model of Robotweax Transport M1: PEERAUTH (0x7f16)         *)
+(* composed with ACP1 authenticated runtime controls (0x7f05) and explicit     *)
+(* PASSWORDLESS mode across the M1 Flags allowlist {0x00, 0x01, 0x03}.         *)
+(* Covers:                                                                     *)
+(*  - Confidentiality of initial and rotated AES-GCM keys in 0x01 and 0x03     *)
+(*  - Exact Flags agreement across M1..M3 (flag/mode downgrade immunity)       *)
+(*  - Rejection of disallowed Flags = 0x02 (PASSWORDLESS without ACP1)         *)
+(*  - Bidirectional 0x7f05 control authenticity and directional separation     *)
+(*    between key(7) (Caller -> Listener) and key(8) (Listener -> Caller)      *)
+
+free io: channel.
+
+type scalar.
+type point.
+type skey.
+type vkey.
+type keyid.
+type key.
+type nonce.
+type label.
+type sigctx.
+type keynum.
+type role.
+type domain.
+type flag.
+
+(* P-256 ECDH group *)
+const g: point [data].
+fun dh(point, scalar): point.
+equation forall a: scalar, b: scalar; dh(dh(g, a), b) = dh(dh(g, b), a).
+
+(* ECDSA signatures & SHA-256 public-key identifier *)
+fun vk(skey): vkey.
+fun sha256_id(vkey): keyid.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(vk(sk), m, sign(sk, m)) = true.
+
+(* Protocol domain labels, contexts, key numbers, and M1 Flags *)
+const lbl_ordinary: label [data].
+const ctx_ord_caller: sigctx [data].
+const ctx_ord_listener: sigctx [data].
+
+const k_1: keynum [data].
+const k_2: keynum [data].
+const k_3: keynum [data].
+const k_4: keynum [data].
+const k_5: keynum [data].
+const k_6: keynum [data].
+const k_7: keynum [data].
+const k_8: keynum [data].
+
+const flag_00: flag [data].  (* legacy_v040: HYBRID_PSK, no ACP1 *)
+const flag_01: flag [data].  (* hybrid_psk + ACP1_CONTROLS (default) *)
+const flag_02: flag [data].  (* disallowed: PASSWORDLESS without ACP1 *)
+const flag_03: flag [data].  (* passwordless + ACP1_CONTROLS *)
+
+const role_caller: role [data].
+const role_listener: role [data].
+const dom_kmreq: domain [data].
+const dom_kmrsp: domain [data].
+const dom_acp1_ctrl: domain [data].
+
+const zero_ikm: key [data].
+const ctr_1: bitstring [data].
+const ctr_2: bitstring [data].
+const ctrl_ack: bitstring [data].
+const ctrl_shutdown: bitstring [data].
+
+(* Two-stage KeySchedule with explicit zero_ikm for PASSWORDLESS (0x03) *)
+fun th_hash(label, bitstring): bitstring.
+fun hmac_extract_zero(point): key.
+fun hkdf_expand(key, label, keynum, bitstring): key.
+fun pbkdf2(bitstring, label, nonce, nonce): key.
+fun hmac_extract(key, key): key.
+fun confirm_tag(key, bitstring, bitstring): bitstring.
+fun session_mac(key, label, domain, role, bitstring): bitstring.
+fun ctrl_mac(key, domain, bitstring): bitstring.
+
+fun aes_wrap(key, key): bitstring.
+reduc forall wk: key, sek: key; aes_unwrap(wk, aes_wrap(wk, sek)) = sek.
+
+fun aead_enc(key, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: key, iv: bitstring, aad: bitstring, m: bitstring;
+    aead_dec(k, iv, aad, aead_enc(k, iv, aad, m)) = m.
+
+(* Secret payloads for initial and rotated traffic keys *)
+free secret_hybrid_init: bitstring [private].
+free secret_hybrid_rot: bitstring [private].
+free secret_passwordless_init: bitstring [private].
+free secret_passwordless_rot: bitstring [private].
+
+(* Security events *)
+event AllowedFlag(flag).
+event ListenerAdmittedFlag(keyid, keyid, flag).
+event ListenerEstablishedM1(keyid, keyid, flag, bitstring, key).
+event CallerEstablishedM1(keyid, keyid, flag, bitstring, key).
+event CallerSentCtrl(keyid, keyid, flag, bitstring, bitstring).
+event ListenerAcceptedCtrl(keyid, keyid, flag, bitstring, bitstring).
+event ListenerSentCtrl(keyid, keyid, flag, bitstring, bitstring).
+event CallerAcceptedCtrl(keyid, keyid, flag, bitstring, bitstring).
+
+(* 1. Confidentiality of initial and rotated AES-GCM payloads in 0x01 and 0x03 *)
+query attacker(secret_hybrid_init).
+query attacker(secret_hybrid_rot).
+query attacker(secret_passwordless_init).
+query attacker(secret_passwordless_rot).
+
+(* 2. Exact M1 Flags & transcript agreement (flag/mode downgrade immunity) *)
+query cid: keyid, lid: keyid, fl: flag, thc: bitstring, sekl: key;
+    inj-event(CallerEstablishedM1(cid, lid, fl, thc, sekl))
+        ==> inj-event(ListenerEstablishedM1(cid, lid, fl, thc, sekl)).
+
+(* 3. Only allowlisted Flags {0x00, 0x01, 0x03} are ever admitted (0x02 banned) *)
+query cid: keyid, lid: keyid, fl: flag;
+    event(ListenerAdmittedFlag(cid, lid, fl))
+        ==> event(AllowedFlag(fl)).
+
+(* 4. Caller -> Listener 0x7f05 control authenticity under key(7) *)
+query cid: keyid, lid: keyid, fl: flag, thc: bitstring, msg: bitstring;
+    event(ListenerAcceptedCtrl(cid, lid, fl, thc, msg))
+        ==> event(CallerSentCtrl(cid, lid, fl, thc, msg)).
+
+(* 5. Listener -> Caller 0x7f05 control authenticity under key(8) *)
+query cid: keyid, lid: keyid, fl: flag, thc: bitstring, msg: bitstring;
+    event(CallerAcceptedCtrl(cid, lid, fl, thc, msg))
+        ==> event(ListenerSentCtrl(cid, lid, fl, thc, msg)).
+
+let M1Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring,
+             fl: flag, s_init: bitstring, s_rot: bitstring) =
+    if fl = flag_00 || fl = flag_01 || fl = flag_03 then
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, fl, nc, dh(g, x)) in
+    out(io, m1);
+
+    in(io, (m2_core: bitstring, sig_l: bitstring, tag_l: bitstring));
+    let (=expected_lid, =fl, nl: nonce, eph_l: point) = m2_core in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, fl, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let ikm = (if fl = flag_03 then zero_ikm
+               else pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let master = hmac_extract(chain, ikm) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ordinary, k_5, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    out(io, (m3_core, sig_c, confirm_tag(c_confirm_key, sig_c, th_c)));
+
+    new sek_c: key;
+    let km_c = aes_wrap(wrap_c, sek_c) in
+    let km_c_inner = (km_c, session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c)) in
+    if fl = flag_00 then
+    (
+        out(io, km_c_inner);
+        in(io, (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring));
+        if km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l)
+           && kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) then
+        let sek_l = aes_unwrap(wrap_l, km_l) in
+        event CallerEstablishedM1(cid, expected_lid, fl, th_c, sek_l)
+    )
+    else
+    (
+        let k7 = hkdf_expand(master, lbl_ordinary, k_7, th_c) in
+        let k8 = hkdf_expand(master, lbl_ordinary, k_8, th_c) in
+        out(io, (km_c_inner, ctrl_mac(k7, dom_acp1_ctrl, (ctr_1, km_c_inner))));
+        in(io, (km_l_inner: bitstring, km_l_env_mac: bitstring));
+        if km_l_env_mac = ctrl_mac(k8, dom_acp1_ctrl, (ctr_1, km_l_inner)) then
+        let (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring) = km_l_inner in
+        if km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l)
+           && kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) then
+        let sek_l = aes_unwrap(wrap_l, km_l) in
+        event CallerEstablishedM1(cid, expected_lid, fl, th_c, sek_l);
+
+        (* Initial encrypted payload under sek_c *)
+        new iv1: bitstring;
+        out(io, (iv1, aead_enc(sek_c, iv1, (cid, expected_lid, fl), s_init)));
+
+        (* Key rotation under key(5) wrapped in 0x7f05(0x7f03) *)
+        new sek_rot: key;
+        let km_rot = aes_wrap(wrap_c, sek_rot) in
+        let km_rot_inner = (km_rot, session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_rot)) in
+        out(io, (km_rot_inner, ctrl_mac(k7, dom_acp1_ctrl, (ctr_2, km_rot_inner))));
+        new iv2: bitstring;
+        out(io, (iv2, aead_enc(sek_rot, iv2, (cid, expected_lid, fl), s_rot)));
+
+        (* Bidirectional 0x7f05 runtime controls *)
+        event CallerSentCtrl(cid, expected_lid, fl, th_c, ctrl_ack);
+        out(io, (ctrl_ack, ctrl_mac(k7, dom_acp1_ctrl, (ctr_2, ctrl_ack))));
+        in(io, (ctrl_in: bitstring, ctrl_in_mac: bitstring));
+        if ctrl_in_mac = ctrl_mac(k8, dom_acp1_ctrl, (ctr_2, ctrl_in)) then
+        event CallerAcceptedCtrl(cid, expected_lid, fl, th_c, ctrl_in)
+    ).
+
+let M1Listener(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring,
+               expected_fl: flag) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, m1: bitstring);
+    let (=expected_cid, fl: flag, nc: nonce, eph_c: point) = m1 in
+    if fl = expected_fl && (fl = flag_00 || fl = flag_01 || fl = flag_03) then
+    event ListenerAdmittedFlag(expected_cid, lid, fl);
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, fl, nl, dh(g, y)) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    out(io, m2_full);
+
+    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
+    if m3_core = (expected_cid, lid, fl, nc, nl) then
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let ikm = (if fl = flag_03 then zero_ikm
+               else pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let master = hmac_extract(chain, ikm) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
+    if fl = flag_00 then
+    (
+        in(io, (km_c: bitstring, km_c_mac: bitstring));
+        if km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) then
+        new sek_l: key;
+        let km_l = aes_wrap(wrap_l, sek_l) in
+        event ListenerEstablishedM1(expected_cid, lid, fl, th_c, sek_l);
+        out(io, (km_l,
+                 session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l),
+                 session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c)))
+    )
+    else
+    (
+        let k7 = hkdf_expand(master, lbl_ordinary, k_7, th_c) in
+        let k8 = hkdf_expand(master, lbl_ordinary, k_8, th_c) in
+        in(io, (km_c_inner: bitstring, km_c_env_mac: bitstring));
+        if km_c_env_mac = ctrl_mac(k7, dom_acp1_ctrl, (ctr_1, km_c_inner)) then
+        let (km_c: bitstring, km_c_mac: bitstring) = km_c_inner in
+        if km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) then
+        new sek_l: key;
+        let km_l = aes_wrap(wrap_l, sek_l) in
+        let km_l_inner = (km_l,
+                          session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l),
+                          session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c)) in
+        event ListenerEstablishedM1(expected_cid, lid, fl, th_c, sek_l);
+        out(io, (km_l_inner, ctrl_mac(k8, dom_acp1_ctrl, (ctr_1, km_l_inner))));
+
+        (* Bidirectional 0x7f05 runtime controls *)
+        event ListenerSentCtrl(expected_cid, lid, fl, th_c, ctrl_shutdown);
+        out(io, (ctrl_shutdown, ctrl_mac(k8, dom_acp1_ctrl, (ctr_2, ctrl_shutdown))));
+        in(io, (ctrl_in: bitstring, ctrl_in_mac: bitstring));
+        if ctrl_in_mac = ctrl_mac(k7, dom_acp1_ctrl, (ctr_2, ctrl_in)) then
+        event ListenerAcceptedCtrl(expected_cid, lid, fl, th_c, ctrl_in)
+    ).
+
+process
+    event AllowedFlag(flag_00);
+    event AllowedFlag(flag_01);
+    event AllowedFlag(flag_03);
+    new sk_caller: skey;
+    new sk_listener: skey;
+    new shared_passphrase: bitstring;
+    let vk_caller = vk(sk_caller) in
+    let vk_listener = vk(sk_listener) in
+    out(io, (vk_caller, vk_listener));
+    (
+        (!M1Caller(sk_caller, vk_listener, shared_passphrase, flag_00, ctrl_ack, ctrl_ack))
+      | (!M1Listener(sk_listener, vk_caller, shared_passphrase, flag_00))
+      | (!M1Caller(sk_caller, vk_listener, shared_passphrase, flag_01, secret_hybrid_init, secret_hybrid_rot))
+      | (!M1Listener(sk_listener, vk_caller, shared_passphrase, flag_01))
+      | (!M1Caller(sk_caller, vk_listener, shared_passphrase, flag_03, secret_passwordless_init, secret_passwordless_rot))
+      | (!M1Listener(sk_listener, vk_caller, shared_passphrase, flag_03))
+    )

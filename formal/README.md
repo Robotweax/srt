@@ -45,13 +45,25 @@ profiles, together with negative regression mutants that check non-vacuity.
      deferred listener passphrase confirmation (`0x7f03`/`0x7f04`
      `KMREQ`/`KMRSP`), cross-profile domain separation (`CRYPTO-11`), and
      same-principal `verified_key_id` enforcement on AG1 `JOIN` (`CRYPTO-03`).
-4. **`peer_authentication_pfs.pv`** (`4` two-phase forward-secrecy queries):
+4. **`peer_authentication_acp1.pv`** (`8` secrecy, agreement, and control-authenticity queries):
+   - Models M1 `PEERAUTH` (`0x7f16`) composed with `ACP1_CONTROLS` (`0x7f05`,
+     `key(7)`/`key(8)`) across the allowlisted `Flags` values `{0x00, 0x01, 0x03}`
+     (`legacy_v040`, `hybrid_psk`, and explicit zero-IKM `passwordless`) running
+     concurrently under identical pinned P-256 ECDSA identities and passphrase.
+   - Proves confidentiality of both initial and rotated `AES-GCM` traffic keys
+     in `0x01` and `0x03`, exact `Flags` and transcript agreement across
+     `M1..M3` (flag/mode downgrade immunity), rejection of disallowed
+     `Flags = 0x02` (`PASSWORDLESS` without `ACP1`), and bidirectional `0x7f05`
+     runtime control authenticity with directional key separation between
+     `key(7)` (Caller -> Listener) and `key(8)` (Listener -> Caller).
+5. **`peer_authentication_pfs.pv`** (`6` two-phase forward-secrecy queries):
    - Models sessions established in `phase 0` followed by total compromise in
      `phase 1` of **both** peers' long-term ECDSA signing scalars **and** the
      shared passphrase (`out(io, (sk_caller, sk_listener, shared_passphrase))`).
    - Proves `not attacker_p1(...)` for both caller-to-listener and
-     listener-to-caller `AES-GCM` media in `PEERAUTH` and `AG1`.
-5. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
+     listener-to-caller `AES-GCM` media in `HYBRID_PSK`, `PASSWORDLESS`, and
+     `AG1`.
+6. **`peer_authentication_weaksecret.pv`** (`1` observational-equivalence query):
    - Declares `weaksecret weak_passphrase.` and proves in a single-session
      execution per profile that an active network adversary without a pinned
      ECDSA private key obtains **zero** offline dictionary / passphrase-guessing
@@ -74,6 +86,18 @@ profiles, together with negative regression mutants that check non-vacuity.
      verified `incarnation` on `JOIN` without checking `verified_key_id`.
    - `tools/run_proverif.py` asserts that ProVerif derives `Bob`'s concrete
      Slot-1 hijack trace (`RESULT ... is false.`), confirming non-vacuity.
+4. **`mutants/m1_flag_strip_mutant.pv`**:
+   - Omits the `0x7f16` `Flags` byte from the signed transcript hashes `th_L`
+     and `th_C`, letting an on-path MITM strip `0x01 -> 0x00` on `M1` while the
+     caller believes `0x01` was established (`RESULT ... is false.`).
+5. **`mutants/m1_flag_02_admission_mutant.pv`**:
+   - Omits the allowlist ban on `Flags = 0x02` (`PASSWORDLESS` without
+     `ACP1_CONTROLS`), letting a listener admit `flag_02`
+     (`RESULT ... is false.`).
+6. **`mutants/m1_shared_control_key_mutant.pv`**:
+   - Reuses `key(7)` for both control directions instead of separate
+     `key(7)`/`key(8)`, allowing an attacker to reflect a Caller's own `0x7f05`
+     control packet back to the Caller (`RESULT ... is false.`).
 
 ## Scope and Assurance Boundary
 
@@ -123,10 +147,14 @@ python3 tools/run_proverif.py \
   --model formal/acp1_session_auth.pv \
   --model formal/acp1_rendezvous.pv \
   --model formal/peer_authentication_ag1.pv \
+  --model formal/peer_authentication_acp1.pv \
   --model formal/peer_authentication_pfs.pv \
   --model formal/peer_authentication_weaksecret.pv \
   --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
   --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
   --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
+  --mutant formal/mutants/m1_flag_strip_mutant.pv \
+  --mutant formal/mutants/m1_flag_02_admission_mutant.pv \
+  --mutant formal/mutants/m1_shared_control_key_mutant.pv \
   --output build-proverif/results.json
 ```

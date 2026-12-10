@@ -1237,6 +1237,8 @@ private:
         SequenceNumber next_sequence) noexcept;
     [[nodiscard]] bool service_key_rotation(
         std::uint64_t now_microseconds) noexcept;
+    [[nodiscard]] bool effective_session_authentication() const noexcept;
+    [[nodiscard]] bool acp1_controls_active() const noexcept;
     [[nodiscard]] bool key_exchange_deferred_locked() const noexcept;
     [[nodiscard]] bool service_receiver_tlpktdrop_locked(
         std::uint64_t now_microseconds) noexcept;

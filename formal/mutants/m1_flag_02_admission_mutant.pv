@@ -1,0 +1,48 @@
+(* SPDX-License-Identifier: MIT *)
+(* Negative mutant for M1 Flags allowlist: omits the ban on Flags = 0x02       *)
+(* (PASSWORDLESS without ACP1_CONTROLS), letting an offer with flag_02 be      *)
+(* admitted by the listener (RESULT ... is false.).                            *)
+
+free io: channel.
+
+type skey.
+type vkey.
+type keyid.
+type nonce.
+type point.
+type flag.
+
+fun vk(skey): vkey.
+fun sha256_id(vkey): keyid.
+
+const flag_00: flag [data].
+const flag_01: flag [data].
+const flag_02: flag [data].
+const flag_03: flag [data].
+
+event AllowedFlag(flag).
+event ListenerAdmittedFlag(keyid, keyid, flag).
+
+(* Must evaluate to FALSE when listener admits disallowed flag_02 *)
+query cid: keyid, lid: keyid, fl: flag;
+    event(ListenerAdmittedFlag(cid, lid, fl))
+        ==> event(AllowedFlag(fl)).
+
+let ListenerBuggyAllowlist(sk_l: skey, pinned_vk_c: vkey) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, fl: flag, nc: nonce, eph_c: point));
+    (* BUG: omits ban on flag_02 (PASSWORDLESS without ACP1_CONTROLS) *)
+    if fl = flag_00 || fl = flag_01 || fl = flag_02 || fl = flag_03 then
+    event ListenerAdmittedFlag(expected_cid, lid, fl).
+
+process
+    event AllowedFlag(flag_00);
+    event AllowedFlag(flag_01);
+    event AllowedFlag(flag_03);
+    new sk_caller: skey;
+    new sk_listener: skey;
+    let vk_caller = vk(sk_caller) in
+    let vk_listener = vk(sk_listener) in
+    out(io, (vk_caller, vk_listener, sha256_id(vk_caller)));
+    !ListenerBuggyAllowlist(sk_listener, vk_caller)

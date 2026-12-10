@@ -94,6 +94,7 @@ Build and exercise the experimental components with:
 ```sh
 cmake -S . -B build-peerauth -DCMAKE_BUILD_TYPE=Debug \
   -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON \
+  -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
   -DENABLE_AEAD_API_PREVIEW=ON
 cmake --build build-peerauth --target robotweax_srt_tests --parallel
 build-peerauth/robotweax_srt_tests --include peer_auth_
@@ -187,8 +188,9 @@ Peer authentication is compiled only with
   is skipped like any unknown record, and no new provider operation or
   dependency requirement exists. Ordinary builds keep today's Mbed TLS module
   list and today's wire bytes.
-- It requires `ENABLE_AEAD_API_PREVIEW=ON`, because version 1 requires AES-GCM.
-  Configuration fails otherwise.
+- It requires `ENABLE_AEAD_API_PREVIEW=ON` (AES-GCM) and
+  `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON` (default `0x7f05` runtime-control
+  authentication under `REQUIRED`). Configuration fails otherwise.
 - The elliptic-curve requirements listed under [Why P-256](#why-p-256) are
   checked at configure time only when the option is on.
 - It is propagated through the installed CMake target and pkg-config `Cflags`,
@@ -358,7 +360,7 @@ if duplicated. Every layout starts with the same 8-byte prefix:
 | 0 | 1 | Format version, 1 |
 | 1 | 1 | Message: 1 offer, 2 response, 3 confirmation |
 | 2 | 1 | Suite, 1 |
-| 3 | 1 | Flags, zero |
+| 3 | 1 | Flags: allowlist `{0x00, 0x01, 0x03}` (`0x01` = `ACP1_CONTROLS` default, `0x03` = `ACP1_CONTROLS \| PASSWORDLESS`, `0x00` = explicit `0.4.0` compat without `0x7f05` controls); `0x02` and `0x04..0xFF` fail decoding; `M1 == M2 == M3` exact match required |
 | 4 | 1 | Cipher mode: 2, AES-GCM; every other value fails decoding in version 1 |
 | 5 | 1 | Traffic key length in bytes: 16, 24 or 32; an offer may carry 0 for no preference |
 | 6 | 2 | Reserved, zero |
@@ -406,8 +408,10 @@ keeps its meaning and is covered by the transcript; a value that contradicts
 the prefix fails setup.
 
 Under REQUIRED, a wrong size for the message type, an unknown version, suite or
-message value, nonzero flags or reserved bytes, an all-zero nonce, an invalid
-public key, a duplicate record or a missing CONFIG bit fail decoding.
+message value, any `Flags` value outside `{0x00, 0x01, 0x03}`, nonzero reserved
+bytes, an all-zero nonce, an invalid public key, a duplicate record or a missing
+CONFIG bit fail decoding. `M1`, `M2`, and `M3` must carry identical `Flags`
+matching the socket's configured mode and `ACP1_CONTROLS` setting.
 
 A build with the option parses the record whatever the socket's policy is, so
 policy OFF there is not the same as a build without the option:
@@ -466,9 +470,13 @@ has proven a pinned identity.
 hs      = HKDF-Extract(salt = 32 zero bytes, IKM = Z)
 hkey(n) = HKDF-Expand(hs, info = label || uint8(n) || th_L, 32 bytes)
 
-psk     = PBKDF2-HMAC-SHA1(passphrase,
+if (Flags & 0x02):   # explicit PASSWORDLESS (Flags == 0x03 only; PBKDF2 skipped)
+    ikm = 32 zero bytes
+else:                # HYBRID_PSK (Flags == 0x01 default, or 0x00 compat)
+    ikm = PBKDF2-HMAC-SHA1(passphrase,
               salt = label || caller nonce || listener nonce, 2048, 32 bytes)
-master  = HKDF-Extract(salt = hkey(2), IKM = psk)
+
+master  = HKDF-Extract(salt = hkey(2), IKM = ikm)
 key(n)  = HKDF-Expand(master, info = label || uint8(n) || th_C, length)
 ```
 
@@ -476,10 +484,19 @@ key(n)  = HKDF-Expand(master, info = label || uint8(n) || th_C, length)
 | --- | --- | --- | --- |
 | `hkey(1)` | Ephemeral secret | 32 | Listener confirmation key |
 | `hkey(2)` | Ephemeral secret | 32 | Salt that chains the first stage into the second |
-| `key(3)` | Ephemeral secret and passphrase | 32 | Caller confirmation key |
-| `key(4)` | Ephemeral secret and passphrase | 32 | Session-authentication key for KMREQ/KMRSP and FEC parity tags |
-| `key(5)` | Ephemeral secret and passphrase | Traffic key length | Key-encrypting key for key material sent by the caller |
-| `key(6)` | Ephemeral secret and passphrase | Traffic key length | Key-encrypting key for key material sent by the listener |
+| `key(3)` | Ephemeral secret (and passphrase in `HYBRID_PSK`) | 32 | Caller confirmation key |
+| `key(4)` | Ephemeral secret (and passphrase in `HYBRID_PSK`) | 32 | Session-authentication key for `0x7f03`/`0x7f04` KM and FEC parity tags |
+| `key(5)` | Ephemeral secret (and passphrase in `HYBRID_PSK`) | Traffic key length | Key-encrypting key for key material sent by the caller |
+| `key(6)` | Ephemeral secret (and passphrase in `HYBRID_PSK`) | Traffic key length | Key-encrypting key for key material sent by the listener |
+| `key(7)` | Derived iff `Flags & 0x01` (`ACP1_CONTROLS`) | 32 | Caller-to-listener `0x7f05` runtime-control MAC key |
+| `key(8)` | Derived iff `Flags & 0x01` (`ACP1_CONTROLS`) | 32 | Listener-to-caller `0x7f05` runtime-control MAC key |
+
+In explicit `PASSWORDLESS` mode (`Flags = 0x03`), feeding 32 zero bytes to
+`HKDF-Extract(salt = hkey(2), IKM = 0^32)` adds zero entropy (following the
+RFC 8446 section 7.1 zero-input state-chaining convention); security rests
+solely on the authenticated ephemeral P-256 ECDHE shared secret `Z` bound to
+both pinned ECDSA identities and `Flags`. `key(7)` and `key(8)` are always full
+32-byte HMAC keys regardless of the negotiated AES traffic key length.
 
 Every expansion is at most 32 bytes, a single HMAC block. Chaining two
 extractions through a derived salt is the pattern of the TLS 1.3 key schedule
@@ -729,9 +746,27 @@ key that wraps the traffic keys inside it.
   the MAC label is the 16-byte `label` above; domain bytes, role byte, counter
   rules and retry rules are those of version 2. Bare KMREQ and KMRSP are
   ignored.
-- Rotation follows `SRTO_KMREFRESHRATE` and `SRTO_KMPREANNOUNCE` unchanged.
-  Each new traffic key is random and wrapped under the same directional
-  key-encrypting key for the life of the connection.
+- Rotation follows `SRTO_KMREFRESHRATE` and `SRTO_KMPREANNOUNCE` unchanged
+  (bounds `SRTO_KMREFRESHRATE >= 3` and
+  `SRTO_KMPREANNOUNCE <= (refresh - 1) / 2` remain enforced in `PASSWORDLESS`
+  mode despite the empty passphrase). Each directional KEK (`key(5)` / `key(6)`)
+  enforces an inclusive policy cap of `2^24` (`16,777,216`) wraps/unwraps per
+  direction: the initial setup wrap is generation `1`, rotations are generations
+  `2..2^24`, and wrap/unwrap attempt `#(2^24 + 1)` fails closed with
+  `Error::cryptographic_failure` before invoking AES Key Wrap/Unwrap and
+  terminates the connection cleanly. Idempotent cached KMREQ retries consume
+  zero wrap/unwrap budget at both peers. Every inbound `KMREQ` must pass the
+  outer `0x7f05` gate (when `ACP1_CONTROLS` is active) and the inner `0x7f03`
+  `key(4)` gate before unwrap; any `unwrap_key()` or post-unwrap validation
+  failure on an authenticated `KMREQ` terminates the connection immediately.
+- When `ACP1_CONTROLS` (`Flags = 0x01` or `0x03`) is active, all post-proof
+  runtime control packets — including initial and rotated `0x7f03`/`0x7f04`
+  `KMREQ`/`KMRSP`, `ACK`, `NAK`, `DROPREQ`, `KEEPALIVE`, `SHUTDOWN`, and peer
+  error controls — are wrapped in `0x7f05` envelopes authenticated under
+  `key(7)` (caller to listener) and `key(8)` (listener to caller). Bare runtime
+  controls and bare subtype-`3`/`4` `KMREQ`/`KMRSP` are dropped unconditionally,
+  including in `PASSWORDLESS` mode when `SRTO_ROBOTWEAX_SESSIONAUTH` is left
+  `false`.
 - The first exchange in each direction also completes the passphrase proof
   described under [What each proof establishes](#what-each-proof-establishes).
 - On setup failure, timeout, cancellation or close, both peers must erase all
@@ -860,12 +895,18 @@ several milliseconds per operation. No measurement exists yet; this is an
 
 ## Interaction with other features
 
-- **Session authentication version 2.** A prerequisite option, replaced on the
-  wire. The `0x7f10` record and its PBKDF2 session root are not used. The
-  version-2 KMREQ/KMRSP and FEC parity protections continue under `key(4)`.
-- **ACP1.** Not part of version 1. REQUIRED together with
-  `SRTO_ROBOTWEAX_ACP1_REQUIRED` fails in either setting order. The composition
-  is the [first follow-up](#first-follow-up-authenticated-runtime-controls).
+- **Session authentication version 2.** Required alongside `HYBRID_PSK`; implied
+  by `PEERAUTH` in explicit `PASSWORDLESS` mode (all runtime `0x7f03`/`0x7f04`
+  KM, FEC parity MAC, bare subtype-`3`/`4` rejection, and receive-only setup KM
+  gates are keyed on `SESSIONAUTH || PEERAUTH` active). The `0x7f10` record and
+  its PBKDF2 session root are not used.
+- **ACP1.** Composed by default under `PEERAUTH` (`Flags = 0x01` / `0x03`),
+  protecting all post-proof runtime controls inside `0x7f05` envelopes keyed by
+  `key(7)` and `key(8)` and reporting `SRTO_ROBOTWEAX_ACP1_ACTIVE = true`.
+  Standalone `SRTO_ROBOTWEAX_ACP1_REQUIRED` remains incompatible with `REQUIRED`
+  in either setting order. Opt-out to `0.4.0` wire compatibility (`Flags = 0x00`)
+  requires explicit `SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1 = true` in
+  `HYBRID_PSK` mode only.
 - **AES-GCM.** Required. The DATA format, IV derivation and tag are those of
   the [AES-GCM contract](aes-gcm-contract.md), unchanged. The key length is
   authenticated by the transcript.
@@ -899,9 +940,13 @@ without the [build option](#build-option), whatever the socket's state:
 | --- | --- |
 | `SRTO_ROBOTWEAX_PEERAUTH_POLICY` (`0x0100001d`) | PRE `int32_t`, default OFF: OFF or REQUIRED; inherited by accepted sockets; a listen callback may override it on the provisional child |
 | `SRTO_ROBOTWEAX_PEERAUTH_KEY` (`0x0100001e`) | PRE, write-only: the local identity private key, a 32-byte big-endian P-256 scalar; erased on close |
-| `SRTO_ROBOTWEAX_PEERAUTH_TRUSTED` (`0x0100001f`) | PRE: one to sixteen pinned peer public keys, 64 bytes each, concatenated; setting replaces the set; a listen callback may replace it on the provisional child |
+| `SRTO_ROBOTWEAX_PEERAUTH_TRUSTED` (`0x0100001f`) | PRE: one to sixteen pinned peer public keys, 64 bytes each, concatenated; setting replaces the set; a listen callback may replace it on the provisional child; on a listener provisional child in `PASSWORDLESS` or `COMPAT_NO_ACP1`, must contain strictly `1` key (`pin_count == 1`), while callers keep `1..16` pins in all modes |
 | `SRTO_ROBOTWEAX_PEERAUTH_OFFERED` (`0x01000020`) | Read-only in a listen callback: the 32-byte key identifier the caller claims, not yet authenticated |
 | `SRTO_ROBOTWEAX_PEERAUTH_PEER` (`0x01000021`) | Read-only on a connected socket: the 64-byte public key the peer authenticated with |
+| `SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP` (`0x01000023`) | PRE `int32_t` (`1..64`, default `2`): per-source concurrent pending peer-authentication setup cap |
+| `SRTO_ROBOTWEAX_PEERAUTH_MODE` (`0x01000026`) | PRE `int32_t`: fixed default `ROBOTWEAX_SRT_PEERAUTH_MODE_HYBRID_PSK` (`0`) or explicit `ROBOTWEAX_SRT_PEERAUTH_MODE_PASSWORDLESS` (`1`); validated atomically at connect/listen/end-of-callback in either setting order; `PASSWORDLESS` requires an empty passphrase, `COMPAT_NO_ACP1 == false`, and `pin_count == 1` on listener provisional children |
+| `SRTO_ROBOTWEAX_PEERAUTH_OFFERED_FLAGS` (`0x01000027`) | Read-only `uint32_t` in a listen callback: the caller's unauthenticated `0x7f16` `Flags` claim |
+| `SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1` (`0x01000028`) | PRE boolean (default `false`): opt-out to `0.4.0` wire compatibility (`Flags = 0x00`) in `HYBRID_PSK` mode only; rejected at `srt_listen()` and never inherited by provisional children (settable only on provisional children with `pin_count == 1`, or on callers before `srt_connect()`) |
 
 REQUIRED without a private key, with an empty pinned set or without AES-GCM
 fails connect or listen with `SRT_ESECFAIL`. A malformed key or a public key that is not on the
@@ -1011,17 +1056,27 @@ explicit provenance disclosure:
 
 1. **Machine-checked symbolic verification (ProVerif 2.05)**: Checksum-pinned CI
    runs (`tools/build_proverif.py`, `tools/run_proverif.py`) over
-   `formal/peer_authentication_ag1.pv`, `formal/peer_authentication_pfs.pv`, and
-   `formal/peer_authentication_weaksecret.pv` (paired with the negative
-   non-vacuity mutant `formal/mutants/ag1_join_missing_key_id_mutant.pv`)
-   verify under an active Dolev-Yao adversary:
-   - soundness of the reversed two-stage `ECDHE -> PSK` key schedule;
+   `formal/peer_authentication_ag1.pv`, `formal/peer_authentication_acp1.pv`,
+   `formal/peer_authentication_pfs.pv`, and
+   `formal/peer_authentication_weaksecret.pv` (paired with negative
+   non-vacuity mutants `formal/mutants/ag1_join_missing_key_id_mutant.pv`,
+   `formal/mutants/m1_flag_strip_mutant.pv`,
+   `formal/mutants/m1_flag_02_admission_mutant.pv`, and
+   `formal/mutants/m1_shared_control_key_mutant.pv`) verify under an active
+   Dolev-Yao adversary:
+   - soundness of the reversed two-stage `ECDHE -> PSK` key schedule and
+     explicit zero-IKM `PASSWORDLESS` mode;
    - `weaksecret` observational equivalence showing that nothing sent before peer
      ECDSA authentication exposes an offline passphrase-guessing oracle;
    - deferred listener passphrase confirmation through the initial authenticated
      `0x7f03`/`0x7f04` key exchange before caller publication;
+   - exact `Flags` agreement across `M1..M3` (flag/mode downgrade immunity),
+     rejection of disallowed `Flags = 0x02`, and bidirectional `0x7f05` runtime
+     control authenticity with directional separation between `key(7)` and
+     `key(8)`;
    - `phase 1` Perfect Forward Secrecy of directional `AES-GCM` keys under
-     simultaneous compromise of both long-term ECDSA scalars and the passphrase;
+     simultaneous compromise of both long-term ECDSA scalars and the passphrase
+     in `HYBRID_PSK`, `PASSWORDLESS`, and `AG1`;
    - full domain separation between ordinary `PEERAUTH` (`0x7f16`) and `AG1`
      (`0x7f17`) across transcripts, ECDSA contexts, `HKDF`/`PBKDF2` labels, and
      runtime KM/FEC MACs; and

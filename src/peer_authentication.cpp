@@ -244,9 +244,10 @@ Error decode_record(std::span<const std::byte> content, Record& record) noexcept
         return Error::invalid_extension;
     const auto message =
         static_cast<Message>(std::to_integer<unsigned>(content[1]));
+    const auto flags = std::to_integer<std::uint8_t>(content[3]);
     const auto length = std::to_integer<std::uint8_t>(content[5]);
     if (content_size(message) != content.size() || content[0] != std::byte {1}
-        || content[2] != std::byte {1} || content[3] != std::byte {}
+        || content[2] != std::byte {1} || !valid_flags(flags)
         || content[4] != std::byte {2} || content[6] != std::byte {}
         || content[7] != std::byte {}
         || !(key_size(length) || (message == Message::offer && length == 0)))
@@ -254,6 +255,7 @@ Error decode_record(std::span<const std::byte> content, Record& record) noexcept
     if (message != Message::confirmation && zero(content.subspan(8, 32)))
         return Error::invalid_extension;
     record.message = message;
+    record.flags = flags;
     record.key_length = length;
     if (message != Message::confirmation) {
         std::copy_n(content.begin() + 8, 32, record.nonce.begin());
@@ -273,7 +275,7 @@ Error encode_record(const Record& record, std::span<std::byte> output,
 {
     written = 0;
     const auto size = content_size(record.message);
-    if (size == 0
+    if (size == 0 || !valid_flags(record.flags)
         || !(key_size(record.key_length)
             || (record.message == Message::offer && record.key_length == 0))
         || (record.message != Message::confirmation && zero(record.nonce)))
@@ -284,6 +286,7 @@ Error encode_record(const Record& record, std::span<std::byte> output,
     output[0] = std::byte {1};
     output[1] = std::byte(static_cast<unsigned>(record.message));
     output[2] = std::byte {1};
+    output[3] = std::byte {record.flags};
     output[4] = std::byte {2};
     output[5] = std::byte {record.key_length};
     if (record.message != Message::confirmation) {
@@ -331,6 +334,7 @@ void KeySchedule::reset() noexcept
     listener_hash_ = {};
     caller_hash_ = {};
     key_length_ = 0;
+    flags_ = 0;
     state_ = State::empty;
 }
 Error KeySchedule::start(std::span<const std::byte, 32> shared_secret,
@@ -376,43 +380,51 @@ Error KeySchedule::derive_authenticated_keys(
     std::span<const std::byte> passphrase,
     std::span<const std::byte, 32> caller_nonce,
     std::span<const std::byte, 32> listener_nonce,
-    std::span<const std::byte, 32> caller_hash,
-    std::uint8_t key_length) noexcept
+    std::span<const std::byte, 32> caller_hash, std::uint8_t key_length,
+    std::uint8_t flags) noexcept
 {
-    if (state_ != State::handshake || passphrase.empty()
+    const bool passwordless = (flags & flag_passwordless) != 0;
+    if (state_ != State::handshake || !valid_flags(flags)
+        || (ag1_ && flags != 0)
+        || (passwordless ? !passphrase.empty() : passphrase.empty())
         || !key_size(key_length) || zero(caller_nonce)
         || zero(listener_nonce)) {
         reset();
         return Error::invalid_state;
     }
-    const auto domain = schedule_label(ag1_);
-    std::array<std::byte, 84> salt {};
-    copy_domain(domain, salt);
-    std::copy(
-        caller_nonce.begin(), caller_nonce.end(), salt.begin() + domain.size());
-    std::copy(listener_nonce.begin(), listener_nonce.end(),
-        salt.begin() + domain.size() + 32);
     Secret psk(provider_), master(provider_);
-    auto error = provider_.pbkdf2_hmac_sha1(passphrase,
-        std::span {salt}.first(domain.size() + 64), 2048, psk.bytes);
+    Error error = Error::none;
+    if (!passwordless) {
+        const auto domain = schedule_label(ag1_);
+        std::array<std::byte, 84> salt {};
+        copy_domain(domain, salt);
+        std::copy(caller_nonce.begin(), caller_nonce.end(),
+            salt.begin() + domain.size());
+        std::copy(listener_nonce.begin(), listener_nonce.end(),
+            salt.begin() + domain.size() + 32);
+        error = provider_.pbkdf2_hmac_sha1(passphrase,
+            std::span {salt}.first(domain.size() + 64), 2048, psk.bytes);
+    }
     if (error == Error::none)
         error = provider_.hmac_sha256(chaining_salt_, psk.bytes, master.bytes);
     // Erase the chaining secret immediately, including provider-error paths.
     provider_.secure_erase(chaining_salt_);
     provider_.secure_erase(psk.bytes);
     provider_.secure_erase(listener_key_);
-    for (unsigned i = 0; error == Error::none && i < keys_.size(); ++i)
+    const unsigned key_count = (flags & flag_acp1_controls) != 0 ? 6U : 4U;
+    for (unsigned i = 0; error == Error::none && i < key_count; ++i)
         error =
             expand(provider_, master.bytes, i + 3, caller_hash, ag1_, keys_[i]);
     if (error != Error::none) {
         reset();
         return error;
     }
-    // Expand's first block is truncated for AES-128/192 wrapping keys.
-    for (unsigned i = 2; i < keys_.size(); ++i)
+    // Expand's first block is truncated for AES-128/192 wrapping keys (key(5)/key(6)).
+    for (unsigned i = 2; i < 4U; ++i)
         provider_.secure_erase(std::span {keys_[i]}.subspan(key_length));
     std::copy(caller_hash.begin(), caller_hash.end(), caller_hash_.begin());
     key_length_ = key_length;
+    flags_ = flags;
     state_ = State::ready;
     return Error::none;
 }
@@ -439,6 +451,16 @@ std::span<const std::byte> KeySchedule::wrapping_key(bool caller) const noexcept
     return state_ == State::ready
         ? std::span<const std::byte>(keys_[caller ? 2 : 3]).first(key_length_)
         : std::span<const std::byte> {};
+}
+std::span<const std::byte> KeySchedule::control_key(bool caller) const noexcept
+{
+    return state_ == State::ready && (flags_ & flag_acp1_controls) != 0
+        ? std::span<const std::byte>(keys_[caller ? 4 : 5])
+        : std::span<const std::byte> {};
+}
+std::uint8_t KeySchedule::flags() const noexcept
+{
+    return state_ == State::ready ? flags_ : 0;
 }
 namespace {
 bool same(
@@ -643,6 +665,7 @@ void Exchange::abort() noexcept
     for (auto& flight : flights_)
         flight.size = 0;
     peer_ = {};
+    expected_flags_ = 0;
     state_ = State::failed;
 }
 Error Exchange::fail(Error error) noexcept
@@ -664,14 +687,17 @@ Error Exchange::reject_unverified_confirmation(Error error) noexcept
 }
 Error Exchange::configure(std::span<const std::byte, 32> identity,
     std::span<const std::byte> pins,
-    std::span<const Digest> validated_identifiers) noexcept
+    std::span<const Digest> validated_identifiers,
+    std::uint8_t expected_flags) noexcept
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
-    if (pins.empty() || pins.size() % 64 != 0 || pins.size() > 16 * 64
+    if (!valid_flags(expected_flags) || (ag1_ && expected_flags != 0)
+        || pins.empty() || pins.size() % 64 != 0 || pins.size() > 16 * 64
         || (!validated_identifiers.empty()
             && validated_identifiers.size() != pins.size() / 64))
         return fail(Error::invalid_key_material);
+    expected_flags_ = expected_flags;
     auto error = provider_.import_p256_key(identity, identity_);
     if (error != Error::none || !identity_)
         return fail(
@@ -830,7 +856,7 @@ Error Exchange::inspect_flight(std::span<const std::byte> input,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
     if (error == Error::none && ag1_) {
         Ag1Flight flight, offer;
-        if (record.key_length != 32
+        if (record.flags != 0 || record.key_length != 32
             || !inspect_ag1(input, message, *ag1_, ag1_create_, flight))
             return Error::invalid_extension;
         if (ag1_create_ && message == Message::offer && caller_
@@ -926,6 +952,7 @@ Error Exchange::prepare_offer(std::uint8_t length, Record& output) noexcept
     if ((ag1_ && length != 32) || (length != 0 && !key_size(length)))
         return fail(Error::invalid_key_material);
     offer_.message = Message::offer;
+    offer_.flags = expected_flags_;
     offer_.key_length = length;
     auto error = make_ag1_create_id();
     if (error == Error::none)
@@ -970,6 +997,8 @@ Error Exchange::prepare_response(std::span<const std::byte> input,
         return fail(Error::invalid_key_material);
     std::size_t offset = 0;
     auto error = inspect_flight(input, Message::offer, offer_, offset);
+    if (error == Error::none && offer_.flags != expected_flags_)
+        error = Error::authentication_failure;
     if (error == Error::none)
         error = select_peer(offer_.key_identifier);
     if (error == Error::none)
@@ -980,6 +1009,7 @@ Error Exchange::prepare_response(std::span<const std::byte> input,
         return fail(error);
     flights_[0].assign(input);
     response_.message = Message::response;
+    response_.flags = expected_flags_;
     response_.key_length = offer_.key_length ? offer_.key_length
         : local_length                       ? local_length
                                              : 16;
@@ -1047,6 +1077,8 @@ Error Exchange::prepare_confirmation(
     auto error = inspect_flight(input, Message::response, response_, offset);
     if (error != Error::none)
         return fail(error);
+    if (response_.flags != expected_flags_)
+        return fail(Error::authentication_failure);
     if (offer_.key_length != 0 && response_.key_length != offer_.key_length)
         return fail(Error::invalid_key_material);
     error = select_peer(response_.key_identifier);
@@ -1075,6 +1107,7 @@ Error Exchange::prepare_confirmation(
         return fail(error);
     flights_[1].assign(input);
     confirmation_.message = Message::confirmation;
+    confirmation_.flags = expected_flags_;
     confirmation_.key_length = response_.key_length;
     output = confirmation_;
     state_ = State::confirmation_prepared;
@@ -1101,7 +1134,7 @@ Error Exchange::seal_confirmation(
     error = hash_flights(input, true, hash);
     if (error == Error::none)
         error = schedule_.derive_authenticated_keys(passphrase, offer_.nonce,
-            response_.nonce, hash, response_.key_length);
+            response_.nonce, hash, response_.key_length, expected_flags_);
     std::array<std::byte, 160> message {};
     if (error == Error::none)
         error = identity_->sign_sha256(
@@ -1134,6 +1167,8 @@ Error Exchange::accept_confirmation(std::span<const std::byte> input,
     Record record;
     std::size_t offset = 0;
     auto error = inspect_flight(input, Message::confirmation, record, offset);
+    if (error == Error::none && record.flags != expected_flags_)
+        error = Error::authentication_failure;
     if (error == Error::none && record.key_length != response_.key_length)
         error = Error::invalid_key_material;
     Digest hash {}, tag {};
@@ -1151,8 +1186,8 @@ Error Exchange::accept_confirmation(std::span<const std::byte> input,
     if (error != Error::none)
         return reject_unverified_confirmation(error);
     // Never evaluate a passphrase-dependent proof before the pinned signature.
-    error = schedule_.derive_authenticated_keys(
-        passphrase, offer_.nonce, response_.nonce, hash, response_.key_length);
+    error = schedule_.derive_authenticated_keys(passphrase, offer_.nonce,
+        response_.nonce, hash, response_.key_length, expected_flags_);
     if (error == Error::none)
         error = schedule_.caller_confirmation(record.signature, tag);
     // The expected tag depends on the passphrase; never leave it on the stack.
@@ -1196,6 +1231,25 @@ std::span<const std::byte> Exchange::wrapping_key(bool caller) const noexcept
 {
     return ready_for_key_exchange() ? schedule_.wrapping_key(caller)
                                     : std::span<const std::byte> {};
+}
+std::span<const std::byte> Exchange::control_key(bool caller) const noexcept
+{
+    return ready_for_key_exchange() ? schedule_.control_key(caller)
+                                    : std::span<const std::byte> {};
+}
+std::uint8_t Exchange::agreed_flags() const noexcept
+{
+    return ready_for_key_exchange() ? schedule_.flags() : 0;
+}
+bool Exchange::acp1_controls_enabled() const noexcept
+{
+    return ready_for_key_exchange()
+        && (schedule_.flags() & flag_acp1_controls) != 0;
+}
+bool Exchange::passwordless() const noexcept
+{
+    return ready_for_key_exchange()
+        && (schedule_.flags() & flag_passwordless) != 0;
 }
 
 } // namespace robotweax::srt::peer_authentication
@@ -1288,22 +1342,68 @@ Error PeerAuthenticationCredentials::set_trusted(
     return Error::none;
 }
 Error PeerAuthenticationCredentials::configure(
-    peer_authentication::Exchange& exchange) const noexcept
+    peer_authentication::Exchange& exchange,
+    std::uint8_t expected_flags) const noexcept
 {
     if (!complete())
         return Error::invalid_state;
     return exchange.configure(identity_, trusted(),
-        std::span {trusted_identifiers_}.first(trusted_size_ / 64));
+        std::span {trusted_identifiers_}.first(trusted_size_ / 64),
+        expected_flags);
+}
+Error SocketOptions::validate_peer_authentication_setup(
+    bool listener_provisional_child, bool ag1) const noexcept
+{
+    if (!peer_authentication_required_)
+        return Error::none;
+    if (!peer_authentication_configured() || !enforced_encryption_
+        || crypto_mode_ != CryptoMode::aes_gcm || rendezvous_
+        || experimental_acp1_ || maximum_segment_size_ < 512)
+        return Error::invalid_state;
+    const auto crypto_cfg = crypto_configuration();
+    if (crypto_cfg.refresh_rate_packets < 3U
+        || crypto_cfg.refresh_rate_packets > maximum_key_refresh_rate
+        || crypto_cfg.preannouncement_packets == 0U
+        || crypto_cfg.preannouncement_packets
+            > (crypto_cfg.refresh_rate_packets - 1U) / 2U)
+        return Error::invalid_state;
+    if (ag1) {
+        if (peer_authentication_mode_ != PeerAuthenticationMode::hybrid_psk
+            || peer_authentication_compat_no_acp1_ || !session_authentication_
+            || (passphrase_size_ == 0U && !passphrase_forgotten_))
+            return Error::invalid_state;
+        return Error::none;
+    }
+    if (!peer_authentication_wire_flags().has_value())
+        return Error::invalid_state;
+    if (peer_authentication_mode_ == PeerAuthenticationMode::passwordless) {
+        if (passphrase_size_ != 0U || passphrase_forgotten_
+            || peer_authentication_compat_no_acp1_)
+            return Error::invalid_state;
+        if (listener_provisional_child && peer_authentication_pin_count() != 1U)
+            return Error::invalid_state;
+        return Error::none;
+    }
+    // HYBRID_PSK (default)
+    if (!session_authentication_
+        || (passphrase_size_ == 0U && !passphrase_forgotten_))
+        return Error::invalid_state;
+    if (peer_authentication_compat_no_acp1_ && listener_provisional_child
+        && peer_authentication_pin_count() != 1U)
+        return Error::invalid_state;
+    return Error::none;
 }
 Error SocketOptions::configure_peer_authentication(
     peer_authentication::Exchange& exchange) const noexcept
 {
-    if (!peer_authentication_required_ || !session_authentication_
-        || !enforced_encryption_ || !encryption_enabled()
-        || crypto_mode_ != CryptoMode::aes_gcm || rendezvous_
-        || experimental_acp1_ || maximum_segment_size_ < 512)
-        return Error::invalid_state;
-    return peer_authentication_credentials_.configure(exchange);
+    const bool ag1 = exchange.is_ag1();
+    const bool listener_child = !exchange.is_caller() && !ag1;
+    const auto valid = validate_peer_authentication_setup(listener_child, ag1);
+    if (valid != Error::none)
+        return valid;
+    const auto flags =
+        ag1 ? std::uint8_t {0} : *peer_authentication_wire_flags();
+    return peer_authentication_credentials_.configure(exchange, flags);
 }
 } // namespace robotweax::srt
 #endif

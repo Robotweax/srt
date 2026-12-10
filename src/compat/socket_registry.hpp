@@ -159,6 +159,7 @@ struct SocketRecord {
     std::array<std::byte, 64> authenticated_peer {};
     bool has_incoming_peer_authentication = false;
     std::array<std::byte, 32> incoming_peer_authentication {};
+    std::uint32_t incoming_peer_authentication_flags = 0;
 #endif
     // Raw HSREQ admission observation; never inherited from listener options.
     ROBOTWEAX_SRT_PEER_HANDSHAKE_V1 incoming_peer_handshake {};

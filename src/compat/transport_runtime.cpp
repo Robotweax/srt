@@ -2425,7 +2425,7 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
             || configuration.options.get(SocketOption::tsbpd_mode).value == 0
             || configuration.options.encryption_enabled()
             || configuration.options.requires_authenticated_data()
-            || configuration.options.session_authentication()
+            || configuration.options.effective_session_authentication()
             || (crypto_ && crypto_->enabled()))
             throw std::runtime_error("unsupported experimental filter profile");
         experimental_filter_ =
@@ -3453,7 +3453,7 @@ bool ConnectionRuntime::retransmission_ready(std::uint64_t now) noexcept
 std::span<const std::byte> ConnectionRuntime::queued_control_payload(
     std::span<const std::byte> bytes) const noexcept
 {
-    if (options_.experimental_acp1()) {
+    if (acp1_controls_active()) {
         constexpr auto prefix =
             authenticated_control_inner_offset + packet_header_size;
         if (bytes.size() < prefix + 32U)
@@ -3675,7 +3675,7 @@ bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     // Kept uninitialized unless seal_control() writes [0, written).
     std::array<std::byte, DatagramEnvelope::maximum_size> protected_control;
-    if (options_.experimental_acp1()) {
+    if (acp1_controls_active()) {
         const auto decoded = decode_packet(bytes);
         if (!decoded) {
             break_locked(0);
@@ -3765,7 +3765,7 @@ bool ConnectionRuntime::submit_datagram(std::span<const std::byte> bytes,
                         session_.rearm_loss_report(queued_control_payload(
                             std::span {pending->bytes}.first(pending->size)));
                     }
-                    if (options_.experimental_acp1()
+                    if (acp1_controls_active()
                         && pending != pending_datagram_tail_) {
                         // ACP1 sealed these bytes with the newest control
                         // counter. Replacing an earlier node in place would
@@ -3826,7 +3826,7 @@ bool ConnectionRuntime::stageable_datagram(
     if (completion.kind != DatagramKind::data || completion.group_binding
         || completion.unicast_repeat_state || group_send_state_
         || group_data_egress_.mode != GroupDataEgress::Mode::normal
-        || fec_encoder_active() || options_.experimental_acp1()) {
+        || fec_encoder_active() || acp1_controls_active()) {
         return false;
     }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_FILTERS
@@ -4353,15 +4353,14 @@ bool ConnectionRuntime::send_actions(
         }
     }
 
-    if (options_.experimental_acp1()
-        && options_.maximum_segment_size() < 256U) {
+    if (acp1_controls_active() && options_.maximum_segment_size() < 256U) {
         break_locked(0);
         return false;
     }
     for (std::size_t index = 0; index < actions.size; ++index) {
         const auto& action = actions.values[index];
         auto losses = actions.loss_ranges(action);
-        const auto maximum_ranges = options_.experimental_acp1()
+        const auto maximum_ranges = acp1_controls_active()
             ? (options_.maximum_segment_size() - 48U
                   - authenticated_control_overhead - packet_header_size)
                 / 8U
@@ -4699,7 +4698,7 @@ bool ConnectionRuntime::send_filter_control(
     view.payload = packet->payload;
     // seal_fec() writes [0, written) and encode_packet() writes [0, bytes_written).
     std::array<std::byte, maximum_data_payload_size> authenticated_parity;
-    if (options_.session_authentication()) {
+    if (effective_session_authentication()) {
         std::size_t written = 0;
         if (crypto_ == nullptr || crypto_->session_authentication() == nullptr
             || crypto_->session_authentication()->seal_fec(
@@ -4995,7 +4994,7 @@ bool ConnectionRuntime::send_key_material(
     std::array<std::byte,
         maximum_key_material_size + authenticated_key_overhead>
         authenticated {};
-    if (options_.session_authentication()) {
+    if (effective_session_authentication()) {
         std::size_t authenticated_size = 0;
         if (crypto_ == nullptr || crypto_->session_authentication() == nullptr
             || crypto_->session_authentication()->seal(
@@ -5098,13 +5097,33 @@ void ConnectionRuntime::observe_key_sequence_position(
     key_rate_sample_position_ = position;
 }
 
+bool ConnectionRuntime::effective_session_authentication() const noexcept
+{
+    return options_.effective_session_authentication()
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        || (crypto_ != nullptr && crypto_->peer_authentication_enabled())
+#endif
+        ;
+}
+
+bool ConnectionRuntime::acp1_controls_active() const noexcept
+{
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    return options_.experimental_acp1()
+        || (crypto_ != nullptr && crypto_->session_authentication() != nullptr
+            && crypto_->session_authentication()->acp1_controls_active());
+#else
+    return false;
+#endif
+}
+
 bool ConnectionRuntime::key_exchange_deferred_locked() const noexcept
 {
     return crypto_ != nullptr && crypto_->enabled()
         && crypto_->directional_key_pending()
         && !crypto_->has_shared_transmit_schedule()
         && crypto_->session_authentication() == nullptr
-        && !outbound_data_requested_;
+        && !effective_session_authentication() && !outbound_data_requested_;
 }
 
 bool ConnectionRuntime::service_key_rotation(
@@ -6100,7 +6119,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
 #endif
     PacketView packet = incoming_packet;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
-    if (options_.experimental_acp1() && packet.kind == PacketKind::control) {
+    if (acp1_controls_active() && packet.kind == PacketKind::control) {
         PacketView opened;
         if (crypto_ == nullptr || crypto_->session_authentication() == nullptr
             || !crypto_->session_authentication()->open_control(packet, opened))
@@ -6133,7 +6152,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             packet.control.subtype == authenticated_key_response_subtype;
         if (protected_request || protected_response) {
             std::span<const std::byte> material;
-            if (!options_.session_authentication() || crypto_ == nullptr
+            if (!effective_session_authentication() || crypto_ == nullptr
                 || crypto_->session_authentication() == nullptr
                 || !crypto_->session_authentication()->open(
                     protected_response, packet.payload, material))
@@ -6142,7 +6161,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             packet.control.subtype = protected_request
                 ? key_material_request_subtype
                 : key_material_response_subtype;
-        } else if (options_.session_authentication()
+        } else if (effective_session_authentication()
             && (packet.control.subtype == key_material_request_subtype
                 || packet.control.subtype == key_material_response_subtype)) {
             return;
@@ -6210,6 +6229,17 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             const Error accepted = crypto_->accept_key_material(
                 packet.payload, false);
             if (accepted != Error::none) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                if (crypto_->peer_authentication_enabled()) {
+                    // Gates 1-2 already authenticated this KMREQ under
+                    // key(7)/key(8) and key(4). Any unwrap failure,
+                    // post-unwrap validation failure, or directional KEK cap
+                    // exhaustion terminates the connection immediately
+                    // (NIST SP 800-38F Appendix A.3).
+                    break_locked(0);
+                    return;
+                }
+#endif
                 // Runtime KM control packets are not authenticated. A forged
                 // request must neither downgrade a secured receiver nor tear
                 // down its otherwise valid encrypted session. A legitimate
@@ -6320,7 +6350,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
     }
 
     if (packet.kind == PacketKind::data && packet.data.message_number == 0U
-        && options_.session_authentication()) {
+        && effective_session_authentication()) {
         std::span<const std::byte> parity;
         if (!fec_decoder_active() || crypto_ == nullptr
             || crypto_->session_authentication() == nullptr
@@ -6469,10 +6499,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             // must pass payload validation before it can refresh activity.
             if (crypto_ == nullptr
                 || (!crypto_->authenticated_data_enabled()
-                    && !options_.session_authentication())) {
+                    && !effective_session_authentication())) {
                 last_peer_activity_microseconds_ = now;
                 session_.observe_idle_control_arrival(now);
-            } else if (options_.session_authentication()) {
+            } else if (effective_session_authentication()) {
                 session_.observe_idle_control_arrival(now);
             }
             // FEC filter control packets (msgno=0) are accounted as filter
@@ -7322,7 +7352,7 @@ void ConnectionRuntime::notify_idle_expiry_locked(std::uint64_t now) noexcept
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     // Kept uninitialized unless seal_control() writes [0, written).
     std::array<std::byte, DatagramEnvelope::maximum_size> protected_control;
-    if (options_.experimental_acp1()) {
+    if (acp1_controls_active()) {
         std::size_t written = 0;
         if (crypto_ == nullptr || crypto_->session_authentication() == nullptr
             || crypto_->session_authentication()->seal_control(
@@ -8442,7 +8472,7 @@ bool ConnectionRuntime::send_standby_rtt(
     std::array<std::byte,
         standby_rtt_datagram_size + authenticated_control_overhead>
         protected_bytes {};
-    if (options_.experimental_acp1()) {
+    if (acp1_controls_active()) {
         std::size_t written = 0;
         if (!crypto_ || !crypto_->session_authentication()
             || crypto_->session_authentication()->seal_control(

@@ -75,7 +75,9 @@ int main(int argc, char** argv)
     if (mode == "unavailable") {
         if (socket == SRT_INVALID_SOCK)
             return finish(3);
-        for (unsigned option = 0x0100001d; option <= 0x01000021; ++option) {
+        for (unsigned option :
+            {0x0100001dU, 0x0100001eU, 0x0100001fU, 0x01000020U, 0x01000021U,
+                0x01000023U, 0x01000026U, 0x01000027U, 0x01000028U}) {
             std::array<unsigned char, 64> value {};
             value.back() = 1;
             int size = value.size();
@@ -84,9 +86,11 @@ int main(int argc, char** argv)
                     != SRT_ERROR
                 || srt_getlasterror(nullptr) != SRT_EINVOP)
                 return finish(3);
-            const int written_size = option == 0x0100001d ? 4
-                : option == 0x0100001e                    ? 32
-                                                          : 64;
+            const int written_size = option == 0x0100001eU ? 32
+                : (option == 0x0100001fU || option == 0x01000020U
+                      || option == 0x01000021U)
+                ? 64
+                : 4;
             if (srt_setsockflag(socket, static_cast<SRT_SOCKOPT>(option),
                     value.data(), written_size)
                     != SRT_ERROR

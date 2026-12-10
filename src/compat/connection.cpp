@@ -1323,6 +1323,39 @@ void set_key_material_state_response(
     message.has_key_material_extension = true;
 }
 
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+[[nodiscard]] bool verify_peer_publication_policy(const SocketOptions& options,
+    std::span<const std::byte> peer_key,
+    std::optional<std::uint8_t> agreed_flags, bool listener_provisional_child,
+    bool ag1) noexcept
+{
+    if (!options.peer_authentication_required() || peer_key.size() != 64U
+        || !agreed_flags.has_value()
+        || !peer_authentication::valid_flags(*agreed_flags))
+        return false;
+    const auto expected_flags = ag1 ? std::optional<std::uint8_t> {0}
+                                    : options.peer_authentication_wire_flags();
+    if (!expected_flags || *agreed_flags != *expected_flags)
+        return false;
+    const auto trusted = options.peer_authentication_trusted();
+    if (trusted.empty() || trusted.size() % 64U != 0U)
+        return false;
+    const bool non_default_listener_child = listener_provisional_child && !ag1
+        && (options.peer_authentication_passwordless()
+            || options.peer_authentication_compat_no_acp1());
+    if (non_default_listener_child) {
+        return trusted.size() == 64U
+            && std::equal(peer_key.begin(), peer_key.end(), trusted.begin());
+    }
+    for (std::size_t offset = 0; offset < trusted.size(); offset += 64U) {
+        if (std::equal(peer_key.begin(), peer_key.end(),
+                trusted.begin() + static_cast<std::ptrdiff_t>(offset)))
+            return true;
+    }
+    return false;
+}
+#endif
+
 [[nodiscard]] int attach_runtime(
     SocketRecord& socket, const std::shared_ptr<DatagramChannel>& channel,
     Clock::time_point origin, std::uint64_t handshake_arrival_microseconds,
@@ -1358,6 +1391,24 @@ void set_key_material_state_response(
                 || !socket.crypto->session_authentication()->ready())) {
             return fail(SRT_ESECFAIL);
         }
+#if defined(ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH)                               \
+    && defined(ROBOTWEAX_SRT_EXPERIMENTAL_ACP1)
+        const bool is_live_ag1_runtime =
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            live_ag1.has_value();
+#else
+            false;
+#endif
+        if (runtime_options.peer_authentication_acp1_controls()
+            && !is_live_ag1_runtime
+            && (socket.crypto == nullptr
+                || !socket.crypto->authenticated_data_enabled()
+                || socket.crypto->session_authentication() == nullptr
+                || !socket.crypto->session_authentication()
+                    ->acp1_controls_active())) {
+            return fail(SRT_ESECFAIL);
+        }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         if (live_ag1
             && runtime_options.set(SocketOption::session_authentication, 1)
@@ -1714,7 +1765,10 @@ int listen_socket(std::shared_ptr<SocketRecord> socket, int backlog,
 #endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         if (socket->native_options.peer_authentication_required()
-            && !socket->native_options.peer_authentication_configured())
+            && (socket->native_options.peer_authentication_compat_no_acp1()
+                || socket->native_options.validate_peer_authentication_setup(
+                       false)
+                    != Error::none))
             return fail(SRT_ESECFAIL);
 #endif
         if (socket->native_options.experimental_acp1()
@@ -3430,8 +3484,22 @@ private:
         const auto now = Clock::now();
         const auto* protocol = peer_handshake_->transport(now);
         const auto key = peer_handshake_->peer_public_key(now);
-        if (!protocol || key.size() != 64
-            || !peer_response_.has_peer_authentication)
+        const auto agreed_flags = peer_handshake_->agreed_flags(now);
+        const bool is_ag1 =
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+            setup_.live_ag1.has_value();
+#else
+            false;
+#endif
+        bool policy_ok = false;
+        {
+            std::lock_guard lock(socket_->mutex);
+            if (socket_->state != SRTS_CONNECTING)
+                return fail(SRT_ESCLOSED);
+            policy_ok = verify_peer_publication_policy(
+                socket_->native_options, key, agreed_flags, false, is_ag1);
+        }
+        if (!protocol || !peer_response_.has_peer_authentication || !policy_ok)
             return fail_connect(*socket_, SRT_ESECFAIL, 0, SRT_REJ_UNSECURE);
         std::array<std::byte, 64> authenticated_peer {};
         std::copy(key.begin(), key.end(), authenticated_peer.begin());
@@ -5307,9 +5375,18 @@ int connect_socket(
                 : SRT_EINVOP);
         }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-        if (socket->native_options.peer_authentication_required()
-            && !socket->native_options.peer_authentication_configured())
-            return fail(SRT_ESECFAIL);
+        if (socket->native_options.peer_authentication_required()) {
+            const bool is_live_ag1 =
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                socket->live_ag1_caller.has_value();
+#else
+                false;
+#endif
+            if (socket->native_options.validate_peer_authentication_setup(
+                    false, is_live_ag1)
+                != Error::none)
+                return fail(SRT_ESECFAIL);
+        }
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         if (socket->live_ag1_caller
@@ -6129,6 +6206,8 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             has_stream_id ? conclusion.stream_id : StreamId {};
         accepted->native_options = native_options;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        // COMPAT_NO_ACP1 is provisional-child-only on listeners and never inherited.
+        accepted->native_options.clear_peer_authentication_compat_no_acp1();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         accepted->live_ag1_setup_watch = live_ag1_watch;
 #endif
@@ -6177,8 +6256,12 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
                        conclusion.peer_authentication.view(), offered)
                     == Error::none
                 && offered.message == peer_authentication::Message::offer;
-            if (accepted->has_incoming_peer_authentication)
+            if (accepted->has_incoming_peer_authentication) {
                 accepted->incoming_peer_authentication = offered.key_identifier;
+                accepted->incoming_peer_authentication_flags = offered.flags;
+            } else {
+                accepted->incoming_peer_authentication_flags = 0;
+            }
 #endif
             if (!private_profile_callback) {
                 accepted->incoming_peer_handshake = {};
@@ -6311,6 +6394,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             }
             accepted->has_incoming_peer_authentication = false;
             accepted->incoming_peer_authentication = {};
+            accepted->incoming_peer_authentication_flags = 0;
 #endif
             accepted->incoming_peer_handshake = {};
             accepted->incoming_peer_identity = {};
@@ -6354,7 +6438,9 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         && ((listener_requires_peer && !peer_enabled)
             || peer_enabled != conclusion.has_peer_authentication
             || (peer_enabled
-                && (!native_options.peer_authentication_configured()
+                && (native_options.validate_peer_authentication_setup(
+                        !ag1_binding.has_value(), ag1_binding.has_value())
+                        != Error::none
                     || selected_protocol != ListenerHandshakeProtocol::hsv5
                     || public_options.group_connect
                     || public_options.multicast_group_set
@@ -6364,6 +6450,22 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         policy_rejected = true;
         policy_rejection = SRT_REJ_UNSECURE;
         policy_error = SRT_ESECFAIL;
+    }
+    if (!policy_rejected && peer_enabled) {
+        peer_authentication::Record offered;
+        const auto expected_flags = ag1_binding.has_value()
+            ? std::optional<std::uint8_t> {0}
+            : native_options.peer_authentication_wire_flags();
+        if (!expected_flags
+            || peer_authentication::decode_record(
+                   conclusion.peer_authentication.view(), offered)
+                != Error::none
+            || offered.message != peer_authentication::Message::offer
+            || offered.flags != *expected_flags) {
+            policy_rejected = true;
+            policy_rejection = SRT_REJ_UNSECURE;
+            policy_error = SRT_ESECFAIL;
+        }
     }
     if (!policy_rejected && peer_enabled && !crypto_budget_charged
         && !charge_crypto_budget())
@@ -7752,9 +7854,24 @@ bool ListenerRuntime::process_setup_result(
         if (context->peer_authentication) {
             const auto now = Clock::now();
             const auto key = context->peer_authentication->peer_public_key(now);
-            std::array<std::byte, 64> authenticated_peer {};
-            if (key.size() != authenticated_peer.size())
+            const auto agreed_flags =
+                context->peer_authentication->agreed_flags(now);
+            const bool is_ag1 =
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+                context->live_ag1_selection.has_value();
+#else
+                false;
+#endif
+            bool policy_ok = false;
+            {
+                std::lock_guard lock(context->accepted->mutex);
+                policy_ok = verify_peer_publication_policy(
+                    context->accepted->native_options, key, agreed_flags, true,
+                    is_ag1);
+            }
+            if (!policy_ok)
                 return finish_setup_context(context, false, SRT_ESECFAIL);
+            std::array<std::byte, 64> authenticated_peer {};
             std::copy(key.begin(), key.end(), authenticated_peer.begin());
             auto crypto = context->peer_authentication->release_crypto(now);
             if (!crypto)

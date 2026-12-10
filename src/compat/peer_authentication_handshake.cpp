@@ -298,6 +298,28 @@ void PeerAuthenticationHandshake::emit_key(bool response,
     packet.control.destination_socket_id = peer_socket_id_;
     packet.control.timestamp = timestamp(now);
     packet.payload = payload;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+    if (admission_.acp1_controls_enabled()) {
+        std::array<std::byte,
+            packet_header_size + maximum_key_material_size
+                + authenticated_key_overhead>
+            inner {};
+        const auto encoded = encode_packet(packet, inner);
+        if (!encoded) {
+            fail(result, encoded.error);
+            return;
+        }
+        const auto sealed = admission_.seal_control(
+            std::span {inner}.first(encoded.bytes_written), output.bytes,
+            output.size, now);
+        if (sealed != Error::none) {
+            fail(result, sealed);
+            return;
+        }
+        ++result.size;
+        return;
+    }
+#endif
     const auto encoded = encode_packet(packet, output.bytes);
     if (!encoded) {
         fail(result, encoded.error);
@@ -329,6 +351,9 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::start(
         return finish(result);
     }
     if (deadline <= now || !options_.peer_authentication_required()
+        || options_.validate_peer_authentication_setup(
+               !caller_ && !ag1_, ag1_.has_value())
+            != Error::none
         || (ag1_ && caller_
             && ag1_mode_ == pa::Admission::Ag1Mode::proof_only_join)
         || configuration_.local_socket_id == 0
@@ -420,9 +445,32 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
     }
     if (control.type == ControlType::user_defined) {
         if ((state_ != State::keys && state_ != State::ready)
-            || control.type_specific != 0
-            || (control.subtype != authenticated_key_request_subtype
-                && control.subtype != authenticated_key_response_subtype)) {
+            || control.type_specific != 0) {
+            result.error = Error::invalid_state;
+            return finish(result);
+        }
+        PacketView key_packet = packet.packet;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
+        if (admission_.acp1_controls_enabled()) {
+            if (control.subtype != authenticated_control_subtype) {
+                result.error = Error::invalid_state;
+                return finish(result);
+            }
+            if (!admission_.open_control(packet.packet, key_packet, now)) {
+                result.error = Error::authentication_failure;
+                return finish(result);
+            }
+            if (key_packet.kind != PacketKind::control
+                || key_packet.control.type != ControlType::user_defined
+                || key_packet.control.type_specific != 0) {
+                result.error = Error::invalid_state;
+                return finish(result);
+            }
+        }
+#endif
+        if (key_packet.control.subtype != authenticated_key_request_subtype
+            && key_packet.control.subtype
+                != authenticated_key_response_subtype) {
             result.error = Error::invalid_state;
             return finish(result);
         }
@@ -433,8 +481,8 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             response {};
         std::size_t written = 0;
         result.error = admission_.accept_key_control(
-            control.subtype == authenticated_key_response_subtype,
-            packet.packet.payload, response, written, now);
+            key_packet.control.subtype == authenticated_key_response_subtype,
+            key_packet.payload, response, written, now);
         if (admission_.failed()) {
             fail(result, result.error);
             return finish(result);
@@ -523,11 +571,16 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             return finish(result);
         if (transport_.state() != HandshakeState::connected)
             return finish(result); // cookie/transport not admitted
-        // Identifiers are public hashes: reject an unpinned claim before
-        // importing the identity key or doing any other public-key work.
+        // Identifiers and flags are public: reject an unpinned or disallowed
+        // claim before importing the identity key or doing any P-256 work.
         pa::Record offered;
-        if (pa::decode_record(message.peer_authentication.view(), offered)
+        const auto expected_flags = ag1_
+            ? std::optional<std::uint8_t> {0}
+            : options_.peer_authentication_wire_flags();
+        if (!expected_flags
+            || pa::decode_record(message.peer_authentication.view(), offered)
                 != Error::none
+            || offered.flags != *expected_flags
             || !options_.peer_authentication_trusts(offered.key_identifier)) {
             fail(result, Error::authentication_failure);
             return finish(result);
@@ -753,5 +806,10 @@ std::span<const std::byte> PeerAuthenticationHandshake::peer_public_key(
 {
     return ready(now) ? admission_.peer_public_key(now)
                       : std::span<const std::byte> {};
+}
+std::optional<std::uint8_t> PeerAuthenticationHandshake::agreed_flags(
+    Time now) noexcept
+{
+    return ready(now) ? admission_.agreed_flags(now) : std::nullopt;
 }
 } // namespace robotweax::srt::compat

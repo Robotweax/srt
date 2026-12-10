@@ -5,10 +5,10 @@ import struct
 from pathlib import Path
 
 
-def record(kind):
+def record(kind, flags=0):
     size = {1: 136, 2: 232, 3: 104}[kind]
     data = bytearray(size)
-    data[:8] = bytes([1, kind, 1, 0, 2, 16, 0, 0])
+    data[:8] = bytes([1, kind, 1, flags, 2, 16, 0, 0])
     if kind != 3:
         data[8:40] = bytes(range(32))
         data[40:104] = bytes(range(64))
@@ -35,8 +35,8 @@ def binding(kind, create):
     return group + struct.pack("!HH", 0x7F17, 20) + bytes(content)
 
 
-def payload(kind, extensions=b""):
-    content = record(kind)
+def payload(kind, extensions=b"", flags=0):
+    content = record(kind, flags=flags)
     header = struct.pack("!12I", 5, (2 << 16) | 4, 1000, 1500, 25600,
                          0xFFFFFFFE if kind == 3 else 0xFFFFFFFF,
                          456 if kind == 2 else 123, 0x12345678, 0, 0, 0, 0)
@@ -47,19 +47,28 @@ def payload(kind, extensions=b""):
 def exchange_seeds():
     """Inputs for the two-sided exchange step: selector byte, then the body.
 
-    The selector's low two bits pick the profile (ordinary, AG1 join, AG1
-    create) and the next bits the step. Steps 0 and 2 take the body as a whole
-    M2 or M3; steps 1, 3 and 4 lay (offset, offset, value) triples over a
-    genuine M2, M3 or M1, so an empty body is the unchanged exchange.
+    The selector's low three bits pick the profile (ordinary, AG1 join, AG1
+    create, hybrid ACP1, passwordless) and the next bits the step. Steps 0 and
+    2 take the body as a whole M2 or M3; steps 1, 3 and 4 lay
+    (offset, offset, value) triples over a genuine M2, M3 or M1, so an empty
+    body is the unchanged exchange.
     """
-    for profile, name in enumerate(("ordinary", "join", "create")):
+    profiles = (
+        (0, "ordinary", 0x00),
+        (1, "join", 0x00),
+        (2, "create", 0x00),
+        (3, "hybrid-acp1", 0x01),
+        (4, "passwordless", 0x03),
+    )
+    for profile, name, flags in profiles:
         extensions = lambda kind: (
-            binding(kind, profile == 2) if profile else b"")
+            binding(kind, profile == 2) if profile in (1, 2) else b"")
         for step, kind in ((0, 2), (2, 3)):
             yield (f"exchange-{name}-m{kind}",
-                   bytes([profile | step << 2]) + payload(kind, extensions(kind)))
+                   bytes([profile | (step << 3)])
+                   + payload(kind, extensions(kind), flags=flags))
         for step, flight in ((1, 2), (3, 3), (4, 1)):
-            selector = bytes([profile | step << 2])
+            selector = bytes([profile | (step << 3)])
             yield f"exchange-{name}-genuine-m{flight}", selector
             # Last byte of the flight: inside the PEERAUTH record.
             yield (f"exchange-{name}-changed-m{flight}",
@@ -72,20 +81,29 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     header = struct.pack("!4I", 0x80000000, 0, 77, 456)
-    for kind in (1, 2, 3):
-        body = payload(kind)
-        (args.output / f"record-{kind}").write_bytes(record(kind))
-        (args.output / f"datagram-{kind}").write_bytes(header + body)
-        (args.output / f"opaque-{kind}").write_bytes(
-            header + body + struct.pack("!HHI", 0x7F99, 1, 0x12345678))
-    m1, m2, m3 = (payload(kind) for kind in (1, 2, 3))
+    written = 0
+    for flags in (0x00, 0x01, 0x03):
+        suffix = "" if flags == 0x00 else f"-f{flags:02x}"
+        for kind in (1, 2, 3):
+            body = payload(kind, flags=flags)
+            (args.output / f"record-{kind}{suffix}").write_bytes(record(kind, flags=flags))
+            (args.output / f"datagram-{kind}{suffix}").write_bytes(header + body)
+            (args.output / f"opaque-{kind}{suffix}").write_bytes(
+                header + body + struct.pack("!HHI", 0x7F99, 1, 0x12345678))
+            written += 3
+    for bad_flags in (0x02, 0x04, 0x05, 0x07, 0xFF):
+        (args.output / f"record-disallowed-f{bad_flags:02x}").write_bytes(
+            record(1, flags=bad_flags))
+        written += 1
+    m1, m2, m3 = (payload(kind, flags=0x01) for kind in (1, 2, 3))
     (args.output / "transcripts").write_bytes(struct.pack("!HH", len(m1), len(m2)) + m1 + m2 + m3)
+    written += 1
     # Public standard P-256 generator followed by a deliberately invalid signature.
     generator = bytes.fromhex(
         "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
         "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
     (args.output / "point-and-signature").write_bytes(generator + bytes(64) + b"synthetic")
-    written = 11
+    written += 1
     for kind in (1, 2, 3):
         for create in (False, True):
             name = f"binding-{'create' if create else 'join'}-{kind}"

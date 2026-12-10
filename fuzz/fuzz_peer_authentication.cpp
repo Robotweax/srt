@@ -145,7 +145,18 @@ namespace {
 namespace xsrt = robotweax::srt;
 namespace xpa = robotweax::srt::peer_authentication;
 
-enum class Profile : std::uint8_t { ordinary, ag1, create };
+enum class Profile : std::uint8_t {
+    ordinary,
+    ag1,
+    create,
+    hybrid_acp1,
+    passwordless
+};
+
+constexpr bool is_ag1_profile(Profile profile) noexcept
+{
+    return profile == Profile::ag1 || profile == Profile::create;
+}
 
 [[noreturn]] void broken(const char* what) noexcept
 {
@@ -252,7 +263,7 @@ void build_flight(const xpa::Exchange& sender, const xpa::Record& record,
         advance(xsrt::encode_extension_text(
             xsrt::HandshakeExtensionType::congestion, "live", tail));
     }
-    if (profile != Profile::ordinary) {
+    if (is_ag1_profile(profile)) {
         const auto binding = exchange_binding(profile);
         advance(xsrt::encode_group_membership(
             {.group_id =
@@ -333,6 +344,13 @@ struct ExchangePair {
                 return side.configure_ag1(identity, pin, binding);
             case Profile::create:
                 return side.configure_ag1_create(identity, pin, binding);
+            case Profile::hybrid_acp1:
+                return side.configure(
+                    identity, pin, {}, xpa::flag_acp1_controls);
+            case Profile::passwordless:
+                return side.configure(identity, pin, {},
+                    static_cast<std::uint8_t>(
+                        xpa::flag_acp1_controls | xpa::flag_passwordless));
             case Profile::ordinary:
                 break;
             }
@@ -375,7 +393,7 @@ struct ExchangePair {
         if (caller.prepare_confirmation(response, record) != xsrt::Error::none)
             return false;
         build_flight(caller, record, profile, m3);
-        if (caller.seal_confirmation(m3.view(), exchange_passphrase())
+        if (caller.seal_confirmation(m3.view(), active_passphrase())
             != xsrt::Error::none)
             broken("seal confirmation");
         return true;
@@ -383,8 +401,15 @@ struct ExchangePair {
 
     [[nodiscard]] bool accept(std::span<const std::byte> confirmation) noexcept
     {
-        return listener.accept_confirmation(confirmation, exchange_passphrase())
+        return listener.accept_confirmation(confirmation, active_passphrase())
             == xsrt::Error::none;
+    }
+
+    [[nodiscard]] std::span<const std::byte> active_passphrase() const noexcept
+    {
+        if (profile == Profile::passwordless)
+            return {};
+        return exchange_passphrase();
     }
 
     static std::span<const std::byte> exchange_passphrase() noexcept
@@ -403,14 +428,33 @@ void fuzz_exchange(
     const auto selector = std::to_integer<std::uint8_t>(input[0]);
     const auto body = input.subspan(1);
     auto profile = Profile::ordinary;
+    switch ((selector & 7U) % 5U) {
+    case 1U:
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
-    if ((selector & 3U) == 1U)
         profile = Profile::ag1;
-    else if ((selector & 3U) == 2U)
-        profile = Profile::create;
+#else
+        profile = Profile::hybrid_acp1;
 #endif
+        break;
+    case 2U:
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
+        profile = Profile::create;
+#else
+        profile = Profile::passwordless;
+#endif
+        break;
+    case 3U:
+        profile = Profile::hybrid_acp1;
+        break;
+    case 4U:
+        profile = Profile::passwordless;
+        break;
+    default:
+        profile = Profile::ordinary;
+        break;
+    }
     ExchangePair pair(provider, keys, profile);
-    switch ((selector >> 2U) % 5U) {
+    switch ((selector >> 3U) % 5U) {
     case 0: // Caller that sent M1 receives the input as M2.
         (void)pair.confirm(body);
         break;
@@ -439,6 +483,19 @@ void fuzz_exchange(
             && (!pair.caller.ready_for_key_exchange()
                 || !pair.listener.ready_for_key_exchange()))
             broken("completed exchange is not ready");
+        if (!changed
+            && (profile == Profile::hybrid_acp1
+                || profile == Profile::passwordless)) {
+            if (!pair.caller.acp1_controls_enabled()
+                || !pair.listener.acp1_controls_enabled()
+                || pair.caller.control_key(true).size() != 32U
+                || pair.caller.control_key(false).size() != 32U
+                || !std::ranges::equal(pair.caller.control_key(true),
+                    pair.listener.control_key(true))
+                || !std::ranges::equal(pair.caller.control_key(false),
+                    pair.listener.control_key(false)))
+                broken("completed ACP1 control keys mismatch");
+        }
         break;
     }
     default: { // M1 changed in transit: the caller must notice at M2.
@@ -490,6 +547,8 @@ extern "C" int LLVMFuzzerTestOneInput(
     }
     pa::Record record;
     if (pa::decode_record(input, record) == robotweax::srt::Error::none) {
+        if (!pa::valid_flags(record.flags))
+            std::abort();
         std::array<std::byte, 232> encoded {};
         std::size_t written = 0;
         if (pa::encode_record(record, encoded, written)

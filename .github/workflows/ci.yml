@@ -1322,6 +1322,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DBUILD_SHARED_LIBS=ON \
               -DENABLE_AEAD_API_PREVIEW=ON \
+              "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=$mode" \
               "-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=$mode" \
               -DROBOTWEAX_SRT_BUILD_TESTS=OFF \
               -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
@@ -2570,14 +2571,18 @@ jobs:
             --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
             --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/acp1-proverif.json"
-      - name: Verify PEERAUTH and AG1 models and CRYPTO-03 non-vacuity mutant
+      - name: Verify PEERAUTH and AG1 models and non-vacuity mutants
         run: |
           python3 tools/run_proverif.py \
             --proverif proverif-tool/bin/proverif \
             --model formal/peer_authentication_ag1.pv \
+            --model formal/peer_authentication_acp1.pv \
             --model formal/peer_authentication_pfs.pv \
             --model formal/peer_authentication_weaksecret.pv \
             --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
+            --mutant formal/mutants/m1_flag_strip_mutant.pv \
+            --mutant formal/mutants/m1_flag_02_admission_mutant.pv \
+            --mutant formal/mutants/m1_shared_control_key_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/peerauth-proverif.json"
       - name: Preserve formal verification evidence
         if: always()
@@ -2882,6 +2887,7 @@ jobs:
           cmake -S . -B mbedtls-peerauth -DMbedTLS_ROOT="$PWD/mbedtls-dependency/install" \
             -DCMAKE_BUILD_TYPE=Release -DROBOTWEAX_SRT_CRYPTO_BACKEND=mbedtls \
             -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
             -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF
           cmake --build mbedtls-peerauth --config Release --parallel 4 --target robotweax_srt
       - name: Reject unsupported dependency versions and configurations
@@ -2982,6 +2988,7 @@ jobs:
           cmake -S . -B bcrypt-peerauth -A x64 \
             -DCMAKE_BUILD_TYPE=Release -DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt \
             -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DENABLE_AEAD_API_PREVIEW=ON \
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
             -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF
           cmake --build bcrypt-peerauth --config Release --parallel 4 --target robotweax_srt
       - name: Static x64 BCrypt, differential comparison, and installed consumer
