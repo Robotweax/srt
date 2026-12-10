@@ -2,7 +2,7 @@
 
 **Robotweax Transport** is an independent, MIT-licensed C++20 live media transport library engineered for broadcast, video streaming, and real-time networking.
 
-It provides documented backward compatibility with the **SRT 1.5.7** wire protocol (HSv5) and public C API (`<srt/srt.h>`), allowing teams to interoperate with existing SRT endpoints (FFmpeg, GStreamer, VLC, OBS Studio, TSDuck, and hardware encoders) while adopting a clean-room codebase built for modern security and broadcast requirements.
+It provides documented backward compatibility with the **SRT 1.5.7** wire protocol (HSv5) and public C API (`<srt/srt.h>`), allowing teams to interoperate with existing SRT endpoints (FFmpeg, GStreamer, VLC, OBS Studio, and TSDuck) while adopting a clean-room codebase built for modern security and broadcast requirements.
 
 ## Why Robotweax Transport?
 
