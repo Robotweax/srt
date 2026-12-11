@@ -46,12 +46,20 @@ older release records remain unchanged. No vcpkg registry, PPA or COPR is publis
 
 ## Linux package prototypes
 
-The [Ubuntu and Fedora recipes](linux/README.md) build DEB and RPM packages
+The [Debian and RPM recipes](linux/README.md) build DEB and RPM packages
 from the pinned 0.4.0 source archive. Separate runtime and development
-packages retain Robotweax-specific filenames and metadata. The Linux
-packages workflow builds and installs them on Ubuntu 26.04 and Fedora 44,
-executes installed consumers, checks coexistence with Haivision, and tests
-removal. No PPA or COPR has been published.
+packages retain Robotweax-specific filenames and metadata. The Packaging
+workflow builds and installs them on Ubuntu 26.04, Debian 13,
+Fedora 44, AlmaLinux 9 and AlmaLinux 10, each on amd64 and arm64. It executes
+installed consumers, checks coexistence with Haivision, and tests removal.
+No PPA, COPR or signed package repository has been published.
+
+## FreeBSD port prototype
+
+The [FreeBSD port](freebsd/README.md) `net/robotweax-srt` builds a pkg(8)
+package from the same pinned archive. CI builds it in FreeBSD 14.5 and 15.1
+amd64 virtual machines on a Linux runner and runs the same install,
+coexistence (`net/srt`) and removal checks. It is not in the FreeBSD ports tree.
 
 ## Homebrew recipe
 
