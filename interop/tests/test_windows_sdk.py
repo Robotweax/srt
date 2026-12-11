@@ -116,6 +116,17 @@ class WindowsSdkTests(unittest.TestCase):
         self.assertIn('$env:SDK_VERSION $env:SOURCE_REVISION $env:GITHUB_RUN_ID', signing)
         self.assertLess(signing.index('--object "$TAG_OBJECT"'), signing.index('uses: azure/login@'))
 
+    def test_portable_support_is_selected_from_the_recovery_checkout(self):
+        workflow = (ROOT / '.github/workflows/windows-sdk.yml').read_text()
+        validate = workflow.split('\n  validate:\n', 1)[1].split('\n  build:\n', 1)[0]
+        self.assertLess(validate.index('git checkout --detach "$revision"'), validate.index('portable=false'))
+        self.assertIn('if [[ -n "$RECOVERY_TAG" && ! -e packaging/windows/package-portable.ps1', validate)
+        candidate = workflow.split('\n  installer:\n', 1)[1].split('\n  coexistence:\n', 1)[0]
+        self.assertEqual(candidate.count("if: needs.validate.outputs.portable == 'true'"), 2)
+        rebuild = workflow.split('\n  rebuild:\n', 1)[1].split('\n  sign:\n', 1)[0]
+        self.assertIn("if ($env:PORTABLE_SDK -eq 'true') { $options.PortableDestination", rebuild)
+        self.assertEqual(rebuild.count("if: needs.validate.outputs.portable == 'true'"), 2)
+
     def test_msvc_crypto_configurations_are_explicit(self):
         script = (ROOT / 'packaging/windows/build-sdk.ps1').read_text()
         for config in ('DEBUG', 'RELEASE'):

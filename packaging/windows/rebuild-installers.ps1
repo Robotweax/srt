@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$Destination,
     [Parameter(Mandatory)][string]$WorkRoot,
-    [string]$Arm64ProbeDestination = ''
+    [string]$Arm64ProbeDestination = '',
+    # Also write each backend's portable zip, cut from the same SDK tree.
+    [string]$PortableDestination = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -23,7 +25,8 @@ $ActualVersion = [regex]::Match((Get-Content "$Source/CMakeLists.txt" -Raw), 'pr
 if ($ActualVersion -cne $Version) { throw 'Rebuild version differs from source' }
 $OpenSSLRevision = & git -C "$Source/openssl-source" rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $OpenSSLRevision -cne 'aae016bfd52fcad2bc9657c2c782cfdf73b1ed5f') { throw 'Unexpected OpenSSL rebuild source' }
-if ((Test-Path $WorkRoot) -or (Test-Path $Destination) -or ($Arm64ProbeDestination -and (Test-Path $Arm64ProbeDestination))) { throw 'Rebuild requires fresh directories' }
+if ((Test-Path $WorkRoot) -or (Test-Path $Destination) -or ($Arm64ProbeDestination -and (Test-Path $Arm64ProbeDestination)) -or
+    ($PortableDestination -and (Test-Path $PortableDestination))) { throw 'Rebuild requires fresh directories' }
 $WorkRoot = [IO.Path]::GetFullPath($WorkRoot)
 $Destination = [IO.Path]::GetFullPath($Destination)
 New-Item -ItemType Directory $WorkRoot, $Destination | Out-Null
@@ -64,6 +67,12 @@ foreach ($Backend in @('openssl','bcrypt')) {
     & "$PSScriptRoot/package.ps1" -Variants $Variants -Destination $Sdk -ExpectedBackend $Backend
     if (!$?) { throw 'Rebuilt SDK packaging failed' }
     Invoke-RebuildChecked $Compiler @("/DSdkRoot=$Sdk", "/DProductVersion=$Version", "/DCryptoBackend=$Backend", "/O$Destination", "$PSScriptRoot/sdk.iss")
+    if ($PortableDestination) {
+        $CommitTime = [long](& git -C $Source show -s --format=%ct $Revision)
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read the source commit time' }
+        & "$PSScriptRoot/package-portable.ps1" -SdkRoot $Sdk -Version $Version -Backend $Backend -Destination $PortableDestination -Timestamp $CommitTime | Out-Host
+        if (!$?) { throw 'Portable SDK packaging failed' }
+    }
 }
 . "$PSScriptRoot/signing.ps1"
 $Pair = @(Get-SdkInstallerPair $Destination $Version)

@@ -39,12 +39,15 @@ class ReleaseTagTests(unittest.TestCase):
 
     def test_workflow_checks_before_creation_and_upload(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/windows-sdk.yml").read_text()
-        step = workflow.split("- name: Attach both installers to a draft only", 1)[1]
-        first = step.index("verify_release_tag.py")
-        create = step.index("gh release create")
-        second = step.index("verify_release_tag.py", first + 1)
-        upload = step.index("upload_draft_assets.py")
+        draft = workflow.split("\n  release-draft:\n", 1)[1].split("\n  rebuild-arm64-runtime:\n", 1)[0]
+        first = draft.index("verify_release_tag.py")
+        create = draft.index("gh release create")
+        second = draft.index("verify_release_tag.py", first + 1)
+        upload = draft.index("upload_draft_assets.py")
+        for check in ("verify-signed-installers.ps1", "sha256sum --check SHA256SUMS\n", "sha256sum --check SHA256SUMS-portable"):
+            self.assertLess(draft.index(check), first)
         self.assertLess(first, create)
         self.assertLess(create, second)
         self.assertLess(second, upload)
-        self.assertEqual(step.count('--commit "$SOURCE_REVISION" --object "$TAG_OBJECT"'), 2)
+        self.assertEqual(draft.count('--commit "$SOURCE_REVISION" --object "$TAG_OBJECT"'), 2)
+        self.assertEqual(draft.count("upload_draft_assets.py"), 1)
