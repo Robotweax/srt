@@ -32,6 +32,7 @@ jobs:
       revision: ${{ steps.source.outputs.revision }}
       tag: ${{ steps.source.outputs.tag }}
       tag_object: ${{ steps.source.outputs.tag_object }}
+      portable: ${{ steps.source.outputs.portable }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -71,10 +72,18 @@ jobs:
             python tools/verify_release_tag.py --repo "$GITHUB_REPOSITORY" --tag "$tag" --commit "$revision" --object "$tag_object"
             git checkout --detach "$revision"
           fi
+          portable=true
+          if [[ -n "$RECOVERY_TAG" && ! -e packaging/windows/package-portable.ps1 && ! -e packaging/windows/test-portable.ps1 ]]; then
+            portable=false
+          else
+            test -f packaging/windows/package-portable.ps1
+            test -f packaging/windows/test-portable.ps1
+          fi
           {
             echo "revision=$revision"
             echo "tag=$tag"
             echo "tag_object=$tag_object"
+            echo "portable=$portable"
           } >> "$GITHUB_OUTPUT"
       - name: Validate release version
         id: version
@@ -215,13 +224,16 @@ jobs:
           if (!(Test-Path $iscc)) { throw 'Inno Setup 6 is required' }
           & $iscc "/DSdkRoot=$PWD\sdk" "/DProductVersion=$version" "/DCryptoBackend=$env:SDK_BACKEND" packaging/windows/sdk.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
-          $commitTime = [long](git show -s --format=%ct HEAD)
-          ./packaging/windows/package-portable.ps1 -SdkRoot sdk -Version $version -Backend $env:SDK_BACKEND -Destination portable -Timestamp $commitTime
-      - name: Test portable zip candidate
+      - name: Build and test portable zip candidate
+        if: needs.validate.outputs.portable == 'true'
         shell: pwsh
+        env:
+          SDK_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(robotweax_srt VERSION ([0-9.]+)').Groups[1].Value
-          ./packaging/windows/test-portable.ps1 -Archives portable -Version $version -Backends $env:SDK_BACKEND
+          $commitTime = [long](git show -s --format=%ct HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the source commit time' }
+          ./packaging/windows/package-portable.ps1 -SdkRoot sdk -Version $env:SDK_VERSION -Backend $env:SDK_BACKEND -Destination portable -Timestamp $commitTime
+          ./packaging/windows/test-portable.ps1 -Archives portable -Version $env:SDK_VERSION -Backends $env:SDK_BACKEND
       - name: Smoke test silent install and uninstall
         shell: pwsh
         run: |
@@ -270,6 +282,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.validate.outputs.portable == 'true'
         with:
           name: windows-sdk-portable-${{ matrix.backend }}
           path: portable/*.zip
@@ -378,15 +391,19 @@ jobs:
         shell: pwsh
         env:
           SDK_VERSION: ${{ needs.validate.outputs.version }}
+          PORTABLE_SDK: ${{ needs.validate.outputs.portable }}
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Rebuild requires a commit on main history' }
-          ./packaging/windows/rebuild-installers.ps1 -Revision $env:SOURCE_REVISION -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes" -PortableDestination "$PWD/rebuilt-portable"
+          $options = @{}
+          if ($env:PORTABLE_SDK -eq 'true') { $options.PortableDestination = "$PWD/rebuilt-portable" }
+          ./packaging/windows/rebuild-installers.ps1 -Revision $env:SOURCE_REVISION -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes" @options
       - name: Test the rebuilt unsigned pair
         shell: pwsh
         run: ./packaging/windows/test-installers.ps1 -Installers rebuilt-installers
       - name: Test and record the rebuilt portable zips
         id: portable
+        if: needs.validate.outputs.portable == 'true'
         shell: pwsh
         env:
           SDK_VERSION: ${{ needs.validate.outputs.version }}
@@ -424,6 +441,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload_portable
+        if: needs.validate.outputs.portable == 'true'
         with:
           name: windows-sdk-rebuilt-portable
           path: rebuilt-portable/*.zip
@@ -576,13 +594,27 @@ jobs:
         env:
           SDK_VERSION: ${{ needs.validate.outputs.version }}
         run: ./packaging/windows/verify-signed-installers.ps1 -Installers installers -Version $env:SDK_VERSION -Publisher 'Robotweax GmbH' -RequireManifest
-      - name: Attach both installers to a draft only
+      - name: Require the rebuilt portable artifact identity
+        if: needs.validate.outputs.portable == 'true'
+        env:
+          PORTABLE_ARTIFACT_ID: ${{ needs.rebuild.outputs.portable-artifact-id }}
+        shell: bash
+        run: '[[ "$PORTABLE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Missing rebuilt portable artifact ID"; exit 1; }'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.validate.outputs.portable == 'true'
+        with:
+          artifact-ids: ${{ needs.rebuild.outputs.portable-artifact-id }}
+          path: portable
+          merge-multiple: true
+      - name: Verify the SDK assets and attach them to a draft only
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           SOURCE_REVISION: ${{ needs.validate.outputs.revision }}
           TAG_OBJECT: ${{ needs.validate.outputs.tag_object }}
+          PORTABLE_SDK: ${{ needs.validate.outputs.portable }}
+          PORTABLE_SHA256: ${{ needs.rebuild.outputs.portable-sha256 }}
         shell: bash
         working-directory: installers
         run: |
@@ -592,6 +624,28 @@ jobs:
           test -s "$openssl"
           test -s "$bcrypt"
           sha256sum --check SHA256SUMS
+          assets=("$openssl" "$bcrypt" SHA256SUMS tag-provenance.json)
+          if [[ "$PORTABLE_SDK" == true ]]; then
+            portable_openssl="${openssl%.exe}-portable.zip"
+            portable_bcrypt="${bcrypt%.exe}-portable.zip"
+            (
+              cd ../portable
+              # Verify the unsigned zips against the protected rebuild's digests.
+              shopt -s dotglob nullglob
+              files=(*)
+              test "${#files[@]}" -eq 2
+              for zip in "$portable_bcrypt" "$portable_openssl"; do
+                test -f "$zip"
+                expected=$(jq -r --arg name "$zip" '.[$name]' <<< "$PORTABLE_SHA256")
+                [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "No recorded digest for $zip"; exit 1; }
+                echo "$expected  $zip"
+              done > SHA256SUMS-portable
+              sha256sum --check SHA256SUMS-portable
+            )
+            assets+=("../portable/$portable_openssl" "../portable/$portable_bcrypt" ../portable/SHA256SUMS-portable)
+          else
+            test "$PORTABLE_SDK" = false
+          fi
           python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$SOURCE_REVISION" --object "$TAG_OBJECT" > tag-provenance.json
           if gh release view "$RELEASE_TAG" --json isDraft > release.json; then
             test "$(jq -r .isDraft release.json)" = true || { echo 'Refusing to modify a published release'; exit 1; }
@@ -599,39 +653,7 @@ jobs:
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "Robotweax Transport ${RELEASE_TAG#v}" --notes 'Windows SDK installers: OpenSSL and BCrypt. Authenticode-signed by Robotweax GmbH with trusted timestamps; review qualification and release notes before publishing.'
           fi
           python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$SOURCE_REVISION" --object "$TAG_OBJECT" > tag-provenance.json
-          python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "$openssl" "$bcrypt" SHA256SUMS tag-provenance.json
-      - name: Require the rebuilt portable artifact identity
-        env:
-          PORTABLE_ARTIFACT_ID: ${{ needs.rebuild.outputs.portable-artifact-id }}
-        shell: bash
-        run: '[[ "$PORTABLE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Missing rebuilt portable artifact ID"; exit 1; }'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          artifact-ids: ${{ needs.rebuild.outputs.portable-artifact-id }}
-          path: portable
-          merge-multiple: true
-      - name: Attach both portable zips to the same draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
-          PORTABLE_SHA256: ${{ needs.rebuild.outputs.portable-sha256 }}
-        shell: bash
-        working-directory: portable
-        run: |
-          set -euo pipefail
-          # The zips hold static libraries, which Authenticode does not cover.
-          # Bind them to the protected rebuild by the digests it recorded.
-          openssl="robotweax-srt-${RELEASE_TAG#v}-windows-sdk-openssl-portable.zip"
-          bcrypt="robotweax-srt-${RELEASE_TAG#v}-windows-sdk-bcrypt-portable.zip"
-          test "$(find . -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')" = "$bcrypt $openssl "
-          for zip in "$bcrypt" "$openssl"; do
-            expected=$(jq -r --arg name "$zip" '.[$name]' <<< "$PORTABLE_SHA256")
-            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "No recorded digest for $zip"; exit 1; }
-            echo "$expected  $zip"
-          done > SHA256SUMS-portable
-          sha256sum --check SHA256SUMS-portable
-          python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "$openssl" "$bcrypt" SHA256SUMS-portable
+          python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "${assets[@]}"
   rebuild-arm64-runtime:
     name: Native ARM64 rebuilt SDK consumers
     if: >-

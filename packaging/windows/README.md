@@ -146,7 +146,7 @@ Sources: [Artifact Signing OIDC](https://github.com/Azure/artifact-signing-actio
 
 ## Portable zips
 
-Each release also carries `robotweax-srt-VERSION-windows-sdk-openssl-portable.zip`
+Releases with portable SDK support carry `robotweax-srt-VERSION-windows-sdk-openssl-portable.zip`
 and `robotweax-srt-VERSION-windows-sdk-bcrypt-portable.zip`. A zip holds one
 folder with exactly the files the matching installer copies, including
 `checksums.json`. Nothing is installed: no environment variable, uninstaller or
@@ -165,9 +165,9 @@ the zips from the same SDK tree as the installers; no second build exists.
 file, and builds and runs the MSBuild consumer for Debug and Release x64.
 
 The zips contain static libraries, which Authenticode cannot sign. The rebuild
-job records their SHA-256 digests; `release-draft` refuses zips that differ,
-writes `SHA256SUMS-portable` and attaches both to the same draft as the signed
-installers. Verify a download with:
+job records their SHA-256 digests. The draft job verifies the installers and
+zips, writes `SHA256SUMS-portable`, and rechecks the release tag before uploading
+the complete set to the draft. Verify a download with:
 
 ```powershell
 (Get-FileHash .\robotweax-srt-VERSION-windows-sdk-openssl-portable.zip).Hash
@@ -311,6 +311,8 @@ gh workflow run windows-sdk.yml --ref main -f sign=true -f recovery_tag=vX.Y.Z
 The recovery dispatch validates the live tag object and version and requires
 the tagged commit to be on main history. Both the normal build checks and the
 protected rebuild use that commit. Signing still waits for the rebuilt native
-ARM64 consumers and the protected environment approval. The workflow rechecks
+ARM64 consumers and the protected environment approval. Recovery for a tag
+that predates portable SDK support uploads the signed installers and their
+provenance and checksums. The workflow rechecks
 the original tag object before signing and draft upload, and leaves publication
 to the release owner.
