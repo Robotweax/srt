@@ -35,9 +35,12 @@ if [[ "$primary_fingerprints" != "$expected_fingerprint" ]]; then
   exit 1
 fi
 
-# Install the key before the bootstrap's first apt update. The source entry
-# scopes it to this archive during bootstrap and in the finished image.
+# The first apt update runs outside the new root, so the Signed-By path must
+# resolve in the bootstrap container as well as in the finished image.
+archive_key=/usr/share/keyrings/robotweax-raspbian-archive.gpg
+(umask 022; set -o noclobber; cat "$keyring" > "$archive_key")
+trap 'rm -f "$archive_key"; rm -rf "$key_dir"' EXIT
 mmdebstrap --mode=root --variant=apt --architectures=armhf \
   --setup-hook='mkdir -p "$1/usr/share/keyrings"' \
-  --setup-hook="copy-in $keyring /usr/share/keyrings" \
-  "$suite" "$output" "deb [signed-by=/usr/share/keyrings/raspbian-archive.gpg] http://raspbian.raspberrypi.com/raspbian $suite main"
+  --setup-hook="copy-in $archive_key /usr/share/keyrings" \
+  "$suite" "$output" "deb [signed-by=$archive_key] http://raspbian.raspberrypi.com/raspbian $suite main"
