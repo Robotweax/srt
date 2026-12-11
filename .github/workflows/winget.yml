@@ -1,0 +1,144 @@
+name: WinGet manifests
+
+# Generates WinGet manifests for a published release's signed Windows SDK
+# installers, validates them against the official schemas, and installs each
+# installer the way `winget install` does. It never submits anything: the
+# maintainer submits the retained manifests to microsoft/winget-pkgs.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published v* release to generate manifests for (empty: latest)'
+        required: false
+        default: ''
+  pull_request:
+    paths:
+      - 'packaging/winget/**'
+      - 'tools/requirements/winget.txt'
+      - '.github/workflows/winget.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  manifests:
+    name: Generate and validate manifests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select the published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag=${EVENT_TAG:-$INPUT_TAG}
+          if [[ -z "$tag" ]]; then
+            tag=$(gh release view --json tagName --jq .tagName)
+          fi
+          [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "Not a release tag: $tag"; exit 1; }
+          gh release view "$tag" --json isDraft,isPrerelease,publishedAt > release.json
+          test "$(jq -r .isDraft release.json)" = false || { echo "Release $tag is a draft"; exit 1; }
+          test "$(jq -r .isPrerelease release.json)" = false || { echo "Release $tag is a prerelease"; exit 1; }
+          gh release download "$tag" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          {
+            echo "tag=$tag"
+            echo "version=${BASH_REMATCH[1]}"
+            echo "date=$(jq -r '.publishedAt[:10]' release.json)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Generate manifests
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_DATE: ${{ steps.release.outputs.date }}
+        run: python3 packaging/winget/generate_manifests.py --version "$VERSION" --sha256sums "$RUNNER_TEMP/SHA256SUMS" --release-date "$RELEASE_DATE" --output winget-manifests
+      - name: Validate against the WinGet 1.28.0 schemas
+        run: |
+          set -euo pipefail
+          schemas="$RUNNER_TEMP/schemas"
+          mkdir -p "$schemas"
+          # Schemas from microsoft/winget-cli at a pinned commit.
+          for type in version installer defaultLocale; do
+            curl -fsSL --retry 3 -o "$schemas/manifest.$type.1.28.0.json" \
+              "https://raw.githubusercontent.com/microsoft/winget-cli/8605cb3b715965f0634659cf73a1ed6da89794e4/schemas/JSON/manifests/v1.28.0/manifest.$type.1.28.0.json"
+          done
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes -r tools/requirements/winget.txt
+          cd packaging/winget
+          "$RUNNER_TEMP/venv/bin/python" validate_manifests.py "$schemas" "$GITHUB_WORKSPACE/winget-manifests"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifests-${{ steps.release.outputs.version }}
+          path: winget-manifests/
+          if-no-files-found: error
+
+  install:
+    name: Install as WinGet does (${{ matrix.backend }})
+    needs: manifests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {backend: openssl, package: OpenSSL}
+          - {backend: bcrypt, package: BCrypt}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: winget-manifests-${{ needs.manifests.outputs.version }}
+          path: winget-manifests
+      - name: Download, verify, install, check Apps & Features, uninstall
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.manifests.outputs.version }}
+          BACKEND: ${{ matrix.backend }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "winget-manifests/manifests/r/Robotweax/TransportSDK/$env:PACKAGE/$env:VERSION"
+          $manifest = Get-Content "$dir/Robotweax.TransportSDK.$env:PACKAGE.installer.yaml" -Raw
+          function Field([string]$Name) {
+            $match = [regex]::Match($manifest, "(?m)^\s*-?\s*${Name}:\s*'?([^'\r\n]+)'?\s*$")
+            if (!$match.Success) { throw "Manifest has no $Name" }
+            $match.Groups[1].Value
+          }
+          $url = Field 'InstallerUrl'
+          $sha256 = Field 'InstallerSha256'
+          $productCode = Field 'ProductCode'
+          $displayName = Field 'DisplayName'
+          $installer = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($url))
+          Invoke-WebRequest $url -OutFile $installer
+          if ((Get-FileHash $installer).Hash -cne $sha256) { throw 'Installer hash differs from the manifest' }
+          $signature = Get-AuthenticodeSignature $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Robotweax GmbH') { throw 'Installer is not validly signed by Robotweax GmbH' }
+          # WinGet's default silent switches for InstallerType inno.
+          $process = Start-Process -Wait -PassThru $installer -ArgumentList '/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
+          $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' |
+            ForEach-Object { Join-Path $_ $productCode } | Where-Object { Test-Path $_ }
+          if (@($keys).Count -ne 1) { throw "Expected one Apps & Features entry for $productCode" }
+          $entry = Get-ItemProperty @($keys)[0]
+          if ($entry.DisplayVersion -cne $env:VERSION) { throw "DisplayVersion $($entry.DisplayVersion) differs from $env:VERSION" }
+          if ($entry.DisplayName -cne $displayName) { throw "DisplayName $($entry.DisplayName) differs from the manifest" }
+          if ($entry.Publisher -cne 'Robotweax GmbH') { throw "Publisher $($entry.Publisher) differs from the manifest" }
+          $variable = 'ROBOTWEAX_SRT_' + $env:BACKEND.ToUpperInvariant()
+          $location = [Environment]::GetEnvironmentVariable($variable, 'Machine')
+          if (!$location -or !(Test-Path "$location/srt.props")) { throw "$variable does not point at the installed SDK" }
+          $process = Start-Process -Wait -PassThru "$location/unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          if ($process.ExitCode -ne 0) { throw 'Uninstallation failed' }
+          if (Test-Path @($keys)[0]) { throw 'Apps & Features entry remained after uninstall' }
