@@ -1,5 +1,6 @@
 #include "robotweax/srt/session.hpp"
 #include "robotweax/srt/connection_group.hpp"
+#include "robotweax/srt/crypto.hpp"
 #include "null_packet_deletion.hpp"
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
 #include "compiled_congestion.hpp"
@@ -190,6 +191,7 @@ ReliabilitySession::ReliabilitySession(Configuration configuration)
     : send_buffer_(configuration.local_initial_sequence,
           configuration.send_capacity_packets,
           configuration.maximum_payload_size)
+    , initial_send_sequence_(configuration.local_initial_sequence)
     , peer_acknowledged_sequence_(configuration.local_initial_sequence)
     , receive_buffer_(configuration.peer_initial_sequence,
           configuration.receive_capacity_packets)
@@ -439,6 +441,301 @@ Error ReliabilitySession::retire_group_prefix(
     }
     prune_peer_window_sequence();
     return Error::none;
+}
+
+void ReliabilitySession::record_sender_dropped_range(
+    std::uint64_t start_position, std::uint64_t end_position) noexcept
+{
+    if (!group_ack_tracking_enabled_ || start_position >= end_position
+        || ack_interval_overflow_) {
+        return;
+    }
+    if (!sender_dropped_ranges_.insert(start_position, end_position)) {
+        ack_interval_overflow_ = true;
+        ++ack_interval_overflow_events_;
+    }
+}
+
+void ReliabilitySession::record_authenticated_peer_ack(
+    std::uint64_t floor_position) noexcept
+{
+    authenticated_peer_ack_known_ = true;
+    if (floor_position <= authenticated_peer_ack_watermark_) {
+        return;
+    }
+    const std::uint64_t previous = authenticated_peer_ack_watermark_;
+    authenticated_peer_ack_watermark_ = floor_position;
+    if (!group_ack_tracking_enabled_ || ack_interval_overflow_) {
+        return;
+    }
+    if (!clean_ack_ranges_.insert_difference(
+            previous, floor_position, sender_dropped_ranges_)) {
+        ack_interval_overflow_ = true;
+        ++ack_interval_overflow_events_;
+    }
+}
+
+void ReliabilitySession::prune_group_ack_tracking_before(
+    std::uint64_t local_position) noexcept
+{
+    if (!group_ack_tracking_enabled_) {
+        return;
+    }
+    clean_ack_ranges_.prune_before(local_position);
+    sender_dropped_ranges_.prune_before(local_position);
+}
+
+GroupFloorAckResult ReliabilitySession::acknowledge_group_floor(
+    const GroupFloorAckRequest& request) noexcept
+{
+    GroupFloorAckResult result;
+    const auto& ack = request.acknowledgement;
+    const SequenceNumber floor = ack.next_sequence;
+    const SequenceNumber member_first = send_buffer_.first_sequence();
+    const SequenceNumber member_next = send_buffer_.next_sequence();
+    const std::uint64_t first_abs_pos =
+        send_buffer_.next_sequence_position() - send_buffer_.sequence_span();
+
+    // 1. Read-only validation: any violation mutates nothing and withholds ACKACK.
+    if (floor.distance_from(request.group_next_sequence) > 0) {
+        result.error = Error::invalid_control_payload;
+        return result;
+    }
+    const std::int32_t advance_from_first = floor.distance_from(member_first);
+    if (advance_from_first > maximum_peer_drop_distance
+        || advance_from_first < -maximum_peer_drop_distance) {
+        result.error = Error::invalid_control_payload;
+        return result;
+    }
+    if (!request.caller_committed) {
+        if (ack.kind == AcknowledgementKind::lite
+            || floor.distance_from(initial_send_sequence_) < 0) {
+            result.error = Error::invalid_control_payload;
+            return result;
+        }
+    }
+
+    bool floor_abs_pos_valid = false;
+    std::uint64_t floor_abs_pos = 0;
+    if (advance_from_first >= 0) {
+        const auto delta = static_cast<std::uint64_t>(advance_from_first);
+        if (delta
+            > (std::numeric_limits<std::uint64_t>::max)() - first_abs_pos) {
+            result.error = Error::invalid_control_payload;
+            return result;
+        }
+        floor_abs_pos = first_abs_pos + delta;
+        floor_abs_pos_valid = true;
+    } else {
+        const auto lag = static_cast<std::uint64_t>(-advance_from_first);
+        if (lag <= first_abs_pos) {
+            floor_abs_pos = first_abs_pos - lag;
+            floor_abs_pos_valid = true;
+        } else if (!request.caller_committed) {
+            result.error = Error::invalid_control_payload;
+            return result;
+        }
+    }
+
+    const auto check_crypto_pre_ack_alive = [&]() noexcept -> bool {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (!request.caller_committed && request.crypto != nullptr
+            && request.crypto->pre_ack_deferral_active()
+            && request.crypto->packets_on_active_key()
+                >= request.crypto->pre_ack_ceiling()) {
+            return false;
+        }
+#endif
+        return true;
+    };
+    const auto complete_crypto_commit = [&]() noexcept -> Error {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (!request.caller_committed && request.crypto != nullptr) {
+            return request.crypto->complete_group_bound_pre_ack();
+        }
+#endif
+        return Error::none;
+    };
+
+    const std::int32_t advance_from_next = floor.distance_from(member_next);
+    if (advance_from_first < 0) {
+        // Sub-case A1 (stale valid first floor) or B1 (post-commit behind cursor):
+        // no SendBuffer rewind and no double crypto skip charge.
+        if (!check_crypto_pre_ack_alive()) {
+            result.error = Error::cryptographic_failure;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        const Error commit_error = complete_crypto_commit();
+        if (commit_error != Error::none) {
+            result.error = commit_error;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        if (floor_abs_pos_valid) {
+            validated_peer_ack_position_ =
+                std::max(validated_peer_ack_position_, floor_abs_pos);
+            record_authenticated_peer_ack(floor_abs_pos);
+        }
+        if (!request.caller_committed) {
+            result.committed_now = true;
+        }
+    } else if (advance_from_next <= 0) {
+        // Sub-case A2 or B2 (floor within member's local SendBuffer):
+        // validate prospective crypto skip ceiling BEFORE mutating SendBuffer.
+        if (!check_crypto_pre_ack_alive()) {
+            result.error = Error::cryptographic_failure;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        const bool need_crypto_skip = request.crypto != nullptr
+            && request.crypto->enabled()
+            && !request.crypto->has_shared_transmit_schedule()
+            && request.crypto->prepared_sequence_position_known()
+            && floor_abs_pos > request.crypto->consumed_sequence_end();
+        if (need_crypto_skip
+            && !request.crypto->can_skip_to_position(floor_abs_pos)) {
+            result.error = Error::cryptographic_failure;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        const Error ack_error = send_buffer_.acknowledge_before(floor);
+        if (ack_error != Error::none) {
+            result.error = ack_error;
+            return result;
+        }
+        if (need_crypto_skip) {
+            const Error skip_error =
+                request.crypto->note_idle_sequence_skip(floor_abs_pos);
+            if (skip_error != Error::none) {
+                result.error = skip_error;
+                result.crypto_ceiling_failed = true;
+                return result;
+            }
+        }
+        const Error commit_error = complete_crypto_commit();
+        if (commit_error != Error::none) {
+            result.error = commit_error;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        if (floor.distance_from(peer_acknowledged_sequence_) > 0) {
+            peer_acknowledged_sequence_ = floor;
+        }
+        validated_peer_ack_position_ =
+            std::max(validated_peer_ack_position_, floor_abs_pos);
+        record_authenticated_peer_ack(floor_abs_pos);
+        if (!request.caller_committed) {
+            result.committed_now = true;
+        }
+        sender_retransmission_timer_.on_acknowledgement_received(
+            request.now_microseconds, send_buffer_.packets_in_flight() != 0U);
+    } else {
+        // Sub-case A3 or B2-sibling-ahead (member_next < floor <= group_next):
+        // validate prospective whole-jump ceiling BEFORE mutating SendBuffer.
+        if (!check_crypto_pre_ack_alive()) {
+            result.error = Error::cryptographic_failure;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        const bool need_crypto_skip = request.crypto != nullptr
+            && request.crypto->enabled()
+            && !request.crypto->has_shared_transmit_schedule()
+            && request.crypto->prepared_sequence_position_known()
+            && floor_abs_pos > request.crypto->consumed_sequence_end();
+        if (need_crypto_skip
+            && !request.crypto->can_skip_to_position(floor_abs_pos)) {
+            result.error = Error::cryptographic_failure;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        const auto skipped_past_next =
+            (floor.value() - member_next.value()) & SequenceNumber::mask;
+        if (skipped_past_next > (std::numeric_limits<std::uint64_t>::max)()
+                - send_buffer_.next_sequence_position()) {
+            result.error = Error::invalid_control_payload;
+            return result;
+        }
+        const Error tail_error = send_buffer_.acknowledge_before(member_next);
+        if (tail_error != Error::none) {
+            result.error = tail_error;
+            return result;
+        }
+        if (!send_buffer_.synchronize_empty(floor)) {
+            result.error = Error::invalid_state;
+            return result;
+        }
+        if (need_crypto_skip) {
+            const Error skip_error =
+                request.crypto->note_idle_sequence_skip(floor_abs_pos);
+            if (skip_error != Error::none) {
+                result.error = skip_error;
+                result.crypto_ceiling_failed = true;
+                return result;
+            }
+        }
+        const Error commit_error = complete_crypto_commit();
+        if (commit_error != Error::none) {
+            result.error = commit_error;
+            result.crypto_ceiling_failed = true;
+            return result;
+        }
+        if (floor.distance_from(peer_acknowledged_sequence_) > 0) {
+            peer_acknowledged_sequence_ = floor;
+        }
+        prune_peer_window_sequence();
+        validated_peer_ack_position_ =
+            std::max(validated_peer_ack_position_, floor_abs_pos);
+        record_authenticated_peer_ack(floor_abs_pos);
+        if (!request.caller_committed) {
+            result.committed_now = true;
+        }
+        sender_retransmission_timer_.on_no_packets_in_flight();
+    }
+
+    result.floor_position = floor_abs_pos;
+    result.floor_sequence = floor;
+    if (ack.kind != AcknowledgementKind::lite) {
+        const bool has_ack_number = ack.kind == AcknowledgementKind::full
+            || ack.acknowledgement_number != 0U;
+        const std::uint32_t ack_number = ack.acknowledgement_number;
+        if (has_ack_number && ack_number >= 0x8000'0000U) {
+            peer_uses_32bit_ack_numbers_ = true;
+        }
+        if (advance_from_first >= 0) {
+            const bool newer_sequence = !last_peer_window_sequence_.has_value()
+                || floor.distance_from(*last_peer_window_sequence_) > 0;
+            const bool same_sequence = last_peer_window_sequence_.has_value()
+                && *last_peer_window_sequence_ == floor;
+            const bool accept_window = newer_sequence
+                || (same_sequence
+                    && (!has_ack_number
+                        || !last_peer_window_ack_number_.has_value()
+                        || is_newer_peer_ack_number(ack_number,
+                            *last_peer_window_ack_number_,
+                            peer_uses_32bit_ack_numbers_)));
+            if (accept_window) {
+                result.peer_available_receive_buffer_packets =
+                    ack.available_receive_buffer_packets;
+                last_peer_window_sequence_ = floor;
+                if (has_ack_number) {
+                    last_peer_window_ack_number_ = ack_number;
+                }
+            }
+        }
+        rtt_.observe_peer_estimate(ack.round_trip_time_microseconds,
+            ack.round_trip_time_variance_microseconds, has_received_data_,
+            request.now_microseconds);
+        if (has_ack_number) {
+            result.emit_ackack = true;
+            result.acknowledgement_number = ack_number;
+            result.actions.push({
+                .kind = ReliabilityActionKind::acknowledgement_of_ack,
+                .acknowledgement_number = ack_number,
+            });
+        }
+    }
+    return result;
 }
 
 StreamEnqueueResult ReliabilitySession::queue_stream(
@@ -2052,9 +2349,15 @@ ReliabilityActions ReliabilitySession::drop_too_late_sender(
         || now_microseconds <= threshold_microseconds) {
         return actions;
     }
+    const std::uint64_t first_pos_before =
+        send_buffer_.next_sequence_position() - send_buffer_.sequence_span();
     const auto dropped = send_buffer_.drop_messages_older_than(
         now_microseconds - threshold_microseconds, now_microseconds);
     if (dropped) {
+        const std::uint64_t first_pos_after =
+            send_buffer_.next_sequence_position()
+            - send_buffer_.sequence_span();
+        record_sender_dropped_range(first_pos_before, first_pos_after);
         prune_peer_window_sequence();
         actions.push({
             .kind = ReliabilityActionKind::drop_request,
@@ -2085,9 +2388,20 @@ ReliabilityActions ReliabilitySession::drop_expired_sender_message(
     std::uint64_t now_microseconds) noexcept
 {
     ReliabilityActions actions;
+    const SequenceNumber first_seq_before = send_buffer_.first_sequence();
+    const std::uint64_t first_pos_before =
+        send_buffer_.next_sequence_position() - send_buffer_.sequence_span();
     const auto dropped =
         send_buffer_.drop_expired_message(now_microseconds);
     if (dropped) {
+        const auto offset =
+            dropped.sequences.first.distance_from(first_seq_before);
+        if (offset >= 0 && dropped.packets != 0U) {
+            const std::uint64_t drop_start =
+                first_pos_before + static_cast<std::uint64_t>(offset);
+            record_sender_dropped_range(drop_start,
+                drop_start + static_cast<std::uint64_t>(dropped.packets));
+        }
         const bool sensor_profile = is_sensor_profile_;
         actions.push({
             .kind = ReliabilityActionKind::drop_request,

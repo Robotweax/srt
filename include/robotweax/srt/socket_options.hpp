@@ -210,7 +210,8 @@ public:
             && peer_authentication_credentials_.complete();
     }
     [[nodiscard]] Error validate_peer_authentication_setup(
-        bool listener_provisional_child, bool ag1 = false) const noexcept;
+        bool listener_provisional_child, bool ag1 = false,
+        bool group_bound = false) const noexcept;
     [[nodiscard]] Error set_peer_authentication_key(
         std::span<const std::byte> key) noexcept
     {

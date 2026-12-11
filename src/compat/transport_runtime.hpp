@@ -254,9 +254,22 @@ struct ValidatedPeerAck {
     }
 };
 
+struct GroupAckTrackingSnapshot {
+    bool group_bound = false;
+    bool caller_committed = false;
+    bool authenticated_peer_ack_known = false;
+    bool ack_interval_overflow = false;
+    std::uint64_t ack_interval_overflow_events = 0;
+    std::uint64_t authenticated_peer_ack_watermark = 0;
+    CoalescedPositionIntervals clean_ack_ranges {};
+    CoalescedPositionIntervals sender_dropped_ranges {};
+};
+
 struct RuntimeResponseHealth {
     std::uint64_t now_microseconds = 0;
     std::uint64_t last_response_microseconds = 0;
+    bool last_authenticated_peer_control_known = false;
+    std::uint64_t last_authenticated_peer_control_microseconds = 0;
     std::uint64_t peer_idle_timeout_microseconds = 0;
     std::uint32_t smoothed_rtt_microseconds = 0;
     std::uint32_t rtt_variation_microseconds = 0;
@@ -1006,6 +1019,12 @@ public:
     [[nodiscard]] RuntimeStatisticsSnapshot statistics(
         bool clear_interval, bool instantaneous) noexcept;
     [[nodiscard]] RuntimeResponseHealth response_health() const noexcept;
+    [[nodiscard]] GroupAckTrackingSnapshot group_ack_tracking() const noexcept;
+    void prune_group_ack_tracking_before(std::uint64_t local_position) noexcept;
+    void configure_group_bound_backup_member(
+        const std::shared_ptr<GroupRecord>& group, SRTSOCKET member_id,
+        std::uint64_t member_generation, bool caller_committed) noexcept;
+    [[nodiscard]] bool caller_committed() const noexcept;
     [[nodiscard]] ROBOTWEAX_SRT_RTTDATA_V1 rtt_data() const noexcept;
     [[nodiscard]] ROBOTWEAX_SRT_STANDBY_RTTDATA_V1
     standby_rtt_data() const noexcept;
@@ -1020,6 +1039,7 @@ private:
     friend struct ConnectionRuntimeTestAccess;
     friend struct KeyRotationTestAccess;
     friend struct PeerAuthenticationRuntimeTestAccess;
+    friend struct M2Gate1RuntimeTestAccess;
     friend struct MulticastIngressTestAccess;
     friend class GroupRuntimeAdmission;
     friend struct GroupRuntimeAdmissionTestAccess;
@@ -1430,6 +1450,14 @@ private:
     std::int64_t origin_epoch_microseconds_ = 0;
     std::uint64_t peer_idle_timeout_microseconds_ = 5'000'000;
     std::uint64_t last_peer_activity_microseconds_ = 0;
+    bool last_authenticated_peer_control_known_ = false;
+    std::uint64_t last_authenticated_peer_control_us_ = 0;
+    std::weak_ptr<GroupRecord> backup_group_;
+    SRTSOCKET backup_member_id_ = SRT_INVALID_SOCK;
+    std::uint64_t backup_member_generation_ = 0;
+    bool group_bound_peer_auth_ = false;
+    bool caller_committed_ = false;
+    [[nodiscard]] RuntimeResponseHealth response_health_locked() const noexcept;
     HandshakeAction handshake_replay_response_{};
     const SequenceNumber handshake_replay_peer_isn_;
     std::uint32_t handshake_replay_peer_cookie_ = 0;

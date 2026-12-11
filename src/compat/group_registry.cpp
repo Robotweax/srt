@@ -253,6 +253,8 @@ int32_t GroupRegistry::reserve_live_member(SRTSOCKET listener,
         receive->generation = snapshot.group_generation;
         receive->initial_sequence = initial_sequence;
         receive->next_send_sequence = initial_sequence;
+        receive->atomic_next_send_sequence.store(
+            initial_sequence, std::memory_order_release);
         receive->next_receive_sequence = initial_sequence;
         receive->receive_sequence_initialized = true;
         receive->opened = true;
@@ -495,6 +497,8 @@ SRTSOCKET GroupRegistry::create(SRT_GROUP_TYPE type) noexcept
         record->generation = next_generation_++;
         record->initial_sequence = *initial_sequence;
         record->next_send_sequence = record->initial_sequence;
+        record->atomic_next_send_sequence.store(
+            record->initial_sequence, std::memory_order_release);
         record->replay_acknowledged_sequence = record->initial_sequence;
         record->next_receive_sequence = record->initial_sequence;
         if (next_generation_ == 0) {
@@ -1672,6 +1676,8 @@ bool GroupRegistry::prepare_mirror(SRTSOCKET listener, SRTSOCKET peer_group,
         prepared->generation = next_generation_++;
         prepared->initial_sequence = initial_sequence;
         prepared->next_send_sequence = initial_sequence;
+        prepared->atomic_next_send_sequence.store(
+            initial_sequence, std::memory_order_release);
         prepared->replay_acknowledged_sequence = initial_sequence;
         prepared->next_receive_sequence = initial_sequence;
         prepared->peer_group = peer_group;
@@ -1903,6 +1909,8 @@ bool GroupRegistry::prepare_dispatch(SRTSOCKET listener,
         prepared->generation = next_generation_++;
         prepared->initial_sequence = initial_sequence;
         prepared->next_send_sequence = initial_sequence;
+        prepared->atomic_next_send_sequence.store(
+            initial_sequence, std::memory_order_release);
         prepared->replay_acknowledged_sequence = initial_sequence;
         prepared->next_receive_sequence = initial_sequence;
         prepared->mirror_listener = listener;
@@ -2489,11 +2497,7 @@ void GroupRegistry::remove_member(SRTSOCKET group,
             if (record->probe_send_member == socket
                 && record->probe_send_generation
                     == member_generation) {
-                record->probe_send_observed_since_microseconds = 0;
-                record->probe_send_member = SRT_INVALID_SOCK;
-                record->probe_send_generation = 0;
-                record->probe_send_since_microseconds = 0;
-                record->probe_send_start_sequence = 0;
+                record->clear_backup_probe();
             }
             ++record->snapshot_version;
         }

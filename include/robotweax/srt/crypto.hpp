@@ -45,11 +45,24 @@ inline constexpr std::uint32_t maximum_key_refresh_rate = SequenceNumber::mask;
 inline constexpr std::uint32_t effective_key_refresh_cap = 1U << 30U;
 inline constexpr std::uint64_t maximum_sequences_per_key =
     static_cast<std::uint64_t>(SequenceNumber::mask);
+// Hard per-receive-key AES-GCM failed verification limit (2^24 invocations)
+// and bounded per-session exhausted-key tombstone capacity (<= 32 KiB).
+inline constexpr std::uint64_t maximum_gcm_failed_opens_per_key =
+    std::uint64_t {1} << 24U;
+inline constexpr std::size_t maximum_exhausted_receive_key_digests = 1'024U;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-// Minimum SRTO_KMREFRESHRATE enforced on every PEERAUTH socket at setup
-// (2^16 packet sequence positions).
+// Minimum SRTO_KMREFRESHRATE enforced on every unicast PEERAUTH socket at
+// setup (2^16 packet sequence positions).
 inline constexpr std::uint32_t minimum_peer_auth_key_refresh_rate =
     std::uint32_t {1} << 16U;
+// M2 GROUP_BOUND (0x04) SRTO_KMREFRESHRATE bounds [2^20, 2^24] and hard
+// pre-ACK single-key sequence ceiling (<= 2^25 consumed positions).
+inline constexpr std::uint32_t minimum_group_bound_peer_auth_key_refresh_rate =
+    std::uint32_t {1} << 20U;
+inline constexpr std::uint32_t maximum_group_bound_peer_auth_key_refresh_rate =
+    std::uint32_t {1} << 24U;
+inline constexpr std::uint64_t maximum_group_bound_pre_ack_positions =
+    std::uint64_t {1} << 25U;
 // Inclusive directional wrapping-key budget under PEERAUTH (setup wrap =
 // generation 1; wrap #2^24 succeeds; wrap #(2^24 + 1) fails closed before
 // invoking AES-KW). Keeps worst-case AES-ECB calls <= 48 * 2^24 per direction.
@@ -381,6 +394,9 @@ struct CryptoConfiguration {
     // Enables AES-GCM refresh/preannouncement validation with an empty
     // passphrase for explicit PASSWORDLESS peer authentication.
     bool peer_authentication_passwordless = false;
+    // Enforces M2 GROUP_BOUND (0x04) refresh bounds [2^20, 2^24] and
+    // pre-ACK single-key sequence ceiling (<= 2^25).
+    bool peer_authentication_group_bound = false;
 #endif
 };
 
@@ -538,6 +554,24 @@ public:
     {
         return peer_authentication_;
     }
+    // Anchor the initial transmit key of a GROUP_BOUND (0x04) caller at setup
+    // position P_0 before any DATA or skip occurs, activating the strict
+    // prospective pre-ACK ceiling C = min(2 * R, 2^25) without pausing at R.
+    [[nodiscard]] Error anchor_group_bound_pre_ack(
+        std::uint64_t initial_position) noexcept;
+    // Clear pre-ACK deferral upon validated caller commit while keeping the
+    // initial key anchored until it rotates, immediately preparing rotation if
+    // already at or past pre-announcement.
+    [[nodiscard]] Error complete_group_bound_pre_ack() noexcept;
+    [[nodiscard]] bool group_bound_peer_authentication() const noexcept
+    {
+        return peer_auth_group_bound_;
+    }
+    [[nodiscard]] bool pre_ack_deferral_active() const noexcept
+    {
+        return pre_ack_deferral_active_;
+    }
+    [[nodiscard]] std::uint64_t pre_ack_ceiling() const noexcept;
     [[nodiscard]] std::uint64_t peer_auth_tx_kek_wraps() const noexcept
     {
         return tx_kek_wraps_;
@@ -687,7 +721,33 @@ public:
     // while idle), and prepares rotation on entering pre-announcement.
     [[nodiscard]] Error note_idle_sequence_skip(
         std::uint64_t next_sequence_position) noexcept;
+    // Read-only preflight check: true iff advancing the active key across any
+    // skip to `next_sequence_position` satisfies all active ceiling and IV
+    // uniqueness bounds without mutating session state.
+    [[nodiscard]] bool can_skip_to_position(
+        std::uint64_t next_sequence_position) const noexcept;
+    [[nodiscard]] bool prepared_sequence_position_known() const noexcept
+    {
+        return prepared_sequence_position_known_;
+    }
+    [[nodiscard]] std::uint64_t consumed_sequence_end() const noexcept
+    {
+        return prepared_sequence_position_ + (prepared_packet_sent_ ? 1U : 0U);
+    }
     [[nodiscard]] bool ready_to_send_data() const noexcept;
+    // True once the active receive key hit maximum_gcm_failed_opens_per_key or
+    // the bounded exhausted-key tombstone set overflowed (> 1,024 entries).
+    [[nodiscard]] bool receive_key_exhausted() const noexcept
+    {
+        return receive_key_exhausted_;
+    }
+    [[nodiscard]] std::size_t
+    exhausted_receive_key_digest_count() const noexcept
+    {
+        return exhausted_receive_key_digest_count_;
+    }
+    [[nodiscard]] std::uint64_t receive_key_failed_gcm_opens(
+        EncryptionKey key) const noexcept;
 
     [[nodiscard]] Error encrypt(
         SequenceNumber sequence,
@@ -824,6 +884,7 @@ private:
         std::size_t key_length = 0;
         CryptoMode mode = CryptoMode::automatic;
         bool received_payload = false;
+        std::uint64_t failed_gcm_opens = 0;
         std::unique_ptr<PayloadCipher> ctr_cipher;
         std::unique_ptr<AuthenticatedPayloadCipher> authenticated_cipher;
 
@@ -981,13 +1042,27 @@ private:
         std::span<const std::byte, srt_salt_size> salt,
         CryptoMode mode) const noexcept;
     void erase_receive_history(ReceiveKeyHistory& history) noexcept;
+    void compact_receive_history(ReceiveKeyHistory& history) noexcept;
     void erase_slot(KeySlot& slot) noexcept;
+    using ReceiveKeyTombstone = std::array<std::byte, 32>;
+    using ReceiveKeyTombstoneTable =
+        std::array<ReceiveKeyTombstone, maximum_exhausted_receive_key_digests>;
+    [[nodiscard]] Error compute_receive_key_tombstone(
+        std::span<const std::byte> key,
+        std::span<const std::byte, srt_salt_size> salt,
+        ReceiveKeyTombstone& digest) noexcept;
+    [[nodiscard]] bool is_exhausted_receive_key(std::span<const std::byte> key,
+        std::span<const std::byte, srt_salt_size> salt) noexcept;
+    [[nodiscard]] bool record_exhausted_receive_key(
+        const KeySlot& slot) noexcept;
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     // Defined only by tests; the library ships no definition.
     friend struct CryptoSessionTestAccess;
     bool peer_authentication_ = false;
     bool peer_authentication_passwordless_ = false;
+    bool peer_auth_group_bound_ = false;
+    bool pre_ack_deferral_active_ = false;
     std::uint64_t tx_kek_wraps_ = 0;
     std::uint64_t rx_kek_unwraps_ = 0;
 #endif
@@ -1040,6 +1115,9 @@ private:
     KeySlot receive_odd_{};
     ReceiveKeyHistory receive_even_history_{};
     ReceiveKeyHistory receive_odd_history_{};
+    std::unique_ptr<ReceiveKeyTombstoneTable> exhausted_receive_key_digests_;
+    std::size_t exhausted_receive_key_digest_count_ = 0;
+    bool receive_key_exhausted_ = false;
     // Counts key-material acceptances that installed receive keys. Keys from
     // one message share a batch, so their relative order is not asserted.
     std::uint64_t receive_install_batch_ = 0;
