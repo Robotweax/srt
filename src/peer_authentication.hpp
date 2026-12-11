@@ -20,7 +20,9 @@ inline constexpr std::uint8_t flag_group_bound = 0x04;
 [[nodiscard]] constexpr bool valid_flags(std::uint8_t flags) noexcept
 {
     return flags == 0x00 || flags == flag_acp1_controls
-        || flags == (flag_acp1_controls | flag_passwordless);
+        || flags == (flag_acp1_controls | flag_passwordless)
+        || flags == (flag_group_bound | flag_acp1_controls)
+        || flags == (flag_group_bound | flag_acp1_controls | flag_passwordless);
 }
 using Digest = std::array<std::byte, 32>;
 enum class Message : std::uint8_t { offer = 1, response = 2, confirmation = 3 };
@@ -248,6 +250,7 @@ public:
     [[nodiscard]] std::uint8_t agreed_flags() const noexcept;
     [[nodiscard]] bool acp1_controls_enabled() const noexcept;
     [[nodiscard]] bool passwordless() const noexcept;
+    [[nodiscard]] bool group_bound() const noexcept;
     // Cancels even a partially completed exchange and destroys private handles.
     void abort() noexcept;
 

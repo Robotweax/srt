@@ -452,7 +452,11 @@ TEST(peer_auth_record_flags_allowlist_and_rejection)
         for (const std::uint8_t flags :
             {std::uint8_t {0x00}, pa::flag_acp1_controls,
                 static_cast<std::uint8_t>(
-                    pa::flag_acp1_controls | pa::flag_passwordless)}) {
+                    pa::flag_acp1_controls | pa::flag_passwordless),
+                static_cast<std::uint8_t>(
+                    pa::flag_acp1_controls | pa::flag_group_bound),
+                static_cast<std::uint8_t>(pa::flag_acp1_controls
+                    | pa::flag_passwordless | pa::flag_group_bound)}) {
             REQUIRE(pa::valid_flags(flags));
             auto rec = record(message);
             rec.flags = flags;
@@ -467,7 +471,8 @@ TEST(peer_auth_record_flags_allowlist_and_rejection)
         }
         for (unsigned raw = 0; raw < 256U; ++raw) {
             const auto flags = static_cast<std::uint8_t>(raw);
-            if (flags == 0x00 || flags == 0x01 || flags == 0x03)
+            if (flags == 0x00 || flags == 0x01 || flags == 0x03 || flags == 0x05
+                || flags == 0x07)
                 continue;
             REQUIRE(!pa::valid_flags(flags));
             auto rec = record(message);

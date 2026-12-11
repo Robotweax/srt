@@ -41,6 +41,8 @@ class PreparedMember;
 }
 class ListenerRuntime;
 class ConnectHandshakeOperation;
+class GroupAdmissionWatch;
+class PreparedGroupMember;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
 namespace hybrid {
 struct StartupOptions;
@@ -160,6 +162,11 @@ struct SocketRecord {
     bool has_incoming_peer_authentication = false;
     std::array<std::byte, 32> incoming_peer_authentication {};
     std::uint32_t incoming_peer_authentication_flags = 0;
+    std::shared_ptr<GroupAdmissionWatch> group_admission_watch;
+    std::weak_ptr<GroupAdmissionWatch> group_admission_setup_watch;
+    std::optional<ROBOTWEAX_SRT_GROUP_ADMISSION_SELECTION_V1>
+        group_admission_selection;
+    std::shared_ptr<PreparedGroupMember> group_prepared_member;
 #endif
     // Raw HSREQ admission observation; never inherited from listener options.
     ROBOTWEAX_SRT_PEER_HANDSHAKE_V1 incoming_peer_handshake {};
@@ -184,6 +191,7 @@ struct SocketRecord {
     std::uint16_t group_weight = 0;
     // A joining Backup member can skip a prefix evicted before replay starts.
     std::optional<SequenceNumber> backup_replay_join_sequence {};
+    std::optional<std::uint64_t> backup_join_group_position {};
     // Endpoint-only Backup override; zero inherits the group's minimum.
     std::int32_t group_minimum_stability_timeout_milliseconds = 0;
     bool group_accept_result = false;

@@ -182,9 +182,31 @@ class AeadContractTests(unittest.TestCase):
     def test_current_release_preserves_the_0_3_7_exports(self):
         symbols = (ROOT / "cmake/abi/robotweax-srt-0.3.7.txt").read_bytes()
         self.assertEqual(CURRENT_ABI_PATH.read_bytes(), symbols)
-        self.assertEqual(PUBLIC_SYMBOLS_PATH.read_bytes(), symbols)
-        self.assertEqual(symbols,
-                         (ROOT / "cmake/abi/robotweax-srt-development.txt").read_bytes())
+
+    def test_development_adds_only_the_group_admission_extension(self):
+        released = CURRENT_ABI_PATH.read_text().splitlines()
+        expected = sorted(
+            released
+            + [
+                "robotweax_srt_group_admission_cancel_v1",
+                "robotweax_srt_group_admission_commit_v1",
+                "robotweax_srt_group_admission_now_ns_v1",
+                "robotweax_srt_group_admission_release_v1",
+                "robotweax_srt_group_admission_select_v1",
+                "robotweax_srt_group_admission_take_ended_v1",
+                "robotweax_srt_group_admission_take_prepared_v1",
+                "robotweax_srt_group_admission_wait_v1",
+                "robotweax_srt_group_admission_watch_close_v1",
+                "robotweax_srt_group_admission_watch_open_v1",
+                "robotweax_srt_group_admission_watch_release_v1",
+            ]
+        )
+        symbols = PUBLIC_SYMBOLS_PATH.read_bytes()
+        self.assertEqual(symbols.decode().splitlines(), expected)
+        self.assertEqual(
+            symbols,
+            (ROOT / "cmake/abi/robotweax-srt-development.txt").read_bytes(),
+        )
 
     def test_platform_abi_matrix_is_active_for_release_version(self):
         platform = self.manifest["platform_abi"]

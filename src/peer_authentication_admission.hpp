@@ -34,7 +34,8 @@ public:
 
     [[nodiscard]] Error configure(const SocketOptions& options, Time deadline,
         Time now, const Ag1Binding* ag1 = nullptr,
-        Ag1Mode mode = Ag1Mode::proof_only_join) noexcept;
+        Ag1Mode mode = Ag1Mode::proof_only_join,
+        bool group_bound = false) noexcept;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     [[nodiscard]] Error encode_live_binding(Message flight,
         std::span<std::byte, extension_header_size + 80> output) const noexcept
@@ -104,6 +105,11 @@ public:
         return crypto_ && crypto_->ready_to_send_data();
     }
     [[nodiscard]] bool ready_to_publish(Time now) noexcept;
+    [[nodiscard]] const KeyMaterialBuffer&
+    initial_peer_key_request() const noexcept
+    {
+        return initial_peer_request_;
+    }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     [[nodiscard]] std::shared_ptr<CryptoSession> retain_live_crypto(
         Time now) noexcept
@@ -161,6 +167,8 @@ private:
     std::optional<Digest> selected_local_identity_;
     bool caller_;
     bool proof_only_ = false;
+    bool group_bound_ = false;
+    KeyMaterialBuffer initial_peer_request_ {};
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     bool live_ag1_ = false;
     KeyMaterialBuffer initial_request_;

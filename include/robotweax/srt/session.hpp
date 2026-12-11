@@ -1002,6 +1002,15 @@ public:
         SequenceNumber next_sequence,
         std::size_t available_receive_buffer_packets,
         std::uint64_t now_microseconds) noexcept;
+    // Synchronize a GROUP_BOUND listener member's receive buffer and member
+    // receive horizon to committed_receive_floor and produce a tracker-
+    // consistent Full ACK carrying that exact floor (or the current monotonic
+    // receive ACK frontier if post-commit DATA already advanced past it).
+    [[nodiscard]] ReliabilityAction make_group_commit_acknowledgement(
+        SequenceNumber committed_receive_floor,
+        std::uint64_t now_microseconds) noexcept;
+    [[nodiscard]] SequenceNumber
+    receive_acknowledgement_sequence() const noexcept;
 
     [[nodiscard]] const SendBuffer& send_buffer() const noexcept { return send_buffer_; }
     [[nodiscard]] SequenceNumber initial_send_sequence() const noexcept

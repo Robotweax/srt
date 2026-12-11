@@ -1446,7 +1446,16 @@ TEST(peer_auth_socket_options_and_close_erase_credentials)
     REQUIRE_EQ(size, 64);
     REQUIRE_EQ(
         srt_setsockflag(socket, SRTO_GROUPCONNECT, &required, sizeof(required)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                   &required, sizeof(required)),
         SRT_ERROR);
+    const char mcast_group[] = "239.0.0.1:9000";
+    REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_MCAST_GROUP, mcast_group,
+                   static_cast<int>(sizeof(mcast_group) - 1)),
+        SRT_ERROR);
+    REQUIRE_EQ(
+        srt_setsockflag(socket, SRTO_GROUPCONNECT, &off, sizeof(off)), 0);
     REQUIRE_EQ(srt_setsockflag(
                    socket, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &off, sizeof(off)),
         0);
@@ -1455,7 +1464,7 @@ TEST(peer_auth_socket_options_and_close_erase_credentials)
         0);
     REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
                    &required, sizeof(required)),
-        SRT_ERROR);
+        0);
     REQUIRE_EQ(
         srt_setsockflag(socket, SRTO_GROUPCONNECT, &off, sizeof(off)), 0);
     REQUIRE_EQ(srt_setsockflag(socket, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
@@ -1489,13 +1498,17 @@ TEST(peer_auth_group_policy_cannot_be_enabled_through_option_template)
     } cleanup;
     const auto group = srt_create_group(SRT_GTYPE_BROADCAST);
     REQUIRE(group != SRT_INVALID_SOCK);
+    const auto multicast = srt_create_group(ROBOTWEAX_SRT_GTYPE_MULTICAST);
+    REQUIRE(multicast != SRT_INVALID_SOCK);
     struct Close {
         SRTSOCKET id;
+        SRTSOCKET second;
         ~Close()
         {
             (void)srt_close(id);
+            (void)srt_close(second);
         }
-    } close {group};
+    } close {group, multicast};
     const int required = 1, gcm = 2;
     REQUIRE_EQ(
         srt_setsockflag(group, SRTO_PASSPHRASE, "configuration passphrase", 24),
@@ -1504,8 +1517,19 @@ TEST(peer_auth_group_policy_cannot_be_enabled_through_option_template)
     REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_SESSIONAUTH, &required,
                    sizeof(required)),
         0);
-    REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_PEERAUTH_POLICY, &required,
+    REQUIRE_EQ(srt_setsockflag(group, SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1,
+                   &required, sizeof(required)),
+        SRT_ERROR);
+    REQUIRE_EQ(srt_setsockflag(
+                   multicast, SRTO_PASSPHRASE, "configuration passphrase", 24),
+        0);
+    REQUIRE_EQ(
+        srt_setsockflag(multicast, SRTO_CRYPTOMODE, &gcm, sizeof(gcm)), 0);
+    REQUIRE_EQ(srt_setsockflag(multicast, SRTO_ROBOTWEAX_SESSIONAUTH, &required,
                    sizeof(required)),
+        0);
+    REQUIRE_EQ(srt_setsockflag(multicast, SRTO_ROBOTWEAX_PEERAUTH_POLICY,
+                   &required, sizeof(required)),
         SRT_ERROR);
 }
 

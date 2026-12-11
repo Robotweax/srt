@@ -1,6 +1,7 @@
 #include "compat/ag1_lock_diagnostics.hpp"
 #include "compat/hybrid/hybrid_setup.hpp"
 #include "compat/socket_registry.hpp"
+#include "compat/group_prepared_admission.hpp"
 #ifdef ROBOTWEAX_SRT_REGISTRY_TEST_HOOKS
 #include "compat/socket_registry_test_hooks.hpp"
 #endif
@@ -503,6 +504,8 @@ void shutdown_record(
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     std::shared_ptr<ag1::ListenerObserver> ag1_observer;
     std::shared_ptr<const ag1::ListenerConfiguration> ag1_configuration;
+    std::shared_ptr<GroupAdmissionWatch> group_admission_watch;
+    std::shared_ptr<PreparedGroupMember> group_prepared_member;
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     std::shared_ptr<ag1::PreparedWatch> live_ag1_watch;
@@ -548,6 +551,8 @@ void shutdown_record(
             live_ag1_member = std::move(record->live_ag1_prepared);
 #endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            group_admission_watch = std::move(record->group_admission_watch);
+            group_prepared_member = std::move(record->group_prepared_member);
             ag1_configuration = std::move(record->ag1_configuration);
             ag1_observer = std::move(record->ag1_observer);
             if (ag1_observer)
@@ -619,6 +624,15 @@ void shutdown_record(
     if (live_ag1_watch)
         live_ag1_watch->stop();
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (group_prepared_member) {
+        (void)group_prepared_member->end(
+            ROBOTWEAX_SRT_GROUP_MEMBER_END_ORDINARY);
+    }
+    if (group_admission_watch) {
+        group_admission_watch->stop();
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL
     if (startup)
         startup->close();
@@ -649,6 +663,13 @@ void shutdown_record(
         GroupRegistry::instance().remove_member(group_id, group_generation,
             static_cast<SRTSOCKET>(protocol_socket_id), member_generation,
             &group_statistics);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (group_prepared_member && !group_prepared_member->is_committed()
+            && group_prepared_member->snapshot().first_member != 0U) {
+            GroupRegistry::instance().release_empty_mirror(
+                group_id, group_generation);
+        }
+#endif
     }
     if (group_id != SRT_INVALID_SOCK && runtime != nullptr) {
         GroupRegistry::instance().release_dispatch_owner(group_id, runtime);

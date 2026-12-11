@@ -398,6 +398,20 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
             endpoint.errorcode = SRT_EINVPARAM;
             configured = false;
         }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (configured
+            && (record->native_options.peer_authentication_required()
+                    != description.member_native_options
+                        .peer_authentication_required()
+                || record->native_options.peer_authentication_mode()
+                    != description.member_native_options
+                        .peer_authentication_mode()
+                || record->native_options
+                    .peer_authentication_compat_no_acp1())) {
+            endpoint.errorcode = SRT_EINVPARAM;
+            configured = false;
+        }
+#endif
         if (configured
             && (record->public_options.path_identifier_required
                 != record->public_options.path_identifier.valid())) {
@@ -436,7 +450,11 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
         if (!GroupRegistry::instance().add_member(group, socket,
                 endpoint.peeraddr, endpoint.weight, endpoint.token,
                 group_generation, member_generation, nullptr,
-                record->public_options.path_identifier, true)) {
+                record->public_options.path_identifier, true,
+                description.starts_backup_replay
+                    ? std::optional<std::uint64_t> {description
+                              .initial_group_position}
+                    : std::nullopt)) {
             endpoint.errorcode = SRT_EINVSOCK;
             failed.push_back(socket);
             continue;
@@ -449,10 +467,13 @@ static int connect_group_impl(SRTSOCKET group, SRT_SOCKGROUPCONFIG endpoints[],
                 description.initial_sequence;
             record->peer_connection_initial_sequence =
                 description.initial_sequence;
-            if (description.starts_backup_replay)
+            if (description.starts_backup_replay) {
                 record->backup_replay_join_sequence =
                     ::robotweax::srt::SequenceNumber {
                         description.initial_sequence};
+                record->backup_join_group_position =
+                    description.initial_group_position;
+            }
             record->group_id = group;
             record->group_generation = group_generation;
             record->member_generation = member_generation;

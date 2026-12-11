@@ -243,6 +243,8 @@ EXPERIMENTAL_GATED_SOURCES = frozenset((
     "src/compat/connection.hpp",
     "src/compat/group_api.cpp",
     "src/compat/group_config.cpp",
+    "src/compat/group_prepared_admission.cpp",
+    "src/compat/group_prepared_admission.hpp",
     "src/compat/group_registry.cpp",
     "src/compat/group_registry.hpp",
     "src/compat/group_runtime_admission.cpp",

@@ -262,6 +262,7 @@ add_library(robotweax_srt
     src/compat/file_io.cpp
     src/compat/group_api.cpp
     src/compat/group_config.cpp
+    src/compat/group_prepared_admission.cpp
     src/compat/group_receive_retention.cpp
     src/compat/group_replay_buffer.cpp
     src/compat/group_registry.cpp
@@ -901,7 +902,8 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         target_sources(robotweax_srt_tests PRIVATE tests/test_peer_authentication.cpp
             tests/test_peer_authentication_p256.cpp
             tests/test_peer_authentication_exchange.cpp
-            tests/test_m2_gate1_crypto_replay.cpp)
+            tests/test_m2_gate1_crypto_replay.cpp
+            tests/test_m2_group_bound_handshake.cpp)
         # These objects satisfy the test executable's references before the
         # linker looks in the static library. The installed archive always
         # uses the fixed refresh floor, even when built alongside the tests.
