@@ -18,10 +18,9 @@ expected_fingerprint=A0DA38D0D76E8B5D638872819165938D90FDDD2E
 apt-get update
 apt-get install -y --no-install-recommends mmdebstrap arch-test gnupg ca-certificates
 # The Raspbian archive key (2012) carries only SHA-1 self-signatures. Debian
-# 13's sqv verifier rejects those since 2026-02-01, so verify the bootstrap with
-# gpgv. Trust is still limited to the single pinned key checked below.
+# 13's sqv verifier rejects those since 2026-02-01. Install gpgv for the
+# bootstrap and select it for APT in both the bootstrap and the new root.
 apt-get install -y --no-install-recommends gpgv
-dpkg --remove --force-depends sqv 2>/dev/null || true
 key_dir=$(mktemp -d /tmp/raspbian-key.XXXXXXXX)
 trap 'rm -rf "$key_dir"' EXIT
 keyring="$key_dir/raspbian-archive.gpg"
@@ -41,6 +40,7 @@ archive_key=/usr/share/keyrings/robotweax-raspbian-archive.gpg
 (umask 022; set -o noclobber; cat "$keyring" > "$archive_key")
 trap 'rm -f "$archive_key"; rm -rf "$key_dir"' EXIT
 mmdebstrap --mode=root --variant=apt --architectures=armhf \
+  --include=gpgv --aptopt='APT::Key::GPGVCommand "/usr/bin/gpgv";' \
   --setup-hook='mkdir -p "$1/usr/share/keyrings"' \
   --setup-hook="copy-in $archive_key /usr/share/keyrings" \
   "$suite" "$output" "deb [signed-by=$archive_key] http://raspbian.raspberrypi.com/raspbian $suite main"
