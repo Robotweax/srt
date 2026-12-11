@@ -149,9 +149,9 @@ jobs:
           SOURCE_SHA256: ${{ needs.source_manifest.outputs.source_sha256 }}
         run: |
           set -euo pipefail
-          mkdir -p .package-source .package-output
-          curl -fL --retry 3 --output .package-source/source.tar.gz "$SOURCE_URL"
-          echo "$SOURCE_SHA256  .package-source/source.tar.gz" | sha256sum --check -
+          mkdir -p freebsd-source freebsd-output
+          curl -fL --retry 3 --output freebsd-source/source.tar.gz "$SOURCE_URL"
+          echo "$SOURCE_SHA256  freebsd-source/source.tar.gz" | sha256sum --check -
       - name: Build port, install, test coexistence and removal
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
@@ -160,15 +160,15 @@ jobs:
           sync: rsync
           copyback: true
           mem: 8192
-          run: sh packaging/freebsd/qualify-freebsd.sh "$PWD" "$PWD/.package-source/source.tar.gz" "$PWD/.package-output"
+          run: sh packaging/freebsd/qualify-freebsd.sh "$PWD" "$PWD/freebsd-source/source.tar.gz" "$PWD/freebsd-output"
       - name: Retain packages for review
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: freebsd-packages-${{ matrix.release }}-amd64
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
-          path: .package-output/*
-          if-no-files-found: ignore
+          path: freebsd-output/*.pkg
+          if-no-files-found: error
 
   homebrew:
     needs: source_manifest
