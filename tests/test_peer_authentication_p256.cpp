@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "test.hpp"
+#include "p256_math.hpp"
 #include "robotweax/srt/crypto_provider.hpp"
 
 #include <algorithm>
@@ -172,4 +173,99 @@ TEST(peer_auth_p256_rfc5903_ecdh_known_answer)
     REQUIRE_EQ(secret, expected);
     REQUIRE_EQ(responder->agree(ip, secret), Error::none);
     REQUIRE_EQ(secret, expected);
+}
+
+TEST(peer_auth_p256_math_constants_and_derivation)
+{
+    const auto generator = hex<64>(
+        "6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296"
+        "4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5");
+    const auto negated_generator = hex<64>(
+        "6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296"
+        "B01CBD1C01E58065711814B583F061E9D431CCA994CEA1313449BF97C840AE0A");
+    const auto order = hex<32>(
+        "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551");
+    const auto order_minus_one = hex<32>(
+        "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632550");
+    const auto order_plus_one = hex<32>(
+        "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632552");
+    const auto prime_bytes = hex<32>(
+        "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF");
+
+    std::array<std::byte, 32> zero_scalar {};
+    std::array<std::byte, 32> max_scalar {};
+    max_scalar.fill(std::byte {0xff});
+    std::array<std::byte, 32> one {};
+    one.back() = std::byte {1};
+    std::array<std::byte, 32> two {};
+    two.back() = std::byte {2};
+
+    REQUIRE(!p256_math::is_valid_scalar(zero_scalar));
+    REQUIRE(!p256_math::is_valid_scalar(order));
+    REQUIRE(!p256_math::is_valid_scalar(order_plus_one));
+    REQUIRE(!p256_math::is_valid_scalar(max_scalar));
+    REQUIRE(p256_math::is_valid_scalar(one));
+    REQUIRE(p256_math::is_valid_scalar(two));
+    REQUIRE(p256_math::is_valid_scalar(order_minus_one));
+    REQUIRE(p256_math::is_valid_scalar(scalar));
+
+    REQUIRE(p256_math::is_valid_public_point(generator));
+    REQUIRE(p256_math::is_valid_public_point(negated_generator));
+    REQUIRE(p256_math::is_valid_public_point(public_key));
+
+    std::array<std::byte, 64> bad_point {};
+    REQUIRE(!p256_math::is_valid_public_point(bad_point));
+    bad_point = public_key;
+    bad_point[63] ^= std::byte {1};
+    REQUIRE(!p256_math::is_valid_public_point(bad_point));
+    bad_point = generator;
+    std::copy(prime_bytes.begin(), prime_bytes.end(), bad_point.begin());
+    REQUIRE(!p256_math::is_valid_public_point(bad_point));
+    bad_point = generator;
+    std::copy(prime_bytes.begin(), prime_bytes.end(), bad_point.begin() + 32);
+    REQUIRE(!p256_math::is_valid_public_point(bad_point));
+    bad_point.fill(std::byte {0xff});
+    REQUIRE(!p256_math::is_valid_public_point(bad_point));
+
+    std::array<std::byte, 64> derived {};
+    REQUIRE(!p256_math::derive_public_key(zero_scalar, derived));
+    REQUIRE(!p256_math::derive_public_key(order, derived));
+    REQUIRE(!p256_math::derive_public_key(max_scalar, derived));
+
+    REQUIRE(p256_math::derive_public_key(one, derived));
+    REQUIRE_EQ(derived, generator);
+    REQUIRE(p256_math::derive_public_key(order_minus_one, derived));
+    REQUIRE_EQ(derived, negated_generator);
+    REQUIRE(p256_math::derive_public_key(scalar, derived));
+    REQUIRE_EQ(derived, public_key);
+
+    const auto rfc5903_i = hex<32>(
+        "C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433");
+    const auto rfc5903_ip = hex<64>(
+        "DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180"
+        "5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3");
+    const auto rfc5903_r = hex<32>(
+        "C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53");
+    const auto rfc5903_rp = hex<64>(
+        "D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63"
+        "56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB");
+    REQUIRE(p256_math::derive_public_key(rfc5903_i, derived));
+    REQUIRE_EQ(derived, rfc5903_ip);
+    REQUIRE(p256_math::derive_public_key(rfc5903_r, derived));
+    REQUIRE_EQ(derived, rfc5903_rp);
+
+    // Cross-check 2*G and synthetic edge scalars against the active provider.
+    for (unsigned step = 0; step < 8; ++step) {
+        std::array<std::byte, 32> candidate = two;
+        if (step > 0) {
+            for (std::size_t i = 0; i < candidate.size(); ++i)
+                candidate[i] = std::byte((step * 37U + i * 13U + 1U) & 0xffU);
+            candidate[0] &= std::byte {0x7f};
+        }
+        REQUIRE(p256_math::derive_public_key(candidate, derived));
+        auto imported = import(candidate);
+        std::array<std::byte, 64> expected {};
+        REQUIRE_EQ(imported->public_key(expected), Error::none);
+        REQUIRE_EQ(derived, expected);
+    }
 }

@@ -145,15 +145,16 @@ measurement; do not supply production secrets to qualification programs.
 | Stock SRT `AES-128/192/256-CTR` & `PBKDF2-HMAC-SHA1` | Supported (`>= 3.0`) | Qualified on Linux/macOS (`3.6.7+`, until Mar 2027) | Supported opt-in on Windows x64 (Win32/ARM64 experimental) |
 | Optional `AES-GCM` (`ENABLE_AEAD_API_PREVIEW=ON`) | Supported (`>= 3.0`) | Qualified on Linux/macOS (`3.6.7+`) | Supported opt-in on Windows x64 (Win32/ARM64 experimental) |
 | `SRTO_ROBOTWEAX_SESSIONAUTH` & experimental `ACP1` | Supported (`>= 3.0`) | Supported (`3.6.7+`) | Supported opt-in on Windows x64 (Win32/ARM64 experimental) |
-| Experimental peer authentication (`P-256`, `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`) | Experimental (`>= 3.0` with EC P-256) | Unsupported (CMake warning; `SRT_EINVOP` at runtime) | Unsupported (CMake warning; `SRT_EINVOP` at runtime) |
+| Experimental peer authentication (`P-256`, `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`) | Experimental (`>= 3.0` with EC P-256) | Unsupported (CMake warning; `SRT_EINVOP` at runtime) | Experimental on Windows x64 (CNG `ECDH_P256` / `ECDSA_P256`) |
 | Post-quantum peer authentication (`ML-KEM` / `ML-DSA`, planned) | Planned (will require `>= 3.5`) | Not planned (symmetric-only backend) | Not planned (symmetric-only backend) |
 
-Asymmetric (`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH`) and planned
-post-quantum peer authentication are scoped exclusively to the `openssl`
-backend. Current builds accept `OpenSSL >= 3.0` for distribution compatibility
-(`P-256` support is verified at configure time when
-`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`); future post-quantum peer
-authentication will require `OpenSSL >= 3.5` for `ML-KEM` and `ML-DSA` support.
+Experimental `P-256` peer authentication
+(`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`) is implemented on both the
+`openssl` (`>= 3.0` with EC P-256) and Windows `bcrypt` (CNG
+`BCRYPT_ECDH_P256_ALGORITHM` / `BCRYPT_ECDSA_P256_ALGORITHM`) backends, with
+configure-time capability probes and `2x2` OpenSSL/BCrypt interoperability on
+Windows x64 CI. Planned post-quantum peer authentication (`ML-KEM` / `ML-DSA`)
+remains scoped exclusively to `openssl` (`>= 3.5`).
 
 `Mbed TLS 3.6 LTS` reaches upstream end-of-life in March 2027 and remains
 restricted to symmetric profiles. Before March 2027, the `mbedtls` backend will

@@ -9,9 +9,9 @@ marked *assumption* could not be verified in this repository.
 
 The current private implementation provides the record codec, transcript hashing,
 two-stage key schedule, secret cleanup and a complete three-message proof
-exchange using pinned P-256 identities. The OpenSSL provider implements P-256
-key generation/import, public-point validation, ECDH and ECDSA; Mbed TLS and
-BCrypt currently return `Error::unsupported` for those operations. Private
+exchange using pinned P-256 identities. The OpenSSL and Windows BCrypt providers
+implement P-256 key generation/import, public-point validation, ECDH and ECDSA;
+Mbed TLS currently returns `Error::unsupported` for those operations. Private
 keys stay in provider-owned handles with no raw private-key export.
 
 The native runtime can now import a completed exchange into a fresh
@@ -87,7 +87,8 @@ publication and application sends remain blocked.
 
 This is an implementation milestone, not a security qualification. Independent
 cryptographic review remains outstanding. The profile remains default-off,
-OpenSSL-only for P-256, and unsupported for public groups and rendezvous.
+supported on OpenSSL and Windows BCrypt for P-256 (Mbed TLS remains unsupported),
+and unsupported for public groups and rendezvous.
 Caller/listener PEERAUTH authenticates runtime controls with ACP1 by default.
 `Exchange::ready_for_key_exchange()`
 alone is never permission to publish a connection or release DATA.
@@ -301,7 +302,10 @@ What the repository establishes:
   private-key generation/import, public-key validation and signature
   verification. `P256Key` owns a private key and exposes only its public key,
   ECDH and signing. The OpenSSL implementation is in
-  `src/crypto_openssl_p256.hpp`; Mbed TLS and BCrypt still lack P-256 operations.
+  `src/crypto_openssl_p256.hpp` and the Windows BCrypt implementation is in
+  `src/crypto_bcrypt_p256.hpp` (using `src/p256_math.hpp` for constant-time
+  scalar/point validation and public-key derivation); Mbed TLS remains
+  symmetric-only and returns `Error::unsupported`.
   HKDF is built from the existing HMAC-SHA256 primitive.
 - OpenSSL 3.0 or later is required by `CMakeLists.txt`.
 - The Mbed TLS backend accepts 3.6.7 and later 3.6.x, links only `mbedcrypto`,
@@ -310,31 +314,31 @@ What the repository establishes:
   no elliptic-curve module.
 - The [BCrypt backend](windows-bcrypt.md) links the system `bcrypt` library.
 
-P-256 is now exercised with OpenSSL, but **cross-backend portability is not
-verified**. The remaining backend assumptions must be confirmed by implementation
-and known-answer tests:
+P-256 is implemented and cross-verified between OpenSSL and Windows BCrypt
+through known-answer tests, differential provider checks (`compare_providers`),
+CNG fault-injection/handle-leak tests (`provider_failures`), and a live `2x2`
+public-API interoperability matrix (`interop/run_peer_authentication_compat.py`):
 
 - OpenSSL uses `EVP_PKEY` for ECDH and ECDSA. Scalar import validates the range
   and uses OpenSSL's constant-time point multiplication to derive the public
   point. Imported public keys undergo a full provider public-key check.
-- Mbed TLS 3.6 provides both through its legacy `mbedtls_ecdh_*` and
-  `mbedtls_ecdsa_*` interfaces when `MBEDTLS_ECP_C`, `MBEDTLS_ECDH_C`,
-  `MBEDTLS_ECDSA_C` and `MBEDTLS_ECP_DP_SECP256R1_ENABLED` are set. Those
-  will become required modules when that backend is implemented and the build
-  option is on, checked at configure time like the others. Builds without the
-  option keep the current list.
+- Windows CNG provides `BCRYPT_ECDH_P256_ALGORITHM` and
+  `BCRYPT_ECDSA_P256_ALGORITHM`, with native fixed-width 64-byte `r || s`
+  signatures. Scalar import derives `(X, Y) = d * G` in constant time via
+  `src/p256_math.hpp` to supply complete `BCRYPT_ECCPRIVATE_BLOB` inputs to
+  `BCryptImportKeyPair`, and `agree()` reverses `BCRYPT_KDF_RAW_SECRET`'s
+  little-endian output to SEC 1 / RFC 5903 big-endian `Z`. Both algorithm and
+  key handles are owned per `P256Key` instance and destroyed in key-before-algorithm
+  order.
+- Mbed TLS 3.6 remains symmetric-only (`Error::unsupported` for P-256) and
+  keeps its existing required-module list.
 - OpenSSL needs no newer version than the 3.0 already required, but it can be
   built without elliptic curves, so the build option adds a configure-time
-  probe. BCrypt needs no additional library.
-- Windows CNG provides `BCRYPT_ECDH_P256_ALGORITHM` and
-  `BCRYPT_ECDSA_P256_ALGORITHM`, and its native signature format is the
-  fixed-width `r || s` used here.
+  probe. BCrypt needs no additional library and verifies CNG P-256 headers at
+  configure time.
 - Ed25519 signatures are absent from the Mbed TLS 3.6 legacy interface and
   from CNG. That is why X25519 with Ed25519 was not chosen: only P-256 offers
-  both key agreement and signatures on all three backends with one curve.
-- CNG can produce `HMAC(salt, Z)` from a secret-agreement handle, or export `Z`
-  itself on current Windows versions. The byte order of an exported secret
-  needs a test vector before the backend is trusted.
+  both key agreement and signatures across the platform crypto libraries with one curve.
 
 The new provider operations are optional and default to `Error::unsupported`,
 as `hmac_sha256` does, so existing custom providers fail closed. A provider

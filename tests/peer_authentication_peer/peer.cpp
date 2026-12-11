@@ -62,7 +62,7 @@ int main(int argc, char** argv)
     const bool listener = std::string_view(argv[1]) == "listener";
     const std::string_view mode = argv[3];
     if (mode != "legacy" && mode != "required" && mode != "compat"
-        && mode != "session" && mode != "unavailable")
+        && mode != "passwordless" && mode != "session" && mode != "unavailable")
         return 64;
     if (srt_startup() != 0)
         return 3;
@@ -103,26 +103,32 @@ int main(int argc, char** argv)
         std::puts("UNAVAILABLE");
         return finish(0);
     }
+    const bool uses_peer_auth =
+        mode == "required" || mode == "compat" || mode == "passwordless";
     constexpr std::string_view password = "black-box qualification fixture";
     if (socket == SRT_INVALID_SOCK
-        || srt_setsockflag(
-               socket, SRTO_PASSPHRASE, password.data(), password.size())
-            != 0
+        || (mode != "passwordless"
+            && srt_setsockflag(socket, SRTO_PASSPHRASE, password.data(),
+                   static_cast<int>(password.size()))
+                != 0)
         || !set(static_cast<SRT_SOCKOPT>(62), 2) || !set(SRTO_PBKEYLEN, 16)
         || !set(SRTO_CONNTIMEO, 1000) || !set(SRTO_RCVTIMEO, 1000))
         return finish(3);
-    if (mode != "legacy") {
+    if (mode != "legacy" && mode != "passwordless") {
         if (!set(static_cast<SRT_SOCKOPT>(0x01000003), 1))
             return finish(3);
     }
-    if (mode == "required" || mode == "compat") {
+    if (uses_peer_auth) {
+        if (mode == "passwordless"
+            && !set(static_cast<SRT_SOCKOPT>(0x01000026), 1))
+            return finish(3);
         std::array<unsigned char, 32> scalar {};
         scalar.back() = 1;
         if (srt_setsockflag(socket, static_cast<SRT_SOCKOPT>(0x0100001e),
-                scalar.data(), scalar.size())
+                scalar.data(), static_cast<int>(scalar.size()))
                 != 0
             || srt_setsockflag(socket, static_cast<SRT_SOCKOPT>(0x0100001f),
-                   generator.data(), generator.size())
+                   generator.data(), static_cast<int>(generator.size()))
                 != 0
             || !set(static_cast<SRT_SOCKOPT>(0x0100001d), 1))
             return finish(3);
@@ -158,8 +164,7 @@ int main(int argc, char** argv)
             result == 0 ? 0 : srt_getlasterror(nullptr));
         if (result != 0)
             return finish(2);
-        if (((mode == "required" || mode == "compat")
-                && !authenticated_identity(socket))
+        if ((uses_peer_auth && !authenticated_identity(socket))
             || !exchange_payload(socket, true))
             return finish(3);
         return finish(0);
@@ -180,8 +185,8 @@ int main(int argc, char** argv)
         const auto child = srt_accept(socket, nullptr, nullptr);
         if (child != SRT_INVALID_SOCK) {
             std::puts("ACCEPTED");
-            const bool passed = ((mode != "required" && mode != "compat")
-                                    || authenticated_identity(child))
+            const bool passed =
+                (!uses_peer_auth || authenticated_identity(child))
                 && exchange_payload(child, false);
             (void)srt_close(child);
             return finish(passed ? 0 : 3);

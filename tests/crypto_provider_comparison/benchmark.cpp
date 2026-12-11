@@ -121,9 +121,80 @@ void measure_ctr_batch(CryptoProvider& provider, const char* name,
               << (durations[49] + durations[50]) / 2 << ',' << durations[94]
               << ',' << mean << '\n';
 }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+void measure_p256(CryptoProvider& provider, const char* name, unsigned round)
+{
+    std::array<std::byte, 32> scalar {};
+    scalar.back() = std::byte {1};
+    std::unique_ptr<P256Key> base_key, peer_key;
+    check(provider.import_p256_key(scalar, base_key));
+    check(provider.generate_p256_key(peer_key));
+    std::array<std::byte, 64> peer_pub {}, sig {};
+    check(peer_key->public_key(peer_pub));
+    std::array<std::byte, 64> transcript {};
+    transcript[0] = std::byte(round);
+    check(peer_key->sign_sha256(transcript, sig));
+    std::array<std::byte, 32> secret {};
+
+    const auto run = [&](const char* op, auto&& fn) {
+        constexpr unsigned warmup = 20, samples = 200;
+        std::vector<double> durations;
+        durations.reserve(samples);
+        for (unsigned i = 0; i < warmup + samples; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            fn();
+            const auto end = std::chrono::steady_clock::now();
+            if (i >= warmup) {
+                durations.push_back(
+                    std::chrono::duration<double, std::nano>(end - start)
+                        .count());
+            }
+        }
+        const double mean =
+            std::accumulate(durations.begin(), durations.end(), 0.0) / samples;
+        std::sort(durations.begin(), durations.end());
+        std::cout << name << ',' << round << ",32,64," << op << ',' << samples
+                  << ',' << (durations[99] + durations[100]) / 2 << ','
+                  << durations[189] << ',' << mean << '\n';
+    };
+    run("p256-keygen", [&] {
+        std::unique_ptr<P256Key> k;
+        check(provider.generate_p256_key(k));
+    });
+    run("p256-import", [&] {
+        std::unique_ptr<P256Key> k;
+        check(provider.import_p256_key(scalar, k));
+    });
+    run("p256-agree", [&] {
+        check(base_key->agree(peer_pub, secret));
+    });
+    run("p256-sign", [&] {
+        check(peer_key->sign_sha256(transcript, sig));
+    });
+    run("p256-verify", [&] {
+        check(provider.verify_p256_sha256(peer_pub, transcript, sig));
+    });
+}
+#endif
 int main(int argc, char** argv)
 {
     try {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (argc == 2 && std::string_view(argv[1]) == "--p256") {
+            std::cout << "provider,round,key_bytes,payload_bytes,operation,"
+                         "samples,median_ns,p95_ns,mean_ns\n";
+            for (unsigned round = 0; round < 3; ++round) {
+                for (unsigned order = 0; order < 2; ++order) {
+                    const bool native = (round + order) % 2 == 0;
+                    auto& provider = native ? default_crypto_provider()
+                                            : openssl_test_provider();
+                    measure_p256(
+                        provider, native ? "bcrypt" : "openssl", round);
+                }
+            }
+            return 0;
+        }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--ctr-candidate") {
             measure_ctr_candidate();
             return 0;
