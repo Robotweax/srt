@@ -367,8 +367,7 @@ struct GroupReceiveDecision {
     const std::uint64_t minimum =
         static_cast<std::uint64_t>(minimum_stability_timeout_milliseconds)
         * 1'000U;
-    const std::uint64_t rtt_timeout =
-        2ULL * health.smoothed_rtt_microseconds
+    const std::uint64_t rtt_timeout = 2ULL * health.smoothed_rtt_microseconds
         + 4ULL * health.rtt_variation_microseconds;
     std::uint64_t result = std::max(minimum, rtt_timeout);
     if (health.peer_latency_microseconds != 0U) {
@@ -427,8 +426,7 @@ struct BackupSendPlan {
             const SequenceNumber group_next {group->next_send_sequence};
             const std::int32_t lag =
                 group_next.distance_from(peer_ack.next_send_sequence);
-            const std::uint64_t member_next_group_pos =
-                lag >= 0
+            const std::uint64_t member_next_group_pos = lag >= 0
                     && static_cast<std::uint64_t>(lag)
                         <= group->next_send_position
                 ? group->next_send_position - static_cast<std::uint64_t>(lag)
@@ -449,7 +447,8 @@ struct BackupSendPlan {
     std::uint64_t probe_start_position) noexcept
 {
     if (!tracking.caller_committed || !tracking.authenticated_peer_ack_known
-        || tracking.ack_interval_overflow || tracking.clean_ack_ranges.empty()) {
+        || tracking.ack_interval_overflow
+        || tracking.clean_ack_ranges.empty()) {
         return false;
     }
     const std::uint64_t max_local_end = tracking.clean_ack_ranges.max_end();
@@ -684,13 +683,13 @@ void acknowledge_group_bound_backup_replay(
             std::uint64_t step = clean_step;
             bool all_covered = true;
             for (std::size_t index = 0; index < auth_count; ++index) {
-                const std::uint64_t cover = std::max(
-                    shifted_interval_end_containing(
-                        auth[index].tracking->clean_ack_ranges,
-                        auth[index].join_pos, cursor),
-                    shifted_interval_end_containing(
-                        auth[index].tracking->sender_dropped_ranges,
-                        auth[index].join_pos, cursor));
+                const std::uint64_t cover =
+                    std::max(shifted_interval_end_containing(
+                                 auth[index].tracking->clean_ack_ranges,
+                                 auth[index].join_pos, cursor),
+                        shifted_interval_end_containing(
+                            auth[index].tracking->sender_dropped_ranges,
+                            auth[index].join_pos, cursor));
                 if (cover == cursor) {
                     all_covered = false;
                     break;
@@ -1108,7 +1107,7 @@ void set_backup_authority_locked(
                            .last_authenticated_peer_control_microseconds
                 && (probe_now
                        - probe->response_health
-                             .last_authenticated_peer_control_microseconds)
+                           .last_authenticated_peer_control_microseconds)
                     <= timeout;
             const bool live_clean_ack = has_qualifying_probe_clean_ack(
                 probe_tracking, probe_join_pos, probe_start_position);
@@ -1720,8 +1719,8 @@ void recheck_backup_group_impl(const std::shared_ptr<GroupRecord>& group,
             group, backup_join_retry_microseconds, BackupRecheck::join);
     } else {
         if (delays.response_delay != 0U) {
-            schedule_backup_recheck(group, delays.response_delay,
-                BackupRecheck::response_deadline);
+            schedule_backup_recheck(
+                group, delays.response_delay, BackupRecheck::response_deadline);
         }
         if (delays.probe_delay != 0U) {
             schedule_backup_recheck(
@@ -1889,7 +1888,8 @@ void notify_backup_probe_authenticated_control(
                 for (const auto& entry : group->members) {
                     if (entry.public_data.id == member_id
                         && entry.generation == member_generation) {
-                        join_pos = entry.backup_join_group_position.value_or(0U);
+                        join_pos =
+                            entry.backup_join_group_position.value_or(0U);
                         break;
                     }
                 }
@@ -2402,8 +2402,7 @@ int send_group_message_implementation(
                                 const std::int32_t lag =
                                     next_sequence.distance_from(
                                         evicted_boundary);
-                                const std::uint64_t abandoned_end_pos =
-                                    lag >= 0
+                                const std::uint64_t abandoned_end_pos = lag >= 0
                                         && static_cast<std::uint64_t>(lag)
                                             <= group->next_send_position
                                     ? group->next_send_position
@@ -2421,7 +2420,7 @@ int send_group_message_implementation(
                                         - group->replay_history.size(),
                                     prior_bytes + bytes.size()
                                         - group->replay_history
-                                              .buffered_bytes());
+                                            .buffered_bytes());
                             }
                         }
                         const auto replay_first =
@@ -2533,8 +2532,8 @@ int send_group_message_implementation(
                         BackupRecheck::response_deadline);
                 }
                 if (delays.probe_delay != 0U) {
-                    schedule_backup_recheck(
-                        group, delays.probe_delay, BackupRecheck::probe_deadline);
+                    schedule_backup_recheck(group, delays.probe_delay,
+                        BackupRecheck::probe_deadline);
                 }
             }
             {

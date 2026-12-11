@@ -741,7 +741,8 @@ public:
     {
         return receive_key_exhausted_;
     }
-    [[nodiscard]] std::size_t exhausted_receive_key_digest_count() const noexcept
+    [[nodiscard]] std::size_t
+    exhausted_receive_key_digest_count() const noexcept
     {
         return exhausted_receive_key_digest_count_;
     }
@@ -1050,8 +1051,7 @@ private:
         std::span<const std::byte> key,
         std::span<const std::byte, srt_salt_size> salt,
         ReceiveKeyTombstone& digest) noexcept;
-    [[nodiscard]] bool is_exhausted_receive_key(
-        std::span<const std::byte> key,
+    [[nodiscard]] bool is_exhausted_receive_key(std::span<const std::byte> key,
         std::span<const std::byte, srt_salt_size> salt) noexcept;
     [[nodiscard]] bool record_exhausted_receive_key(
         const KeySlot& slot) noexcept;

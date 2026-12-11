@@ -6646,8 +6646,8 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         }
         SequenceNumber group_next = session_.send_buffer().next_sequence();
         if (const auto group = backup_group_.lock()) {
-            group_next = SequenceNumber {
-                group->atomic_next_send_sequence.load(std::memory_order_acquire)};
+            group_next = SequenceNumber {group->atomic_next_send_sequence.load(
+                std::memory_order_acquire)};
         }
         const std::size_t send_buffer_before = session_.send_buffer().size();
         const auto floor_result = session_.acknowledge_group_floor({
@@ -6670,9 +6670,9 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         }
         if (floor_result.peer_available_receive_buffer_packets.has_value()) {
             const std::size_t previous_flow_window = flow_window_packets_;
-            flow_window_packets_ = std::min<std::size_t>(
-                peer_flow_window_ceiling_,
-                *floor_result.peer_available_receive_buffer_packets);
+            flow_window_packets_ =
+                std::min<std::size_t>(peer_flow_window_ceiling_,
+                    *floor_result.peer_available_receive_buffer_packets);
             pacer_.set_flow_window(flow_window_packets_);
             if (flow_window_packets_ > previous_flow_window) {
                 send_ready_.notify_all();

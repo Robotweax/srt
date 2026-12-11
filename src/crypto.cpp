@@ -349,8 +349,7 @@ Error CryptoSession::anchor_group_bound_pre_ack(
     std::uint64_t initial_position) noexcept
 {
     if (!enabled() || !authenticated_data_enabled()
-        || shared_schedule_ != nullptr
-        || configuration_error_ != Error::none
+        || shared_schedule_ != nullptr || configuration_error_ != Error::none
         || prepared_sequence_position_known_ || packets_on_active_key_ != 0U
         || rotation_prepared_ || unacknowledged_sending_
         || refresh_rate_packets_
@@ -699,19 +698,16 @@ Error CryptoSession::validate_configuration() const noexcept
     const std::uint32_t minimum_refresh =
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         group_bound_peer_auth
-            ? effective_group_bound_peer_auth_minimum_refresh_rate()
-            : passwordless_peer_auth
-            ? effective_peer_auth_minimum_refresh_rate()
-            :
+        ? effective_group_bound_peer_auth_minimum_refresh_rate()
+        : passwordless_peer_auth ? effective_peer_auth_minimum_refresh_rate()
+                                 :
 #endif
-            3U;
+                                 3U;
     const std::uint32_t maximum_refresh =
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-        group_bound_peer_auth
-            ? maximum_group_bound_peer_auth_key_refresh_rate
-            :
+        group_bound_peer_auth ? maximum_group_bound_peer_auth_key_refresh_rate :
 #endif
-            maximum_key_refresh_rate;
+                              maximum_key_refresh_rate;
     if ((!passwordless_peer_auth
             && (passphrase_size_ < minimum_passphrase_size
                 || passphrase_size_ > maximum_passphrase_size))
@@ -810,8 +806,7 @@ void CryptoSession::erase_slot(KeySlot& slot) noexcept
     slot.mode = CryptoMode::automatic;
 }
 
-void CryptoSession::compact_receive_history(
-    ReceiveKeyHistory& history) noexcept
+void CryptoSession::compact_receive_history(ReceiveKeyHistory& history) noexcept
 {
     std::size_t write = 0;
     for (std::size_t read = 0; read < history.size; ++read) {
@@ -850,14 +845,38 @@ Error CryptoSession::compute_receive_key_tombstone(
     }
 #else
     static constexpr std::array<std::byte, 32> tombstone_domain_key {
-        std::byte {'r'}, std::byte {'w'}, std::byte {'x'}, std::byte {'-'},
-        std::byte {'r'}, std::byte {'x'}, std::byte {'-'}, std::byte {'k'},
-        std::byte {'e'}, std::byte {'y'}, std::byte {'-'}, std::byte {'e'},
-        std::byte {'x'}, std::byte {'h'}, std::byte {'a'}, std::byte {'u'},
-        std::byte {'s'}, std::byte {'t'}, std::byte {'e'}, std::byte {'d'},
-        std::byte {'-'}, std::byte {'v'}, std::byte {'1'}, std::byte {0},
-        std::byte {0}, std::byte {0}, std::byte {0}, std::byte {0},
-        std::byte {0}, std::byte {0}, std::byte {0}, std::byte {0},
+        std::byte {'r'},
+        std::byte {'w'},
+        std::byte {'x'},
+        std::byte {'-'},
+        std::byte {'r'},
+        std::byte {'x'},
+        std::byte {'-'},
+        std::byte {'k'},
+        std::byte {'e'},
+        std::byte {'y'},
+        std::byte {'-'},
+        std::byte {'e'},
+        std::byte {'x'},
+        std::byte {'h'},
+        std::byte {'a'},
+        std::byte {'u'},
+        std::byte {'s'},
+        std::byte {'t'},
+        std::byte {'e'},
+        std::byte {'d'},
+        std::byte {'-'},
+        std::byte {'v'},
+        std::byte {'1'},
+        std::byte {0},
+        std::byte {0},
+        std::byte {0},
+        std::byte {0},
+        std::byte {0},
+        std::byte {0},
+        std::byte {0},
+        std::byte {0},
+        std::byte {0},
     };
     result = provider_.hmac_sha256(tombstone_domain_key, view, digest);
     if (result == Error::unsupported) {
@@ -883,7 +902,7 @@ bool CryptoSession::is_exhausted_receive_key(std::span<const std::byte> key,
         return true; // fail closed if digest computation fails
     }
     for (std::size_t index = 0; index < exhausted_receive_key_digest_count_;
-         ++index) {
+        ++index) {
         if (constant_time_equal(
                 digest, (*exhausted_receive_key_digests_)[index])) {
             return true;
@@ -904,8 +923,8 @@ bool CryptoSession::record_exhausted_receive_key(const KeySlot& slot) noexcept
         return false;
     }
     if (exhausted_receive_key_digests_ != nullptr) {
-        for (std::size_t index = 0;
-             index < exhausted_receive_key_digest_count_; ++index) {
+        for (std::size_t index = 0; index < exhausted_receive_key_digest_count_;
+            ++index) {
             if (constant_time_equal(
                     digest, (*exhausted_receive_key_digests_)[index])) {
                 return true;
@@ -2307,8 +2326,7 @@ bool CryptoSession::can_skip_to_position(
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     if (pre_ack_deferral_active_) {
         const std::uint64_t ceiling = pre_ack_ceiling();
-        return skipped < ceiling
-            && packets_on_active_key_ < ceiling - skipped;
+        return skipped < ceiling && packets_on_active_key_ < ceiling - skipped;
     }
 #endif
     if (skipped == 0U) {
@@ -3318,9 +3336,8 @@ Error CryptoSession::open(const DataHeader& header,
     // others in order. Keys outside the position and lifetime rules are never
     // tried, CTR never tries anything, and only an authentication failure
     // continues; a provider error or active-key exhaustion stops.
-    for (std::size_t index = 0;
-        result == Error::authentication_failure && !fatal_exhaustion
-        && index < selection.alternative_count;
+    for (std::size_t index = 0; result == Error::authentication_failure
+        && !fatal_exhaustion && index < selection.alternative_count;
         ++index) {
         KeySlot* alternative = selection.alternatives[index];
         if (alternative == nullptr || alternative->mode != CryptoMode::aes_gcm

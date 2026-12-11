@@ -1038,17 +1038,18 @@ public:
     {
         return authenticated_peer_ack_known_;
     }
-    [[nodiscard]] std::uint64_t authenticated_peer_ack_watermark() const noexcept
+    [[nodiscard]] std::uint64_t
+    authenticated_peer_ack_watermark() const noexcept
     {
         return authenticated_peer_ack_watermark_;
     }
-    [[nodiscard]] const CoalescedPositionIntervals& clean_ack_ranges()
-        const noexcept
+    [[nodiscard]] const CoalescedPositionIntervals&
+    clean_ack_ranges() const noexcept
     {
         return clean_ack_ranges_;
     }
-    [[nodiscard]] const CoalescedPositionIntervals& sender_dropped_ranges()
-        const noexcept
+    [[nodiscard]] const CoalescedPositionIntervals&
+    sender_dropped_ranges() const noexcept
     {
         return sender_dropped_ranges_;
     }

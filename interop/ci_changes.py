@@ -275,6 +275,7 @@ EXPERIMENTAL_GATED_SOURCES = frozenset((
     "src/handshake_extensions.cpp",
     "src/p256_math.hpp",
     "src/rendezvous.cpp",
+    "src/session.cpp",
     "src/socket_options.cpp",
 ))
 BROAD_INTEROP_TOKENS = {

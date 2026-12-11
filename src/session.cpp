@@ -519,8 +519,8 @@ GroupFloorAckResult ReliabilitySession::acknowledge_group_floor(
     std::uint64_t floor_abs_pos = 0;
     if (advance_from_first >= 0) {
         const auto delta = static_cast<std::uint64_t>(advance_from_first);
-        if (delta > (std::numeric_limits<std::uint64_t>::max)()
-                - first_abs_pos) {
+        if (delta
+            > (std::numeric_limits<std::uint64_t>::max)() - first_abs_pos) {
             result.error = Error::invalid_control_payload;
             return result;
         }
@@ -651,8 +651,7 @@ GroupFloorAckResult ReliabilitySession::acknowledge_group_floor(
         }
         const auto skipped_past_next =
             (floor.value() - member_next.value()) & SequenceNumber::mask;
-        if (skipped_past_next
-            > (std::numeric_limits<std::uint64_t>::max)()
+        if (skipped_past_next > (std::numeric_limits<std::uint64_t>::max)()
                 - send_buffer_.next_sequence_position()) {
             result.error = Error::invalid_control_payload;
             return result;
@@ -2356,7 +2355,8 @@ ReliabilityActions ReliabilitySession::drop_too_late_sender(
         now_microseconds - threshold_microseconds, now_microseconds);
     if (dropped) {
         const std::uint64_t first_pos_after =
-            send_buffer_.next_sequence_position() - send_buffer_.sequence_span();
+            send_buffer_.next_sequence_position()
+            - send_buffer_.sequence_span();
         record_sender_dropped_range(first_pos_before, first_pos_after);
         prune_peer_window_sequence();
         actions.push({
@@ -2394,12 +2394,13 @@ ReliabilityActions ReliabilitySession::drop_expired_sender_message(
     const auto dropped =
         send_buffer_.drop_expired_message(now_microseconds);
     if (dropped) {
-        const auto offset = dropped.sequences.first.distance_from(first_seq_before);
+        const auto offset =
+            dropped.sequences.first.distance_from(first_seq_before);
         if (offset >= 0 && dropped.packets != 0U) {
             const std::uint64_t drop_start =
                 first_pos_before + static_cast<std::uint64_t>(offset);
-            record_sender_dropped_range(
-                drop_start, drop_start + static_cast<std::uint64_t>(dropped.packets));
+            record_sender_dropped_range(drop_start,
+                drop_start + static_cast<std::uint64_t>(dropped.packets));
         }
         const bool sensor_profile = is_sensor_profile_;
         actions.push({

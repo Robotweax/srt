@@ -30,9 +30,8 @@
 
 namespace robotweax::srt::compat {
 struct M2Gate1RuntimeTestAccess {
-    static void expire_submitted_prefix(
-        ConnectionRuntime& runtime, std::uint64_t now_us = 1'000U,
-        std::uint32_t threshold_us = 500U)
+    static void expire_submitted_prefix(ConnectionRuntime& runtime,
+        std::uint64_t now_us = 1'000U, std::uint32_t threshold_us = 500U)
     {
         std::lock_guard lock(runtime.mutex_);
         const auto actions =
@@ -66,7 +65,7 @@ struct M2Gate1RuntimeTestAccess {
     {
         std::lock_guard lock(runtime.mutex_);
         for (std::uint64_t i = 0;
-             i <= CoalescedPositionIntervals::max_intervals; ++i) {
+            i <= CoalescedPositionIntervals::max_intervals; ++i) {
             runtime.session_.record_sender_dropped_range(
                 10'000U + i * 2U, 10'000U + i * 2U + 1U);
         }
@@ -112,7 +111,8 @@ using robotweax::srt::compat::SocketRegistry;
 using robotweax::srt::peer_auth_test::ScopedMaximumGcmFailedOpensOverride;
 using robotweax::srt::peer_auth_test::ScopedMinimumRefreshRateOverride;
 
-constexpr std::string_view test_passphrase = "m2-gate1-crypto-replay-passphrase";
+constexpr std::string_view test_passphrase =
+    "m2-gate1-crypto-replay-passphrase";
 
 robotweax::srt::UdpIoResult accept_datagram(
     std::span<const std::byte> bytes, IpEndpoint, void*) noexcept
@@ -141,7 +141,8 @@ std::vector<std::byte> make_gcm_kmreq(std::string_view passphrase,
     std::span<const std::byte> odd_key)
 {
     auto& provider = robotweax::srt::default_crypto_provider();
-    const std::size_t key_len = !even_key.empty() ? even_key.size() : odd_key.size();
+    const std::size_t key_len =
+        !even_key.empty() ? even_key.size() : odd_key.size();
     std::array<std::byte, 32> kek {};
     const auto pbkdf_salt = salt.last<robotweax::srt::pbkdf2_salt_size>();
     const auto passphrase_bytes = std::as_bytes(std::span {passphrase});
@@ -204,8 +205,8 @@ struct Acp1CryptoPair {
     std::shared_ptr<CryptoSession> listener;
 };
 
-Acp1CryptoPair make_acp1_crypto_pair(
-    std::uint32_t caller_id, std::uint32_t listener_id,
+Acp1CryptoPair make_acp1_crypto_pair(std::uint32_t caller_id,
+    std::uint32_t listener_id,
     std::uint32_t refresh_rate = robotweax::srt::default_key_refresh_rate,
     std::uint32_t preannounce = robotweax::srt::default_key_preannouncement)
 {
@@ -343,8 +344,8 @@ struct GroupBoundBackupFixture {
     }
 
     explicit GroupBoundBackupFixture(std::uint32_t initial = 100,
-        std::int32_t group_min_stable_ms = 60,
-        std::size_t replay_capacity = 64, bool wall_clock = false)
+        std::int32_t group_min_stable_ms = 60, std::size_t replay_capacity = 64,
+        bool wall_clock = false)
         : use_wall_clock(wall_clock)
         , initial_seq(initial)
     {
@@ -377,9 +378,25 @@ struct GroupBoundBackupFixture {
 
     ~GroupBoundBackupFixture()
     {
+        for (auto& member : owned_members) {
+            if (member.socket != SRT_INVALID_SOCK) {
+                const auto sr = SocketRegistry::instance().find(member.socket);
+                bool matches = false;
+                if (sr != nullptr) {
+                    std::lock_guard lock(sr->mutex);
+                    matches = (sr->runtime == member.runtime);
+                }
+                if (matches) {
+                    (void)srt_close(member.socket);
+                }
+            }
+        }
         if (group != SRT_INVALID_SOCK) {
             (void)srt_close(group);
         }
+        owned_members.clear();
+        record.reset();
+        channel.reset();
     }
 
     GroupBoundBackupMember& attach_member(std::uint32_t member_isn,
@@ -389,12 +406,13 @@ struct GroupBoundBackupFixture {
     {
         const SRTSOCKET sock = srt_create_socket();
         REQUIRE(sock != SRT_INVALID_SOCK);
-        auto crypto = make_acp1_crypto_pair(
-            static_cast<std::uint32_t>(sock), 77U);
+        auto crypto =
+            make_acp1_crypto_pair(static_cast<std::uint32_t>(sock), 77U);
 
         SocketOptions options;
         REQUIRE_EQ(options.set(SocketOption::tsbpd_mode, 1), Error::none);
-        REQUIRE_EQ(options.set(SocketOption::experimental_acp1, 1), Error::none);
+        REQUIRE_EQ(
+            options.set(SocketOption::experimental_acp1, 1), Error::none);
 
         const IpEndpoint peer = IpEndpoint::loopback(9'000);
         auto runtime = std::make_shared<ConnectionRuntime>(
@@ -413,7 +431,8 @@ struct GroupBoundBackupFixture {
                         .receive_tsbpd = true,
                         .too_late_packet_drop = true,
                         .receive_delay_milliseconds = peer_receive_delay_ms,
-                        .peer_receive_delay_milliseconds = peer_receive_delay_ms,
+                        .peer_receive_delay_milliseconds =
+                            peer_receive_delay_ms,
                     },
                 .origin = ConnectionRuntime::Clock::now(),
                 .handshake_arrival_microseconds =
@@ -431,8 +450,8 @@ struct GroupBoundBackupFixture {
 
         std::uint64_t group_gen = 0;
         std::uint64_t member_gen = 0;
-        REQUIRE(GroupRegistry::instance().add_member(group, sock, peer_storage,
-            weight, sock, group_gen, member_gen));
+        REQUIRE(GroupRegistry::instance().add_member(
+            group, sock, peer_storage, weight, sock, group_gen, member_gen));
         runtime->configure_group_bound_backup_member(
             record, sock, member_gen, caller_committed);
 
@@ -501,16 +520,18 @@ TEST(m2_gate1_group_bound_refresh_bounds_and_setup_validation)
     std::array<std::byte, 64> peer_pub {};
     REQUIRE_EQ(peer->public_key(peer_pub), Error::none);
 
-    const auto make_opts = [&](std::uint32_t refresh_rate, bool compat_no_acp1) {
+    const auto make_opts = [&](std::uint32_t refresh_rate,
+                               bool compat_no_acp1) {
         SocketOptions opts;
         REQUIRE_EQ(opts.set_passphrase(test_passphrase), Error::none);
         REQUIRE_EQ(opts.set(SocketOption::enforced_encryption, 1), Error::none);
         REQUIRE_EQ(opts.set(SocketOption::crypto_mode,
                        static_cast<std::int64_t>(CryptoMode::aes_gcm)),
             Error::none);
-        REQUIRE_EQ(opts.set(SocketOption::session_authentication, 1), Error::none);
-        REQUIRE_EQ(opts.set(SocketOption::peer_authentication_policy, 1),
-            Error::none);
+        REQUIRE_EQ(
+            opts.set(SocketOption::session_authentication, 1), Error::none);
+        REQUIRE_EQ(
+            opts.set(SocketOption::peer_authentication_policy, 1), Error::none);
         REQUIRE_EQ(opts.set_peer_authentication_key(priv), Error::none);
         REQUIRE_EQ(opts.set_peer_authentication_trusted(peer_pub), Error::none);
         REQUIRE_EQ(opts.set(SocketOption::key_refresh_rate_packets,
@@ -528,14 +549,16 @@ TEST(m2_gate1_group_bound_refresh_bounds_and_setup_validation)
 
     // Unicast M1 keeps its 2^16 floor; GROUP_BOUND rejects 2^16 and 2^20 - 1.
     const auto unicast_floor = make_opts(1U << 16U, false);
-    REQUIRE_EQ(unicast_floor.validate_peer_authentication_setup(false, false, false),
+    REQUIRE_EQ(
+        unicast_floor.validate_peer_authentication_setup(false, false, false),
         Error::none);
-    REQUIRE_EQ(unicast_floor.validate_peer_authentication_setup(false, false, true),
+    REQUIRE_EQ(
+        unicast_floor.validate_peer_authentication_setup(false, false, true),
         Error::invalid_state);
 
     const auto below_group_floor = make_opts((1U << 20U) - 1U, false);
-    REQUIRE_EQ(
-        below_group_floor.validate_peer_authentication_setup(false, false, true),
+    REQUIRE_EQ(below_group_floor.validate_peer_authentication_setup(
+                   false, false, true),
         Error::invalid_state);
 
     // GROUP_BOUND accepts [2^20, 2^24] and rejects > 2^24.
@@ -601,13 +624,14 @@ TEST(m2_gate1_pre_ack_128_position_ceiling_and_whole_jump_boundaries)
         auto sender = std::make_unique<CryptoSession>(cfg);
         auto receiver = std::make_unique<CryptoSession>(cfg);
         REQUIRE_EQ(sender->start_initiator(), Error::none);
-        REQUIRE_EQ(
-            receiver->accept_key_material(sender->pending_key_material(), false),
+        REQUIRE_EQ(receiver->accept_key_material(
+                       sender->pending_key_material(), false),
             Error::none);
         REQUIRE_EQ(sender->acknowledge_key_material(
                        receiver->key_material_response(), false),
             Error::none);
-        REQUIRE_EQ(sender->anchor_group_bound_pre_ack(initial_pos), Error::none);
+        REQUIRE_EQ(
+            sender->anchor_group_bound_pre_ack(initial_pos), Error::none);
         REQUIRE(sender->pre_ack_deferral_active());
         REQUIRE_EQ(sender->pre_ack_ceiling(), 128U);
         REQUIRE_EQ(sender->consumed_sequence_end(), initial_pos);
@@ -630,7 +654,8 @@ TEST(m2_gate1_pre_ack_128_position_ceiling_and_whole_jump_boundaries)
             hdr.sequence = SequenceNumber {static_cast<std::uint32_t>(pos)};
             hdr.encryption_key = sender->active_sender_key();
             EncryptionKey used = EncryptionKey::none;
-            REQUIRE_EQ(sender->seal(hdr, plain, cipher, tag, used), Error::none);
+            REQUIRE_EQ(
+                sender->seal(hdr, plain, cipher, tag, used), Error::none);
             REQUIRE_EQ(sender->note_data_packet_sent(), Error::none);
             REQUIRE_EQ(sender->packets_on_active_key(), pos + 1U);
         }
@@ -639,8 +664,8 @@ TEST(m2_gate1_pre_ack_128_position_ceiling_and_whole_jump_boundaries)
         REQUIRE(sender->pending_key_material().empty());
         // Position 128 (pos = 127, prospective_total = 128) fails closed
         // before mutating state or sealing.
-        REQUIRE_EQ(sender->prepare_data_packet(127U),
-            Error::cryptographic_failure);
+        REQUIRE_EQ(
+            sender->prepare_data_packet(127U), Error::cryptographic_failure);
         REQUIRE_EQ(sender->packets_on_active_key(), 127U);
         REQUIRE_EQ(sender->consumed_sequence_end(), 127U);
         REQUIRE(sender->pending_key_material().empty());
@@ -652,8 +677,8 @@ TEST(m2_gate1_pre_ack_128_position_ceiling_and_whole_jump_boundaries)
             Error::cryptographic_failure);
         REQUIRE_EQ(sender->packets_on_active_key(), 127U);
         REQUIRE_EQ(sender->consumed_sequence_end(), 127U);
-        REQUIRE_EQ(sender->prepare_data_packet(128U),
-            Error::cryptographic_failure);
+        REQUIRE_EQ(
+            sender->prepare_data_packet(128U), Error::cryptographic_failure);
         REQUIRE_EQ(sender->packets_on_active_key(), 127U);
         REQUIRE(sender->pending_key_material().empty());
     }
@@ -683,8 +708,8 @@ TEST(m2_gate1_pre_ack_128_position_ceiling_and_whole_jump_boundaries)
         }
         REQUIRE_EQ(sender->packets_on_active_key(), 127U);
         REQUIRE(!sender->ready_to_send_data());
-        REQUIRE_EQ(sender->prepare_data_packet(127U),
-            Error::cryptographic_failure);
+        REQUIRE_EQ(
+            sender->prepare_data_packet(127U), Error::cryptographic_failure);
     }
 
     // (d) Post-commit transition triggers immediate rotation when past
@@ -708,8 +733,8 @@ TEST(m2_gate1_pre_ack_128_position_ceiling_and_whole_jump_boundaries)
 
         // Once KMRSP confirms the successor, crossing refresh (64) switches to
         // the fresh zero-sealed odd key and clears the anchor (#610 exemption).
-        REQUIRE_EQ(
-            receiver->accept_key_material(sender->pending_key_material(), false),
+        REQUIRE_EQ(receiver->accept_key_material(
+                       sender->pending_key_material(), false),
             Error::none);
         REQUIRE_EQ(sender->acknowledge_key_material(
                        receiver->key_material_response(), false),
@@ -740,8 +765,8 @@ TEST(m2_gate1_gcm_failed_opens_preserved_across_history_and_restoration)
     const auto key_o1 = make_key_bytes(3U);
 
     // Install E1 as active even receive key.
-    const auto km_e1 = make_gcm_kmreq(
-        test_passphrase, salt, EncryptionKey::even, key_e1, {});
+    const auto km_e1 =
+        make_gcm_kmreq(test_passphrase, salt, EncryptionKey::even, key_e1, {});
     REQUIRE_EQ(receiver.accept_key_material(km_e1, false), Error::none);
 
     // Trigger k = 3 failed GCM opens on E1 (no valid payload received yet).
@@ -760,8 +785,8 @@ TEST(m2_gate1_gcm_failed_opens_preserved_across_history_and_restoration)
     REQUIRE(!receiver.receive_key_exhausted());
 
     // Displace E1 into receive_even_history_ with unused provisional E2.
-    const auto km_e2 = make_gcm_kmreq(
-        test_passphrase, salt, EncryptionKey::even, key_e2, {});
+    const auto km_e2 =
+        make_gcm_kmreq(test_passphrase, salt, EncryptionKey::even, key_e2, {});
     REQUIRE_EQ(receiver.accept_key_material(km_e2, false), Error::none);
     REQUIRE_EQ(receiver.receive_key_failed_gcm_opens(EncryptionKey::even), 0U);
 
@@ -783,14 +808,15 @@ TEST(m2_gate1_gcm_failed_opens_preserved_across_history_and_restoration)
     REQUIRE(!receiver.receive_key_exhausted());
 
     hdr.sequence = SequenceNumber {21U};
-    REQUIRE_EQ(receiver.open(hdr, bad_ct, bad_tag, out),
-        Error::cryptographic_failure);
+    REQUIRE_EQ(
+        receiver.open(hdr, bad_ct, bad_tag, out), Error::cryptographic_failure);
     REQUIRE(receiver.receive_key_exhausted());
     REQUIRE_EQ(receiver.exhausted_receive_key_digest_count(), 1U);
     REQUIRE_EQ(receiver.receive_key_failed_gcm_opens(EncryptionKey::even), 0U);
 }
 
-TEST(m2_gate1_gcm_retired_slot_exhaustion_evicts_and_tombstone_refuses_reinstall)
+TEST(
+    m2_gate1_gcm_retired_slot_exhaustion_evicts_and_tombstone_refuses_reinstall)
 {
     ScopedMaximumGcmFailedOpensOverride limit_override {3U};
 
@@ -807,8 +833,8 @@ TEST(m2_gate1_gcm_retired_slot_exhaustion_evicts_and_tombstone_refuses_reinstall
     const auto key_e2 = make_key_bytes(11U);
     const auto key_o1 = make_key_bytes(12U);
 
-    const auto km_e1 = make_gcm_kmreq(
-        test_passphrase, salt, EncryptionKey::even, key_e1, {});
+    const auto km_e1 =
+        make_gcm_kmreq(test_passphrase, salt, EncryptionKey::even, key_e1, {});
     REQUIRE_EQ(receiver.accept_key_material(km_e1, false), Error::none);
 
     // Accumulate 2/3 failed opens on E1 before moving it into history.
@@ -825,8 +851,8 @@ TEST(m2_gate1_gcm_retired_slot_exhaustion_evicts_and_tombstone_refuses_reinstall
     }
 
     // Install fresh active E2 (moves E1 into receive_even_history_ with 2/3).
-    const auto km_e2 = make_gcm_kmreq(
-        test_passphrase, salt, EncryptionKey::even, key_e2, {});
+    const auto km_e2 =
+        make_gcm_kmreq(test_passphrase, salt, EncryptionKey::even, key_e2, {});
     REQUIRE_EQ(receiver.accept_key_material(km_e2, false), Error::none);
 
     // 1 tampered even packet tries E2 (0 -> 1/3, alive) then retired E1
@@ -844,9 +870,18 @@ TEST(m2_gate1_gcm_retired_slot_exhaustion_evicts_and_tombstone_refuses_reinstall
                    key_e2, e2_cipher),
         Error::none);
     const std::array<std::byte, 12> clear {
-        std::byte {'g'}, std::byte {'e'}, std::byte {'n'}, std::byte {'u'},
-        std::byte {'i'}, std::byte {'n'}, std::byte {'e'}, std::byte {'-'},
-        std::byte {'e'}, std::byte {'2'}, std::byte {'!'}, std::byte {'!'},
+        std::byte {'g'},
+        std::byte {'e'},
+        std::byte {'n'},
+        std::byte {'u'},
+        std::byte {'i'},
+        std::byte {'n'},
+        std::byte {'e'},
+        std::byte {'-'},
+        std::byte {'e'},
+        std::byte {'2'},
+        std::byte {'!'},
+        std::byte {'!'},
     };
     hdr.sequence = SequenceNumber {103U};
     const auto iv =
@@ -880,8 +915,8 @@ TEST(m2_gate1_gcm_retired_slot_exhaustion_evicts_and_tombstone_refuses_reinstall
     const auto aad1 =
         robotweax::srt::make_srt_gcm_additional_authenticated_data(hdr);
     REQUIRE_EQ(e1_cipher->seal(iv1, aad1, clear, ct, tag), Error::none);
-    REQUIRE_EQ(receiver.open(hdr, ct, tag, opened),
-        Error::authentication_failure);
+    REQUIRE_EQ(
+        receiver.open(hdr, ct, tag, opened), Error::authentication_failure);
 }
 
 TEST(m2_gate1_gcm_tombstone_table_cap_1024_and_runtime_fail_closed)
@@ -915,7 +950,7 @@ TEST(m2_gate1_gcm_tombstone_table_cap_1024_and_runtime_fail_closed)
             Error::authentication_failure);
 
         for (std::uint32_t i = 1U;
-             i <= robotweax::srt::maximum_exhausted_receive_key_digests; ++i) {
+            i <= robotweax::srt::maximum_exhausted_receive_key_digests; ++i) {
             const auto km = make_gcm_kmreq(test_passphrase, salt,
                 EncryptionKey::even, make_key_bytes(1'000U + i), {});
             REQUIRE_EQ(receiver.accept_key_material(km, false), Error::none);
@@ -932,7 +967,8 @@ TEST(m2_gate1_gcm_tombstone_table_cap_1024_and_runtime_fail_closed)
         // table and terminates the session fail-closed.
         const auto km_overflow = make_gcm_kmreq(test_passphrase, salt,
             EncryptionKey::even, make_key_bytes(5'000U), {});
-        REQUIRE_EQ(receiver.accept_key_material(km_overflow, false), Error::none);
+        REQUIRE_EQ(
+            receiver.accept_key_material(km_overflow, false), Error::none);
         hdr.sequence = SequenceNumber {2'000U};
         REQUIRE_EQ(receiver.open(hdr, bad_ct, bad_tag, out),
             Error::cryptographic_failure);
@@ -951,8 +987,10 @@ TEST(m2_gate1_gcm_tombstone_table_cap_1024_and_runtime_fail_closed)
         channel->set_send_hook_for_testing(capture_datagram, &captured);
 
         SocketOptions options;
-        REQUIRE_EQ(options.set(SocketOption::experimental_acp1, 1), Error::none);
-        REQUIRE_EQ(options.set(SocketOption::enforced_encryption, 1), Error::none);
+        REQUIRE_EQ(
+            options.set(SocketOption::experimental_acp1, 1), Error::none);
+        REQUIRE_EQ(
+            options.set(SocketOption::enforced_encryption, 1), Error::none);
         REQUIRE_EQ(options.set(SocketOption::crypto_mode,
                        static_cast<std::int64_t>(CryptoMode::aes_gcm)),
             Error::none);
@@ -1032,7 +1070,7 @@ TEST(m2_gate1_coalesced_intervals_and_256_overflow_fail_closed)
 
     // Fill to exact 256 non-adjacent intervals: zero overflow.
     for (std::uint64_t i = 1U; i < CoalescedPositionIntervals::max_intervals;
-         ++i) {
+        ++i) {
         session.record_sender_dropped_range(20U + i * 2U, 20U + i * 2U + 1U);
     }
     REQUIRE_EQ(session.sender_dropped_ranges().size(),
@@ -1074,13 +1112,14 @@ TEST(m2_gate1_acknowledge_group_floor_a1_a2_a3_b1_b2_and_rollover)
         auto sender = std::make_unique<CryptoSession>(cfg);
         auto receiver = std::make_unique<CryptoSession>(cfg);
         REQUIRE_EQ(sender->start_initiator(), Error::none);
-        REQUIRE_EQ(
-            receiver->accept_key_material(sender->pending_key_material(), false),
+        REQUIRE_EQ(receiver->accept_key_material(
+                       sender->pending_key_material(), false),
             Error::none);
         REQUIRE_EQ(sender->acknowledge_key_material(
                        receiver->key_material_response(), false),
             Error::none);
-        REQUIRE_EQ(sender->anchor_group_bound_pre_ack(initial_pos), Error::none);
+        REQUIRE_EQ(
+            sender->anchor_group_bound_pre_ack(initial_pos), Error::none);
         return sender;
     };
 
@@ -1098,8 +1137,8 @@ TEST(m2_gate1_acknowledge_group_floor_a1_a2_a3_b1_b2_and_rollover)
 
         const std::array<std::byte, 8> payload {};
         for (std::uint32_t i = 0; i < 5U; ++i) {
-            REQUIRE_EQ(session.queue_message(payload, PacketTimestamp {i + 1U},
-                           true, 100U, 0U),
+            REQUIRE_EQ(session.queue_message(
+                           payload, PacketTimestamp {i + 1U}, true, 100U, 0U),
                 Error::none);
             const auto pkt = session.next_data_packet();
             REQUIRE(pkt.has_value());
@@ -1110,7 +1149,8 @@ TEST(m2_gate1_acknowledge_group_floor_a1_a2_a3_b1_b2_and_rollover)
         // Locally expire 100..104 so member_first = 105 > member_isn = 100.
         const auto dropped = session.drop_too_late_sender(1'000U, 500U);
         REQUIRE(dropped.size != 0U);
-        REQUIRE_EQ(session.send_buffer().first_sequence(), SequenceNumber {105U});
+        REQUIRE_EQ(
+            session.send_buffer().first_sequence(), SequenceNumber {105U});
         REQUIRE_EQ(crypto->packets_on_active_key(), 5U);
 
         // Invalid first floor < ISN (99): no mutation, no commit, NO ACKACK.
@@ -1212,8 +1252,8 @@ TEST(m2_gate1_acknowledge_group_floor_a1_a2_a3_b1_b2_and_rollover)
 
         const std::array<std::byte, 8> payload {};
         for (std::uint32_t i = 0; i < 4U; ++i) {
-            REQUIRE_EQ(session.queue_message(payload, PacketTimestamp {i + 1U},
-                           true, 100U, 0U),
+            REQUIRE_EQ(session.queue_message(
+                           payload, PacketTimestamp {i + 1U}, true, 100U, 0U),
                 Error::none);
         }
         // None of 200..203 were submitted on UDP locally, yet sibling
@@ -1232,7 +1272,8 @@ TEST(m2_gate1_acknowledge_group_floor_a1_a2_a3_b1_b2_and_rollover)
         REQUIRE(r);
         REQUIRE(r.committed_now);
         REQUIRE(r.emit_ackack);
-        REQUIRE_EQ(session.send_buffer().first_sequence(), SequenceNumber {202U});
+        REQUIRE_EQ(
+            session.send_buffer().first_sequence(), SequenceNumber {202U});
         REQUIRE_EQ(crypto->packets_on_active_key(), 2U);
         REQUIRE_EQ(session.clean_ack_ranges().size(), 1U);
         REQUIRE_EQ(session.clean_ack_ranges().entries()[0].end, 2U);
@@ -1255,8 +1296,7 @@ TEST(m2_gate1_acknowledge_group_floor_a1_a2_a3_b1_b2_and_rollover)
         Acknowledgement too_far {};
         too_far.kind = AcknowledgementKind::full;
         too_far.acknowledgement_number = 30U;
-        too_far.next_sequence =
-            SequenceNumber {0x7FFF'FFF0U}.advanced(128U);
+        too_far.next_sequence = SequenceNumber {0x7FFF'FFF0U}.advanced(128U);
         const auto fail_r = session.acknowledge_group_floor({
             .acknowledgement = too_far,
             .group_next_sequence = SequenceNumber {0x7FFF'FFF0U}.advanced(140U),
@@ -1288,10 +1328,10 @@ TEST(m2_gate1_acknowledge_group_floor_a1_a2_a3_b1_b2_and_rollover)
         REQUIRE(ok_r);
         REQUIRE(ok_r.committed_now);
         REQUIRE(ok_r.emit_ackack);
-        REQUIRE_EQ(
-            session.send_buffer().first_sequence(), SequenceNumber {0x0000'0020U});
-        REQUIRE_EQ(
-            session.send_buffer().next_sequence(), SequenceNumber {0x0000'0020U});
+        REQUIRE_EQ(session.send_buffer().first_sequence(),
+            SequenceNumber {0x0000'0020U});
+        REQUIRE_EQ(session.send_buffer().next_sequence(),
+            SequenceNumber {0x0000'0020U});
         REQUIRE_EQ(session.send_buffer().next_sequence_position(), 48U);
         REQUIRE_EQ(crypto->packets_on_active_key(), 48U);
         REQUIRE_EQ(session.clean_ack_ranges().size(), 1U);
@@ -1427,7 +1467,8 @@ TEST(m2_gate1_backup_acceptance_case_2_probe_and_active_both_orderings)
             {
                 std::lock_guard lock(f.record->mutex);
                 REQUIRE_EQ(f.record->replay_acknowledged_sequence, 100U);
-                REQUIRE_EQ(f.record->replay_first_sequence, std::optional {100U});
+                REQUIRE_EQ(
+                    f.record->replay_first_sequence, std::optional {100U});
                 REQUIRE_EQ(f.record->replay_copies_discarded_packets, 0U);
             }
             f.ack(probe, 110U);
@@ -1738,7 +1779,8 @@ TEST(m2_gate1_backup_stale_callback_idle_freshness_and_keepalive_recovery)
     // Deliver one verified 0x7f05 KEEPALIVE on the probe: updates freshness
     // and triggers event-driven scheduled wakeup (1 ms) -> promotes once!
     f.keepalive(probe);
-    REQUIRE(probe.runtime->response_health().last_authenticated_peer_control_known);
+    REQUIRE(
+        probe.runtime->response_health().last_authenticated_peer_control_known);
 
     const auto wait_limit =
         std::chrono::steady_clock::now() + std::chrono::seconds {2};
