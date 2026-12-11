@@ -25,8 +25,9 @@ runner and runs `qualify-freebsd.sh`. The script:
    `Templates`) from the quarterly branch named by `PORTS_BRANCH`
    (default `2026Q4`) and copies this port into it;
 3. runs `portlint -AC` (FATAL findings fail the job), lets the port fetch and
-   checksum its tag archive, compares the extracted tree with the pinned commit
-   archive, then runs `stage`, `stage-qa`, `check-plist` and `package`;
+   checksum its tag archive, compares file contents and Git executable modes
+   with the pinned commit archive, then runs `stage`, `stage-qa`, `check-plist`
+   and `package`;
 4. installs the package, checks pkg-config metadata, builds and runs the
    consumers in `../tests`, installs Haivision's `srt` package, reruns the
    consumers, removes Robotweax and reruns the Haivision consumer.
@@ -54,11 +55,10 @@ package repository is published. Before submitting it to FreeBSD Bugzilla:
 3. Run `./make-ports-patch.sh OUTPUT_DIRECTORY`. It refuses the placeholder
    maintainer, adds the port and its `net/Makefile` entry to a sparse clone of
    `freebsd-ports`, and writes `0001-net-robotweax-srt-New-port.patch`
-   authored with your git identity.
+   authored with the Git identity resolved from your calling directory.
 4. On https://bugs.freebsd.org/bugzilla/ file a bug in **Ports & Packages /
    Individual Port(s)** titled `[NEW PORT] net/robotweax-srt: Robotweax
    Transport, an independent SRT implementation`, attach the patch, and say
    which FreeBSD releases and architectures it was tested on (CI: 14.5 and
    15.1 amd64). Set the `maintainer-approval` flag to `+` if you are the
    maintainer.
-

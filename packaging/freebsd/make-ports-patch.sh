@@ -19,6 +19,12 @@ if grep -q '^MAINTAINER=[[:space:]]*ports@FreeBSD.org' "$port/Makefile"; then
   exit 1
 fi
 
+# Resolve the author while Git can still see the caller's repository config.
+author_ident=$(git var GIT_AUTHOR_IDENT)
+author_name=${author_ident% <*}
+author_email=${author_ident##*<}
+author_email=${author_email%%>*}
+
 git clone --quiet --depth 1 --filter=blob:none --sparse --branch "$branch" \
   https://github.com/freebsd/freebsd-ports.git "$work/ports"
 cd "$work/ports"
@@ -44,6 +50,7 @@ git add net/Makefile net/robotweax-srt
   cat "$port/pkg-descr"
   echo
   echo "WWW: $(sed -n 's/^WWW=[[:space:]]*//p' "$port/Makefile")"
-} | git commit --quiet --file -
+} | git -c user.name="$author_name" -c user.email="$author_email" \
+  commit --quiet --author="$author_name <$author_email>" --file -
 git format-patch --quiet -1 -o "$out"
 ls "$out"/*.patch

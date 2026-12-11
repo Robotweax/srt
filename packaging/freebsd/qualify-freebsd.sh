@@ -32,11 +32,11 @@ cd /usr/ports/net/robotweax-srt
 portlint -AC
 
 # The port fetches the v-tag archive from GitHub itself (distinfo pins it).
-# Its tree must be identical to the pinned commit archive qualified elsewhere.
+# Compare file contents and Git executable modes with the pinned commit archive.
 make BATCH=yes checksum extract
 mkdir -p /tmp/pinned-source
 tar -xf "$source_archive" -C /tmp/pinned-source
-diff -r "$(make -V WRKSRC)" /tmp/pinned-source/*
+git -c core.fileMode=true diff --no-index --no-ext-diff -- "$(make -V WRKSRC)" /tmp/pinned-source/*
 make BATCH=yes stage stage-qa check-plist package
 
 mkdir -p "$out"
