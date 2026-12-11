@@ -6,6 +6,7 @@ on:
       - 'packaging/debian/**'
       - 'packaging/fedora/**'
       - 'packaging/linux/**'
+      - 'packaging/freebsd/**'
       - 'packaging/homebrew/**'
       - 'packaging/vcpkg/**'
       - 'packaging/tests/**'
@@ -16,6 +17,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing v* tag whose draft release receives the qualified Linux and FreeBSD packages (empty: qualify only)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -44,12 +50,19 @@ jobs:
       - name: Validate source manifest
         id: source
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           args=()
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tagged_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
             args=(--tag "$GITHUB_REF_NAME" --tagged-commit "$tagged_commit")
+          elif [[ -n "$RELEASE_TAG" ]]; then
+            # Publishing requires the active manifest to pin the tagged commit.
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag: $RELEASE_TAG"; exit 1; }
+            tagged_commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+            args=(--tag "$RELEASE_TAG" --tagged-commit "$tagged_commit")
           fi
           source=$(python3 packaging/select_source.py "${args[@]}")
           read -r source_url source_sha256 <<< "$source"
@@ -64,11 +77,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Containers run natively on x64 and arm64 hosts; the host release does
+        # not matter. Only the primary Ubuntu target builds the source upload.
         include:
-          - {name: ubuntu-26.04, image: 'ubuntu:26.04', script: qualify-ubuntu.sh}
-          - {name: fedora-44, image: 'fedora:44', script: qualify-fedora.sh}
+          - {name: ubuntu-26.04-amd64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-26.04, source_package: '1'}
+          - {name: ubuntu-26.04-arm64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-24.04-arm}
+          - {name: ubuntu-24.04-amd64, image: 'ubuntu:24.04', script: qualify-deb.sh, runner: ubuntu-26.04}
+          - {name: ubuntu-24.04-arm64, image: 'ubuntu:24.04', script: qualify-deb.sh, runner: ubuntu-24.04-arm}
+          - {name: debian-13-amd64, image: 'debian:13', script: qualify-deb.sh, runner: ubuntu-26.04}
+          - {name: debian-13-arm64, image: 'debian:13', script: qualify-deb.sh, runner: ubuntu-24.04-arm}
+          - {name: fedora-44-amd64, image: 'fedora:44', script: qualify-rpm.sh, runner: ubuntu-26.04}
+          - {name: fedora-44-arm64, image: 'fedora:44', script: qualify-rpm.sh, runner: ubuntu-24.04-arm}
+          - {name: almalinux-9-amd64, image: 'almalinux:9', script: qualify-rpm.sh, runner: ubuntu-26.04}
+          - {name: almalinux-9-arm64, image: 'almalinux:9', script: qualify-rpm.sh, runner: ubuntu-24.04-arm}
+          - {name: almalinux-10-amd64, image: 'almalinux:10', script: qualify-rpm.sh, runner: ubuntu-26.04}
+          - {name: almalinux-10-arm64, image: 'almalinux:10', script: qualify-rpm.sh, runner: ubuntu-24.04-arm}
     name: ${{ matrix.name }}
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,6 +115,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/package-output"
           docker run --rm \
+            -e SOURCE_PACKAGE="${{ matrix.source_package || '0' }}" \
             -v "$GITHUB_WORKSPACE:/work:ro" \
             -v "$RUNNER_TEMP/source.tar.gz:/source.tar.gz:ro" \
             -v "$RUNNER_TEMP/package-output:/out" \
@@ -101,6 +127,49 @@ jobs:
           name: linux-packages-${{ matrix.name }}
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
           path: ${{ runner.temp }}/package-output/*
+          if-no-files-found: ignore
+
+  freebsd_package:
+    needs: source_manifest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['14.5', '15.1']
+    name: freebsd-${{ matrix.release }}-amd64
+    # The FreeBSD guest runs under KVM on the Linux runner.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source_manifest.outputs.recipe_sha }}
+          persist-credentials: false
+      - name: Download and verify pinned release source archive
+        shell: bash
+        env:
+          SOURCE_URL: ${{ needs.source_manifest.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.source_manifest.outputs.source_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p .package-source .package-output
+          curl -fL --retry 3 --output .package-source/source.tar.gz "$SOURCE_URL"
+          echo "$SOURCE_SHA256  .package-source/source.tar.gz" | sha256sum --check -
+      - name: Build port, install, test coexistence and removal
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: ${{ matrix.release }}
+          usesh: true
+          sync: rsync
+          copyback: true
+          mem: 8192
+          run: sh packaging/freebsd/qualify-freebsd.sh "$PWD" "$PWD/.package-source/source.tar.gz" "$PWD/.package-output"
+      - name: Retain packages for review
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freebsd-packages-${{ matrix.release }}-amd64
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
+          path: .package-output/*
           if-no-files-found: ignore
 
   homebrew:
@@ -202,3 +271,46 @@ jobs:
             package-qualification/*/CMakeCache.txt
             .vcpkg/buildtrees/robotweax-srt/*.log
           if-no-files-found: ignore
+
+  release_assets:
+    name: Attach packages to draft release
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    needs: [source_manifest, linux_package, freebsd_package, homebrew, vcpkg]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source_manifest.outputs.recipe_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-packages-*'
+          path: packages
+      - name: Collect binary packages and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir release-assets
+          # Release asset names avoid "~", which the Debian binary versions use.
+          find packages -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.pkg' \) \
+              ! -name '*.src.rpm' ! -name '*-dbgsym_*' ! -name '*-debuginfo-*' ! -name '*-debugsource-*' -print0 |
+            while IFS= read -r -d '' file; do
+              name=$(basename "$file" | tr '~' '.')
+              test ! -e "release-assets/$name" || { echo "Duplicate release asset $name"; exit 1; }
+              cp "$file" "release-assets/$name"
+            done
+          test "$(find release-assets -name '*.deb' | wc -l)" -eq 12
+          test "$(find release-assets -name '*.rpm' | wc -l)" -eq 12
+          test "$(find release-assets -name '*.pkg' | wc -l)" -eq 2
+          (cd release-assets && sha256sum -- * > ../SHA256SUMS-packages)
+          mv SHA256SUMS-packages release-assets/
+          ls -l release-assets
+      - name: Upload to the existing draft release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" release-assets/*

@@ -1,4 +1,4 @@
-# Ubuntu and Fedora package prototypes
+# Debian, Ubuntu, Fedora and Enterprise Linux package prototypes
 
 These distribution recipes build the immutable Robotweax Transport 0.4.0 source
 revision `31c0293bb99a0a25e6ff5ee3a71ed259913b56ab`, not the repository
@@ -6,15 +6,20 @@ checkout. The source archive SHA-256 is
 `14484437eaf33be8abe077ad0aeff12bdb80c6f0bd0376472b4731ee35ee7b46`.
 The CI workflow verifies this hash before starting a container.
 
-Ubuntu 26.04 produces `librobotweax-srt0.4` and
-`librobotweax-srt-dev`. Fedora 44 produces `robotweax-srt` and
-`robotweax-srt-devel`. Both install Robotweax-specific library, headers,
+`qualify-deb.sh` builds `librobotweax-srt0.4` and `librobotweax-srt-dev` on
+Ubuntu 26.04, Ubuntu 24.04 and Debian 13. `qualify-rpm.sh` builds
+`robotweax-srt` and `robotweax-srt-devel` on Fedora 44, AlmaLinux 9 and
+AlmaLinux 10 (with EPEL for Haivision's `srt-devel`). CI runs every target on
+amd64 and arm64 runners. Binary Debian packages carry a per-release version,
+for example `0.4.0-1~ubuntu24.04` or `0.4.0-1~debian13`; the source upload keeps
+`0.4.0-1`. RPMs are told apart by their `%{?dist}` tag (`.fc44`, `.el9`, `.el10`). Both install Robotweax-specific library, headers,
 CMake target and pkg-config metadata; they leave the existing Haivision SRT
 package in place. The qualification scripts build packages, install and run
 Robotweax consumers before and after installing Haivision, then remove
 Robotweax and rerun the Haivision consumer.
 
-The Ubuntu recipe targets the `resolute` series. Its test also creates an
+The source package targets the Ubuntu `resolute` series. With `SOURCE_PACKAGE=1`
+(set in CI for Ubuntu 26.04 amd64 only) the test also creates an
 unsigned `robotweax-srt_0.4.0-1_source.changes`, `.dsc`, packaging diff
 and the original tarball. Lintian checks the source package, and extraction
 checks that the original tarball is byte-for-byte the pinned upstream archive.
@@ -33,13 +38,21 @@ its web UI or `copr-cli build <owner>/<project> <source-rpm>` after its
 owner has configured a project and the desired chroots. Neither upload is
 performed by CI, and no package repository credentials belong in this tree.
 
+A manual run of the Packaging workflow with `release_tag` set (for example
+`v0.4.0`) requalifies every target against that tag's pinned source and then
+attaches the binary `.deb`, `.rpm` and FreeBSD `.pkg` files plus
+`SHA256SUMS-packages` to the existing draft release. It refuses a published
+release and never creates one. Release asset names replace `~` with `.`; the
+version inside each package is unchanged. These files are unsigned; an apt or
+dnf repository with a signing key is a separate decision.
+
 To repeat the CI test on a Docker host, download the pinned archive, verify
 the SHA-256 above, and mount it as `/source.tar.gz`, this repository as
 `/work:ro`, and an empty output directory as `/out`:
 
 ```sh
+docker run --rm -e SOURCE_PACKAGE=1 -v "$PWD:/work:ro" -v "$PWD/source.tar.gz:/source.tar.gz:ro" \
+  -v "$PWD/deb-out:/out" ubuntu:26.04 bash /work/packaging/linux/qualify-deb.sh
 docker run --rm -v "$PWD:/work:ro" -v "$PWD/source.tar.gz:/source.tar.gz:ro" \
-  -v "$PWD/deb-out:/out" ubuntu:26.04 bash /work/packaging/linux/qualify-ubuntu.sh
-docker run --rm -v "$PWD:/work:ro" -v "$PWD/source.tar.gz:/source.tar.gz:ro" \
-  -v "$PWD/rpm-out:/out" fedora:44 bash /work/packaging/linux/qualify-fedora.sh
+  -v "$PWD/rpm-out:/out" fedora:44 bash /work/packaging/linux/qualify-rpm.sh
 ```
