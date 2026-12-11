@@ -46,6 +46,13 @@ The existing internal `CryptoProvider` contract is used unchanged:
   experimental AEAD public API option.
 - Per-cipher CNG key handles, destroyed before their algorithm handles. No shared
   mutable key or packet state. Session ownership rules remain unchanged.
+- Under `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`, NIST P-256 ECDH
+  (`BCRYPT_ECDH_P256_ALGORITHM` with `BCRYPT_KDF_RAW_SECRET` little-endian to
+  big-endian conversion) and ECDSA (`BCRYPT_ECDSA_P256_ALGORITHM` fixed-width
+  64-byte `r || s`), paired with constant-time scalar/point validation and
+  fixed-base public-key derivation (`src/p256_math.hpp`) for complete
+  `BCRYPT_ECCPRIVATE_BLOB` imports without OpenSSL. Temporary key blobs,
+  digests, and shared secrets are erased with `SecureZeroMemory`.
 
 ## Qualification status
 
@@ -63,7 +70,13 @@ The dedicated CI also covers x64 Shared/Release and Shared/Debug builds of both
 Robotweax backends, installed C/C++ consumers and separately linked public-API
 peers. Each peer loads its own adjacent Robotweax DLL. Existing harnesses test
 bidirectional CTR with rotation, GCM (including rendezvous), and the encrypted
-FileCC base profile. The Release job additionally builds the pinned Haivision
+FileCC base profile. For experimental `PEERAUTH` (`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`),
+the `windows_bcrypt` job also runs the `peer_auth_*` and `acp1_*` CTest suites
+natively on x64 BCrypt, differential OpenSSL/BCrypt P-256 comparisons and CNG
+P-256 fault-injection/handle-leak checks (`compare_providers` and
+`provider_failures`), and a `2x2` OpenSSL/BCrypt public-API interoperability
+matrix covering `HYBRID_PSK + ACP1`, `PASSWORDLESS + ACP1`, `COMPAT_NO_ACP1`,
+and mode-mismatch rejections. The Release job additionally builds the pinned Haivision
 1.5.7 reference (`899348d8318eb9a3c5a5b6ec43c4a1114288773a`) locally and runs
 CTR interoperability. No reference binaries are uploaded.
 

@@ -1271,6 +1271,17 @@ class CiChangeClassifierTests(unittest.TestCase):
                 output = dict(line.split("=", 1) for line in exp.output_lines())
                 self.assertEqual(json.loads(output["experimental_platforms"]), ["ubuntu-26.04"])
 
+        for path in (
+            "src/crypto_bcrypt_p256.hpp",
+            "src/p256_math.hpp",
+            "interop/run_peer_authentication_compat.py",
+            "tests/peer_authentication_peer/peer.cpp",
+        ):
+            with self.subTest(path=path):
+                selected = ci_changes.classify([path])
+                self.assertTrue(selected.bcrypt)
+                self.assertTrue(selected.experimental)
+
         win_timer = ci_changes.classify(["src/compat/runtime_scheduler.cpp"])
         self.assertTrue(win_timer.experimental)
         win_output = dict(line.split("=", 1) for line in win_timer.output_lines())

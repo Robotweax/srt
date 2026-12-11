@@ -179,6 +179,7 @@ CRYPTO_TOKENS = (
     "passphrase",
     "acp1",
     "peerauth",
+    "p256",
 )
 UDP_BATCHING_TOKENS = (
     "udp",
@@ -265,12 +266,14 @@ EXPERIMENTAL_GATED_SOURCES = frozenset((
     "src/compat/transport_runtime.hpp",
     "src/crypto.cpp",
     "src/crypto_bcrypt.cpp",
+    "src/crypto_bcrypt_p256.hpp",
     "src/crypto_mbedtls.cpp",
     "src/crypto_openssl.cpp",
     "src/crypto_openssl_p256.hpp",
     "src/handshake.cpp",
     "src/handshake_datagram.cpp",
     "src/handshake_extensions.cpp",
+    "src/p256_math.hpp",
     "src/rendezvous.cpp",
     "src/socket_options.cpp",
 ))
@@ -895,6 +898,7 @@ BCRYPT_INTEROP_SCRIPTS = frozenset({
     "interop/run_aead_interop.py",
     "interop/run_encrypted_file_interop.py",
     "interop/run_encrypted_interop.py",
+    "interop/run_peer_authentication_compat.py",
 })
 
 
@@ -1026,6 +1030,7 @@ def classify(
             change_set.experimental = True
             change_set.experimental_interop = True
             change_set.aead_platform = True
+            change_set.bcrypt = True
             continue
         if path.startswith("tests/peer_authentication_peer/"):
             suffix = PurePosixPath(path).suffix.lower()
@@ -1033,6 +1038,7 @@ def classify(
             change_set.experimental = True
             change_set.experimental_interop = True
             change_set.aead_platform = True
+            change_set.bcrypt = True
             change_set.format |= suffix in CPP_SUFFIXES
             continue
         if path.startswith("interop/gosrt/") or path in GOSRT_TOOLING_FILES:

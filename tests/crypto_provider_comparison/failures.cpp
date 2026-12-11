@@ -6,6 +6,7 @@
 #include <array>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 
 namespace fault {
 enum class Call {
@@ -21,6 +22,15 @@ enum class Call {
     hash_data,
     finish_hash,
     destroy_hash,
+    generate_key_pair,
+    finalize_key_pair,
+    import_key_pair,
+    export_key,
+    secret_agreement,
+    derive_secret,
+    destroy_secret,
+    sign_hash,
+    verify_signature,
     destroy,
     close
 };
@@ -42,11 +52,13 @@ NTSTATUS invoke(Call call, Function function, Args... args)
     const auto status = function(args...);
     if (status >= 0) {
         if (call == Call::algorithm || call == Call::key
-            || call == Call::create_hash) {
+            || call == Call::create_hash || call == Call::generate_key_pair
+            || call == Call::import_key_pair
+            || call == Call::secret_agreement) {
             ++handles;
         }
         if (call == Call::destroy || call == Call::close
-            || call == Call::destroy_hash) {
+            || call == Call::destroy_hash || call == Call::destroy_secret) {
             --handles;
         }
     }
@@ -100,6 +112,30 @@ NTSTATUS WINAPI injected_decrypt(BCRYPT_KEY_HANDLE key, PUCHAR input,
     fault::invoke(fault::Call::finish_hash, ::BCryptFinishHash, __VA_ARGS__)
 #define BCryptDestroyHash(...)                                                 \
     fault::invoke(fault::Call::destroy_hash, ::BCryptDestroyHash, __VA_ARGS__)
+#define BCryptGenerateKeyPair(...)                                             \
+    fault::invoke(                                                             \
+        fault::Call::generate_key_pair, ::BCryptGenerateKeyPair, __VA_ARGS__)
+#define BCryptFinalizeKeyPair(...)                                             \
+    fault::invoke(                                                             \
+        fault::Call::finalize_key_pair, ::BCryptFinalizeKeyPair, __VA_ARGS__)
+#define BCryptImportKeyPair(...)                                               \
+    fault::invoke(                                                             \
+        fault::Call::import_key_pair, ::BCryptImportKeyPair, __VA_ARGS__)
+#define BCryptExportKey(...)                                                   \
+    fault::invoke(fault::Call::export_key, ::BCryptExportKey, __VA_ARGS__)
+#define BCryptSecretAgreement(...)                                             \
+    fault::invoke(                                                             \
+        fault::Call::secret_agreement, ::BCryptSecretAgreement, __VA_ARGS__)
+#define BCryptDeriveKey(...)                                                   \
+    fault::invoke(fault::Call::derive_secret, ::BCryptDeriveKey, __VA_ARGS__)
+#define BCryptDestroySecret(...)                                               \
+    fault::invoke(                                                             \
+        fault::Call::destroy_secret, ::BCryptDestroySecret, __VA_ARGS__)
+#define BCryptSignHash(...)                                                    \
+    fault::invoke(fault::Call::sign_hash, ::BCryptSignHash, __VA_ARGS__)
+#define BCryptVerifySignature(...)                                             \
+    fault::invoke(                                                             \
+        fault::Call::verify_signature, ::BCryptVerifySignature, __VA_ARGS__)
 #define BCryptDestroyKey(...)                                                  \
     fault::invoke(fault::Call::destroy, ::BCryptDestroyKey, __VA_ARGS__)
 #define BCryptCloseAlgorithmProvider(...)                                      \
@@ -219,6 +255,126 @@ int main()
         require(provider.hmac_sha256(key, key, mac) == Error::none);
         require(provider.hmac_sha256(key, {}, mac) == Error::none);
         require(fault::remaining == 0 && fault::handles == 0);
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        {
+            std::array<std::byte, 32> digest {};
+            for (auto call : {fault::Call::algorithm, fault::Call::create_hash,
+                     fault::Call::hash_data, fault::Call::finish_hash}) {
+                digest.fill(std::byte {0x5a});
+                fault::arm(call);
+                require(provider.sha256(key, digest)
+                    == Error::cryptographic_failure);
+                require(fault::remaining == 0 && fault::handles == 0
+                    && zero(digest));
+            }
+            require(provider.sha256(key, digest) == Error::none);
+            require(provider.sha256({}, digest) == Error::none);
+            require(fault::handles == 0);
+
+            std::array<std::byte, 32> scalar_one {};
+            scalar_one.back() = std::byte {1};
+            std::array<std::byte, 64> generator {};
+            require(p256_math::derive_public_key(scalar_one, generator));
+
+            for (auto call :
+                {fault::Call::algorithm, fault::Call::import_key_pair}) {
+                fault::arm(call);
+                require(provider.validate_p256_public_key(generator)
+                    == Error::cryptographic_failure);
+                require(fault::remaining == 0 && fault::handles == 0);
+            }
+            require(
+                provider.validate_p256_public_key(generator) == Error::none);
+            require(fault::handles == 0);
+
+            for (const auto& step :
+                std::array<std::pair<fault::Call, unsigned>, 4> {
+                    {{fault::Call::algorithm, 1}, {fault::Call::algorithm, 2},
+                        {fault::Call::import_key_pair, 1},
+                        {fault::Call::import_key_pair, 2}}}) {
+                std::unique_ptr<P256Key> p256;
+                fault::arm(step.first, step.second);
+                require(provider.import_p256_key(scalar_one, p256)
+                        == Error::cryptographic_failure
+                    && !p256);
+                require(fault::remaining == 0 && fault::handles == 0);
+            }
+
+            for (const auto& step :
+                std::array<std::pair<fault::Call, unsigned>, 6> {
+                    {{fault::Call::algorithm, 1}, {fault::Call::algorithm, 2},
+                        {fault::Call::generate_key_pair, 1},
+                        {fault::Call::finalize_key_pair, 1},
+                        {fault::Call::export_key, 1},
+                        {fault::Call::import_key_pair, 1}}}) {
+                std::unique_ptr<P256Key> p256;
+                fault::arm(step.first, step.second);
+                require(provider.generate_p256_key(p256)
+                        == Error::cryptographic_failure
+                    && !p256);
+                require(fault::remaining == 0 && fault::handles == 0);
+            }
+
+            std::array<std::byte, 64> pub {}, sig {};
+            {
+                std::unique_ptr<P256Key> p256;
+                require(
+                    provider.generate_p256_key(p256) == Error::none && p256);
+                const int baseline = fault::handles;
+                require(baseline == 4);
+                require(p256->public_key(pub) == Error::none);
+
+                std::array<std::byte, 32> secret {};
+                for (auto call : {fault::Call::import_key_pair,
+                         fault::Call::secret_agreement,
+                         fault::Call::derive_secret}) {
+                    secret.fill(std::byte {0x5a});
+                    fault::arm(call);
+                    require(p256->agree(generator, secret)
+                        == Error::cryptographic_failure);
+                    require(fault::remaining == 0 && fault::handles == baseline
+                        && zero(secret));
+                }
+                require(p256->agree(generator, secret) == Error::none);
+                require(fault::handles == baseline);
+
+                for (auto call : {fault::Call::algorithm,
+                         fault::Call::create_hash, fault::Call::hash_data,
+                         fault::Call::finish_hash, fault::Call::sign_hash}) {
+                    sig.fill(std::byte {0x5a});
+                    fault::arm(call);
+                    require(p256->sign_sha256(key, sig)
+                        == Error::cryptographic_failure);
+                    require(fault::remaining == 0 && fault::handles == baseline
+                        && zero(sig));
+                }
+                require(p256->sign_sha256(key, sig) == Error::none);
+                require(fault::handles == baseline);
+            }
+            require(fault::handles == 0);
+
+            for (const auto& step :
+                std::array<std::pair<fault::Call, unsigned>, 7> {
+                    {{fault::Call::algorithm, 1},
+                        {fault::Call::import_key_pair, 1},
+                        {fault::Call::algorithm, 2},
+                        {fault::Call::create_hash, 1},
+                        {fault::Call::hash_data, 1},
+                        {fault::Call::finish_hash, 1},
+                        {fault::Call::verify_signature, 1}}}) {
+                fault::arm(step.first, step.second);
+                require(provider.verify_p256_sha256(pub, key, sig)
+                    == Error::cryptographic_failure);
+                require(fault::remaining == 0 && fault::handles == 0);
+            }
+            require(provider.verify_p256_sha256(pub, key, sig) == Error::none);
+            auto forged = sig;
+            forged[0] ^= std::byte {1};
+            require(provider.verify_p256_sha256(pub, key, forged)
+                == Error::authentication_failure);
+            require(fault::remaining == 0 && fault::handles == 0);
+        }
+#endif
         std::cout << "CNG injected failure checks passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -3065,12 +3065,25 @@ jobs:
         if: matrix.mode == 'static' && needs.changes.outputs.experimental == 'true'
         shell: bash
         run: |
+          set -euo pipefail
           cmake -S . -B bcrypt-peerauth -A x64 \
             -DCMAKE_BUILD_TYPE=Release -DROBOTWEAX_SRT_CRYPTO_BACKEND=bcrypt \
             -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DENABLE_AEAD_API_PREVIEW=ON \
             -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON \
-            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON -DROBOTWEAX_SRT_BUILD_TESTS=OFF
+            -DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON \
+            -DROBOTWEAX_SRT_BUILD_TESTS=ON \
+            -DROBOTWEAX_SRT_BUILD_TOOLS=OFF \
+            -DROBOTWEAX_SRT_BUILD_EXAMPLES=OFF \
+            -DROBOTWEAX_SRT_BUILD_BENCHMARKS=OFF
           cmake --build bcrypt-peerauth --config Release --parallel 4 --target robotweax_srt
+          cmake --install bcrypt-peerauth --config Release --prefix bcrypt-peerauth-stage
+          if grep -a -q "minimum_refresh_rate_override" bcrypt-peerauth-stage/lib/*.lib; then
+            echo "Installed bcrypt-peerauth static archive leaked test-only refresh floor override" >&2
+            exit 1
+          fi
+          cmake --build bcrypt-peerauth --config Release --parallel 4 --target robotweax_srt_tests
+          ctest --test-dir bcrypt-peerauth -C Release --no-tests=error --output-on-failure \
+            -R "^robotweax_srt_(peer_auth_|acp1_)"
       - name: Static x64 BCrypt, differential comparison, and installed consumer
         if: matrix.mode == 'static'
         shell: pwsh
@@ -3205,6 +3218,49 @@ jobs:
             python interop/run_encrypted_file_interop.py --profile base --reference-provider robotweax --robotweax-peer $bcryptPeer --reference-peer $opensslPeer --bytes 524667 --km-refresh-rate 64 --km-preannounce 20
             if ($LASTEXITCODE -ne 0) { throw "Encrypted file backend interoperability failed ($config)" }
           }
+      - name: BCrypt versus OpenSSL PEERAUTH public-API interoperability
+        if: matrix.mode == 'shared' && needs.changes.outputs.experimental == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run([string]$Program, [string[]]$Arguments) {
+            & $Program @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Program failed: $LASTEXITCODE" }
+          }
+          foreach ($backend in 'bcrypt','openssl') {
+            $options = @('-S','.', '-B',"shared-peerauth-$backend",'-A','x64',
+              "-DROBOTWEAX_SRT_CRYPTO_BACKEND=$backend",
+              '-DBUILD_SHARED_LIBS=ON',
+              '-DROBOTWEAX_SRT_BUILD_TESTS=OFF',
+              '-DENABLE_AEAD_API_PREVIEW=ON',
+              '-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_ACP1=ON',
+              '-DROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON')
+            if ($backend -eq 'bcrypt') { $options += '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON' }
+            Run cmake $options
+            $prefix = "$PWD/installed-peerauth-$backend"
+            Run cmake @('--build',"shared-peerauth-$backend",'--config','Release','--parallel','4')
+            Run cmake @('--install',"shared-peerauth-$backend",'--config','Release','--prefix',$prefix)
+            $peerDir = "peerauth-peer-$backend"
+            $peerOptions = @('-S','tests/peer_authentication_peer','-B',$peerDir,'-A','x64',
+              "-DCMAKE_PREFIX_PATH=$prefix")
+            if ($backend -eq 'bcrypt') { $peerOptions += '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON' }
+            Run cmake $peerOptions
+            Run cmake @('--build',$peerDir,'--config','Release','--parallel','4','--target','peer_authentication_peer')
+            Copy-Item "$prefix/bin/*.dll" "$peerDir/Release/"
+          }
+          Run cmake @('-S','tests/peer_authentication_peer','-B','peerauth-peer-bcrypt-off','-A','x64',
+            "-DCMAKE_PREFIX_PATH=$PWD/installed-bcrypt-Release",
+            '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON')
+          Run cmake @('--build','peerauth-peer-bcrypt-off','--config','Release','--parallel','4','--target','peer_authentication_peer')
+          Copy-Item "$PWD/installed-bcrypt-Release/bin/*.dll" "peerauth-peer-bcrypt-off/Release/"
+          Run ./peerauth-peer-bcrypt-off/Release/peer_authentication_peer.exe @('caller','0','unavailable')
+          Run python @('interop/run_peer_authentication_compat.py',
+            '--enabled-peer','peerauth-peer-bcrypt/Release/peer_authentication_peer.exe',
+            '--second-enabled-peer','peerauth-peer-openssl/Release/peer_authentication_peer.exe',
+            '--legacy-peer','peerauth-peer-bcrypt-off/Release/peer_authentication_peer.exe',
+            '--legacy-session-auth',
+            '--legacy-revision',"bcrypt-feature-disabled-shared-$env:GITHUB_SHA",
+            '--output',"$env:RUNNER_TEMP/bcrypt-peerauth-interop.json")
       - name: Diagnostic direct and traced baselines after failure (not a retry gate)
         if: failure() && matrix.mode == 'shared' && steps.backend_interop.outcome == 'failure'
         shell: pwsh

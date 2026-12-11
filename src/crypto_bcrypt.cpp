@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "robotweax/srt/crypto_provider.hpp"
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+#include "crypto_bcrypt_p256.hpp"
+#endif
 
 #include <cstddef>
 #include <windows.h>
@@ -350,31 +353,30 @@ public:
     }
 
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    Error generate_p256_key(std::unique_ptr<P256Key>& key) noexcept override
+    {
+        return bcrypt_peer_auth::generate_key(key);
+    }
+    Error import_p256_key(std::span<const std::byte, 32> scalar,
+        std::unique_ptr<P256Key>& output) noexcept override
+    {
+        return bcrypt_peer_auth::import_private_key(scalar, output);
+    }
+    Error validate_p256_public_key(
+        std::span<const std::byte, 64> point) noexcept override
+    {
+        return bcrypt_peer_auth::validate_public_key(point);
+    }
+    Error verify_p256_sha256(std::span<const std::byte, 64> public_key,
+        std::span<const std::byte> message,
+        std::span<const std::byte, 64> signature) noexcept override
+    {
+        return bcrypt_peer_auth::verify_sha256(public_key, message, signature);
+    }
     Error sha256(std::span<const std::byte> input,
         std::span<std::byte, 32> output) noexcept override
     {
-        if (!fits(input)) {
-            erase(output);
-            return Error::cryptographic_failure;
-        }
-        Algorithm algorithm(BCRYPT_SHA256_ALGORITHM);
-        BCRYPT_HASH_HANDLE hash = nullptr;
-        bool success = algorithm.handle
-            && ok(BCryptCreateHash(
-                algorithm.handle, &hash, nullptr, 0, nullptr, 0, 0));
-        if (!success) {
-            hash = nullptr;
-        } else {
-            success = (input.empty()
-                          || ok(BCryptHashData(hash, bcrypt_bytes(input),
-                              static_cast<ULONG>(input.size()), 0)))
-                && ok(BCryptFinishHash(hash, bcrypt_bytes(output), 32, 0));
-        }
-        if (hash)
-            BCryptDestroyHash(hash);
-        if (!success)
-            erase(output);
-        return success ? Error::none : Error::cryptographic_failure;
+        return bcrypt_peer_auth::sha256_digest(input, output);
     }
 #endif
 

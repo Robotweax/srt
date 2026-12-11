@@ -143,10 +143,11 @@ endif()
 set(ROBOTWEAX_SRT_CRYPTO_BACKEND "openssl" CACHE STRING "Crypto backend: openssl, mbedtls (3.6.x), or bcrypt (Windows, supported opt-in on x64)")
 set_property(CACHE ROBOTWEAX_SRT_CRYPTO_BACKEND PROPERTY STRINGS openssl bcrypt mbedtls)
 if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH
-        AND NOT ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "openssl")
+        AND NOT ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "openssl"
+        AND NOT ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "bcrypt")
     message(WARNING
         "Experimental peer authentication has P-256 support only with the "
-        "OpenSSL backend. With ${ROBOTWEAX_SRT_CRYPTO_BACKEND} the key options "
+        "OpenSSL and Windows BCrypt backends. With ${ROBOTWEAX_SRT_CRYPTO_BACKEND} the key options "
         "return SRT_EINVOP and no connection can use it.")
 endif()
 if(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "openssl")
@@ -212,6 +213,27 @@ elseif(ROBOTWEAX_SRT_CRYPTO_BACKEND STREQUAL "bcrypt" AND WIN32)
     set(ROBOTWEAX_SRT_CRYPTO_SOURCE src/crypto_bcrypt.cpp)
     set(ROBOTWEAX_SRT_CRYPTO_LIBRARY bcrypt)
     set(ROBOTWEAX_SRT_PC_CRYPTO_REQUIRES "")
+    if(ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH)
+        include(CheckCXXSourceCompiles)
+        include(CMakePushCheckState)
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_LIBRARIES bcrypt)
+        check_cxx_source_compiles("#include <windows.h>
+            #include <bcrypt.h>
+            int main() {
+                BCRYPT_ALG_HANDLE alg = nullptr;
+                (void)BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDH_P256_ALGORITHM, nullptr, 0);
+                (void)BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0);
+                BCRYPT_ECCKEY_BLOB blob {BCRYPT_ECDH_PRIVATE_P256_MAGIC, 32U};
+                (void)blob;
+                (void)BCRYPT_KDF_RAW_SECRET;
+                return 0;
+            }" ROBOTWEAX_SRT_BCRYPT_PEERAUTH_SUPPORTED)
+        cmake_pop_check_state()
+        if(NOT ROBOTWEAX_SRT_BCRYPT_PEERAUTH_SUPPORTED)
+            message(FATAL_ERROR "Experimental peer authentication requires Windows BCrypt P-256 support")
+        endif()
+    endif()
 else()
     message(FATAL_ERROR "Unsupported crypto backend/platform: ${ROBOTWEAX_SRT_CRYPTO_BACKEND}; bcrypt requires Windows")
 endif()
