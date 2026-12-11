@@ -14,7 +14,7 @@ ports_branch=${PORTS_BRANCH:-2026Q4}
 test "$(sha256 -q "$source_archive")" = 14484437eaf33be8abe077ad0aeff12bdb80c6f0bd0376472b4731ee35ee7b46
 
 export ASSUME_ALWAYS_YES=yes
-pkg install -y git-lite cmake-core pkgconf
+pkg install -y git-lite cmake-core ninja pkgconf
 
 # The port only needs the ports framework; dependencies come from binary
 # packages above. A sparse clone keeps the checkout small.

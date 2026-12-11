@@ -49,7 +49,7 @@ older release records remain unchanged. No vcpkg registry, PPA or COPR is publis
 The [Debian and RPM recipes](linux/README.md) build DEB and RPM packages
 from the pinned 0.4.0 source archive. Separate runtime and development
 packages retain Robotweax-specific filenames and metadata. The Packaging
-workflow builds and installs them on Ubuntu 26.04, Ubuntu 24.04, Debian 13,
+workflow builds and installs them on Ubuntu 26.04, Debian 13,
 Fedora 44, AlmaLinux 9 and AlmaLinux 10, each on amd64 and arm64. It executes
 installed consumers, checks coexistence with Haivision, and tests removal.
 No PPA, COPR or signed package repository has been published.

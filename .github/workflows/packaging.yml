@@ -81,17 +81,15 @@ jobs:
         # not matter. Only the primary Ubuntu target builds the source upload.
         include:
           - {name: ubuntu-26.04-amd64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-26.04, source_package: '1'}
-          - {name: ubuntu-26.04-arm64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-24.04-arm}
-          - {name: ubuntu-24.04-amd64, image: 'ubuntu:24.04', script: qualify-deb.sh, runner: ubuntu-26.04}
-          - {name: ubuntu-24.04-arm64, image: 'ubuntu:24.04', script: qualify-deb.sh, runner: ubuntu-24.04-arm}
+          - {name: ubuntu-26.04-arm64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-26.04-arm}
           - {name: debian-13-amd64, image: 'debian:13', script: qualify-deb.sh, runner: ubuntu-26.04}
-          - {name: debian-13-arm64, image: 'debian:13', script: qualify-deb.sh, runner: ubuntu-24.04-arm}
+          - {name: debian-13-arm64, image: 'debian:13', script: qualify-deb.sh, runner: ubuntu-26.04-arm}
           - {name: fedora-44-amd64, image: 'fedora:44', script: qualify-rpm.sh, runner: ubuntu-26.04}
-          - {name: fedora-44-arm64, image: 'fedora:44', script: qualify-rpm.sh, runner: ubuntu-24.04-arm}
+          - {name: fedora-44-arm64, image: 'fedora:44', script: qualify-rpm.sh, runner: ubuntu-26.04-arm}
           - {name: almalinux-9-amd64, image: 'almalinux:9', script: qualify-rpm.sh, runner: ubuntu-26.04}
-          - {name: almalinux-9-arm64, image: 'almalinux:9', script: qualify-rpm.sh, runner: ubuntu-24.04-arm}
+          - {name: almalinux-9-arm64, image: 'almalinux:9', script: qualify-rpm.sh, runner: ubuntu-26.04-arm}
           - {name: almalinux-10-amd64, image: 'almalinux:10', script: qualify-rpm.sh, runner: ubuntu-26.04}
-          - {name: almalinux-10-arm64, image: 'almalinux:10', script: qualify-rpm.sh, runner: ubuntu-24.04-arm}
+          - {name: almalinux-10-arm64, image: 'almalinux:10', script: qualify-rpm.sh, runner: ubuntu-26.04-arm}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -302,7 +300,7 @@ jobs:
               test ! -e "release-assets/$name" || { echo "Duplicate release asset $name"; exit 1; }
               cp "$file" "release-assets/$name"
             done
-          test "$(find release-assets -name '*.deb' | wc -l)" -eq 12
+          test "$(find release-assets -name '*.deb' | wc -l)" -eq 8
           test "$(find release-assets -name '*.rpm' | wc -l)" -eq 12
           test "$(find release-assets -name '*.pkg' | wc -l)" -eq 2
           (cd release-assets && sha256sum -- * > ../SHA256SUMS-packages)

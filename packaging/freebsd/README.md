@@ -17,8 +17,8 @@ The `freebsd_package` job in `.github/workflows/packaging.yml` boots FreeBSD
 14.5 and 15.1 amd64 guests with `vmactions/freebsd-vm` under KVM on a Linux
 runner and runs `qualify-freebsd.sh`. The script:
 
-1. verifies the archive SHA-256 and installs `cmake-core`, `pkgconf` and
-   `git-lite` from binary packages;
+1. verifies the archive SHA-256 and installs `cmake-core`, `ninja`, `pkgconf`
+   and `git-lite` from binary packages;
 2. takes a sparse checkout of the ports framework (`Mk`, `Keywords`,
    `Templates`) from the quarterly branch named by `PORTS_BRANCH`
    (default `2026Q4`) and copies this port into it;

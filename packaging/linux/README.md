@@ -7,11 +7,11 @@ checkout. The source archive SHA-256 is
 The CI workflow verifies this hash before starting a container.
 
 `qualify-deb.sh` builds `librobotweax-srt0.4` and `librobotweax-srt-dev` on
-Ubuntu 26.04, Ubuntu 24.04 and Debian 13. `qualify-rpm.sh` builds
+Ubuntu 26.04 and Debian 13. `qualify-rpm.sh` builds
 `robotweax-srt` and `robotweax-srt-devel` on Fedora 44, AlmaLinux 9 and
 AlmaLinux 10 (with EPEL for Haivision's `srt-devel`). CI runs every target on
 amd64 and arm64 runners. Binary Debian packages carry a per-release version,
-for example `0.4.0-1~ubuntu24.04` or `0.4.0-1~debian13`; the source upload keeps
+for example `0.4.0-1~ubuntu26.04` or `0.4.0-1~debian13`; the source upload keeps
 `0.4.0-1`. RPMs are told apart by their `%{?dist}` tag (`.fc44`, `.el9`, `.el10`). Both install Robotweax-specific library, headers,
 CMake target and pkg-config metadata; they leave the existing Haivision SRT
 package in place. The qualification scripts build packages, install and run
