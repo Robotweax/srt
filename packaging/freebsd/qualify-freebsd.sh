@@ -14,7 +14,7 @@ ports_branch=${PORTS_BRANCH:-2026Q4}
 test "$(sha256 -q "$source_archive")" = 14484437eaf33be8abe077ad0aeff12bdb80c6f0bd0376472b4731ee35ee7b46
 
 export ASSUME_ALWAYS_YES=yes
-pkg install -y git-lite cmake-core ninja pkgconf
+pkg install -y git-lite cmake-core ninja pkgconf portlint
 
 # The port only needs the ports framework; dependencies come from binary
 # packages above. A sparse clone keeps the checkout small.
@@ -26,9 +26,15 @@ mkdir -p /usr/ports/net /usr/ports/distfiles
 cp -R "$work/packaging/freebsd/net/robotweax-srt" /usr/ports/net/robotweax-srt
 
 cd /usr/ports/net/robotweax-srt
-distfile=$(make -V DISTFILES | sed 's/:.*//')
-cp "$source_archive" "/usr/ports/distfiles/$distfile"
-make BATCH=yes checksum
+# What ports reviewers run first; FATAL findings fail the job.
+portlint -AC
+
+# The port fetches the v-tag archive from GitHub itself (distinfo pins it).
+# Its tree must be identical to the pinned commit archive qualified elsewhere.
+make BATCH=yes checksum extract
+mkdir -p /tmp/pinned-source
+tar -xf "$source_archive" -C /tmp/pinned-source
+diff -r "$(make -V WRKSRC)" /tmp/pinned-source/*
 make BATCH=yes stage stage-qa check-plist package
 
 mkdir -p "$out"

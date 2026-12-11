@@ -1,8 +1,10 @@
 # FreeBSD port prototype
 
-`net/robotweax-srt` is a FreeBSD port of the immutable Robotweax Transport 0.4.0
-source revision `31c0293bb99a0a25e6ff5ee3a71ed259913b56ab`. `distinfo` pins the
-same archive SHA-256 and size as `../source-0.4.0.json`.
+`net/robotweax-srt` is a FreeBSD port of Robotweax Transport 0.4.0. It fetches
+GitHub's archive of the `v0.4.0` tag (`Robotweax-transport-v0.4.0_GH0.tar.gz`),
+pinned by `distinfo`. That archive's tree is identical to the pinned source
+revision `31c0293bb99a0a25e6ff5ee3a71ed259913b56ab` recorded in
+`../source-0.4.0.json`; CI checks this on every run.
 
 The port installs the namespaced layout below `/usr/local`: headers in
 `include/robotweax-srt`, `librobotweax-srt.so.0.4`, the `RobotweaxSRT` CMake
@@ -17,13 +19,14 @@ The `freebsd_package` job in `.github/workflows/packaging.yml` boots FreeBSD
 14.5 and 15.1 amd64 guests with `vmactions/freebsd-vm` under KVM on a Linux
 runner and runs `qualify-freebsd.sh`. The script:
 
-1. verifies the archive SHA-256 and installs `cmake-core`, `ninja`, `pkgconf`
-   and `git-lite` from binary packages;
+1. verifies the pinned commit archive's SHA-256 and installs `cmake-core`,
+   `ninja`, `pkgconf`, `portlint` and `git-lite` from binary packages;
 2. takes a sparse checkout of the ports framework (`Mk`, `Keywords`,
    `Templates`) from the quarterly branch named by `PORTS_BRANCH`
    (default `2026Q4`) and copies this port into it;
-3. places the pinned archive in `distfiles`, then runs `checksum`, `stage`,
-   `stage-qa`, `check-plist` and `package`;
+3. runs `portlint -AC` (FATAL findings fail the job), lets the port fetch and
+   checksum its tag archive, compares the extracted tree with the pinned commit
+   archive, then runs `stage`, `stage-qa`, `check-plist` and `package`;
 4. installs the package, checks pkg-config metadata, builds and runs the
    consumers in `../tests`, installs Haivision's `srt` package, reruns the
    consumers, removes Robotweax and reruns the Haivision consumer.
@@ -40,5 +43,5 @@ package repository is published. Before submitting it to FreeBSD Bugzilla:
   `ports@FreeBSD.org`, meaning unmaintained, until then);
 - run `portlint -AC` and a clean `poudriere testport` on every supported release
   and architecture; CI covers amd64 only;
-- after each release, update `DISTVERSION`, `GH_TAGNAME`, `distinfo` and
+- after each release, update `DISTVERSION`, `distinfo` (`make makesum`) and
   `pkg-plist` (the ABI file name changes with the version).

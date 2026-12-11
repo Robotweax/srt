@@ -1,4 +1,5 @@
 PORTNAME=	robotweax-srt
+DISTVERSIONPREFIX=	v
 DISTVERSION=	0.4.0
 CATEGORIES=	net
 
@@ -13,7 +14,6 @@ USES=		cmake compiler:c++20-lang ssl
 USE_GITHUB=	yes
 GH_ACCOUNT=	Robotweax
 GH_PROJECT=	transport
-GH_TAGNAME=	31c0293bb99a0a25e6ff5ee3a71ed259913b56ab
 USE_LDCONFIG=	yes
 
 CMAKE_ARGS=	-DROBOTWEAX_SRT_INSTALL_LAYOUT=namespaced \
