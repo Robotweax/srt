@@ -7,10 +7,27 @@ checkout. The source archive SHA-256 is
 The CI workflow verifies this hash before starting a container.
 
 `qualify-deb.sh` builds `librobotweax-srt0.4` and `librobotweax-srt-dev` on
-Ubuntu 26.04 and Debian 13. `qualify-rpm.sh` builds
-`robotweax-srt` and `robotweax-srt-devel` on Fedora 44, AlmaLinux 9 and
-AlmaLinux 10 (with EPEL for Haivision's `srt-devel`). CI runs every target on
-amd64 and arm64 runners. Binary Debian packages carry a per-release version,
+Ubuntu 26.04 (amd64, arm64, riscv64), Ubuntu 24.04 (amd64, arm64), Debian 13
+(amd64, arm64) and Raspbian 13 for Raspberry Pi OS 32-bit (armhf).
+`qualify-rpm.sh` builds `robotweax-srt` and `robotweax-srt-devel` on Fedora 44,
+AlmaLinux 9 and AlmaLinux 10 (with EPEL for Haivision's `srt-devel`), each on
+amd64 and arm64. riscv64 and armhf have no hosted runners; CI runs them in
+containers under QEMU user emulation, consumer tests included.
+
+Raspberry Pi OS 32-bit uses the Raspbian archive, so the packages link against
+the libraries those systems actually have. Raspbian defaults to ARMv6, but the
+library requires a lock-free `std::atomic_bool`, which ARMv6 does not
+guarantee, so `qualify-deb.sh` builds the Raspbian target for ARMv7
+(`-march=armv7-a+fp`). The armhf packages therefore support Raspberry Pi 2 and
+newer (including Zero 2 W) on the 32-bit OS, not the Pi 1 or original Pi Zero.
+No official Raspbian container image exists, so `make-raspbian-rootfs.sh`
+bootstraps a minimal trixie root filesystem with `mmdebstrap` from
+`raspbian.raspberrypi.com`. The bootstrap requires a single primary key in
+`raspbian-archive-key.asc` with fingerprint
+`A0DA38D0D76E8B5D638872819165938D90FDDD2E` and scopes it to the archive with
+APT's `Signed-By` option. That 2012 key has only SHA-1
+self-signatures, which Debian 13's `sqv` verifier rejects, so the bootstrap
+verifies with `gpgv`; Raspberry Pi OS itself trusts the same key. Binary Debian packages carry a per-release version,
 for example `0.4.0-1~ubuntu26.04` or `0.4.0-1~debian13`; the source upload keeps
 `0.4.0-1`. RPMs are told apart by their `%{?dist}` tag (`.fc44`, `.el9`, `.el10`). Both install Robotweax-specific library, headers,
 CMake target and pkg-config metadata; they leave the existing Haivision SRT

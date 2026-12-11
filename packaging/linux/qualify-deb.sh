@@ -6,6 +6,8 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 echo "14484437eaf33be8abe077ad0aeff12bdb80c6f0bd0376472b4731ee35ee7b46  /source.tar.gz" | sha256sum --check -
 
+# Distribution mirrors (Raspbian in particular) drop connections now and then.
+echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80robotweax-retries
 apt-get update
 apt-get install -y --no-install-recommends build-essential cmake debhelper dpkg-dev lintian libssl-dev pkgconf
 mkdir -p /build /out
@@ -30,6 +32,12 @@ fi
 # different releases never share a version string. "~" sorts before the
 # unsuffixed upload revision, which stays reserved for the source package.
 . /etc/os-release
+if [[ "$ID" == raspbian ]]; then
+  # Raspbian defaults to ARMv6, where std::atomic_bool is not always lock-free;
+  # the library requires it (src/compat/process_state.cpp). Build for ARMv7, so
+  # these packages support Raspberry Pi 2 and newer, not Pi 1 or Pi Zero (v1).
+  export DEB_CFLAGS_APPEND="-march=armv7-a+fp" DEB_CXXFLAGS_APPEND="-march=armv7-a+fp"
+fi
 binary_version="0.4.0-1~${ID}${VERSION_ID}"
 maintainer=$(sed -n 's/^ -- \(.*>\)  .*/\1/p' debian/changelog | head -n 1)
 {

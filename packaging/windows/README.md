@@ -144,6 +144,40 @@ Sources: [Artifact Signing OIDC](https://github.com/Azure/artifact-signing-actio
 [identity renewal](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-renew-identity-validation),
 [GitHub immutable subjects](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims).
 
+## Portable zips
+
+Releases with portable SDK support carry `robotweax-srt-VERSION-windows-sdk-openssl-portable.zip`
+and `robotweax-srt-VERSION-windows-sdk-bcrypt-portable.zip`. A zip holds one
+folder with exactly the files the matching installer copies, including
+`checksums.json`. Nothing is installed: no environment variable, uninstaller or
+upgrade checks. Extract it anywhere and import its `srt.props` directly, or set
+the backend variable yourself:
+
+```xml
+<Import Project="C:\sdk\robotweax-srt-VERSION-windows-sdk-openssl\srt.props" />
+```
+
+`package-portable.ps1` refuses a tree whose files differ from `checksums.json`,
+sorts entries and stamps them with the source commit time, so the same tree
+gives the same bytes. The installer candidate job and the protected rebuild cut
+the zips from the same SDK tree as the installers; no second build exists.
+`test-portable.ps1` extracts each zip to a path with spaces, rechecks every
+file, and builds and runs the MSBuild consumer for Debug and Release x64.
+
+The zips contain static libraries, which Authenticode cannot sign. The rebuild
+job records their SHA-256 digests. The draft job verifies the installers and
+zips, writes `SHA256SUMS-portable`, and rechecks the release tag before uploading
+the complete set to the draft. Verify a download with:
+
+```powershell
+(Get-FileHash .\robotweax-srt-VERSION-windows-sdk-openssl-portable.zip).Hash
+```
+
+## WinGet
+
+[`../winget`](../winget/README.md) generates WinGet manifests for the published
+installers (`Robotweax.TransportSDK.OpenSSL`, `Robotweax.TransportSDK.BCrypt`).
+
 ## Installing the SDK
 
 Interactive installation shows the installer UI. Unattended installation:
@@ -277,6 +311,8 @@ gh workflow run windows-sdk.yml --ref main -f sign=true -f recovery_tag=vX.Y.Z
 The recovery dispatch validates the live tag object and version and requires
 the tagged commit to be on main history. Both the normal build checks and the
 protected rebuild use that commit. Signing still waits for the rebuilt native
-ARM64 consumers and the protected environment approval. The workflow rechecks
+ARM64 consumers and the protected environment approval. Recovery for a tag
+that predates portable SDK support uploads the signed installers and their
+provenance and checksums. The workflow rechecks
 the original tag object before signing and draft upload, and leaves publication
 to the release owner.
