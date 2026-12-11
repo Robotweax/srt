@@ -1431,15 +1431,24 @@ class CiChangeClassifierTests(unittest.TestCase):
 
     def test_linux_release_matrices_use_explicit_ubuntu26_baseline(self) -> None:
         root = INTEROP_DIRECTORY.parent
+        # Hosted runners stay on the Ubuntu 26.04 baseline. Package
+        # qualification may also target older Ubuntu LTS releases, but only as
+        # container images in the Linux package matrix.
+        runner_label = re.compile(r"\b(?:runs-on|runner|os):\s*['\"]?(ubuntu-[0-9a-z.]+(?:-arm)?)")
         for workflow in (root / ".github/workflows").glob("*.yml"):
             with self.subTest(workflow=workflow.name):
                 content = workflow.read_text()
-                self.assertNotIn("ubuntu-24.04", content)
-                self.assertNotIn("ubuntu:24.04", content)
+                for label in runner_label.findall(content):
+                    self.assertIn(label, {"ubuntu-26.04", "ubuntu-26.04-arm"})
                 self.assertNotIn("ubuntu-latest", content)
                 self.assertNotIn("ubuntu:26.10", content)
+                if workflow.name != "packaging.yml":
+                    self.assertNotIn("ubuntu:24.04", content)
         packages = (root / ".github/workflows/packaging.yml").read_text()
         self.assertIn("image: 'ubuntu:26.04'", packages)
+        for line in packages.splitlines():
+            if "ubuntu:24.04" in line:
+                self.assertIn("image: 'ubuntu:24.04', script: qualify-deb.sh", line)
         changelog = (root / "packaging/debian/changelog").read_text()
         self.assertRegex(changelog, r"^robotweax-srt \([0-9]+\.[0-9]+\.[0-9]+-[0-9]+\) resolute;")
 
