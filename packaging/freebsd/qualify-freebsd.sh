@@ -32,7 +32,8 @@ make BATCH=yes checksum
 make BATCH=yes stage stage-qa check-plist package
 
 mkdir -p "$out"
-package=$(make -V PKGFILE)
+# Without /usr/ports/packages, "make package" leaves the file in work/pkg.
+package=$(make -V WRKDIR_PKGFILE)
 abi=$(pkg config ABI | tr ':' '\n' | sed -n '2p;3p' | paste -sd- -)
 cp "$package" "$out/robotweax-srt-0.4.0-freebsd$abi.pkg"
 
