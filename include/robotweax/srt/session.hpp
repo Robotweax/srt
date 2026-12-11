@@ -25,6 +25,170 @@
 
 namespace robotweax::srt {
 
+class CryptoSession;
+
+// Sorted, disjoint, coalesced half-open unwrapped 64-bit position intervals
+// [start, end) with hard bounded capacity (MAX_ACK_TRACKING_INTERVALS = 256).
+// Zero heap allocations; inserting a non-coalesceable 257th interval returns
+// false without discarding any existing interval.
+class CoalescedPositionIntervals {
+public:
+    static constexpr std::size_t max_intervals = 256U;
+
+    struct Interval {
+        std::uint64_t start = 0;
+        std::uint64_t end = 0;
+
+        [[nodiscard]] constexpr bool operator==(
+            const Interval&) const noexcept = default;
+    };
+
+    [[nodiscard]] bool insert(std::uint64_t start, std::uint64_t end) noexcept
+    {
+        if (start >= end) {
+            return true;
+        }
+        std::size_t first = 0;
+        while (first < size_ && intervals_[first].end < start) {
+            ++first;
+        }
+        std::size_t last = first;
+        while (last < size_ && intervals_[last].start <= end) {
+            ++last;
+        }
+        if (first < last) {
+            const std::uint64_t merged_start =
+                std::min(start, intervals_[first].start);
+            const std::uint64_t merged_end =
+                std::max(end, intervals_[last - 1U].end);
+            intervals_[first] = {merged_start, merged_end};
+            const std::size_t removed = last - first - 1U;
+            if (removed != 0U) {
+                for (std::size_t idx = last; idx < size_; ++idx) {
+                    intervals_[idx - removed] = intervals_[idx];
+                }
+                size_ -= removed;
+            }
+            return true;
+        }
+        if (size_ >= max_intervals) {
+            return false;
+        }
+        for (std::size_t idx = size_; idx > first; --idx) {
+            intervals_[idx] = intervals_[idx - 1U];
+        }
+        intervals_[first] = {start, end};
+        ++size_;
+        return true;
+    }
+
+    // Insert every non-empty sub-interval of [range_start, range_end) that does
+    // not overlap `excluded`. Returns false without discarding existing entries
+    // if capacity would be exceeded.
+    [[nodiscard]] bool insert_difference(std::uint64_t range_start,
+        std::uint64_t range_end,
+        const CoalescedPositionIntervals& excluded) noexcept
+    {
+        if (range_start >= range_end) {
+            return true;
+        }
+        std::uint64_t cursor = range_start;
+        for (std::size_t index = 0; index < excluded.size_; ++index) {
+            const auto& drop = excluded.intervals_[index];
+            if (drop.end <= cursor) {
+                continue;
+            }
+            if (drop.start >= range_end) {
+                break;
+            }
+            if (drop.start > cursor) {
+                if (!insert(cursor, drop.start)) {
+                    return false;
+                }
+            }
+            cursor = std::max(cursor, std::min(drop.end, range_end));
+            if (cursor >= range_end) {
+                break;
+            }
+        }
+        if (cursor < range_end) {
+            return insert(cursor, range_end);
+        }
+        return true;
+    }
+
+    void prune_before(std::uint64_t position) noexcept
+    {
+        std::size_t drop_count = 0;
+        while (drop_count < size_ && intervals_[drop_count].end <= position) {
+            ++drop_count;
+        }
+        if (drop_count != 0U) {
+            for (std::size_t idx = drop_count; idx < size_; ++idx) {
+                intervals_[idx - drop_count] = intervals_[idx];
+            }
+            size_ -= drop_count;
+        }
+        if (size_ != 0U && intervals_[0].start < position) {
+            intervals_[0].start = position;
+        }
+    }
+
+    [[nodiscard]] std::uint64_t interval_end_containing(
+        std::uint64_t position) const noexcept
+    {
+        std::size_t low = 0;
+        std::size_t high = size_;
+        while (low < high) {
+            const std::size_t mid = low + (high - low) / 2U;
+            if (intervals_[mid].end <= position) {
+                low = mid + 1U;
+            } else {
+                high = mid;
+            }
+        }
+        if (low < size_ && intervals_[low].start <= position
+            && position < intervals_[low].end) {
+            return intervals_[low].end;
+        }
+        return position;
+    }
+
+    [[nodiscard]] bool contains(std::uint64_t position) const noexcept
+    {
+        return interval_end_containing(position) > position;
+    }
+
+    [[nodiscard]] std::uint64_t max_end() const noexcept
+    {
+        return size_ == 0U ? 0U : intervals_[size_ - 1U].end;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept
+    {
+        return size_;
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return size_ == 0U;
+    }
+
+    [[nodiscard]] std::span<const Interval> entries() const noexcept
+    {
+        return std::span {intervals_}.first(size_);
+    }
+
+    void clear() noexcept
+    {
+        size_ = 0;
+    }
+
+private:
+    std::array<Interval, max_intervals> intervals_ {};
+    std::size_t size_ = 0;
+};
+
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
 namespace extensions {
 class ControllerInstance;
@@ -263,6 +427,31 @@ struct ReliabilityProcessResult {
     // of anything it held itself.
     bool receiver_member_copy_behind_group = false;
     bool receiver_filter_control_packet = false;
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept
+    {
+        return error == Error::none;
+    }
+};
+
+struct GroupFloorAckRequest {
+    Acknowledgement acknowledgement {};
+    SequenceNumber group_next_sequence {};
+    std::uint64_t now_microseconds = 0;
+    bool caller_committed = false;
+    CryptoSession* crypto = nullptr;
+};
+
+struct GroupFloorAckResult {
+    Error error = Error::none;
+    bool committed_now = false;
+    bool emit_ackack = false;
+    bool crypto_ceiling_failed = false;
+    std::uint32_t acknowledgement_number = 0;
+    std::uint64_t floor_position = 0;
+    SequenceNumber floor_sequence {};
+    std::optional<std::uint32_t> peer_available_receive_buffer_packets;
+    ReliabilityActions actions {};
 
     [[nodiscard]] constexpr explicit operator bool() const noexcept
     {
@@ -815,11 +1004,61 @@ public:
         std::uint64_t now_microseconds) noexcept;
 
     [[nodiscard]] const SendBuffer& send_buffer() const noexcept { return send_buffer_; }
+    [[nodiscard]] SequenceNumber initial_send_sequence() const noexcept
+    {
+        return initial_send_sequence_;
+    }
     // Exclusive peer ACK position relative to the member's initial sequence.
     // Only validated ACK packets move it.
     [[nodiscard]] std::uint64_t validated_peer_ack_position() const noexcept
     {
         return validated_peer_ack_position_;
+    }
+    // Enable GROUP_BOUND (0x04) per-member interval tracking for authenticated
+    // peer ACKs and local sender drops.
+    void enable_group_ack_tracking() noexcept
+    {
+        group_ack_tracking_enabled_ = true;
+    }
+    [[nodiscard]] bool group_ack_tracking_enabled() const noexcept
+    {
+        return group_ack_tracking_enabled_;
+    }
+    // Member-local GROUP_BOUND Full ACK synchronization (A1-A3 / B1-B2)
+    // enforcing commit-before-ACKACK and prospective crypto ceiling checks.
+    [[nodiscard]] GroupFloorAckResult acknowledge_group_floor(
+        const GroupFloorAckRequest& request) noexcept;
+    // Unified monotonic peer-ACK update helper (called identically by first-
+    // commit A1-A3 and post-commit B1-B2).
+    void record_authenticated_peer_ack(std::uint64_t floor_position) noexcept;
+    void record_sender_dropped_range(
+        std::uint64_t start_position, std::uint64_t end_position) noexcept;
+    void prune_group_ack_tracking_before(std::uint64_t local_position) noexcept;
+    [[nodiscard]] bool authenticated_peer_ack_known() const noexcept
+    {
+        return authenticated_peer_ack_known_;
+    }
+    [[nodiscard]] std::uint64_t authenticated_peer_ack_watermark() const noexcept
+    {
+        return authenticated_peer_ack_watermark_;
+    }
+    [[nodiscard]] const CoalescedPositionIntervals& clean_ack_ranges()
+        const noexcept
+    {
+        return clean_ack_ranges_;
+    }
+    [[nodiscard]] const CoalescedPositionIntervals& sender_dropped_ranges()
+        const noexcept
+    {
+        return sender_dropped_ranges_;
+    }
+    [[nodiscard]] bool ack_interval_overflow() const noexcept
+    {
+        return ack_interval_overflow_;
+    }
+    [[nodiscard]] std::uint64_t ack_interval_overflow_events() const noexcept
+    {
+        return ack_interval_overflow_events_;
     }
     [[nodiscard]] const ReceiveBuffer& receive_buffer() const noexcept { return receive_buffer_; }
     [[nodiscard]] const RttEstimator& rtt() const noexcept { return rtt_; }
@@ -938,9 +1177,17 @@ private:
         std::uint64_t arrival_microseconds, bool advance_epoch = true) noexcept;
 
     SendBuffer send_buffer_;
+    SequenceNumber initial_send_sequence_;
     // ACK floor for pending drop requests, including local epoch adjustments.
     SequenceNumber peer_acknowledged_sequence_;
     std::uint64_t validated_peer_ack_position_ = 0;
+    bool group_ack_tracking_enabled_ = false;
+    bool authenticated_peer_ack_known_ = false;
+    std::uint64_t authenticated_peer_ack_watermark_ = 0;
+    CoalescedPositionIntervals sender_dropped_ranges_ {};
+    CoalescedPositionIntervals clean_ack_ranges_ {};
+    bool ack_interval_overflow_ = false;
+    std::uint64_t ack_interval_overflow_events_ = 0;
     std::optional<SequenceNumber> last_peer_window_sequence_;
     std::optional<std::uint32_t> last_peer_window_ack_number_;
     bool peer_uses_32bit_ack_numbers_ = false;

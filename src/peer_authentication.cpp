@@ -1353,7 +1353,7 @@ Error PeerAuthenticationCredentials::configure(
         expected_flags);
 }
 Error SocketOptions::validate_peer_authentication_setup(
-    bool listener_provisional_child, bool ag1) const noexcept
+    bool listener_provisional_child, bool ag1, bool group_bound) const noexcept
 {
     if (!peer_authentication_required_)
         return Error::none;
@@ -1361,11 +1361,17 @@ Error SocketOptions::validate_peer_authentication_setup(
         || crypto_mode_ != CryptoMode::aes_gcm || rendezvous_
         || experimental_acp1_ || maximum_segment_size_ < 512)
         return Error::invalid_state;
+    if (ag1 && group_bound)
+        return Error::invalid_state;
     const auto crypto_cfg = crypto_configuration();
-    const std::uint32_t minimum_refresh =
-        effective_peer_auth_minimum_refresh_rate();
+    const std::uint32_t minimum_refresh = group_bound
+        ? effective_group_bound_peer_auth_minimum_refresh_rate()
+        : effective_peer_auth_minimum_refresh_rate();
+    const std::uint32_t maximum_refresh = group_bound
+        ? maximum_group_bound_peer_auth_key_refresh_rate
+        : maximum_key_refresh_rate;
     if (crypto_cfg.refresh_rate_packets < minimum_refresh
-        || crypto_cfg.refresh_rate_packets > maximum_key_refresh_rate
+        || crypto_cfg.refresh_rate_packets > maximum_refresh
         || crypto_cfg.preannouncement_packets == 0U
         || crypto_cfg.preannouncement_packets
             > (crypto_cfg.refresh_rate_packets - 1U) / 2U)
@@ -1377,6 +1383,8 @@ Error SocketOptions::validate_peer_authentication_setup(
             return Error::invalid_state;
         return Error::none;
     }
+    if (group_bound && peer_authentication_compat_no_acp1_)
+        return Error::invalid_state;
     if (!peer_authentication_wire_flags().has_value())
         return Error::invalid_state;
     if (peer_authentication_mode_ == PeerAuthenticationMode::passwordless) {

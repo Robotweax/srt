@@ -9,6 +9,7 @@
 #include "robotweax/srt/codec.hpp"
 #include "compat/readiness.hpp"
 #include "compat/group_registry.hpp"
+#include "compat/message_io.hpp"
 #include "compat/runtime_scheduler_service.hpp"
 #include "compat/runtime_work_executor_service.hpp"
 #include "sender_drop_trace.hpp"
@@ -4831,6 +4832,10 @@ bool ConnectionRuntime::authenticate_fec_recovery(
                 entry.position)
             != Error::none) {
             statistics_.note_receiver_undecryptable(packet.payload.size());
+            if (crypto_->receive_key_exhausted()) {
+                notify_idle_expiry_locked(now_microseconds());
+                break_locked(0);
+            }
             return false;
         }
         entry.sequence = packet.data.sequence;
@@ -4851,6 +4856,10 @@ bool ConnectionRuntime::authenticate_fec_recovery(
             unused_position)
         != Error::none) {
         statistics_.note_receiver_undecryptable(packet.payload.size());
+        if (crypto_->receive_key_exhausted()) {
+            notify_idle_expiry_locked(now_microseconds());
+            break_locked(0);
+        }
         return false;
     }
     return true;
@@ -5374,6 +5383,11 @@ bool ConnectionRuntime::process_reliability_packet_locked(
             if (decrypted != Error::none) {
                 statistics_.note_receiver_undecryptable(
                     packet.payload.size());
+                if (crypto_->receive_key_exhausted()) {
+                    notify_idle_expiry_locked(now);
+                    break_locked(0);
+                    return false;
+                }
                 if (crypto_->authenticated_data_enabled()
                     && (decrypted == Error::authentication_failure
                         || decrypted == Error::cryptographic_failure
@@ -6149,6 +6163,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
     }
 #endif
     PacketView packet = incoming_packet;
+    bool verified_acp1_control = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     if (acp1_controls_active() && packet.kind == PacketKind::control) {
         PacketView opened;
@@ -6156,6 +6171,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             || !crypto_->session_authentication()->open_control(packet, opened))
             return;
         packet = opened;
+        verified_acp1_control = true;
     }
 #endif
     if (packet.kind == PacketKind::control
@@ -6260,6 +6276,11 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             const Error accepted = crypto_->accept_key_material(
                 packet.payload, false);
             if (accepted != Error::none) {
+                if (crypto_->receive_key_exhausted()) {
+                    notify_idle_expiry_locked(now);
+                    break_locked(0);
+                    return;
+                }
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
                 if (crypto_->peer_authentication_enabled()) {
                     // Gates 1-2 already authenticated this KMREQ under
@@ -6267,6 +6288,7 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                     // post-unwrap validation failure, or directional KEK cap
                     // exhaustion terminates the connection immediately
                     // (NIST SP 800-38F Appendix A.3).
+                    notify_idle_expiry_locked(now);
                     break_locked(0);
                     return;
                 }
@@ -6421,6 +6443,10 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
                     preauthenticated.position)
                 != Error::none) {
                 statistics_.note_receiver_undecryptable(packet.payload.size());
+                if (crypto_->receive_key_exhausted()) {
+                    notify_idle_expiry_locked(now);
+                    break_locked(0);
+                }
                 return;
             }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
@@ -6609,6 +6635,99 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         }
     }
 #endif
+    if (group_bound_peer_auth_ && packet.kind == PacketKind::control
+        && packet.control.type == ControlType::acknowledgement) {
+        if (!verified_acp1_control) {
+            return;
+        }
+        const auto decoded = decode_acknowledgement(packet);
+        if (!decoded) {
+            return;
+        }
+        SequenceNumber group_next = session_.send_buffer().next_sequence();
+        if (const auto group = backup_group_.lock()) {
+            group_next = SequenceNumber {
+                group->atomic_next_send_sequence.load(std::memory_order_acquire)};
+        }
+        const std::size_t send_buffer_before = session_.send_buffer().size();
+        const auto floor_result = session_.acknowledge_group_floor({
+            .acknowledgement = decoded.acknowledgement,
+            .group_next_sequence = group_next,
+            .now_microseconds = now,
+            .caller_committed = caller_committed_,
+            .crypto = crypto_.get(),
+        });
+        if (floor_result.crypto_ceiling_failed) {
+            notify_idle_expiry_locked(now);
+            break_locked(0);
+            return;
+        }
+        if (!floor_result) {
+            return;
+        }
+        if (floor_result.committed_now) {
+            caller_committed_ = true;
+        }
+        if (floor_result.peer_available_receive_buffer_packets.has_value()) {
+            const std::size_t previous_flow_window = flow_window_packets_;
+            flow_window_packets_ = std::min<std::size_t>(
+                peer_flow_window_ceiling_,
+                *floor_result.peer_available_receive_buffer_packets);
+            pacer_.set_flow_window(flow_window_packets_);
+            if (flow_window_packets_ > previous_flow_window) {
+                send_ready_.notify_all();
+            }
+        }
+        if (session_.send_buffer().size() < send_buffer_before) {
+            send_ready_.notify_all();
+        }
+        sample_sender_buffer_statistics(now);
+        statistics_.note_control_received(ControlType::acknowledgement);
+        session_.observe_idle_control_arrival(now);
+        last_peer_activity_microseconds_ = now;
+        const bool is_full_ack =
+            decoded.acknowledgement.kind == AcknowledgementKind::full;
+        std::shared_ptr<GroupRecord> wakeup_group;
+        SRTSOCKET wakeup_member = SRT_INVALID_SOCK;
+        std::uint64_t wakeup_generation = 0;
+        RuntimeResponseHealth wakeup_health {};
+        bool wakeup_committed = false;
+        bool wakeup_ack_known = false;
+        bool wakeup_overflow = false;
+        bool wakeup_has_clean = false;
+        std::uint64_t wakeup_max_clean = 0;
+        if (is_full_ack) {
+            last_authenticated_peer_control_known_ = true;
+            last_authenticated_peer_control_us_ = now;
+            wakeup_group = backup_group_.lock();
+            if (wakeup_group != nullptr
+                && backup_member_id_ != SRT_INVALID_SOCK) {
+                wakeup_member = backup_member_id_;
+                wakeup_generation = backup_member_generation_;
+                wakeup_health = response_health_locked();
+                wakeup_health.now_microseconds = now;
+                wakeup_committed = caller_committed_;
+                wakeup_ack_known = session_.authenticated_peer_ack_known();
+                wakeup_overflow = session_.ack_interval_overflow();
+                wakeup_has_clean = !session_.clean_ack_ranges().empty();
+                wakeup_max_clean = session_.clean_ack_ranges().max_end();
+            }
+        }
+        if (!send_actions(floor_result.actions, now)) {
+            return;
+        }
+        notify_readiness();
+        if (wakeup_group != nullptr && wakeup_member != SRT_INVALID_SOCK) {
+            active_channel_scope.reset();
+            lock.unlock();
+            notify_backup_probe_authenticated_control(wakeup_group,
+                wakeup_member, wakeup_generation, wakeup_health,
+                wakeup_committed, wakeup_ack_known, wakeup_overflow,
+                wakeup_has_clean, wakeup_max_clean);
+        }
+        return;
+    }
+
     const bool recheck = recheck_gap && packet.kind == PacketKind::data
         && session_.opens_single_immediate_gap(packet.data.sequence);
     if (process_reliability_packet_locked(packet, now,
@@ -6616,6 +6735,42 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         if (recheck)
             *recheck_gap = true;
         last_peer_activity_microseconds_ = now;
+        if (verified_acp1_control && packet.kind == PacketKind::control) {
+            const bool authenticated_freshness_control =
+                packet.control.type == ControlType::keepalive
+                || (packet.control.type == ControlType::acknowledgement
+                    && decode_acknowledgement(packet).acknowledgement.kind
+                        == AcknowledgementKind::full);
+            if (authenticated_freshness_control) {
+                last_authenticated_peer_control_known_ = true;
+                last_authenticated_peer_control_us_ = now;
+                const auto wakeup_group = backup_group_.lock();
+                if (wakeup_group != nullptr
+                    && backup_member_id_ != SRT_INVALID_SOCK) {
+                    const SRTSOCKET wakeup_member = backup_member_id_;
+                    const std::uint64_t wakeup_generation =
+                        backup_member_generation_;
+                    RuntimeResponseHealth wakeup_health =
+                        response_health_locked();
+                    wakeup_health.now_microseconds = now;
+                    const bool wakeup_committed = caller_committed_;
+                    const bool wakeup_ack_known =
+                        session_.authenticated_peer_ack_known();
+                    const bool wakeup_overflow =
+                        session_.ack_interval_overflow();
+                    const bool wakeup_has_clean =
+                        !session_.clean_ack_ranges().empty();
+                    const std::uint64_t wakeup_max_clean =
+                        session_.clean_ack_ranges().max_end();
+                    active_channel_scope.reset();
+                    lock.unlock();
+                    notify_backup_probe_authenticated_control(wakeup_group,
+                        wakeup_member, wakeup_generation, wakeup_health,
+                        wakeup_committed, wakeup_ack_known, wakeup_overflow,
+                        wakeup_has_clean, wakeup_max_clean);
+                }
+            }
+        }
     }
 }
 
@@ -8393,14 +8548,17 @@ std::uint64_t ConnectionRuntime::peer_idle_budget_microseconds() const noexcept
         : peer_idle_expiry_microseconds();
 }
 
-RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
+RuntimeResponseHealth ConnectionRuntime::response_health_locked() const noexcept
 {
-    std::lock_guard lock(mutex_);
     const auto& live_options = session_.live_options();
     const auto& buffer = session_.send_buffer();
     return {
         .now_microseconds = now_microseconds(),
         .last_response_microseconds = last_peer_activity_microseconds_,
+        .last_authenticated_peer_control_known =
+            last_authenticated_peer_control_known_,
+        .last_authenticated_peer_control_microseconds =
+            last_authenticated_peer_control_us_,
         .peer_idle_timeout_microseconds = peer_idle_timeout_microseconds_,
         .smoothed_rtt_microseconds = session_.rtt().smoothed_microseconds(),
         .rtt_variation_microseconds = session_.rtt().variation_microseconds(),
@@ -8416,6 +8574,54 @@ RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
         .outstanding_since_microseconds =
             session_.send_buffer().oldest_outstanding_microseconds(),
     };
+}
+
+RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return response_health_locked();
+}
+
+GroupAckTrackingSnapshot ConnectionRuntime::group_ack_tracking() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return {
+        .group_bound = group_bound_peer_auth_,
+        .caller_committed = caller_committed_,
+        .authenticated_peer_ack_known = session_.authenticated_peer_ack_known(),
+        .ack_interval_overflow = session_.ack_interval_overflow(),
+        .ack_interval_overflow_events = session_.ack_interval_overflow_events(),
+        .authenticated_peer_ack_watermark =
+            session_.authenticated_peer_ack_watermark(),
+        .clean_ack_ranges = session_.clean_ack_ranges(),
+        .sender_dropped_ranges = session_.sender_dropped_ranges(),
+    };
+}
+
+void ConnectionRuntime::prune_group_ack_tracking_before(
+    std::uint64_t local_position) noexcept
+{
+    std::lock_guard lock(mutex_);
+    session_.prune_group_ack_tracking_before(local_position);
+}
+
+void ConnectionRuntime::configure_group_bound_backup_member(
+    const std::shared_ptr<GroupRecord>& group, SRTSOCKET member_id,
+    std::uint64_t member_generation, bool caller_committed) noexcept
+{
+    std::lock_guard lock(mutex_);
+    backup_group_ = group;
+    backup_member_id_ = member_id;
+    backup_member_generation_ = member_generation;
+    group_bound_peer_auth_ = true;
+    caller_committed_ = caller_committed;
+    session_.enable_group_ack_tracking();
+}
+
+bool ConnectionRuntime::caller_committed() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return caller_committed_;
 }
 
 SenderBufferStatus ConnectionRuntime::sender_buffer_status() noexcept

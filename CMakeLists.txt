@@ -899,7 +899,9 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             set_tests_properties(robotweax_srt_ag1_would_block_tests PROPERTIES TIMEOUT 15 LABELS "ag1;seam;injected")
         endif()
         target_sources(robotweax_srt_tests PRIVATE tests/test_peer_authentication.cpp
-            tests/test_peer_authentication_p256.cpp tests/test_peer_authentication_exchange.cpp)
+            tests/test_peer_authentication_p256.cpp
+            tests/test_peer_authentication_exchange.cpp
+            tests/test_m2_gate1_crypto_replay.cpp)
         # These objects satisfy the test executable's references before the
         # linker looks in the static library. The installed archive always
         # uses the fixed refresh floor, even when built alongside the tests.

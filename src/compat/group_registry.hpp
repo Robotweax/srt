@@ -60,6 +60,11 @@ struct GroupMemberSnapshot {
     // This caller member accepted GroupRecord::peer_group during its own
     // handshake. A live holder keeps the pin from being replaced.
     bool holds_peer_group = false;
+    // Unwrapped 64-bit group position corresponding to this member's initial
+    // send sequence (0 at GroupRecord::initial_sequence). Set once on first
+    // Backup snapshot or explicit attachment so coordinates stay exact across
+    // 31-bit sequence rollovers.
+    std::optional<std::uint64_t> backup_join_group_position;
     ROBOTWEAX_SRT_GROUP_PATHDATA_V1 path_data {};
 };
 
@@ -218,6 +223,8 @@ struct GroupRecord {
     bool member_generations_ordered = true;
     std::uint32_t initial_sequence = 0;
     std::uint32_t next_send_sequence = 0;
+    std::atomic<std::uint32_t> atomic_next_send_sequence {0};
+    std::uint64_t next_send_position = 0;
     std::uint32_t next_send_message = 1;
     // Replay history is accessed only while `send_mutex` is held. The ACK
     // point is the oldest group sequence that may still be needed by a
@@ -225,13 +232,34 @@ struct GroupRecord {
     // `replay_history.first_sequence()` under `mutex` so `describe_connect()`
     // can choose a replayable Backup ISN without acquiring `send_mutex`.
     std::uint32_t replay_acknowledged_sequence = 0;
+    // Unwrapped 64-bit group coordinates (0 at initial_sequence) separating
+    // receiver-confirmed prefix from maintainer-authorized abandoned prefix.
+    std::uint64_t replay_confirmed_position = 0;
+    std::uint64_t replay_abandoned_position = 0;
+    // Sender-side discard telemetry ("replay copies discarded, delivery
+    // unknown"). Never conflated with authoritative receiver-side loss.
+    std::uint64_t replay_copies_discarded_packets = 0;
+    std::uint64_t replay_copies_discarded_ranges = 0;
+    std::uint64_t last_discarded_range_start = 0;
+    std::uint64_t last_discarded_range_end = 0;
+    bool group_bound_peer_auth = false;
     // End of a prefix lost from replay storage before peer confirmation.
     // This remains separate until an actual ACK advances beyond it.
     std::optional<SequenceNumber> replay_abandoned_before;
     [[nodiscard]] SequenceNumber backup_replay_boundary() const noexcept
     {
+        if (group_bound_peer_auth) {
+            const std::uint64_t effective =
+                std::max(replay_confirmed_position, replay_abandoned_position);
+            return SequenceNumber {initial_sequence}.advanced(
+                static_cast<std::uint32_t>(effective));
+        }
         return replay_abandoned_before.value_or(
             SequenceNumber {replay_acknowledged_sequence});
+    }
+    [[nodiscard]] bool backup_zero_loss_failover_covered() const noexcept
+    {
+        return replay_abandoned_position <= replay_confirmed_position;
     }
     void note_backup_replay_abandonment(SequenceNumber boundary,
         std::size_t messages, std::size_t bytes) noexcept
@@ -239,6 +267,29 @@ struct GroupRecord {
         replay_abandoned_before = boundary;
         statistics.total.sender_loss.add(messages, bytes);
         statistics.interval.sender_loss.add(messages, bytes);
+    }
+    // Authorized abandonment for GROUP_BOUND Backup groups: advances the
+    // separate abandonment frontier without touching replay_confirmed_* and
+    // records sender discard telemetry ("replay copies discarded, delivery
+    // unknown") exactly once per discarded range.
+    [[nodiscard]] bool note_group_bound_replay_abandonment(
+        std::uint64_t abandoned_end_position) noexcept
+    {
+        const std::uint64_t effective_floor =
+            std::max(replay_confirmed_position, replay_abandoned_position);
+        if (abandoned_end_position <= effective_floor) {
+            return false;
+        }
+        const std::uint64_t discarded =
+            abandoned_end_position - effective_floor;
+        replay_abandoned_position = abandoned_end_position;
+        replay_abandoned_before = SequenceNumber {initial_sequence}.advanced(
+            static_cast<std::uint32_t>(abandoned_end_position));
+        replay_copies_discarded_packets += discarded;
+        ++replay_copies_discarded_ranges;
+        last_discarded_range_start = effective_floor;
+        last_discarded_range_end = abandoned_end_position;
+        return true;
     }
     std::optional<std::uint32_t> replay_first_sequence;
     GroupReplayBuffer replay_history;
@@ -293,10 +344,27 @@ struct GroupRecord {
     std::uint64_t probe_send_generation = 0;
     std::uint64_t probe_send_since_microseconds = 0;
     std::uint32_t probe_send_start_sequence = 0;
+    std::uint64_t probe_send_start_position = 0;
+    bool probe_clean_ack_observed = false;
+    void clear_backup_probe() noexcept
+    {
+        probe_send_observed_since_microseconds = 0;
+        probe_send_member = SRT_INVALID_SOCK;
+        probe_send_generation = 0;
+        probe_send_since_microseconds = 0;
+        probe_send_start_sequence = 0;
+        probe_send_start_position = 0;
+        probe_clean_ack_observed = false;
+    }
     // Protected by mutex. At most one Backup response re-check is pending on
-    // the process scheduler; it runs the send-path failover decision when the
-    // application does not send again before the active member's deadline.
+    // the process scheduler per slot; strictly earlier deadlines supersede and
+    // increment the slot token so superseded callbacks never clobber live ones.
     bool backup_recheck_scheduled = false;
+    std::chrono::steady_clock::time_point backup_recheck_deadline {};
+    std::uint64_t backup_recheck_token = 0;
+    bool backup_probe_recheck_scheduled = false;
+    std::chrono::steady_clock::time_point backup_probe_recheck_deadline {};
+    std::uint64_t backup_probe_recheck_token = 0;
     // Admission has its own slot so an old response deadline cannot delay it.
     bool backup_join_recheck_scheduled = false;
     std::vector<GroupMemberSnapshot> members;

@@ -41,6 +41,15 @@ void recheck_backup_group(const std::shared_ptr<GroupRecord>& group) noexcept;
 // Catch up a newly connected Backup member without an application write.
 void schedule_backup_join_recheck(
     const std::shared_ptr<GroupRecord>& group) noexcept;
+// Event-driven wakeup when a verified 0x7f05 KEEPALIVE or Full ACK updates
+// freshness on an active GROUP_BOUND Backup probe whose stability deadline
+// already elapsed and that holds clean-ACK evidence.
+void notify_backup_probe_authenticated_control(
+    const std::shared_ptr<GroupRecord>& group, SRTSOCKET member_id,
+    std::uint64_t member_generation, const RuntimeResponseHealth& health,
+    bool caller_committed, bool authenticated_peer_ack_known,
+    bool ack_interval_overflow, bool has_clean_ack,
+    std::uint64_t max_clean_ack_local_position) noexcept;
 
 [[nodiscard]] int send_group_message(
     const std::shared_ptr<GroupRecord>& group,

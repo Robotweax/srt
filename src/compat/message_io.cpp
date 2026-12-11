@@ -134,6 +134,7 @@ struct GroupIoMember {
     bool terminal = false;
     RuntimeResponseHealth response_health {};
     std::optional<SequenceNumber> backup_replay_join_sequence {};
+    std::optional<std::uint64_t> backup_join_group_position {};
 };
 
 struct FailedGroupIoMember {
@@ -190,6 +191,8 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
             identity.weight = member.public_data.weight;
             identity.minimum_stability_timeout_milliseconds =
                 group->minimum_stability_timeout_milliseconds;
+            identity.backup_join_group_position =
+                member.backup_join_group_position;
             result.push_back(std::move(identity));
         }
     }
@@ -357,27 +360,32 @@ struct GroupReceiveDecision {
     return decision;
 }
 
+[[nodiscard]] std::uint64_t backup_stability_timeout_for(
+    std::int32_t minimum_stability_timeout_milliseconds,
+    const RuntimeResponseHealth& health) noexcept
+{
+    const std::uint64_t minimum =
+        static_cast<std::uint64_t>(minimum_stability_timeout_milliseconds)
+        * 1'000U;
+    const std::uint64_t rtt_timeout =
+        2ULL * health.smoothed_rtt_microseconds
+        + 4ULL * health.rtt_variation_microseconds;
+    std::uint64_t result = std::max(minimum, rtt_timeout);
+    if (health.peer_latency_microseconds != 0U) {
+        result = std::min(result,
+            static_cast<std::uint64_t>(health.peer_latency_microseconds));
+    }
+    if (health.peer_idle_timeout_microseconds != 0U) {
+        result = std::min(result, health.peer_idle_timeout_microseconds);
+    }
+    return result;
+}
+
 [[nodiscard]] std::uint64_t backup_stability_timeout(
     const GroupIoMember& member) noexcept
 {
-    const std::uint64_t minimum =
-        static_cast<std::uint64_t>(
-            member.minimum_stability_timeout_milliseconds)
-        * 1'000U;
-    const std::uint64_t rtt_timeout =
-        2ULL * member.response_health.smoothed_rtt_microseconds
-        + 4ULL * member.response_health.rtt_variation_microseconds;
-    std::uint64_t result = std::max(minimum, rtt_timeout);
-    if (member.response_health.peer_latency_microseconds != 0U) {
-        result = std::min(result,
-            static_cast<std::uint64_t>(
-                member.response_health.peer_latency_microseconds));
-    }
-    if (member.response_health.peer_idle_timeout_microseconds != 0U) {
-        result = std::min(result,
-            member.response_health.peer_idle_timeout_microseconds);
-    }
-    return result;
+    return backup_stability_timeout_for(
+        member.minimum_stability_timeout_milliseconds, member.response_health);
 }
 
 // A member is judged only on what it had to answer. Silence while its send
@@ -402,9 +410,364 @@ struct BackupSendPlan {
     std::uint64_t probe_generation = 0;
 };
 
+[[nodiscard]] std::uint64_t resolve_backup_join_group_position(
+    const GroupIoMember& member, const std::shared_ptr<GroupRecord>& group,
+    const ValidatedPeerAck& peer_ack) noexcept
+{
+    if (member.backup_join_group_position.has_value()) {
+        return *member.backup_join_group_position;
+    }
+    std::lock_guard lock(group->mutex);
+    for (auto& entry : group->members) {
+        if (entry.public_data.id == member.id
+            && entry.generation == member.generation) {
+            if (entry.backup_join_group_position.has_value()) {
+                return *entry.backup_join_group_position;
+            }
+            const SequenceNumber group_next {group->next_send_sequence};
+            const std::int32_t lag =
+                group_next.distance_from(peer_ack.next_send_sequence);
+            const std::uint64_t member_next_group_pos =
+                lag >= 0
+                    && static_cast<std::uint64_t>(lag)
+                        <= group->next_send_position
+                ? group->next_send_position - static_cast<std::uint64_t>(lag)
+                : group->next_send_position;
+            const std::uint64_t join_pos =
+                member_next_group_pos >= peer_ack.next_send_position
+                ? member_next_group_pos - peer_ack.next_send_position
+                : 0U;
+            entry.backup_join_group_position = join_pos;
+            return join_pos;
+        }
+    }
+    return 0U;
+}
+
+[[nodiscard]] bool has_qualifying_probe_clean_ack(
+    const GroupAckTrackingSnapshot& tracking, std::uint64_t probe_join_position,
+    std::uint64_t probe_start_position) noexcept
+{
+    if (!tracking.caller_committed || !tracking.authenticated_peer_ack_known
+        || tracking.ack_interval_overflow || tracking.clean_ack_ranges.empty()) {
+        return false;
+    }
+    const std::uint64_t max_local_end = tracking.clean_ack_ranges.max_end();
+    if (max_local_end
+        > (std::numeric_limits<std::uint64_t>::max)() - probe_join_position) {
+        return true;
+    }
+    return probe_join_position + max_local_end > probe_start_position;
+}
+
+void latch_backup_probe_clean_ack(std::span<const GroupIoMember> members,
+    const std::shared_ptr<GroupRecord>& group) noexcept
+{
+    SRTSOCKET probe_id = SRT_INVALID_SOCK;
+    std::uint64_t probe_generation = 0;
+    std::uint64_t probe_start_position = 0;
+    bool already_observed = false;
+    {
+        std::lock_guard lock(group->mutex);
+        if (group->closed || !group->group_bound_peer_auth
+            || group->probe_send_member == SRT_INVALID_SOCK) {
+            return;
+        }
+        probe_id = group->probe_send_member;
+        probe_generation = group->probe_send_generation;
+        probe_start_position = group->probe_send_start_position;
+        already_observed = group->probe_clean_ack_observed;
+    }
+    if (already_observed) {
+        return;
+    }
+    const auto probe = std::find_if(members.begin(), members.end(),
+        [probe_id, probe_generation](const auto& member) {
+            return member.id == probe_id
+                && member.generation == probe_generation;
+        });
+    if (probe == members.end() || probe->runtime == nullptr) {
+        return;
+    }
+    const auto health = probe->runtime->response_health();
+    const auto tracking = probe->runtime->group_ack_tracking();
+    const std::uint64_t join_pos =
+        resolve_backup_join_group_position(*probe, group, health.peer_ack);
+    if (!has_qualifying_probe_clean_ack(
+            tracking, join_pos, probe_start_position)) {
+        return;
+    }
+    std::lock_guard lock(group->mutex);
+    if (!group->closed && group->probe_send_member == probe_id
+        && group->probe_send_generation == probe_generation
+        && group->probe_send_start_position == probe_start_position) {
+        group->probe_clean_ack_observed = true;
+    }
+}
+
+void prune_backup_member_ack_tracking(std::span<const GroupIoMember> members,
+    const std::shared_ptr<GroupRecord>& group,
+    std::uint64_t prune_group_position) noexcept
+{
+    if (prune_group_position == 0U) {
+        return;
+    }
+    for (const auto& member : members) {
+        if (member.runtime == nullptr) {
+            continue;
+        }
+        const auto health = member.runtime->response_health();
+        const std::uint64_t join_pos =
+            resolve_backup_join_group_position(member, group, health.peer_ack);
+        if (prune_group_position > join_pos) {
+            member.runtime->prune_group_ack_tracking_before(
+                prune_group_position - join_pos);
+        }
+    }
+}
+
+[[nodiscard]] std::uint64_t shifted_interval_end_containing(
+    const CoalescedPositionIntervals& set, std::uint64_t join_position,
+    std::uint64_t group_position) noexcept
+{
+    if (group_position < join_position) {
+        return group_position;
+    }
+    const std::uint64_t local_pos = group_position - join_position;
+    const std::uint64_t local_end = set.interval_end_containing(local_pos);
+    if (local_end <= local_pos) {
+        return group_position;
+    }
+    return join_position + local_end;
+}
+
+void acknowledge_group_bound_backup_replay(
+    std::span<const GroupIoMember> members,
+    const std::shared_ptr<GroupRecord>& group) noexcept
+{
+    SRTSOCKET active_id = SRT_INVALID_SOCK;
+    std::uint64_t active_generation = 0;
+    SRTSOCKET probe_id = SRT_INVALID_SOCK;
+    std::uint64_t probe_generation = 0;
+    std::uint64_t probe_start_position = 0;
+    std::uint64_t effective_floor = 0;
+    {
+        std::lock_guard lock(group->mutex);
+        if (group->closed) {
+            return;
+        }
+        active_id = group->active_send_member;
+        active_generation = group->active_send_generation;
+        probe_id = group->probe_send_member;
+        probe_generation = group->probe_send_generation;
+        probe_start_position = group->probe_send_start_position;
+        effective_floor = std::max(
+            group->replay_confirmed_position, group->replay_abandoned_position);
+    }
+
+    const auto active = std::find_if(members.begin(), members.end(),
+        [active_id, active_generation](const auto& member) {
+            return member.id == active_id
+                && member.generation == active_generation;
+        });
+    if (active == members.end() || active->runtime == nullptr) {
+        return;
+    }
+    const auto active_health = active->runtime->response_health();
+    const auto active_tracking = active->runtime->group_ack_tracking();
+    const std::uint64_t active_join_pos = resolve_backup_join_group_position(
+        *active, group, active_health.peer_ack);
+
+    const auto probe = std::find_if(members.begin(), members.end(),
+        [probe_id, probe_generation](const auto& member) {
+            return member.id == probe_id
+                && member.generation == probe_generation;
+        });
+    const bool has_probe = probe != members.end() && probe->runtime != nullptr;
+    GroupAckTrackingSnapshot probe_tracking {};
+    std::uint64_t probe_join_pos = 0;
+    if (has_probe) {
+        const auto probe_health = probe->runtime->response_health();
+        probe_tracking = probe->runtime->group_ack_tracking();
+        probe_join_pos = resolve_backup_join_group_position(
+            *probe, group, probe_health.peer_ack);
+        // Latch probe_clean_ack_observed strictly BEFORE any pruning (either
+        // clean retirement or authorized abandonment).
+        if (has_qualifying_probe_clean_ack(
+                probe_tracking, probe_join_pos, probe_start_position)) {
+            std::lock_guard lock(group->mutex);
+            if (!group->closed && group->probe_send_member == probe_id
+                && group->probe_send_generation == probe_generation
+                && group->probe_send_start_position == probe_start_position) {
+                group->probe_clean_ack_observed = true;
+            }
+        }
+    }
+
+    std::uint64_t abandoned_prune_position = 0;
+    // Authorized abandonment (condition 2): sole surviving ahead-joiner member
+    // when all earlier-covering members are dead. Never advances
+    // replay_confirmed_position across the unconfirmed gap.
+    if (!has_probe && probe_id == SRT_INVALID_SOCK && !active->terminal
+        && active_join_pos > effective_floor) {
+        std::lock_guard lock(group->mutex);
+        const std::uint64_t live_floor = std::max(
+            group->replay_confirmed_position, group->replay_abandoned_position);
+        if (!group->closed && group->active_send_member == active_id
+            && group->active_send_generation == active_generation
+            && group->probe_send_member == SRT_INVALID_SOCK
+            && group->members.size() == 1U && live_floor == effective_floor) {
+            const SequenceNumber abandoned_seq =
+                SequenceNumber {group->initial_sequence}.advanced(
+                    static_cast<std::uint32_t>(active_join_pos));
+            group->replay_history.acknowledge_before(abandoned_seq);
+            if (group->note_group_bound_replay_abandonment(active_join_pos)) {
+                const auto replay_first =
+                    group->replay_history.first_sequence();
+                group->replay_first_sequence = replay_first
+                    ? std::optional<std::uint32_t> {replay_first->value()}
+                    : std::nullopt;
+                effective_floor = active_join_pos;
+                abandoned_prune_position = active_join_pos;
+            }
+        }
+    }
+
+    struct AuthMember {
+        const GroupAckTrackingSnapshot* tracking = nullptr;
+        std::uint64_t join_pos = 0;
+    };
+    std::array<AuthMember, 2> auth {};
+    std::size_t auth_count = 0;
+    auth[auth_count++] = {&active_tracking, active_join_pos};
+    if (probe_id != SRT_INVALID_SOCK) {
+        if (!has_probe) {
+            if (abandoned_prune_position != 0U) {
+                prune_backup_member_ack_tracking(
+                    members, group, abandoned_prune_position);
+            }
+            return;
+        }
+        auth[auth_count++] = {&probe_tracking, probe_join_pos};
+    }
+
+    bool all_eligible = true;
+    for (std::size_t index = 0; index < auth_count; ++index) {
+        const auto& m = auth[index];
+        if (!m.tracking->caller_committed
+            || !m.tracking->authenticated_peer_ack_known
+            || m.tracking->ack_interval_overflow
+            || m.join_pos > effective_floor) {
+            all_eligible = false;
+            break;
+        }
+    }
+
+    std::uint64_t clean_end = effective_floor;
+    if (all_eligible) {
+        std::uint64_t cursor = effective_floor;
+        for (;;) {
+            // Condition (1): at least one authoritative member has clean ACK
+            // evidence covering cursor.
+            std::uint64_t clean_step = cursor;
+            for (std::size_t index = 0; index < auth_count; ++index) {
+                clean_step = std::max(clean_step,
+                    shifted_interval_end_containing(
+                        auth[index].tracking->clean_ack_ranges,
+                        auth[index].join_pos, cursor));
+            }
+            if (clean_step == cursor) {
+                break;
+            }
+            // Condition (2): every authoritative member either cleanly
+            // confirmed cursor or already abandoned its local copy.
+            std::uint64_t step = clean_step;
+            bool all_covered = true;
+            for (std::size_t index = 0; index < auth_count; ++index) {
+                const std::uint64_t cover = std::max(
+                    shifted_interval_end_containing(
+                        auth[index].tracking->clean_ack_ranges,
+                        auth[index].join_pos, cursor),
+                    shifted_interval_end_containing(
+                        auth[index].tracking->sender_dropped_ranges,
+                        auth[index].join_pos, cursor));
+                if (cover == cursor) {
+                    all_covered = false;
+                    break;
+                }
+                step = std::min(step, cover);
+            }
+            if (!all_covered || step == cursor) {
+                break;
+            }
+            cursor = step;
+        }
+        clean_end = cursor;
+    }
+
+    std::optional<SequenceNumber> confirmed_sequence;
+    std::uint64_t clean_prune_position = 0;
+    if (clean_end > effective_floor) {
+        std::lock_guard lock(group->mutex);
+        const std::uint64_t live_floor = std::max(
+            group->replay_confirmed_position, group->replay_abandoned_position);
+        if (!group->closed && group->active_send_member == active_id
+            && group->active_send_generation == active_generation
+            && group->probe_send_member == probe_id
+            && group->probe_send_generation == probe_generation
+            && live_floor == effective_floor) {
+            const SequenceNumber confirmed =
+                SequenceNumber {group->initial_sequence}.advanced(
+                    static_cast<std::uint32_t>(clean_end));
+            group->replay_confirmed_position = clean_end;
+            group->replay_acknowledged_sequence = confirmed.value();
+            if (group->replay_confirmed_position
+                >= group->replay_abandoned_position) {
+                group->replay_abandoned_before.reset();
+            }
+            group->replay_history.acknowledge_before(confirmed);
+            const auto replay_first = group->replay_history.first_sequence();
+            group->replay_first_sequence = replay_first
+                ? std::optional<std::uint32_t> {replay_first->value()}
+                : std::nullopt;
+            confirmed_sequence = confirmed;
+            clean_prune_position = clean_end;
+        }
+    }
+
+    const std::uint64_t prune_position =
+        std::max(abandoned_prune_position, clean_prune_position);
+    if (prune_position != 0U) {
+        prune_backup_member_ack_tracking(members, group, prune_position);
+    }
+    if (confirmed_sequence.has_value()) {
+        for (const auto& member : members) {
+            if (member.terminal || member.runtime == nullptr) {
+                continue;
+            }
+            if ((member.id == active_id
+                    && member.generation == active_generation)
+                || (member.id == probe_id
+                    && member.generation == probe_generation)) {
+                continue;
+            }
+            member.runtime->sync_backup_standby(*confirmed_sequence);
+        }
+    }
+}
+
 void acknowledge_backup_replay(std::span<const GroupIoMember> members,
     const std::shared_ptr<GroupRecord>& group) noexcept
 {
+    bool group_bound = false;
+    {
+        std::lock_guard lock(group->mutex);
+        group_bound = group->group_bound_peer_auth;
+    }
+    if (group_bound) {
+        acknowledge_group_bound_backup_replay(members, group);
+        return;
+    }
     SRTSOCKET active_id = SRT_INVALID_SOCK;
     std::uint64_t active_generation = 0;
     SRTSOCKET probe_id = SRT_INVALID_SOCK;
@@ -599,11 +962,7 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
 
 void clear_backup_probe(GroupRecord& group) noexcept
 {
-    group.probe_send_observed_since_microseconds = 0;
-    group.probe_send_member = SRT_INVALID_SOCK;
-    group.probe_send_generation = 0;
-    group.probe_send_since_microseconds = 0;
-    group.probe_send_start_sequence = 0;
+    group.clear_backup_probe();
 }
 
 void set_backup_authority_locked(
@@ -640,6 +999,11 @@ void set_backup_authority_locked(
     std::uint64_t probe_generation = 0;
     std::uint64_t probe_since = 0;
     SequenceNumber probe_start{};
+    std::uint64_t probe_start_position = 0;
+    bool probe_clean_ack_observed = false;
+    bool group_bound = false;
+    std::uint64_t effective_floor = 0;
+    std::uint64_t first_position = 0;
     SequenceNumber replay_boundary {};
     {
         std::lock_guard lock(group->mutex);
@@ -651,6 +1015,12 @@ void set_backup_authority_locked(
         probe_since = group->probe_send_since_microseconds;
         probe_start = SequenceNumber{
             group->probe_send_start_sequence};
+        probe_start_position = group->probe_send_start_position;
+        probe_clean_ack_observed = group->probe_clean_ack_observed;
+        group_bound = group->group_bound_peer_auth;
+        effective_floor = std::max(
+            group->replay_confirmed_position, group->replay_abandoned_position);
+        first_position = group->next_send_position;
         replay_boundary = group->backup_replay_boundary();
     }
     const auto active = std::find_if(
@@ -660,6 +1030,26 @@ void set_backup_authority_locked(
                 && member.generation == active_generation;
         });
     if (active == members.end()) {
+        if (group_bound && members.size() > 1U) {
+            // Section 5.4: when selecting a new authority on failover, prefer
+            // committed members covering effective_floor (zero-loss eligible)
+            // over ahead-joiners or uncommitted members, preserving weight order
+            // within each tier.
+            std::stable_partition(members.begin(), members.end(),
+                [&](const GroupIoMember& member) {
+                    if (member.terminal || member.runtime == nullptr) {
+                        return false;
+                    }
+                    const auto health = member.runtime->response_health();
+                    const auto tracking = member.runtime->group_ack_tracking();
+                    const std::uint64_t join_pos =
+                        resolve_backup_join_group_position(
+                            member, group, health.peer_ack);
+                    return tracking.caller_committed
+                        && !tracking.ack_interval_overflow
+                        && join_pos <= effective_floor;
+                });
+        }
         std::lock_guard lock(group->mutex);
         clear_backup_probe(*group);
         return {};
@@ -703,12 +1093,37 @@ void set_backup_authority_locked(
         const std::uint64_t probe_now = probe->response_health.now_microseconds;
         const bool elapsed =
             probe_now >= probe_since && probe_now - probe_since >= timeout;
-        const auto probe_ack = probe->response_health.peer_ack;
-        const bool acknowledged = probe_ack.progress_from(probe_start) > 0
-            && probe_ack.covers_start(replay_boundary);
         const bool response_recent =
             backup_member_responsive(probe->response_health, 0U, timeout);
-        if (elapsed && acknowledged && response_recent) {
+        bool qualified = false;
+        if (group_bound) {
+            const auto probe_tracking = probe->runtime->group_ack_tracking();
+            const std::uint64_t probe_join_pos =
+                resolve_backup_join_group_position(
+                    *probe, group, probe->response_health.peer_ack);
+            const bool authenticated_fresh =
+                probe->response_health.last_authenticated_peer_control_known
+                && probe_now
+                    >= probe->response_health
+                           .last_authenticated_peer_control_microseconds
+                && (probe_now
+                       - probe->response_health
+                             .last_authenticated_peer_control_microseconds)
+                    <= timeout;
+            const bool live_clean_ack = has_qualifying_probe_clean_ack(
+                probe_tracking, probe_join_pos, probe_start_position);
+            const bool covers_replay = probe_join_pos <= effective_floor;
+            qualified = elapsed && response_recent && authenticated_fresh
+                && probe_tracking.caller_committed
+                && !probe_tracking.ack_interval_overflow && covers_replay
+                && (probe_clean_ack_observed || live_clean_ack);
+        } else {
+            const auto probe_ack = probe->response_health.peer_ack;
+            const bool acknowledged = probe_ack.progress_from(probe_start) > 0
+                && probe_ack.covers_start(replay_boundary);
+            qualified = elapsed && acknowledged && response_recent;
+        }
+        if (qualified) {
             const SRTSOCKET promoted_id = probe->id;
             const std::uint64_t promoted_generation = probe->generation;
             bool promoted = false;
@@ -717,7 +1132,10 @@ void set_backup_authority_locked(
                 if (!group->closed && group->active_send_member == active_id
                     && group->active_send_generation == active_generation
                     && group->probe_send_member == promoted_id
-                    && group->probe_send_generation == promoted_generation) {
+                    && group->probe_send_generation == promoted_generation
+                    && (!group_bound
+                        || group->probe_send_start_position
+                            == probe_start_position)) {
                     ++group->send_authority_revision;
                     group->active_send_observed_since_microseconds =
                         group_statistics_now_microseconds();
@@ -806,6 +1224,8 @@ void set_backup_authority_locked(
         group->probe_send_since_microseconds =
             candidate_health.now_microseconds;
         group->probe_send_start_sequence = first_sequence.value();
+        group->probe_send_start_position = first_position;
+        group->probe_clean_ack_observed = false;
     }
     const SRTSOCKET candidate_id = candidate->id;
     const std::uint64_t candidate_generation = candidate->generation;
@@ -1084,53 +1504,96 @@ int receive_message(
 
 namespace {
 
-// Response deadline of the current Backup authority, measured from now. Zero
-// when nothing is outstanding or no authority exists, so no re-check is due.
-[[nodiscard]] std::uint64_t backup_recheck_delay(
+struct BackupRecheckDelays {
+    std::uint64_t response_delay = 0;
+    std::uint64_t probe_delay = 0;
+};
+
+// Pending Backup deadlines measured from now: both the current active member's
+// response deadline (when packets are outstanding) and the active probe's
+// stability deadline (even when the active send buffer is empty).
+[[nodiscard]] BackupRecheckDelays backup_recheck_delay(
     std::span<GroupIoMember> members,
     const std::shared_ptr<GroupRecord>& group) noexcept
 {
     SRTSOCKET active_id = SRT_INVALID_SOCK;
     std::uint64_t active_generation = 0;
     std::uint64_t active_since = 0;
+    SRTSOCKET probe_id = SRT_INVALID_SOCK;
+    std::uint64_t probe_generation = 0;
+    std::uint64_t probe_since = 0;
     {
         std::lock_guard lock(group->mutex);
         active_id = group->active_send_member;
         active_generation = group->active_send_generation;
         active_since = group->active_send_since_microseconds;
+        probe_id = group->probe_send_member;
+        probe_generation = group->probe_send_generation;
+        probe_since = group->probe_send_since_microseconds;
     }
+    BackupRecheckDelays delays {};
     const auto active = std::find_if(members.begin(), members.end(),
         [active_id, active_generation](const auto& member) {
             return member.id == active_id
                 && member.generation == active_generation;
         });
-    if (active == members.end() || active->runtime == nullptr) {
-        return 0U;
+    if (active != members.end() && active->runtime != nullptr) {
+        active->response_health = active->runtime->response_health();
+        const auto& health = active->response_health;
+        if (health.outstanding_since_microseconds.has_value()) {
+            const std::uint64_t reference =
+                std::max({active_since, health.last_response_microseconds,
+                    *health.outstanding_since_microseconds});
+            const std::uint64_t deadline =
+                reference + backup_stability_timeout(*active);
+            // A missed deadline was already acted on by the caller's own
+            // decision. Otherwise wake one millisecond after it: the decision
+            // uses "exceeded".
+            if (deadline > health.now_microseconds) {
+                delays.response_delay =
+                    deadline - health.now_microseconds + 1'000U;
+            }
+        }
     }
-    active->response_health = active->runtime->response_health();
-    const auto& health = active->response_health;
-    if (!health.outstanding_since_microseconds.has_value()) {
-        return 0U;
+    if (probe_id != SRT_INVALID_SOCK) {
+        const auto probe = std::find_if(members.begin(), members.end(),
+            [probe_id, probe_generation](const auto& member) {
+                return member.id == probe_id
+                    && member.generation == probe_generation;
+            });
+        if (probe != members.end() && probe->runtime != nullptr) {
+            probe->response_health = probe->runtime->response_health();
+            const std::uint64_t probe_now =
+                probe->response_health.now_microseconds;
+            const std::uint64_t probe_deadline =
+                probe_since + backup_stability_timeout(*probe);
+            if (probe_deadline > probe_now) {
+                delays.probe_delay = probe_deadline - probe_now + 1'000U;
+            }
+        }
     }
-    const std::uint64_t reference =
-        std::max({active_since, health.last_response_microseconds,
-            *health.outstanding_since_microseconds});
-    const std::uint64_t deadline =
-        reference + backup_stability_timeout(*active);
-    // A missed deadline was already acted on by the caller's own decision.
-    // Otherwise wake one millisecond after it: the decision uses "exceeded".
-    return deadline > health.now_microseconds
-        ? deadline - health.now_microseconds + 1'000U
-        : 0U;
+    return delays;
 }
 
 constexpr std::uint64_t backup_join_retry_microseconds = 5'000U;
-enum class BackupRecheck { response_deadline, join };
+enum class BackupRecheck { response_deadline, probe_deadline, join };
 
-bool& backup_recheck_pending(GroupRecord& group, BackupRecheck reason) noexcept
+void clear_backup_recheck_pending_locked(GroupRecord& group,
+    BackupRecheck reason, std::optional<std::uint64_t> token) noexcept
 {
-    return reason == BackupRecheck::join ? group.backup_join_recheck_scheduled
-                                         : group.backup_recheck_scheduled;
+    if (reason == BackupRecheck::join) {
+        group.backup_join_recheck_scheduled = false;
+        return;
+    }
+    if (reason == BackupRecheck::probe_deadline) {
+        if (!token.has_value() || group.backup_probe_recheck_token == *token) {
+            group.backup_probe_recheck_scheduled = false;
+        }
+        return;
+    }
+    if (!token.has_value() || group.backup_recheck_token == *token) {
+        group.backup_recheck_scheduled = false;
+    }
 }
 
 void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
@@ -1138,36 +1601,44 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
     BackupRecheck reason = BackupRecheck::response_deadline) noexcept;
 
 // Runs the Backup failover decision without new application data. When the
-// active member has missed its response deadline, the parallel probe starts
-// now and receives the retained, still unacknowledged messages, instead of
-// waiting for the next group send. A concurrent send already performs the
-// same decision, so a busy send lock skips this turn.
-void recheck_backup_group_impl(
-    const std::shared_ptr<GroupRecord>& group, BackupRecheck reason) noexcept
+// active member has missed its response deadline or an active probe reaches
+// its stability deadline, the decision runs without waiting for the next group
+// send. If the send lock is contended while a probe is active, re-arm a retry
+// so a probe-deadline wakeup is never lost.
+void recheck_backup_group_impl(const std::shared_ptr<GroupRecord>& group,
+    BackupRecheck reason,
+    std::optional<std::uint64_t> token = std::nullopt) noexcept
 {
     if (group == nullptr) {
         return;
     }
     std::unique_lock io_lock(group->send_mutex, std::try_to_lock);
     bool may_need_cold_replay = false;
+    bool has_active_probe = false;
     {
         std::lock_guard lock(group->mutex);
-        backup_recheck_pending(*group, reason) = false;
+        clear_backup_recheck_pending_locked(*group, reason, token);
         if (group->closed || group->type != SRT_GTYPE_BACKUP
             || group->dispatch != nullptr) {
             return;
         }
         may_need_cold_replay = group->replay_first_sequence.has_value()
             && group->active_send_member == SRT_INVALID_SOCK;
+        has_active_probe = group->probe_send_member != SRT_INVALID_SOCK;
     }
     if (!io_lock.owns_lock()) {
-        if (may_need_cold_replay)
+        if (may_need_cold_replay) {
             schedule_backup_recheck(
                 group, backup_join_retry_microseconds, BackupRecheck::join);
+        }
+        if (has_active_probe) {
+            schedule_backup_recheck(group, backup_join_retry_microseconds,
+                BackupRecheck::probe_deadline);
+        }
         return;
     }
     bool retry_cold_replay = false;
-    std::uint64_t delay = 0U;
+    BackupRecheckDelays delays {};
     try {
         GroupIoSnapshotBuffer<GroupIoMember> members = group_members(group);
         if (members.empty()) {
@@ -1237,36 +1708,48 @@ void recheck_backup_group_impl(
                 break;
             }
         }
-        if (!retry_cold_replay)
-            delay = backup_recheck_delay(members.view(), group);
+        if (!retry_cold_replay) {
+            delays = backup_recheck_delay(members.view(), group);
+        }
     } catch (...) {
         return;
     }
     io_lock.unlock();
-    if (retry_cold_replay)
+    if (retry_cold_replay) {
         schedule_backup_recheck(
             group, backup_join_retry_microseconds, BackupRecheck::join);
-    else if (delay != 0U)
-        schedule_backup_recheck(group, delay);
+    } else {
+        if (delays.response_delay != 0U) {
+            schedule_backup_recheck(group, delays.response_delay,
+                BackupRecheck::response_deadline);
+        }
+        if (delays.probe_delay != 0U) {
+            schedule_backup_recheck(
+                group, delays.probe_delay, BackupRecheck::probe_deadline);
+        }
+    }
 }
 
 struct BackupRecheckContext
     : std::enable_shared_from_this<BackupRecheckContext> {
-    BackupRecheckContext(
-        std::weak_ptr<GroupRecord> target, BackupRecheck why) noexcept
+    BackupRecheckContext(std::weak_ptr<GroupRecord> target, BackupRecheck why,
+        std::uint64_t slot_token) noexcept
         : group(std::move(target))
         , reason(why)
+        , token(slot_token)
     {
     }
 
     std::weak_ptr<GroupRecord> group;
     BackupRecheck reason;
+    std::uint64_t token = 0;
 };
 
 void run_backup_recheck(void* context) noexcept
 {
     const auto* recheck = static_cast<BackupRecheckContext*>(context);
-    recheck_backup_group_impl(recheck->group.lock(), recheck->reason);
+    recheck_backup_group_impl(
+        recheck->group.lock(), recheck->reason, recheck->token);
 }
 
 void dispatch_backup_recheck(void* context) noexcept
@@ -1293,20 +1776,44 @@ void dispatch_backup_recheck(void* context) noexcept
     }
     if (!submitted) {
         std::lock_guard lock(group->mutex);
-        backup_recheck_pending(*group, recheck->reason) = false;
+        clear_backup_recheck_pending_locked(
+            *group, recheck->reason, recheck->token);
     }
 }
 
 void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
     std::uint64_t delay_microseconds, BackupRecheck reason) noexcept
 {
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::microseconds {delay_microseconds};
+    std::uint64_t token = 0;
     {
         std::lock_guard lock(group->mutex);
-        auto& pending = backup_recheck_pending(*group, reason);
-        if (group->closed || pending) {
+        if (group->closed) {
             return;
         }
-        pending = true;
+        if (reason == BackupRecheck::join) {
+            if (group->backup_join_recheck_scheduled) {
+                return;
+            }
+            group->backup_join_recheck_scheduled = true;
+        } else if (reason == BackupRecheck::probe_deadline) {
+            if (group->backup_probe_recheck_scheduled
+                && deadline >= group->backup_probe_recheck_deadline) {
+                return;
+            }
+            group->backup_probe_recheck_scheduled = true;
+            group->backup_probe_recheck_deadline = deadline;
+            token = ++group->backup_probe_recheck_token;
+        } else {
+            if (group->backup_recheck_scheduled
+                && deadline >= group->backup_recheck_deadline) {
+                return;
+            }
+            group->backup_recheck_scheduled = true;
+            group->backup_recheck_deadline = deadline;
+            token = ++group->backup_recheck_token;
+        }
     }
     bool scheduled = false;
     try {
@@ -1314,9 +1821,7 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
         const auto executor = acquire_runtime_work_executor();
         if (scheduler != nullptr && executor != nullptr) {
             auto context =
-                std::make_shared<BackupRecheckContext>(group, reason);
-            const auto deadline = std::chrono::steady_clock::now()
-                + std::chrono::microseconds {delay_microseconds};
+                std::make_shared<BackupRecheckContext>(group, reason, token);
             scheduled =
                 scheduler
                     ->schedule_at(static_cast<std::uint64_t>(group->handle),
@@ -1332,7 +1837,7 @@ void schedule_backup_recheck(const std::shared_ptr<GroupRecord>& group,
     if (!scheduled) {
         // Fail open to the send-driven decision.
         std::lock_guard lock(group->mutex);
-        backup_recheck_pending(*group, reason) = false;
+        clear_backup_recheck_pending_locked(*group, reason, token);
     }
 }
 
@@ -1347,6 +1852,68 @@ void schedule_backup_join_recheck(
     const std::shared_ptr<GroupRecord>& group) noexcept
 {
     schedule_backup_recheck(group, 0U, BackupRecheck::join);
+}
+
+void notify_backup_probe_authenticated_control(
+    const std::shared_ptr<GroupRecord>& group, SRTSOCKET member_id,
+    std::uint64_t member_generation, const RuntimeResponseHealth& health,
+    bool caller_committed, bool authenticated_peer_ack_known,
+    bool ack_interval_overflow, bool has_clean_ack,
+    std::uint64_t max_clean_ack_local_position) noexcept
+{
+    if (group == nullptr || member_id == SRT_INVALID_SOCK) {
+        return;
+    }
+    std::int32_t socket_min_ms = 0;
+    if (const auto socket = SocketRegistry::instance().find(member_id)) {
+        std::lock_guard socket_lock(socket->mutex);
+        socket_min_ms = socket->group_minimum_stability_timeout_milliseconds;
+    }
+    std::optional<std::uint64_t> schedule_delay;
+    {
+        std::lock_guard lock(group->mutex);
+        if (!group->closed && group->type == SRT_GTYPE_BACKUP
+            && group->group_bound_peer_auth
+            && group->probe_send_member == member_id
+            && group->probe_send_generation == member_generation) {
+            const std::int32_t minimum_ms = socket_min_ms != 0
+                ? socket_min_ms
+                : group->minimum_stability_timeout_milliseconds;
+            const std::uint64_t timeout =
+                backup_stability_timeout_for(minimum_ms, health);
+            const std::uint64_t probe_deadline =
+                group->probe_send_since_microseconds + timeout;
+            const bool elapsed = health.now_microseconds >= probe_deadline;
+            if (elapsed) {
+                std::uint64_t join_pos = 0;
+                for (const auto& entry : group->members) {
+                    if (entry.public_data.id == member_id
+                        && entry.generation == member_generation) {
+                        join_pos = entry.backup_join_group_position.value_or(0U);
+                        break;
+                    }
+                }
+                const bool has_evidence = group->probe_clean_ack_observed
+                    || (caller_committed && authenticated_peer_ack_known
+                        && !ack_interval_overflow && has_clean_ack
+                        && (join_pos + max_clean_ack_local_position)
+                            > group->probe_send_start_position);
+                if (has_evidence) {
+                    schedule_delay = 1'000U;
+                }
+            } else {
+                // If an updated RTT shortened the probe's stability timeout,
+                // schedule_backup_recheck() supersedes any later armed timer
+                // and is a no-op if an equal or earlier timer is already armed.
+                schedule_delay =
+                    probe_deadline - health.now_microseconds + 1'000U;
+            }
+        }
+    }
+    if (schedule_delay.has_value()) {
+        schedule_backup_recheck(
+            group, *schedule_delay, BackupRecheck::probe_deadline);
+    }
 }
 
 int send_group_message_implementation(
@@ -1485,6 +2052,8 @@ int send_group_message_implementation(
                     // This mirror is diagnostic only. Handshakes read the
                     // actor's authoritative cursor outside metadata locks.
                     group->next_send_sequence = state.next_sequence.value();
+                    group->atomic_next_send_sequence.store(
+                        group->next_send_sequence, std::memory_order_release);
                     group->next_send_message = state.next_message;
                     GroupRegistry::note_group_sent(
                         *group, static_cast<std::uint64_t>(length));
@@ -1605,6 +2174,9 @@ int send_group_message_implementation(
                 SequenceNumber {group->next_send_sequence}
                     .advanced(static_cast<std::uint32_t>(packets))
                     .value();
+            group->atomic_next_send_sequence.store(
+                group->next_send_sequence, std::memory_order_release);
+            group->next_send_position += packets;
             group->next_send_message =
                 (group->next_send_message + 1U) & 0x03ff'ffffU;
             if (group->next_send_message == 0U) {
@@ -1767,12 +2339,22 @@ int send_group_message_implementation(
             group->readiness_source->note_not_ready(SRT_EPOLL_OUT);
         }
         if (succeeded) {
+            std::uint64_t group_bound_evicted_prune_position = 0;
             {
                 std::lock_guard lock(group->mutex);
                 if (!group->closed && group->generation == generation
                     && group->next_send_sequence == first_sequence
                     && group->next_send_message == message_number) {
+                    const std::int32_t sent_distance =
+                        next_sequence.distance_from(
+                            SequenceNumber {first_sequence});
                     group->next_send_sequence = next_sequence.value();
+                    group->atomic_next_send_sequence.store(
+                        next_sequence.value(), std::memory_order_release);
+                    if (sent_distance > 0) {
+                        group->next_send_position +=
+                            static_cast<std::uint64_t>(sent_distance);
+                    }
                     group->next_send_message =
                         (message_number + 1U) & 0x03ff'ffffU;
                     if (group->next_send_message == 0U) {
@@ -1801,17 +2383,46 @@ int send_group_message_implementation(
                             // normal delivery intact, but make future failover fail
                             // closed if this missing range is still required.
                             group->replay_history.clear();
-                            group->note_backup_replay_abandonment(next_sequence,
-                                prior_messages + 1U,
-                                prior_bytes + bytes.size());
+                            if (group->group_bound_peer_auth) {
+                                if (group->note_group_bound_replay_abandonment(
+                                        group->next_send_position)) {
+                                    group_bound_evicted_prune_position =
+                                        group->next_send_position;
+                                }
+                            } else {
+                                group->note_backup_replay_abandonment(
+                                    next_sequence, prior_messages + 1U,
+                                    prior_bytes + bytes.size());
+                            }
                         } else if (group->replay_history.size()
                             <= prior_messages) {
-                            group->note_backup_replay_abandonment(
-                                *group->replay_history.first_sequence(),
-                                prior_messages + 1U
-                                    - group->replay_history.size(),
-                                prior_bytes + bytes.size()
-                                    - group->replay_history.buffered_bytes());
+                            const SequenceNumber evicted_boundary =
+                                *group->replay_history.first_sequence();
+                            if (group->group_bound_peer_auth) {
+                                const std::int32_t lag =
+                                    next_sequence.distance_from(
+                                        evicted_boundary);
+                                const std::uint64_t abandoned_end_pos =
+                                    lag >= 0
+                                        && static_cast<std::uint64_t>(lag)
+                                            <= group->next_send_position
+                                    ? group->next_send_position
+                                        - static_cast<std::uint64_t>(lag)
+                                    : group->next_send_position;
+                                if (group->note_group_bound_replay_abandonment(
+                                        abandoned_end_pos)) {
+                                    group_bound_evicted_prune_position =
+                                        abandoned_end_pos;
+                                }
+                            } else {
+                                group->note_backup_replay_abandonment(
+                                    evicted_boundary,
+                                    prior_messages + 1U
+                                        - group->replay_history.size(),
+                                    prior_bytes + bytes.size()
+                                        - group->replay_history
+                                              .buffered_bytes());
+                            }
                         }
                         const auto replay_first =
                             group->replay_history.first_sequence();
@@ -1821,6 +2432,11 @@ int send_group_message_implementation(
                             : std::nullopt;
                     }
                 }
+            }
+            if (group_bound_evicted_prune_position != 0U) {
+                latch_backup_probe_clean_ack(members.view(), group);
+                prune_backup_member_ack_tracking(
+                    members.view(), group, group_bound_evicted_prune_position);
             }
             for (const auto& failure : failed_members) {
                 const bool failed_probe =
@@ -1910,10 +2526,15 @@ int send_group_message_implementation(
                 }
             }
             if (group_type == SRT_GTYPE_BACKUP) {
-                const std::uint64_t delay =
+                const BackupRecheckDelays delays =
                     backup_recheck_delay(members.view(), group);
-                if (delay != 0U) {
-                    schedule_backup_recheck(group, delay);
+                if (delays.response_delay != 0U) {
+                    schedule_backup_recheck(group, delays.response_delay,
+                        BackupRecheck::response_deadline);
+                }
+                if (delays.probe_delay != 0U) {
+                    schedule_backup_recheck(
+                        group, delays.probe_delay, BackupRecheck::probe_deadline);
                 }
             }
             {

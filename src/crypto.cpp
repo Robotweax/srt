@@ -3,9 +3,9 @@
 #include "robotweax/srt/crypto.hpp"
 
 #include "robotweax/srt/codec.hpp"
+#include "peer_authentication_test_hooks.hpp"
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 #include "peer_authentication.hpp"
-#include "peer_authentication_test_hooks.hpp"
 #endif
 
 #include <algorithm>
@@ -240,6 +240,7 @@ CryptoSession::CryptoSession(
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
     peer_authentication_passwordless_(
         configuration.peer_authentication_passwordless)
+    , peer_auth_group_bound_(configuration.peer_authentication_group_bound)
     ,
 #endif
     provider_(provider)
@@ -276,9 +277,19 @@ Error CryptoSession::start_peer_authentication(
     ag1_r6::start_refused_by_schedule_guard.store(
         schedule_attached, std::memory_order_release);
 #endif
+    const bool group_bound = peer_auth_group_bound_
+        || ((exchange.agreed_flags() & peer_authentication::flag_group_bound)
+            != 0U);
+    const std::uint32_t minimum_refresh = group_bound
+        ? effective_group_bound_peer_auth_minimum_refresh_rate()
+        : effective_peer_auth_minimum_refresh_rate();
+    const std::uint32_t maximum_refresh = group_bound
+        ? maximum_group_bound_peer_auth_key_refresh_rate
+        : maximum_key_refresh_rate;
     if (!exchange.ready_for_key_exchange()
         || configuration_error_ != Error::none
-        || refresh_rate_packets_ < effective_peer_auth_minimum_refresh_rate()
+        || refresh_rate_packets_ < minimum_refresh
+        || refresh_rate_packets_ > maximum_refresh
         || exchange.passwordless() != peer_authentication_passwordless_
         || (!peer_authentication_passwordless_ && passphrase_size_ == 0U)
         || peer_authentication_ || session_authentication_
@@ -315,6 +326,7 @@ Error CryptoSession::start_peer_authentication(
     configured_key_length_ = transmit.size();
     effective_mode_ = CryptoMode::aes_gcm;
     peer_authentication_ = true;
+    peer_auth_group_bound_ = group_bound;
     provider_.secure_erase(passphrase_);
     passphrase_size_ = 0;
     session_authentication_ = std::move(authentication);
@@ -327,9 +339,51 @@ Error CryptoSession::start_peer_authentication(
         }
         erase_slot(transmit_even_);
         erase_slot(transmit_odd_);
+        peer_authentication_ = false;
         configuration_error_ = result; // terminal; never fall back to PBKDF
     }
     return result;
+}
+
+Error CryptoSession::anchor_group_bound_pre_ack(
+    std::uint64_t initial_position) noexcept
+{
+    if (!enabled() || !authenticated_data_enabled()
+        || shared_schedule_ != nullptr
+        || configuration_error_ != Error::none
+        || prepared_sequence_position_known_ || packets_on_active_key_ != 0U
+        || rotation_prepared_ || unacknowledged_sending_
+        || refresh_rate_packets_
+            < effective_group_bound_peer_auth_minimum_refresh_rate()
+        || refresh_rate_packets_
+            > maximum_group_bound_peer_auth_key_refresh_rate) {
+        return Error::invalid_state;
+    }
+    peer_auth_group_bound_ = true;
+    pre_ack_deferral_active_ = true;
+    prepared_sequence_position_known_ = true;
+    prepared_sequence_position_ = initial_position;
+    prepared_packet_sent_ = false;
+    packets_on_active_key_ = 0U;
+    return Error::none;
+}
+
+Error CryptoSession::complete_group_bound_pre_ack() noexcept
+{
+    if (!pre_ack_deferral_active_) {
+        return Error::none;
+    }
+    if (packets_on_active_key_ >= pre_ack_ceiling()) {
+        return Error::cryptographic_failure;
+    }
+    pre_ack_deferral_active_ = false;
+    return prepare_rotation();
+}
+
+std::uint64_t CryptoSession::pre_ack_ceiling() const noexcept
+{
+    return std::min<std::uint64_t>(
+        refresh_overrun_limit(), maximum_group_bound_pre_ack_positions);
 }
 #endif
 
@@ -617,12 +671,20 @@ Error CryptoSession::validate_configuration() const noexcept
 #else
         false;
 #endif
+    const bool group_bound_peer_auth =
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        peer_auth_group_bound_;
+#else
+        false;
+#endif
     if (passphrase_size_ == 0U && !passwordless_peer_auth) {
-        return Error::none;
+        return group_bound_peer_auth ? Error::invalid_state : Error::none;
     }
-    if (passwordless_peer_auth
-        && (passphrase_size_ != 0U || configured_mode_ != CryptoMode::aes_gcm
-            || shared_handshake_key_)) {
+    if ((passwordless_peer_auth || group_bound_peer_auth)
+        && (configured_mode_ != CryptoMode::aes_gcm || shared_handshake_key_)) {
+        return Error::invalid_state;
+    }
+    if (passwordless_peer_auth && passphrase_size_ != 0U) {
         return Error::invalid_state;
     }
     if (configured_mode_ == CryptoMode::aes_gcm
@@ -636,15 +698,26 @@ Error CryptoSession::validate_configuration() const noexcept
     }
     const std::uint32_t minimum_refresh =
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-        passwordless_peer_auth ? effective_peer_auth_minimum_refresh_rate() :
+        group_bound_peer_auth
+            ? effective_group_bound_peer_auth_minimum_refresh_rate()
+            : passwordless_peer_auth
+            ? effective_peer_auth_minimum_refresh_rate()
+            :
 #endif
-                               3U;
+            3U;
+    const std::uint32_t maximum_refresh =
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        group_bound_peer_auth
+            ? maximum_group_bound_peer_auth_key_refresh_rate
+            :
+#endif
+            maximum_key_refresh_rate;
     if ((!passwordless_peer_auth
             && (passphrase_size_ < minimum_passphrase_size
                 || passphrase_size_ > maximum_passphrase_size))
         || !valid_aes_key_size(configured_key_length_)
         || refresh_rate_packets_ < minimum_refresh
-        || refresh_rate_packets_ > maximum_key_refresh_rate
+        || refresh_rate_packets_ > maximum_refresh
         || preannouncement_packets_ == 0U
         || preannouncement_packets_ > (refresh_rate_packets_ - 1U) / 2U) {
         return Error::invalid_state;
@@ -728,12 +801,140 @@ void CryptoSession::remember_key_material(
 void CryptoSession::erase_slot(KeySlot& slot) noexcept
 {
     slot.received_payload = false;
+    slot.failed_gcm_opens = 0;
     slot.ctr_cipher.reset();
     slot.authenticated_cipher.reset();
     provider_.secure_erase(slot.key);
     provider_.secure_erase(slot.salt);
     slot.key_length = 0;
     slot.mode = CryptoMode::automatic;
+}
+
+void CryptoSession::compact_receive_history(
+    ReceiveKeyHistory& history) noexcept
+{
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < history.size; ++read) {
+        if (!history.generations[read].slot.ready()) {
+            erase_slot(history.generations[read].slot);
+            history.generations[read] = {};
+            continue;
+        }
+        if (write != read) {
+            history.generations[write] = std::move(history.generations[read]);
+            erase_slot(history.generations[read].slot);
+            history.generations[read] = {};
+        }
+        ++write;
+    }
+    history.size = write;
+}
+
+Error CryptoSession::compute_receive_key_tombstone(
+    std::span<const std::byte> key,
+    std::span<const std::byte, srt_salt_size> salt,
+    ReceiveKeyTombstone& digest) noexcept
+{
+    if (!valid_aes_key_size(key.size())) {
+        return Error::invalid_key_material;
+    }
+    std::array<std::byte, maximum_aes_key_size + srt_salt_size> input {};
+    std::copy(key.begin(), key.end(), input.begin());
+    std::copy(salt.begin(), salt.end(), input.begin() + key.size());
+    const auto view = std::span {input}.first(key.size() + srt_salt_size);
+    Error result = Error::unsupported;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    result = provider_.sha256(view, digest);
+    if (result == Error::unsupported) {
+        result = default_crypto_provider().sha256(view, digest);
+    }
+#else
+    static constexpr std::array<std::byte, 32> tombstone_domain_key {
+        std::byte {'r'}, std::byte {'w'}, std::byte {'x'}, std::byte {'-'},
+        std::byte {'r'}, std::byte {'x'}, std::byte {'-'}, std::byte {'k'},
+        std::byte {'e'}, std::byte {'y'}, std::byte {'-'}, std::byte {'e'},
+        std::byte {'x'}, std::byte {'h'}, std::byte {'a'}, std::byte {'u'},
+        std::byte {'s'}, std::byte {'t'}, std::byte {'e'}, std::byte {'d'},
+        std::byte {'-'}, std::byte {'v'}, std::byte {'1'}, std::byte {0},
+        std::byte {0}, std::byte {0}, std::byte {0}, std::byte {0},
+        std::byte {0}, std::byte {0}, std::byte {0}, std::byte {0},
+    };
+    result = provider_.hmac_sha256(tombstone_domain_key, view, digest);
+    if (result == Error::unsupported) {
+        result = default_crypto_provider().hmac_sha256(
+            tombstone_domain_key, view, digest);
+    }
+#endif
+    provider_.secure_erase(input);
+    return result;
+}
+
+bool CryptoSession::is_exhausted_receive_key(std::span<const std::byte> key,
+    std::span<const std::byte, srt_salt_size> salt) noexcept
+{
+    if (exhausted_receive_key_digest_count_ == 0U) {
+        return false;
+    }
+    if (exhausted_receive_key_digests_ == nullptr) {
+        return true;
+    }
+    ReceiveKeyTombstone digest {};
+    if (compute_receive_key_tombstone(key, salt, digest) != Error::none) {
+        return true; // fail closed if digest computation fails
+    }
+    for (std::size_t index = 0; index < exhausted_receive_key_digest_count_;
+         ++index) {
+        if (constant_time_equal(
+                digest, (*exhausted_receive_key_digests_)[index])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CryptoSession::record_exhausted_receive_key(const KeySlot& slot) noexcept
+{
+    if (!valid_aes_key_size(slot.key_length)) {
+        return false;
+    }
+    ReceiveKeyTombstone digest {};
+    if (compute_receive_key_tombstone(
+            std::span {slot.key}.first(slot.key_length), slot.salt, digest)
+        != Error::none) {
+        return false;
+    }
+    if (exhausted_receive_key_digests_ != nullptr) {
+        for (std::size_t index = 0;
+             index < exhausted_receive_key_digest_count_; ++index) {
+            if (constant_time_equal(
+                    digest, (*exhausted_receive_key_digests_)[index])) {
+                return true;
+            }
+        }
+    }
+    if (exhausted_receive_key_digest_count_
+        >= maximum_exhausted_receive_key_digests) {
+        return false;
+    }
+    if (exhausted_receive_key_digests_ == nullptr) {
+        exhausted_receive_key_digests_.reset(
+            new (std::nothrow) ReceiveKeyTombstoneTable {});
+        if (exhausted_receive_key_digests_ == nullptr) {
+            return false;
+        }
+    }
+    (*exhausted_receive_key_digests_)[exhausted_receive_key_digest_count_++] =
+        digest;
+    return true;
+}
+
+std::uint64_t CryptoSession::receive_key_failed_gcm_opens(
+    EncryptionKey key) const noexcept
+{
+    const KeySlot* slot = key == EncryptionKey::even ? &receive_even_
+        : key == EncryptionKey::odd                  ? &receive_odd_
+                                                     : nullptr;
+    return slot != nullptr && slot->ready() ? slot->failed_gcm_opens : 0U;
 }
 
 void CryptoSession::erase_receive_history(
@@ -921,6 +1122,9 @@ Error CryptoSession::install_receive_key(EncryptionKey key_selection,
     std::span<const std::byte> key,
     std::span<const std::byte, srt_salt_size> salt, CryptoMode mode) noexcept
 {
+    if (receive_key_exhausted_ || is_exhausted_receive_key(key, salt)) {
+        return Error::cryptographic_failure;
+    }
     KeySlot* current = receive_slot(key_selection);
     ReceiveKeyHistory* history = receive_history(key_selection);
     if (current == nullptr || history == nullptr) {
@@ -956,6 +1160,22 @@ Error CryptoSession::install_receive_key(EncryptionKey key_selection,
     }
     std::uint64_t install_batch = receive_install_batch_;
     if (restored != history->size) {
+        const std::uint64_t restored_failed_opens =
+            history->generations[restored].slot.failed_gcm_opens;
+        if (restored_failed_opens
+            >= effective_maximum_gcm_failed_opens_per_key()) {
+            if (!record_exhausted_receive_key(
+                    history->generations[restored].slot)) {
+                receive_key_exhausted_ = true;
+            }
+            erase_slot(history->generations[restored].slot);
+            compact_receive_history(*history);
+            erase_slot(replacement);
+            return Error::cryptographic_failure;
+        }
+        // Preserve the lifetime failed-open counter verbatim across restoration
+        // before erasing the history entry and moving replacement into current.
+        replacement.failed_gcm_opens = restored_failed_opens;
         const std::size_t removed = restored + 1U;
         // The restored generation keeps the positions it already received
         // and its place in the generation order.
@@ -1480,6 +1700,9 @@ Error CryptoSession::accept_key_material(
         receiver_state_ = CryptoState::no_secret;
         return Error::cryptographic_failure;
     }
+    if (receive_key_exhausted_) {
+        return reject(Error::cryptographic_failure, CryptoState::bad_secret);
+    }
     if (history_contains(received_key_material_history_,
             received_key_material_history_size_, request)) {
         copy_key_material(key_material_response_, request);
@@ -1673,6 +1896,13 @@ Error CryptoSession::accept_key_material(
         provider_.secure_erase(plaintext);
         provider_.secure_erase(salt);
         return reject(Error::invalid_key_material, CryptoState::bad_secret);
+    }
+    if ((has_even && is_exhausted_receive_key(even_key, salt))
+        || (has_odd && is_exhausted_receive_key(odd_key, salt))) {
+        provider_.secure_erase(kek);
+        provider_.secure_erase(plaintext);
+        provider_.secure_erase(salt);
+        return reject(Error::cryptographic_failure, CryptoState::bad_secret);
     }
     ++receive_install_batch_;
     if (has_even) {
@@ -1877,6 +2107,13 @@ Error CryptoSession::prepare_rotation() noexcept
 {
     if (!enabled() || shared_schedule_ != nullptr)
         return Error::none;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (pre_ack_deferral_active_) {
+        return packets_on_active_key_ >= pre_ack_ceiling()
+            ? Error::cryptographic_failure
+            : Error::none;
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (single_key_limit_ != 0U) {
         // One key for the life of the session: never prepare a successor.
@@ -1945,6 +2182,33 @@ Error CryptoSession::prepare_data_packet(std::uint64_t position) noexcept
     if (!enabled() || shared_schedule_ != nullptr)
         return Error::none;
     if (prepared_sequence_position_known_) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (pre_ack_deferral_active_) {
+            const std::uint64_t consumed_end =
+                prepared_sequence_position_ + (prepared_packet_sent_ ? 1U : 0U);
+            if (position < consumed_end) {
+                return Error::cryptographic_failure;
+            }
+            const std::uint64_t skipped = position - consumed_end;
+            const std::uint64_t ceiling = pre_ack_ceiling();
+            // Prospective total (including this packet) must remain strictly
+            // below C before mutating any state or sealing.
+            if (skipped >= ceiling
+                || packets_on_active_key_ >= ceiling - skipped
+                || packets_on_active_key_ + skipped + 1U >= ceiling) {
+                return Error::cryptographic_failure;
+            }
+            if (position == prepared_sequence_position_
+                && !prepared_packet_sent_) {
+                return Error::none;
+            }
+            packets_on_active_key_ += skipped;
+            prepared_packet_sent_ = false;
+            prepared_sequence_position_ = position;
+            prepared_sequence_position_known_ = true;
+            return prepare_rotation();
+        }
+#endif
         if (position < prepared_sequence_position_)
             return Error::cryptographic_failure;
         if (position == prepared_sequence_position_)
@@ -1956,6 +2220,17 @@ Error CryptoSession::prepare_data_packet(std::uint64_t position) noexcept
             || packets_on_active_key_ >= maximum_sequences_per_key - skipped) {
             return Error::cryptographic_failure;
         }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (peer_auth_group_bound_ && !unacknowledged_sending_
+            && !(rotation_prepared_ && pending_acknowledged_)) {
+            const std::uint64_t overrun = refresh_overrun_limit();
+            if (skipped >= overrun
+                || packets_on_active_key_ >= overrun - skipped
+                || packets_on_active_key_ + skipped + 1U >= overrun) {
+                return Error::cryptographic_failure;
+            }
+        }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         if (single_key_limit_ != 0U
             && (skipped >= single_key_limit_
@@ -1978,6 +2253,11 @@ CryptoSession::idle_skip_rotation_threshold() const noexcept
         || !prepared_sequence_position_known_) {
         return std::nullopt;
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (pre_ack_deferral_active_) {
+        return std::nullopt;
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (single_key_limit_ != 0U) {
         return std::nullopt;
@@ -2011,6 +2291,56 @@ CryptoSession::idle_skip_rotation_threshold() const noexcept
     return std::nullopt;
 }
 
+bool CryptoSession::can_skip_to_position(
+    std::uint64_t next_sequence_position) const noexcept
+{
+    if (!enabled() || shared_schedule_ != nullptr || directional_key_pending_
+        || !prepared_sequence_position_known_) {
+        return true;
+    }
+    const std::uint64_t consumed_end =
+        prepared_sequence_position_ + (prepared_packet_sent_ ? 1U : 0U);
+    if (next_sequence_position < consumed_end) {
+        return false;
+    }
+    const std::uint64_t skipped = next_sequence_position - consumed_end;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (pre_ack_deferral_active_) {
+        const std::uint64_t ceiling = pre_ack_ceiling();
+        return skipped < ceiling
+            && packets_on_active_key_ < ceiling - skipped;
+    }
+#endif
+    if (skipped == 0U) {
+        return true;
+    }
+    if (skipped >= maximum_sequences_per_key
+        || packets_on_active_key_ >= maximum_sequences_per_key - skipped) {
+        return false;
+    }
+#ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
+    if (single_key_limit_ != 0U
+        && (skipped >= single_key_limit_
+            || packets_on_active_key_ >= single_key_limit_ - skipped)) {
+        return false;
+    }
+#endif
+    const bool enforce_overrun = !unacknowledged_sending_
+        && ((rotation_prepared_ && !pending_acknowledged_)
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            || (peer_auth_group_bound_
+                && !(rotation_prepared_ && pending_acknowledged_))
+#endif
+        );
+    if (enforce_overrun) {
+        const std::uint64_t overrun = refresh_overrun_limit();
+        if (skipped >= overrun || packets_on_active_key_ >= overrun - skipped) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Error CryptoSession::note_idle_sequence_skip(
     std::uint64_t next_sequence_position) noexcept
 {
@@ -2018,26 +2348,25 @@ Error CryptoSession::note_idle_sequence_skip(
         || !prepared_sequence_position_known_) {
         return Error::none;
     }
-    const std::uint64_t consumed_end =
-        prepared_sequence_position_ + (prepared_packet_sent_ ? 1U : 0U);
-    if (next_sequence_position < consumed_end) {
+    if (!can_skip_to_position(next_sequence_position)) {
         return Error::cryptographic_failure;
     }
+    const std::uint64_t consumed_end =
+        prepared_sequence_position_ + (prepared_packet_sent_ ? 1U : 0U);
     const std::uint64_t skipped = next_sequence_position - consumed_end;
     if (skipped == 0U) {
         return Error::none;
     }
-    // Fail closed before one key could cover a sequence number twice.
-    if (skipped >= maximum_sequences_per_key
-        || packets_on_active_key_ >= maximum_sequences_per_key - skipped) {
-        return Error::cryptographic_failure;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (pre_ack_deferral_active_) {
+        packets_on_active_key_ += skipped;
+        prepared_sequence_position_ = next_sequence_position - 1U;
+        prepared_packet_sent_ = true;
+        return Error::none;
     }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (single_key_limit_ != 0U) {
-        if (skipped >= single_key_limit_
-            || packets_on_active_key_ >= single_key_limit_ - skipped) {
-            return Error::cryptographic_failure;
-        }
         packets_on_active_key_ += skipped;
         prepared_sequence_position_ = next_sequence_position - 1U;
         prepared_packet_sent_ = true;
@@ -2083,6 +2412,27 @@ Error CryptoSession::note_sequences_consumed(std::uint64_t count) noexcept
     if (packets_on_active_key_ > maximum_sequences_per_key - count) {
         return Error::cryptographic_failure;
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (pre_ack_deferral_active_) {
+        const std::uint64_t ceiling = pre_ack_ceiling();
+        if (count >= ceiling || packets_on_active_key_ >= ceiling - count) {
+            return Error::cryptographic_failure;
+        }
+        const std::uint64_t refresh = effective_refresh_rate();
+        const std::uint64_t before = packets_on_active_key_;
+        packets_on_active_key_ += count;
+        if (packets_on_active_key_ > refresh) {
+            const std::uint64_t overrun =
+                packets_on_active_key_ - std::max(before, refresh);
+            refresh_overrun_positions_ =
+                overrun > std::numeric_limits<std::uint64_t>::max()
+                        - refresh_overrun_positions_
+                ? std::numeric_limits<std::uint64_t>::max()
+                : refresh_overrun_positions_ + overrun;
+        }
+        return Error::none;
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (single_key_limit_ != 0U) {
         // Fail closed at the limit instead of rotating.
@@ -2169,6 +2519,11 @@ bool CryptoSession::ready_to_send_data() const noexcept
         && (!rotation_prepared_ || directional_key_pending_)) {
         return false;
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (pre_ack_deferral_active_) {
+        return packets_on_active_key_ + 1U < pre_ack_ceiling();
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (single_key_limit_ != 0U)
         return packets_on_active_key_ < single_key_limit_;
@@ -2188,8 +2543,12 @@ bool CryptoSession::ready_to_send_data() const noexcept
 
 std::uint64_t CryptoSession::refresh_overrun_limit() const noexcept
 {
-    return std::min<std::uint64_t>(
-        2U * effective_refresh_rate(), maximum_sequences_per_key);
+    const std::uint64_t cap =
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        peer_auth_group_bound_ ? maximum_group_bound_pre_ack_positions :
+#endif
+                               maximum_sequences_per_key;
+    return std::min<std::uint64_t>(2U * effective_refresh_rate(), cap);
 }
 
 std::size_t CryptoSession::key_length() const noexcept
@@ -2879,8 +3238,13 @@ Error CryptoSession::open(const DataHeader& header,
     if (!enabled() || !authenticated_data_enabled()) {
         return reject(Error::unsupported);
     }
+    if (receive_key_exhausted_) {
+        return reject(Error::cryptographic_failure);
+    }
     ReceiveSelection selection =
         select_receive_generation(header.encryption_key, header.sequence);
+    KeySlot* const current_slot = receive_slot(header.encryption_key);
+    ReceiveKeyHistory* const history = receive_history(header.encryption_key);
     KeySlot* slot = selection.slot;
     if (slot == nullptr || slot->mode != CryptoMode::aes_gcm
         || slot->authenticated_cipher == nullptr) {
@@ -2919,11 +3283,32 @@ Error CryptoSession::open(const DataHeader& header,
     const auto output = use_scratch
         ? std::span {scratch}.first(ciphertext.size())
         : plaintext.first(ciphertext.size());
+    const std::uint64_t failure_limit =
+        effective_maximum_gcm_failed_opens_per_key();
+    bool history_needs_compaction = false;
+    bool fatal_exhaustion = false;
     const auto attempt = [&](KeySlot& candidate) noexcept {
+        if (!candidate.ready()) {
+            return Error::cryptographic_failure;
+        }
         const auto iv =
             make_srt_gcm_initialization_vector(header.sequence, candidate.salt);
-        return candidate.authenticated_cipher->open(
+        const Error open_result = candidate.authenticated_cipher->open(
             iv, aad, ciphertext, authentication_tag, output);
+        if (open_result == Error::authentication_failure) {
+            ++candidate.failed_gcm_opens;
+            if (candidate.failed_gcm_opens >= failure_limit) {
+                const bool tombstoned = record_exhausted_receive_key(candidate);
+                erase_slot(candidate);
+                if (!tombstoned || &candidate == current_slot) {
+                    receive_key_exhausted_ = true;
+                    fatal_exhaustion = true;
+                    return Error::cryptographic_failure;
+                }
+                history_needs_compaction = true;
+            }
+        }
+        return open_result;
     };
     Error result = attempt(*slot);
     // Until a companion position separates them, several retained
@@ -2932,8 +3317,9 @@ Error CryptoSession::open(const DataHeader& header,
     // exactly those still-eligible generations, so verify it against the
     // others in order. Keys outside the position and lifetime rules are never
     // tried, CTR never tries anything, and only an authentication failure
-    // continues; a provider error stops.
-    for (std::size_t index = 0; result == Error::authentication_failure
+    // continues; a provider error or active-key exhaustion stops.
+    for (std::size_t index = 0;
+        result == Error::authentication_failure && !fatal_exhaustion
         && index < selection.alternative_count;
         ++index) {
         KeySlot* alternative = selection.alternatives[index];
@@ -2948,6 +3334,9 @@ Error CryptoSession::open(const DataHeader& header,
             selection.accepted = selection.alternative_accepted[index];
             selection.install_batch = selection.alternative_batch[index];
         }
+    }
+    if (history_needs_compaction && history != nullptr) {
+        compact_receive_history(*history);
     }
     if (result == Error::none) {
         if (use_scratch) {
