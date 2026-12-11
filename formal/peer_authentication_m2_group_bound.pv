@@ -1,0 +1,219 @@
+(* SPDX-License-Identifier: MIT *)
+(* Formal Dolev-Yao model of Robotweax Transport M2 GROUP_BOUND hybrid mode    *)
+(* (Flags = 0x05: GROUP_BOUND | ACP1_CONTROLS) runtime security:               *)
+(*  - Confidentiality of caller-to-listener AES-GCM group media under key(5)   *)
+(*  - Injective agreement on (Flags, group, transcript, committed_floor)       *)
+(*    gated by the listener's key(8)-authenticated 0x7f05 commit-ACK           *)
+(*  - Bidirectional 0x7f05 control authenticity (key(7) vs key(8))             *)
+
+free io: channel.
+
+type scalar.
+type point.
+type skey.
+type vkey.
+type keyid.
+type key.
+type nonce.
+type label.
+type sigctx.
+type keynum.
+type role.
+type domain.
+type flag.
+type groupid.
+
+const g: point [data].
+fun dh(point, scalar): point.
+equation forall a: scalar, b: scalar; dh(dh(g, a), b) = dh(dh(g, b), a).
+
+fun vk(skey): vkey.
+fun sha256_id(vkey): keyid.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(vk(sk), m, sign(sk, m)) = true.
+
+const lbl_ordinary: label [data].
+const ctx_ord_caller: sigctx [data].
+const ctx_ord_listener: sigctx [data].
+
+const k_1: keynum [data].
+const k_2: keynum [data].
+const k_3: keynum [data].
+const k_4: keynum [data].
+const k_5: keynum [data].
+const k_6: keynum [data].
+const k_7: keynum [data].
+const k_8: keynum [data].
+
+const flag_05: flag [data].
+
+const role_caller: role [data].
+const role_listener: role [data].
+const dom_kmreq: domain [data].
+const dom_kmrsp: domain [data].
+const dom_acp1_ctrl: domain [data].
+
+const ctr_km0: bitstring [data].
+const ctr_commit_ack: bitstring [data].
+const ctr_ctrl: bitstring [data].
+const ctype_kmreq: bitstring [data].
+const ctype_kmrsp: bitstring [data].
+const ctype_commit_ack: bitstring [data].
+const ctype_keepalive: bitstring [data].
+const ctype_dropreq: bitstring [data].
+
+fun th_hash(label, bitstring): bitstring.
+fun hmac_extract_zero(point): key.
+fun hkdf_expand(key, label, keynum, bitstring): key.
+fun pbkdf2(bitstring, label, nonce, nonce): key.
+fun hmac_extract(key, key): key.
+fun confirm_tag(key, bitstring, bitstring): bitstring.
+fun session_mac(key, label, domain, role, bitstring): bitstring.
+fun ctrl_mac(key, domain, bitstring): bitstring.
+
+fun aes_wrap(key, key): bitstring.
+reduc forall wk: key, sek: key; aes_unwrap(wk, aes_wrap(wk, sek)) = sek.
+
+fun aead_enc(key, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: key, iv: bitstring, aad: bitstring, m: bitstring;
+    aead_dec(k, iv, aad, aead_enc(k, iv, aad, m)) = m.
+
+free secret_group_05_media: bitstring [private].
+
+event ListenerCommittedMember(keyid, keyid, flag, groupid, bitstring, bitstring).
+event CallerCommittedMember(keyid, keyid, flag, groupid, bitstring, bitstring).
+event CallerSentGroupCtrl(keyid, keyid, flag, bitstring, bitstring).
+event ListenerAcceptedGroupCtrl(keyid, keyid, flag, bitstring, bitstring).
+event ListenerSentGroupCtrl(keyid, keyid, flag, bitstring, bitstring).
+event CallerAcceptedGroupCtrl(keyid, keyid, flag, bitstring, bitstring).
+
+(* 1. Confidentiality of GROUP_BOUND 0x05 AES-GCM media *)
+query attacker(secret_group_05_media).
+
+(* 2. Injective agreement on Flags, group, transcript, and committed floor *)
+query cid: keyid, lid: keyid, fl: flag, l_grp: groupid, thc: bitstring, floor: bitstring;
+    inj-event(CallerCommittedMember(cid, lid, fl, l_grp, thc, floor))
+        ==> inj-event(ListenerCommittedMember(cid, lid, fl, l_grp, thc, floor)).
+
+(* 3. Bidirectional 0x7f05 control authenticity (key(7) vs key(8)) *)
+query cid: keyid, lid: keyid, fl: flag, thc: bitstring, msg: bitstring;
+    event(ListenerAcceptedGroupCtrl(cid, lid, fl, thc, msg))
+        ==> event(CallerSentGroupCtrl(cid, lid, fl, thc, msg)).
+
+query cid: keyid, lid: keyid, fl: flag, thc: bitstring, msg: bitstring;
+    event(CallerAcceptedGroupCtrl(cid, lid, fl, thc, msg))
+        ==> event(ListenerSentGroupCtrl(cid, lid, fl, thc, msg)).
+
+let Group05Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring, c_grp: groupid) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_05, nc, dh(g, x), c_grp) in
+    out(io, m1);
+
+    in(io, ((=expected_lid, =flag_05, nl: nonce, eph_l: point, l_grp: groupid), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_05, nl, eph_l, l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_05, nc, nl, c_grp, l_grp) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_c = hkdf_expand(master, lbl_ordinary, k_5, th_c) in
+    let k7 = hkdf_expand(master, lbl_ordinary, k_7, th_c) in
+    let k8 = hkdf_expand(master, lbl_ordinary, k_8, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    out(io, (m3_core, sig_c, confirm_tag(c_confirm_key, sig_c, th_c)));
+
+    new sek_c: key;
+    let km_c = aes_wrap(wrap_c, sek_c) in
+    let km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) in
+    out(io, (km_c, km_c_mac, ctrl_mac(k7, dom_acp1_ctrl, (ctr_km0, ctype_kmreq, km_c, km_c_mac))));
+    (
+        in(io, (km_l: bitstring, km_l_mac: bitstring, kmrsp_c_mac: bitstring, km_l_env_mac: bitstring));
+        if km_l_env_mac = ctrl_mac(k8, dom_acp1_ctrl, (ctr_km0, ctype_kmrsp, km_l, km_l_mac, kmrsp_c_mac)) then
+        if km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l) then
+        if kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) then
+        in(io, (floor: bitstring, commit_mac: bitstring));
+        if commit_mac = ctrl_mac(k8, dom_acp1_ctrl, (ctr_commit_ack, ctype_commit_ack, l_grp, floor)) then
+        event CallerCommittedMember(cid, expected_lid, flag_05, l_grp, th_c, floor);
+        new iv: bitstring;
+        out(io, (iv, aead_enc(sek_c, iv, (cid, expected_lid, flag_05, l_grp), secret_group_05_media)))
+    ) | (
+        event CallerSentGroupCtrl(cid, expected_lid, flag_05, th_c, ctype_dropreq);
+        out(io, (ctype_dropreq, ctrl_mac(k7, dom_acp1_ctrl, (ctr_ctrl, ctype_dropreq))))
+    ) | (
+        in(io, (l_ctrl: bitstring, l_ctrl_mac: bitstring));
+        if l_ctrl_mac = ctrl_mac(k8, dom_acp1_ctrl, (ctr_ctrl, l_ctrl)) then
+        event CallerAcceptedGroupCtrl(cid, expected_lid, flag_05, th_c, l_ctrl)
+    ).
+
+let Group05Listener(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring, l_grp: groupid) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_05, nc: nonce, eph_c: point, c_grp: groupid));
+    let m1 = (expected_cid, flag_05, nc, eph_c, c_grp) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_05, nl, dh(g, y), l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    out(io, m2_full);
+
+    in(io, ((=expected_cid, =lid, =flag_05, =nc, =nl, =c_grp, =l_grp), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_05, nc, nl, c_grp, l_grp) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    let s_auth_key = hkdf_expand(master, lbl_ordinary, k_4, th_c) in
+    let wrap_l = hkdf_expand(master, lbl_ordinary, k_6, th_c) in
+    let k7 = hkdf_expand(master, lbl_ordinary, k_7, th_c) in
+    let k8 = hkdf_expand(master, lbl_ordinary, k_8, th_c) in
+
+    in(io, (km_c: bitstring, km_c_mac: bitstring, km_c_env_mac: bitstring));
+    if km_c_env_mac = ctrl_mac(k7, dom_acp1_ctrl, (ctr_km0, ctype_kmreq, km_c, km_c_mac)) then
+    if km_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_caller, km_c) then
+    new sek_l: key;
+    let km_l = aes_wrap(wrap_l, sek_l) in
+    let km_l_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmreq, role_listener, km_l) in
+    let kmrsp_c_mac = session_mac(s_auth_key, lbl_ordinary, dom_kmrsp, role_listener, km_c) in
+    out(io, (km_l, km_l_mac, kmrsp_c_mac,
+             ctrl_mac(k8, dom_acp1_ctrl, (ctr_km0, ctype_kmrsp, km_l, km_l_mac, kmrsp_c_mac))));
+    (
+        new floor: bitstring;
+        event ListenerCommittedMember(expected_cid, lid, flag_05, l_grp, th_c, floor);
+        out(io, (floor, ctrl_mac(k8, dom_acp1_ctrl, (ctr_commit_ack, ctype_commit_ack, l_grp, floor))))
+    ) | (
+        in(io, (c_ctrl: bitstring, c_ctrl_mac: bitstring));
+        if c_ctrl_mac = ctrl_mac(k7, dom_acp1_ctrl, (ctr_ctrl, c_ctrl)) then
+        event ListenerAcceptedGroupCtrl(expected_cid, lid, flag_05, th_c, c_ctrl)
+    ) | (
+        event ListenerSentGroupCtrl(expected_cid, lid, flag_05, th_c, ctype_keepalive);
+        out(io, (ctype_keepalive, ctrl_mac(k8, dom_acp1_ctrl, (ctr_ctrl, ctype_keepalive))))
+    ).
+
+process
+    new sk_caller: skey;
+    new sk_listener: skey;
+    new shared_passphrase: bitstring;
+    new c_grp: groupid;
+    new l_grp: groupid;
+    let vk_caller = vk(sk_caller) in
+    let vk_listener = vk(sk_listener) in
+    out(io, (vk_caller, vk_listener, c_grp, l_grp));
+    (
+        (!Group05Caller(sk_caller, vk_listener, shared_passphrase, c_grp))
+      | (!Group05Listener(sk_listener, vk_caller, shared_passphrase, l_grp))
+    )

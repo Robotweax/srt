@@ -1,0 +1,150 @@
+(* SPDX-License-Identifier: MIT *)
+(* Negative mutant for M2 public GROUP_BOUND same-principal JOIN enforcement:  *)
+(* Listener omits verified_key_id equality on public group JOIN, allowing      *)
+(* Bob (another validly pinned key sharing the relay passphrase) to join       *)
+(* Alice's committed public GROUP_BOUND group (RESULT ... is false.).          *)
+
+free io: channel.
+
+type scalar.
+type point.
+type skey.
+type vkey.
+type keyid.
+type key.
+type nonce.
+type label.
+type sigctx.
+type keynum.
+type flag.
+type groupid.
+
+const g: point [data].
+fun dh(point, scalar): point.
+equation forall a: scalar, b: scalar; dh(dh(g, a), b) = dh(dh(g, b), a).
+
+fun vk(skey): vkey.
+fun sha256_id(vkey): keyid.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(vk(sk), m, sign(sk, m)) = true.
+
+const lbl_ordinary: label [data].
+const ctx_ord_caller: sigctx [data].
+const ctx_ord_listener: sigctx [data].
+const k_1: keynum [data].
+const k_2: keynum [data].
+const k_3: keynum [data].
+const flag_05: flag [data].
+
+fun th_hash(label, bitstring): bitstring.
+fun hmac_extract_zero(point): key.
+fun hkdf_expand(key, label, keynum, bitstring): key.
+fun pbkdf2(bitstring, label, nonce, nonce): key.
+fun hmac_extract(key, key): key.
+fun confirm_tag(key, bitstring, bitstring): bitstring.
+
+table committed_public_groups(groupid, flag, keyid).
+
+event ListenerCommittedGroupCreate(groupid, flag, keyid).
+event ListenerCommittedGroupJoin(groupid, flag, keyid).
+
+(* Must evaluate to FALSE when verified_key_id is omitted on JOIN *)
+query l_grp: groupid, fl: flag, cid: keyid;
+    event(ListenerCommittedGroupJoin(l_grp, fl, cid))
+        ==> event(ListenerCommittedGroupCreate(l_grp, fl, cid)).
+
+let Group05Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring, c_grp: groupid) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_05, nc, dh(g, x), c_grp) in
+    out(io, m1);
+
+    in(io, ((=expected_lid, =flag_05, nl: nonce, eph_l: point, l_grp: groupid), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_05, nl, eph_l, l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_05, nc, nl, c_grp, l_grp) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let c_confirm_key = hkdf_expand(master, lbl_ordinary, k_3, th_c) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    out(io, (m3_core, sig_c, confirm_tag(c_confirm_key, sig_c, th_c))).
+
+let Group05ListenerCreate(sk_l: skey, vk_pin1: vkey, vk_pin2: vkey,
+                          passphrase: bitstring, l_grp: groupid) =
+    let lid = sha256_id(vk(sk_l)) in
+    in(io, m1: bitstring);
+    let (cid: keyid, =flag_05, nc: nonce, eph_c: point, c_grp: groupid) = m1 in
+    let peer_vk = (if cid = sha256_id(vk_pin1) then vk_pin1 else vk_pin2) in
+    if cid = sha256_id(vk_pin1) || cid = sha256_id(vk_pin2) then
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_05, nl, dh(g, y), l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    out(io, m2_full);
+    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
+    if m3_core = (cid, lid, flag_05, nc, nl, c_grp, l_grp) then
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(peer_vk, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerCommittedGroupCreate(l_grp, flag_05, cid);
+    insert committed_public_groups(l_grp, flag_05, cid).
+
+let Group05ListenerJoinBuggy(sk_l: skey, vk_pin1: vkey, vk_pin2: vkey,
+                             passphrase: bitstring, l_grp: groupid) =
+    let lid = sha256_id(vk(sk_l)) in
+    in(io, m1: bitstring);
+    let (cid: keyid, =flag_05, nc: nonce, eph_c: point, c_grp: groupid) = m1 in
+    let peer_vk = (if cid = sha256_id(vk_pin1) then vk_pin1 else vk_pin2) in
+    if cid = sha256_id(vk_pin1) || cid = sha256_id(vk_pin2) then
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_05, nl, dh(g, y), l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    out(io, m2_full);
+    in(io, (m3_core: bitstring, sig_c: bitstring, tag_c: bitstring));
+    if m3_core = (cid, lid, flag_05, nc, nl, c_grp, l_grp) then
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(peer_vk, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    (* BUG: ignores creator_cid when committing a joining member *)
+    get committed_public_groups(=l_grp, =flag_05, creator_cid) in
+    event ListenerCommittedGroupJoin(l_grp, flag_05, cid).
+
+process
+    new sk_alice: skey;
+    new sk_bob: skey;
+    new sk_listener: skey;
+    new shared_passphrase: bitstring;
+    new alice_c_grp: groupid;
+    new bob_c_grp: groupid;
+    new listener_grp: groupid;
+    let vk_alice = vk(sk_alice) in
+    let vk_bob = vk(sk_bob) in
+    let vk_listener = vk(sk_listener) in
+    out(io, (vk_alice, vk_bob, vk_listener, alice_c_grp, bob_c_grp, listener_grp));
+    (
+        (!Group05Caller(sk_alice, vk_listener, shared_passphrase, alice_c_grp))
+      | (!Group05Caller(sk_bob, vk_listener, shared_passphrase, bob_c_grp))
+      | (!Group05ListenerCreate(sk_listener, vk_alice, vk_bob, shared_passphrase, listener_grp))
+      | (!Group05ListenerJoinBuggy(sk_listener, vk_alice, vk_bob, shared_passphrase, listener_grp))
+    )

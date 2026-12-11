@@ -73,7 +73,13 @@ def compute(flags: int) -> list[tuple[str, bytes]]:
 
 
 def main() -> None:
-    for flags, label in ((0x00, "flags_0x00"), (0x01, "flags_0x01"), (0x03, "flags_0x03")):
+    for flags, label in (
+        (0x00, "flags_0x00"),
+        (0x01, "flags_0x01"),
+        (0x03, "flags_0x03"),
+        (0x05, "flags_0x05"),
+        (0x07, "flags_0x07"),
+    ):
         print(f"# {label}")
         for name, value in compute(flags):
             print(name, value.hex())

@@ -2596,10 +2596,17 @@ jobs:
             --model formal/peer_authentication_pfs.pv \
             --model formal/peer_authentication_passwordless_pfs.pv \
             --model formal/peer_authentication_weaksecret.pv \
+            --model formal/peer_authentication_m2_group_join.pv \
+            --model formal/peer_authentication_m2_group_bound.pv \
+            --model formal/peer_authentication_m2_group_passwordless.pv \
+            --model formal/peer_authentication_m2_group_pfs.pv \
             --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
             --mutant formal/mutants/m1_flag_strip_mutant.pv \
             --mutant formal/mutants/m1_flag_02_admission_mutant.pv \
             --mutant formal/mutants/m1_shared_control_key_mutant.pv \
+            --mutant formal/mutants/m2_group_join_missing_key_id_mutant.pv \
+            --mutant formal/mutants/m2_group_flag_04_admission_mutant.pv \
+            --mutant formal/mutants/m2_unauthenticated_commit_ack_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/peerauth-proverif.json"
       - name: Preserve formal verification evidence
         if: always()

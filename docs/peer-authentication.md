@@ -370,7 +370,7 @@ if duplicated. Every layout starts with the same 8-byte prefix:
 | 0 | 1 | Format version, 1 |
 | 1 | 1 | Message: 1 offer, 2 response, 3 confirmation |
 | 2 | 1 | Suite, 1 |
-| 3 | 1 | Flags: allowlist `{0x00, 0x01, 0x03}` (`0x01` = `ACP1_CONTROLS` default, `0x03` = `ACP1_CONTROLS \| PASSWORDLESS`, `0x00` = explicit `0.4.0` compat without `0x7f05` controls); `0x02` and `0x04..0xFF` fail decoding; `M1 == M2 == M3` exact match required |
+| 3 | 1 | Flags: allowlist `{0x00, 0x01, 0x03, 0x05, 0x07}` (`0x01` = `ACP1_CONTROLS` default, `0x03` = `ACP1_CONTROLS \| PASSWORDLESS`, `0x00` = explicit `0.4.0` compat without `0x7f05` controls, `0x05` = `GROUP_BOUND \| ACP1_CONTROLS`, `0x07` = `GROUP_BOUND \| PASSWORDLESS \| ACP1_CONTROLS`); `0x02`, `0x04`, `0x06`, and `0x08..0xFF` fail decoding; `M1 == M2 == M3` exact match required |
 | 4 | 1 | Cipher mode: 2, AES-GCM; every other value fails decoding in version 1 |
 | 5 | 1 | Traffic key length in bytes: 16, 24 or 32; an offer may carry 0 for no preference |
 | 6 | 2 | Reserved, zero |
@@ -418,10 +418,10 @@ keeps its meaning and is covered by the transcript; a value that contradicts
 the prefix fails setup.
 
 Under REQUIRED, a wrong size for the message type, an unknown version, suite or
-message value, any `Flags` value outside `{0x00, 0x01, 0x03}`, nonzero reserved
+message value, any `Flags` value outside `{0x00, 0x01, 0x03, 0x05, 0x07}`, nonzero reserved
 bytes, an all-zero nonce, an invalid public key, a duplicate record or a missing
 CONFIG bit fail decoding. `M1`, `M2`, and `M3` must carry identical `Flags`
-matching the socket's configured mode and `ACP1_CONTROLS` setting.
+matching the socket's configured mode, group-bound state, and `ACP1_CONTROLS` setting.
 
 A build with the option parses the record whatever the socket's policy is, so
 policy OFF there is not the same as a build without the option:
@@ -1028,10 +1028,52 @@ flags across M1, M2 and M3.
 | Default `HYBRID_PSK` | `0x01` | ACP1 authenticates post-proof runtime controls, including SHUTDOWN, ACK, NAK and DROPREQ. |
 | Explicit `PASSWORDLESS` | `0x03` | ACP1 provides the same runtime-control protection. The listener's provisional child must have exactly one pinned key. |
 | Explicit 0.4.0 compatibility in `HYBRID_PSK` | `0x00` | Both endpoints set `SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1`. The listener sets it in the callback on a provisional child with exactly one pinned key. Key-material controls and FEC parity stay authenticated. Ordinary runtime controls have no ACP1 envelope. |
+| Public group `HYBRID_PSK` (`GROUP_BOUND`) | `0x05` | Broadcast and Backup groups with mandatory ACP1 runtime-control authentication (`0x04` without ACP1 is forbidden). |
+| Public group `PASSWORDLESS` (`GROUP_BOUND`) | `0x07` | Broadcast and Backup groups without a passphrase and with mandatory ACP1 runtime-control authentication (`0x06` without ACP1 is forbidden). The listener's provisional child must have exactly one pinned key. |
 
 With ACP1 active, PEERAUTH derives both `0x7f05` control MAC keys from
 `master` as `key(7)` and `key(8)`. The ACP1 envelope, counters and replay
 window are unchanged.
+
+## Public authenticated connection groups (`GROUP_BOUND`)
+
+Broadcast (`SRT_GTYPE_BROADCAST`) and Backup (`SRT_GTYPE_BACKUP`) connection
+groups support `PEERAUTH + ACP1` via `Flags = 0x05` (`group_hybrid_psk`) and
+`Flags = 0x07` (`group_passwordless`). `COMPAT_NO_ACP1` (`0x04` / `0x06`) is
+forbidden on group handles.
+
+- **Configuration and mixed listeners:** `SRTO_ROBOTWEAX_PEERAUTH_POLICY`,
+  `KEY`, `TRUSTED`, and `MODE` can be configured directly on group handles (and
+  inherited by members created via `srt_connect_group()`). A listener configured
+  with `SRTO_GROUPCONNECT=1` accepts authenticated `GROUP_BOUND` group members
+  alongside unicast connections according to the listener callback's policy.
+- **Same-principal JOIN enforcement:** When the first authenticated member
+  creates a listener group mirror, the group binds the member's verified
+  32-byte `verified_key_id`. Every subsequent joining member on that listener
+  group must authenticate with the identical `verified_key_id`; otherwise join
+  admission fails closed before publication.
+- **Crypto and Backup replay bounds (Gate 1):**
+  - `GROUP_BOUND` connections enforce a minimum key-refresh rate of `2^20`
+    packets (`1,048,576`, with `0` resolving to the `2^24` default) and the same
+    `<= 2^24` directional KEK wrap/unwrap accounting rule as unicast connections.
+  - Pre-ACK traffic on a single key is capped at 128 sequence positions across
+    both single-packet sends and idle sequence jumps.
+  - GCM authentication-failure counters persist across key history and
+    restoration, and retired-key tombstones cap at 1,024 entries before failing
+    closed.
+  - Backup replay retirement advances strictly from authenticated receiver ACKs
+    (recording sender-dropped ranges explicitly so DROPREQ-advanced ACKs are
+    classified as loss rather than confirmed delivery).
+- **Deferred listener admission and authenticated commit-ACK:** Listeners may
+  defer committing an authenticated `GROUP_BOUND` member through the versioned
+  public C API (`robotweax_srt_group_admission_*_v1` in `include/srt/srt.h`,
+  returning `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication
+  is compiled out). A held `Prepared` member emits authenticated `KEEPALIVE`
+  controls without publishing media until the application commits or cancels it
+  before its ticket deadline. On commit, the listener retries a `0x7f05`-authenticated
+  Full ACK carrying the committed group floor until the caller confirms it, and
+  the caller fails the member closed if commit confirmation does not arrive
+  within its configured commit timeout (`SRTO_CONNTIMEO`).
 
 ## Implemented version 1 decisions
 
@@ -1057,15 +1099,16 @@ window are unchanged.
 
 Deferred work includes IF_OFFERED policy, hardware-key callbacks and
 key-management helpers, connection-lifetime wrapping-key renewal,
-additional crypto backends, and groups/rendezvous/multicast. Admission weighting,
+additional crypto backends, and rendezvous/multicast. Admission weighting,
 precomputed shares and portable cost measurements still need evaluation;
 bounded-queue tests are not a throughput benchmark. These are not prerequisites
-for the current experimental caller/listener scope.
+for the current experimental caller/listener and Broadcast/Backup group scope.
 
 ## Qualification and provenance ([issue #190](https://github.com/Robotweax/transport/issues/190))
 
 Rather than blocking indefinitely on an external third-party human audit,
-qualification of this profile and its AG1 Backup-group extension relies on
+qualification of this profile, its public `GROUP_BOUND` Broadcast/Backup
+extension, and its AG1 Backup-group extension relies on
 reproducible, CI-enforced formal and implementation evidence paired with
 explicit provenance disclosure:
 
@@ -1075,12 +1118,19 @@ explicit provenance disclosure:
    `formal/peer_authentication_acp1.pv`,
    `formal/peer_authentication_passwordless.pv`,
    `formal/peer_authentication_pfs.pv`,
-   `formal/peer_authentication_passwordless_pfs.pv`, and
-   `formal/peer_authentication_weaksecret.pv` (paired with negative
+   `formal/peer_authentication_passwordless_pfs.pv`,
+   `formal/peer_authentication_weaksecret.pv`,
+   `formal/peer_authentication_m2_group_join.pv`,
+   `formal/peer_authentication_m2_group_bound.pv`,
+   `formal/peer_authentication_m2_group_passwordless.pv`, and
+   `formal/peer_authentication_m2_group_pfs.pv` (paired with negative
    non-vacuity mutants `formal/mutants/ag1_join_missing_key_id_mutant.pv`,
    `formal/mutants/m1_flag_strip_mutant.pv`,
-   `formal/mutants/m1_flag_02_admission_mutant.pv`, and
-   `formal/mutants/m1_shared_control_key_mutant.pv`) verify under an active
+   `formal/mutants/m1_flag_02_admission_mutant.pv`,
+   `formal/mutants/m1_shared_control_key_mutant.pv`,
+   `formal/mutants/m2_group_join_missing_key_id_mutant.pv`,
+   `formal/mutants/m2_group_flag_04_admission_mutant.pv`, and
+   `formal/mutants/m2_unauthenticated_commit_ack_mutant.pv`) verify under an active
    Dolev-Yao adversary:
    - soundness of the reversed two-stage `ECDHE -> PSK` key schedule and
      explicit zero-IKM `PASSWORDLESS` mode;
@@ -1089,16 +1139,19 @@ explicit provenance disclosure:
    - deferred listener passphrase confirmation through the initial authenticated
      `0x7f03`/`0x7f04` key exchange before caller publication;
    - exact `Flags` agreement across `M1..M3` (flag/mode downgrade immunity),
-     rejection of disallowed `Flags = 0x02`, and bidirectional `0x7f05` runtime
-     control authenticity with directional separation between `key(7)` and
-     `key(8)`;
+     rejection of disallowed `Flags` (`0x02`, `0x04`, `0x06`), and bidirectional
+     `0x7f05` runtime control authenticity with directional separation between
+     `key(7)` and `key(8)`;
    - `phase 1` Perfect Forward Secrecy of directional `AES-GCM` keys under
      simultaneous compromise of both long-term ECDSA scalars and the passphrase
-     in `HYBRID_PSK`, `PASSWORDLESS`, and `AG1`;
+     in `HYBRID_PSK`, `PASSWORDLESS`, `GROUP_BOUND` (`0x05`/`0x07`), and `AG1`;
    - full domain separation between ordinary `PEERAUTH` (`0x7f16`) and `AG1`
      (`0x7f17`) across transcripts, ECDSA contexts, `HKDF`/`PBKDF2` labels, and
-     runtime KM/FEC MACs; and
-   - same-principal `verified_key_id` enforcement on AG1 `JOIN`.
+     runtime KM/FEC MACs;
+   - same-principal `verified_key_id` enforcement on both AG1 `JOIN` and public
+     `GROUP_BOUND` `JOIN`; and
+   - `key(8)`-authenticated `0x7f05` commit-ACK gating the deferred `Prepared`
+     to `Committed` transition on public `GROUP_BOUND` members.
 2. **C++20 implementation and mutation qualification**: Verified via NIST /
    RFC 6979 / RFC 5869 / `PV-1` known-answer vectors, `KeyLifetimeMutant`
    negative mutation suites, `LibFuzzer` (`fuzz_peer_authentication`),
