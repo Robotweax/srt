@@ -24,6 +24,8 @@ git clone --quiet --depth 1 --filter=blob:none --sparse --branch "$ports_branch"
 git -C /usr/ports sparse-checkout set Mk Keywords Templates
 mkdir -p /usr/ports/net /usr/ports/distfiles
 cp -R "$work/packaging/freebsd/net/robotweax-srt" /usr/ports/net/robotweax-srt
+# portlint -C requires the port files to be tracked, as in a ports commit.
+git -C /usr/ports add --sparse net/robotweax-srt
 
 cd /usr/ports/net/robotweax-srt
 # What ports reviewers run first; FATAL findings fail the job.
