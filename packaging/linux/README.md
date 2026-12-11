@@ -46,6 +46,12 @@ release and never creates one. Release asset names replace `~` with `.`; the
 version inside each package is unchanged. These files are unsigned; an apt or
 dnf repository with a signing key is a separate decision.
 
+If an upload stops partway through, rerun the failed **Attach packages to draft
+release** job in the original workflow run while its artifact is retained. The
+job downloads the exact qualified package bundle from that run, verifies its
+checksums, and uploads any missing assets after checking the digests of assets
+already on the draft.
+
 To repeat the CI test on a Docker host, download the pinned archive, verify
 the SHA-256 above, and mount it as `/source.tar.gz`, this repository as
 `/work:ro`, and an empty output directory as `/out`:
