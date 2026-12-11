@@ -1,0 +1,44 @@
+# FreeBSD port prototype
+
+`net/robotweax-srt` is a FreeBSD port of the immutable Robotweax Transport 0.4.0
+source revision `31c0293bb99a0a25e6ff5ee3a71ed259913b56ab`. `distinfo` pins the
+same archive SHA-256 and size as `../source-0.4.0.json`.
+
+The port installs the namespaced layout below `/usr/local`: headers in
+`include/robotweax-srt`, `librobotweax-srt.so.0.4`, the `RobotweaxSRT` CMake
+package and `libdata/pkgconfig/robotweax-srt.pc`. A `post-patch` step moves the
+pkg-config file from `lib/pkgconfig` to `libdata/pkgconfig` as hier(7) requires;
+the relative path keeps the `${pcfiledir}`-based prefix correct. It uses base
+OpenSSL (`USES=ssl`) and installs alongside `net/srt` without touching its files.
+
+## CI qualification
+
+The `freebsd_package` job in `.github/workflows/packaging.yml` boots FreeBSD
+14.5 and 15.1 amd64 guests with `vmactions/freebsd-vm` under KVM on a Linux
+runner and runs `qualify-freebsd.sh`. The script:
+
+1. verifies the archive SHA-256 and installs `cmake-core`, `ninja`, `pkgconf`
+   and `git-lite` from binary packages;
+2. takes a sparse checkout of the ports framework (`Mk`, `Keywords`,
+   `Templates`) from the quarterly branch named by `PORTS_BRANCH`
+   (default `2026Q4`) and copies this port into it;
+3. places the pinned archive in `distfiles`, then runs `checksum`, `stage`,
+   `stage-qa`, `check-plist` and `package`;
+4. installs the package, checks pkg-config metadata, builds and runs the
+   consumers in `../tests`, installs Haivision's `srt` package, reruns the
+   consumers, removes Robotweax and reruns the Haivision consumer.
+
+The package is retained as `robotweax-srt-0.4.0-freebsd<major>-amd64.pkg` and
+installs with `pkg add`.
+
+## Before publication
+
+This is a prototype, not a port in the FreeBSD ports tree, and no FreeBSD
+package repository is published. Before submitting it to FreeBSD Bugzilla:
+
+- set `MAINTAINER` to the address that will answer port bug reports (it is
+  `ports@FreeBSD.org`, meaning unmaintained, until then);
+- run `portlint -AC` and a clean `poudriere testport` on every supported release
+  and architecture; CI covers amd64 only;
+- after each release, update `DISTVERSION`, `GH_TAGNAME`, `distinfo` and
+  `pkg-plist` (the ABI file name changes with the version).
