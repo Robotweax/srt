@@ -129,6 +129,7 @@ struct GroupIoMember {
     std::shared_ptr<ConnectionRuntime> runtime {};
     std::shared_ptr<GroupReceiveRetention> retained {};
     std::int32_t maximum_payload_size = 0;
+    std::int32_t effective_maximum_payload_size = 0;
     bool message_api = true;
     bool tsbpd_mode = true;
     bool terminal = false;
@@ -185,6 +186,9 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
 #endif
         result.reserve(group->members.size());
         for (const auto& member : group->members) {
+            if (member.deferred_pending) {
+                continue;
+            }
             GroupIoMember identity;
             identity.id = member.public_data.id;
             identity.generation = member.generation;
@@ -240,6 +244,8 @@ GroupReadVersion group_read_version_locked(const GroupRecord& group) noexcept
             }
             member.maximum_payload_size =
                 socket->public_options.maximum_payload_size;
+            member.effective_maximum_payload_size = static_cast<std::int32_t>(
+                member.runtime->effective_maximum_payload_size());
             member.message_api = socket->public_options.message_api;
             member.tsbpd_mode = socket->public_options.tsbpd_mode;
             member.terminal = socket->state == SRTS_BROKEN;
@@ -1921,11 +1927,21 @@ int send_group_message_implementation(
     const char* buffer, int length,
     SRT_MSGCTRL* control)
 {
-    if (buffer == nullptr || length <= 0) {
-        return fail(SRT_EINVPARAM);
-    }
     if (group == nullptr) {
         return fail(SRT_EINVSOCK);
+    }
+    if (length == 0) {
+        bool group_bound = false;
+        {
+            std::lock_guard lock(group->mutex);
+            group_bound = group->group_bound_peer_auth;
+        }
+        if (group_bound) {
+            return fail(SRT_EINVALMSGAPI);
+        }
+    }
+    if (buffer == nullptr || length <= 0) {
+        return fail(SRT_EINVPARAM);
     }
     SRT_MSGCTRL local_control = control == nullptr
         ? srt_msgctrl_default : *control;
@@ -1953,6 +1969,7 @@ int send_group_message_implementation(
     std::int32_t timeout = -1;
     std::uint64_t generation = 0;
     SRT_GROUP_TYPE group_type = SRT_GTYPE_UNDEFINED;
+    bool group_bound_peer_auth = false;
     bool dispatch_sender = false;
     IpEndpoint dispatch_destination {};
     std::shared_ptr<DispatchTransmitState> dispatch_transmit;
@@ -1981,6 +1998,7 @@ int send_group_message_implementation(
             return fail(SRT_ECONNLOST);
         }
         group_type = group->type;
+        group_bound_peer_auth = group->group_bound_peer_auth;
         blocking = group->send_synchronous;
         timeout = group->send_timeout_milliseconds;
         generation = group->generation;
@@ -2250,9 +2268,12 @@ int send_group_message_implementation(
                 members.view(), group, SequenceNumber {first_sequence});
         }
         if (std::any_of(members.begin(), members.end(),
-                [length](const GroupIoMember& member) {
+                [length, group_bound_peer_auth](const GroupIoMember& member) {
+                    const std::int32_t limit = group_bound_peer_auth
+                        ? member.effective_maximum_payload_size
+                        : member.maximum_payload_size;
                     return !member.message_api || !member.tsbpd_mode
-                        || length > member.maximum_payload_size;
+                        || limit <= 0 || length > limit;
                 })) {
             return fail(SRT_EINVALMSGAPI);
         }
@@ -2437,6 +2458,8 @@ int send_group_message_implementation(
                 prune_backup_member_ack_tracking(
                     members.view(), group, group_bound_evicted_prune_position);
             }
+            GroupIoSnapshotBuffer<SRTSOCKET> members_to_close;
+            members_to_close.reserve_deferred(failed_members.size());
             for (const auto& failure : failed_members) {
                 const bool failed_probe =
                     group_type == SRT_GTYPE_BACKUP
@@ -2475,7 +2498,24 @@ int send_group_message_implementation(
                 GroupRegistry::note_io_result(*group, generation,
                     failure.member.id, failure.member.generation,
                     SRT_GST_BROKEN, result_error(failure.result, true));
-                SocketRegistry::instance().close_failed(failure.member.id);
+                {
+                    std::lock_guard lock(group->mutex);
+                    if (group->active_send_member == failure.member.id
+                        && group->active_send_generation
+                            == failure.member.generation) {
+                        ++group->send_authority_revision;
+                        group->active_send_observed_since_microseconds = 0;
+                        group->active_send_member = SRT_INVALID_SOCK;
+                        group->active_send_generation = 0;
+                        group->active_send_since_microseconds = 0;
+                    }
+                    if (group->probe_send_member == failure.member.id
+                        && group->probe_send_generation
+                            == failure.member.generation) {
+                        clear_backup_probe(*group);
+                    }
+                }
+                members_to_close.push_back(failure.member.id);
             }
             if (group_type == SRT_GTYPE_BACKUP) {
                 const auto selected =
@@ -2546,11 +2586,17 @@ int send_group_message_implementation(
                 control->pktseq = static_cast<std::int32_t>(first_sequence);
                 control->msgno = static_cast<std::int32_t>(message_number);
             }
+            io_lock.unlock();
+            for (const SRTSOCKET failed_id : members_to_close) {
+                SocketRegistry::instance().close_failed(failed_id);
+            }
             fill_group_data(group, control,
                 requested_data, requested_capacity, true);
             return length;
         }
         if (group_type == SRT_GTYPE_BROADCAST || dispatch_sender) {
+            GroupIoSnapshotBuffer<SRTSOCKET> members_to_close;
+            members_to_close.reserve_deferred(failed_members.size());
             for (const auto& failure : failed_members) {
                 if (failure.result.status == MessageIoStatus::would_block) {
                     GroupRegistry::note_io_result(*group, generation,
@@ -2561,7 +2607,14 @@ int send_group_message_implementation(
                 GroupRegistry::note_io_result(*group, generation,
                     failure.member.id, failure.member.generation,
                     SRT_GST_BROKEN, result_error(failure.result, true));
-                SocketRegistry::instance().close_failed(failure.member.id);
+                members_to_close.push_back(failure.member.id);
+            }
+            if (!members_to_close.empty()) {
+                io_lock.unlock();
+                for (const SRTSOCKET failed_id : members_to_close) {
+                    SocketRegistry::instance().close_failed(failed_id);
+                }
+                io_lock.lock();
             }
             // A failed path does not turn congestion on the surviving paths
             // into a terminal group error. Retire it once, then wait for those

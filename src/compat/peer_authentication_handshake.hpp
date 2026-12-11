@@ -79,7 +79,21 @@ public:
         std::optional<Time> timestamp_origin = std::nullopt,
         std::optional<peer_authentication::Ag1Binding> ag1 = std::nullopt,
         peer_authentication::Admission::Ag1Mode mode =
-            peer_authentication::Admission::Ag1Mode::proof_only_join) noexcept;
+            peer_authentication::Admission::Ag1Mode::proof_only_join,
+        bool group_bound = false, bool defer_publication = false) noexcept;
+    [[nodiscard]] bool group_bound() const noexcept
+    {
+        return group_bound_;
+    }
+    [[nodiscard]] bool defer_publication() const noexcept
+    {
+        return defer_publication_;
+    }
+    [[nodiscard]] const KeyMaterialBuffer&
+    initial_peer_key_request() const noexcept
+    {
+        return admission_.initial_peer_key_request();
+    }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     struct PreparedProof {
         peer_authentication::Digest key_id {};
@@ -180,6 +194,8 @@ private:
     bool caller_;
     const std::optional<peer_authentication::Ag1Binding> ag1_;
     const peer_authentication::Admission::Ag1Mode ag1_mode_;
+    const bool group_bound_ = false;
+    const bool defer_publication_ = false;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     PreparedProof live_proof_ {};
 #endif

@@ -140,6 +140,7 @@ template <typename Value>
         || option == SRTO_ROBOTWEAX_PEERAUTH_MAX_SETUP_PER_IP
         || option == SRTO_ROBOTWEAX_PEERAUTH_MODE
         || option == SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1
+        || option == SRTO_ROBOTWEAX_GROUP_COMMIT_TIMEOUT
 #endif
         || option == SRTO_ROBOTWEAX_ACP1_REQUIRED
         || option == SRTO_ROBOTWEAX_MCAST_GROUP
@@ -740,6 +741,13 @@ int get_socket_option(
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
         return write_value(value, value_size,
             socket.native_options.peer_authentication_compat_no_acp1());
+#else
+        return unsupported_option();
+#endif
+    case SRTO_ROBOTWEAX_GROUP_COMMIT_TIMEOUT:
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        return write_value(
+            value, value_size, options.group_commit_timeout_milliseconds);
 #else
         return unsupported_option();
 #endif
@@ -1538,7 +1546,7 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             return invalid_parameter();
         bool parsed = false;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
-        if (socket.native_options.peer_authentication_required()
+        if (socket.native_options.peer_authentication_compat_no_acp1()
             && (!read_boolean(value, value_size, parsed) || parsed))
             return invalid_parameter();
 #endif
@@ -1628,6 +1636,9 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             || (parsed
                 && (options.rendezvous
                     || socket.native_options.experimental_acp1()
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                    || socket.native_options.peer_authentication_required()
+#endif
                     || options.transmission_type != SRTT_LIVE
                     || (socket.group_id != SRT_INVALID_SOCK
                         && socket.group_type
@@ -1655,7 +1666,12 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
     case SRTO_ROBOTWEAX_MCAST_GROUP:
     case SRTO_ROBOTWEAX_MCAST_IFACE: {
         const bool group = option == SRTO_ROBOTWEAX_MCAST_GROUP;
-        if (group && options.npd_policy != ROBOTWEAX_SRT_EXTENSION_OFF)
+        if (group
+            && (options.npd_policy != ROBOTWEAX_SRT_EXTENSION_OFF
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                || socket.native_options.peer_authentication_required()
+#endif
+                    ))
             return invalid_parameter();
         IpEndpoint endpoint;
         // The independent-source profile freezes its network options at
@@ -1838,10 +1854,14 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
             return unsupported_option();
         if (option == SRTO_ROBOTWEAX_PEERAUTH_POLICY) {
             std::int32_t parsed = 0;
+            const bool multicast_conflict =
+                socket.group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+                || socket.incoming_group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+                || options.multicast_group_set || options.multicast_independent
+                || options.multicast_source_set
+                || options.multicast_coordinated;
             if (!read_value(value, value_size, parsed)
-                || (parsed != 0
-                    && (options.group_connect
-                        || socket.group_id != SRT_INVALID_SOCK)))
+                || (parsed != 0 && multicast_conflict))
                 return invalid_parameter();
             if (set_native(socket.native_options,
                     SocketOption::peer_authentication_policy, parsed)
@@ -1872,8 +1892,12 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
         if (socket.state == SRTS_CLOSING || socket.state == SRTS_CLOSED)
             return unsupported_option();
         std::int32_t parsed = 0;
-        if (!read_value(value, value_size, parsed) || options.group_connect
-            || socket.group_id != SRT_INVALID_SOCK)
+        const bool multicast_conflict =
+            socket.group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+            || socket.incoming_group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+            || options.multicast_group_set || options.multicast_independent
+            || options.multicast_source_set || options.multicast_coordinated;
+        if (!read_value(value, value_size, parsed) || multicast_conflict)
             return invalid_parameter();
         return set_native(socket.native_options,
             SocketOption::peer_authentication_mode, parsed);
@@ -1886,13 +1910,29 @@ static int set_socket_option_value(SocketRecord& socket, SRT_SOCKOPT option,
         if (socket.state == SRTS_CLOSING || socket.state == SRTS_CLOSED)
             return unsupported_option();
         bool parsed = false;
+        const bool group_conflict = socket.group_id != SRT_INVALID_SOCK
+            || socket.incoming_group_type != SRT_GTYPE_UNDEFINED
+            || (options.group_connect && !socket.listen_callback_active);
         if (!read_boolean(value, value_size, parsed)
-            || (parsed
-                && (options.group_connect
-                    || socket.group_id != SRT_INVALID_SOCK)))
+            || (parsed && group_conflict))
             return invalid_parameter();
         return set_native(socket.native_options,
             SocketOption::peer_authentication_compat_no_acp1, parsed ? 1 : 0);
+#else
+        return unsupported_option();
+#endif
+    }
+    case SRTO_ROBOTWEAX_GROUP_COMMIT_TIMEOUT: {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (socket.state == SRTS_CLOSING || socket.state == SRTS_CLOSED)
+            return unsupported_option();
+        std::int32_t parsed = 0;
+        if (socket.group_type == ROBOTWEAX_SRT_GTYPE_MULTICAST
+            || !read_value(value, value_size, parsed) || parsed < 1'000
+            || parsed > 30'000)
+            return invalid_parameter();
+        options.group_commit_timeout_milliseconds = parsed;
+        return 0;
 #else
         return unsupported_option();
 #endif

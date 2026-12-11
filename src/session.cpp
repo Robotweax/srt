@@ -1396,6 +1396,56 @@ ReliabilitySession::make_staged_receive_acknowledgement(
     return action;
 }
 
+SequenceNumber
+ReliabilitySession::receive_acknowledgement_sequence() const noexcept
+{
+    return limit_member_ack(receive_buffer_.next_ack_sequence());
+}
+
+ReliabilityAction ReliabilitySession::make_group_commit_acknowledgement(
+    SequenceNumber committed_receive_floor,
+    std::uint64_t now_microseconds) noexcept
+{
+    (void)discard_received_before(committed_receive_floor, now_microseconds);
+    if (member_receive_horizon_.has_value()
+        && committed_receive_floor.distance_from(
+               member_receive_horizon_->next())
+            > 0) {
+        member_receive_horizon_ =
+            committed_receive_floor.advanced(SequenceNumber::mask);
+    }
+    SequenceNumber advertised_floor =
+        limit_member_ack(receive_buffer_.next_ack_sequence());
+    if (advertised_floor.distance_from(committed_receive_floor) < 0) {
+        advertised_floor = committed_receive_floor;
+    }
+    Acknowledgement acknowledgement;
+    acknowledgement.kind = AcknowledgementKind::full;
+    acknowledgement.next_sequence = advertised_floor;
+    acknowledgement.round_trip_time_microseconds = rtt_.smoothed_microseconds();
+    acknowledgement.round_trip_time_variance_microseconds =
+        rtt_.variation_microseconds();
+    acknowledgement.available_receive_buffer_packets =
+        current_advertised_receive_window();
+    const auto rates = arrival_rate_estimator_.rates();
+    if (rates.valid) {
+        acknowledgement.receive_rate_packets_per_second =
+            rates.packets_per_second;
+        acknowledgement.receive_rate_bytes_per_second = rates.bytes_per_second;
+        acknowledgement.estimated_link_capacity_packets_per_second =
+            rates.link_capacity_packets_per_second;
+        acknowledgement.has_rate_metrics = true;
+    }
+    acknowledgement.acknowledgement_number = acknowledgement_numbers_.take();
+    record_full_acknowledgement_window(acknowledgement.acknowledgement_number,
+        acknowledgement.available_receive_buffer_packets, false,
+        now_microseconds, advertised_floor);
+    return {
+        .kind = ReliabilityActionKind::acknowledgement,
+        .acknowledgement = acknowledgement,
+    };
+}
+
 ROBOTWEAX_SRT_NOINLINE void
 ReliabilitySession::receive_negative_acknowledgement(
     std::span<const std::byte> payload, std::uint64_t now_microseconds,

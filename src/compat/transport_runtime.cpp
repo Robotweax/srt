@@ -9,6 +9,9 @@
 #include "robotweax/srt/codec.hpp"
 #include "compat/readiness.hpp"
 #include "compat/group_registry.hpp"
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+#include "compat/group_prepared_admission.hpp"
+#endif
 #include "compat/message_io.hpp"
 #include "compat/runtime_scheduler_service.hpp"
 #include "compat/runtime_work_executor_service.hpp"
@@ -2213,6 +2216,8 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     , fec_packet_context_for_testing_(
           configuration.fec_packet_context_for_testing)
     , peer_flow_window_ceiling_(effective_peer_flow_window(configuration))
+    , effective_application_payload_size_(
+          effective_application_payload_size(configuration))
     , flow_window_packets_(peer_flow_window_ceiling_)
 {
     if (crypto_ != nullptr)
@@ -2481,6 +2486,35 @@ ConnectionRuntime::ConnectionRuntime(Configuration configuration)
     statistics_.update_reorder_state(
         session_.reorder_distance_packets(),
         session_.reorder_tolerance_packets());
+    if (configuration.group_bound_peer_auth) {
+        group_bound_peer_auth_ = true;
+        backup_group_ = configuration.group;
+        backup_member_id_ = configuration.group_member_id;
+        backup_member_generation_ = configuration.group_member_generation;
+        session_.enable_group_ack_tracking();
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        group_bound_caller_ = configuration.group_bound_caller;
+        prepared_group_member_ = std::move(configuration.prepared_group_member);
+        initial_peer_key_request_ = configuration.initial_peer_key_request;
+        if (group_bound_caller_) {
+            caller_committed_ = false;
+            if (crypto_ != nullptr && crypto_->enabled()
+                && crypto_->anchor_group_bound_pre_ack(0U) != Error::none) {
+                break_locked(0);
+            }
+            const std::uint64_t timeout_us =
+                static_cast<std::uint64_t>(std::clamp<std::int32_t>(
+                    configuration.group_commit_timeout_milliseconds, 1'000,
+                    30'000))
+                * 1'000U;
+            group_commit_deadline_us_ = now_microseconds() + timeout_us;
+        } else {
+            caller_committed_ = true;
+        }
+#else
+        caller_committed_ = !configuration.group_bound_caller;
+#endif
+    }
 }
 
 ConnectionRuntime::~ConnectionRuntime()
@@ -2822,6 +2856,9 @@ MessageIoResult ConnectionRuntime::skip_group_sequences(
 MessageIoResult ConnectionRuntime::retire_group_prefix(
     SequenceNumber confirmed_sequence) noexcept
 {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
+#endif
     std::unique_lock lock(mutex_);
     if (locally_closed_) {
         return {.status = MessageIoStatus::local_closed};
@@ -2833,12 +2870,45 @@ MessageIoResult ConnectionRuntime::retire_group_prefix(
         return {
             .status = MessageIoStatus::broken, .system_error = system_error_};
     }
+    const std::int32_t advance = confirmed_sequence.distance_from(
+        session_.send_buffer().next_sequence());
+    if (advance > 0 && group_bound_peer_auth_ && crypto_ != nullptr
+        && crypto_->enabled() && !crypto_->has_shared_transmit_schedule()) {
+        const std::uint64_t target_position =
+            session_.send_buffer().next_sequence_position()
+            + static_cast<std::uint64_t>(advance);
+        if (!crypto_->can_skip_to_position(target_position)) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            note_group_prepared_end_locked(
+                ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT);
+#endif
+            notify_idle_expiry_locked(now_microseconds());
+            break_locked(0);
+            return {.status = MessageIoStatus::broken};
+        }
+    }
     const auto retired = session_.retire_group_prefix(confirmed_sequence);
     if (retired == Error::buffer_too_small) {
         return {.status = MessageIoStatus::would_block};
     }
     if (retired != Error::none) {
         return {.status = MessageIoStatus::invalid_state};
+    }
+    if (advance > 0 && group_bound_peer_auth_ && crypto_ != nullptr
+        && crypto_->enabled() && !crypto_->has_shared_transmit_schedule()) {
+        const std::uint64_t position =
+            session_.send_buffer().next_sequence_position();
+        const std::uint64_t now = now_microseconds();
+        observe_key_sequence_position(position, now);
+        if (crypto_->note_idle_sequence_skip(position) != Error::none) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            note_group_prepared_end_locked(
+                ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT);
+#endif
+            notify_idle_expiry_locked(now);
+            break_locked(0);
+            return {.status = MessageIoStatus::broken};
+        }
     }
     lock.unlock();
     notify_channel_send_work();
@@ -2850,6 +2920,9 @@ MessageIoResult ConnectionRuntime::retire_group_prefix(
 void ConnectionRuntime::sync_backup_standby(
     SequenceNumber confirmed_sequence) noexcept
 {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
+#endif
     std::unique_lock lock(mutex_);
     if (locally_closed_ || peer_closed_ || broken_) {
         return;
@@ -2881,6 +2954,21 @@ void ConnectionRuntime::sync_backup_standby(
     if (static_cast<std::uint32_t>(lag) < watermark) {
         return;
     }
+    if (group_bound_peer_auth_ && crypto_ != nullptr && crypto_->enabled()
+        && !crypto_->has_shared_transmit_schedule()) {
+        const std::uint64_t target_position =
+            session_.send_buffer().next_sequence_position()
+            + static_cast<std::uint64_t>(lag);
+        if (!crypto_->can_skip_to_position(target_position)) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            note_group_prepared_end_locked(
+                ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT);
+#endif
+            notify_idle_expiry_locked(now_microseconds());
+            break_locked(0);
+            return;
+        }
+    }
     const Error retired = session_.retire_group_prefix(confirmed_sequence);
     if (retired == Error::buffer_too_small) {
         lock.unlock();
@@ -2894,8 +2982,16 @@ void ConnectionRuntime::sync_backup_standby(
         && !crypto_->has_shared_transmit_schedule()) {
         const std::uint64_t position =
             session_.send_buffer().next_sequence_position();
-        observe_key_sequence_position(position, now_microseconds());
+        const std::uint64_t now = now_microseconds();
+        observe_key_sequence_position(position, now);
         if (crypto_->note_idle_sequence_skip(position) != Error::none) {
+            if (group_bound_peer_auth_) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                note_group_prepared_end_locked(
+                    ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT);
+#endif
+                notify_idle_expiry_locked(now);
+            }
             break_locked(0);
             return;
         }
@@ -4399,6 +4495,21 @@ bool ConnectionRuntime::send_actions(
                     {.kind = DatagramKind::control, .control = *type}, now)) {
                 return false;
             }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            if (commit_ack_pending_
+                && action.kind == ReliabilityActionKind::acknowledgement
+                && action.acknowledgement.kind == AcknowledgementKind::full
+                && action.acknowledgement.acknowledgement_number != 0U) {
+                commit_ack_last_number_ =
+                    action.acknowledgement.acknowledgement_number;
+                if (action.acknowledgement.next_sequence.distance_from(
+                        listener_committed_floor_)
+                    > 0) {
+                    listener_committed_floor_ =
+                        action.acknowledgement.next_sequence;
+                }
+            }
+#endif
             losses = losses.subspan(count);
         } while (!losses.empty());
     }
@@ -5226,6 +5337,13 @@ bool ConnectionRuntime::service_key_rotation(
     const std::uint64_t retry_interval_microseconds =
         cached_key_retry_interval_;
     if (crypto_->prepare_rotation() != Error::none) {
+        if (group_bound_peer_auth_) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            note_group_prepared_end_locked(
+                ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT);
+#endif
+            notify_idle_expiry_locked(now);
+        }
         break_locked(0);
         return false;
     }
@@ -5669,6 +5787,9 @@ bool ConnectionRuntime::process_reliability_packet_locked(
         ag1_peer_shutdown_seen_ = true;
         note_ag1_terminal_locked(true);
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        note_group_prepared_end_locked(ROBOTWEAX_SRT_GROUP_MEMBER_END_ORDINARY);
+#endif
         peer_closed_ = true;
         broken_ = true;
         if (break_callback_)
@@ -5955,6 +6076,9 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     Ag1EndFlush ag1_end_flush {*this};
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_ && incoming_packet.kind == PacketKind::data) {
         if (!live_ag1_->member)
@@ -6164,6 +6288,26 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
 #endif
     PacketView packet = incoming_packet;
     bool verified_acp1_control = false;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (prepared_group_member_ != nullptr && !listener_committed_
+        && packet.kind == PacketKind::data) {
+        if (!prepared_group_member_->is_committed()) {
+            return;
+        }
+        if (ingress.has_value()
+            && !prepared_group_member_->accepts_receipt(
+                prepared_group_member_->snapshot().member_generation,
+                *ingress)) {
+            return;
+        }
+        apply_group_bound_commit_locked(
+            SequenceNumber {prepared_group_member_->committed_floor()},
+            now_microseconds());
+        if (locally_closed_ || broken_) {
+            return;
+        }
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_ACP1
     if (acp1_controls_active() && packet.kind == PacketKind::control) {
         PacketView opened;
@@ -6172,6 +6316,58 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
             return;
         packet = opened;
         verified_acp1_control = true;
+    }
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (prepared_group_member_ != nullptr && !listener_committed_
+        && packet.kind == PacketKind::control) {
+        if (prepared_group_member_->is_committed()) {
+            apply_group_bound_commit_locked(
+                SequenceNumber {prepared_group_member_->committed_floor()},
+                now_microseconds());
+            if (locally_closed_ || broken_) {
+                return;
+            }
+        } else {
+            const auto& control = packet.control;
+            if (control.type == ControlType::shutdown) {
+                peer_closed_ = true;
+                break_locked(0);
+                active_channel_scope.reset();
+                lock.unlock();
+                prepared_group_member_->cancel_and_notify_watch();
+                return;
+            }
+            if (control.type == ControlType::keepalive) {
+                const auto now = now_microseconds();
+                last_peer_activity_microseconds_ = now;
+                session_.observe_idle_control_arrival(now);
+                return;
+            }
+            if (control.type == ControlType::user_defined
+                && control.subtype == authenticated_key_request_subtype
+                && control.type_specific == 0U && crypto_ != nullptr) {
+                std::span<const std::byte> material;
+                auto* authentication = crypto_->session_authentication();
+                if (authentication != nullptr
+                    && authentication->open(false, packet.payload, material)) {
+                    if (initial_peer_key_request_.size == 0U
+                        || !std::ranges::equal(
+                            material, initial_peer_key_request_.view())) {
+                        break_locked(0);
+                        active_channel_scope.reset();
+                        lock.unlock();
+                        prepared_group_member_->cancel_and_notify_watch();
+                        return;
+                    }
+                    const auto now = now_microseconds();
+                    last_peer_activity_microseconds_ = now;
+                    (void)send_key_material(key_material_response_subtype,
+                        crypto_->key_material_response(), now);
+                }
+            }
+            return;
+        }
     }
 #endif
     if (packet.kind == PacketKind::control
@@ -6667,6 +6863,9 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         }
         if (floor_result.committed_now) {
             caller_committed_ = true;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+            group_commit_deadline_us_ = 0U;
+#endif
         }
         if (floor_result.peer_available_receive_buffer_packets.has_value()) {
             const std::size_t previous_flow_window = flow_window_packets_;
@@ -6716,6 +6915,9 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         if (!send_actions(floor_result.actions, now)) {
             return;
         }
+        if (floor_result.committed_now && !service_key_rotation(now)) {
+            return;
+        }
         notify_readiness();
         if (wakeup_group != nullptr && wakeup_member != SRT_INVALID_SOCK) {
             active_channel_scope.reset();
@@ -6735,6 +6937,23 @@ void ConnectionRuntime::process_packet(const PacketView& incoming_packet,
         if (recheck)
             *recheck_gap = true;
         last_peer_activity_microseconds_ = now;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        if (commit_ack_pending_ && verified_acp1_control
+            && packet.kind == PacketKind::control
+            && packet.control.type == ControlType::acknowledgement_of_ack) {
+            const std::uint32_t ack_number = packet.control.type_specific;
+            if (ack_number != 0U
+                && static_cast<std::int32_t>(
+                       ack_number - commit_ack_first_number_)
+                    >= 0
+                && static_cast<std::int32_t>(
+                       commit_ack_last_number_ - ack_number)
+                    >= 0) {
+                commit_ack_pending_ = false;
+                commit_ack_next_retry_us_ = 0U;
+            }
+        }
+#endif
         if (verified_acp1_control && packet.kind == PacketKind::control) {
             const bool authenticated_freshness_control =
                 packet.control.type == ControlType::keepalive
@@ -6878,6 +7097,9 @@ RuntimePollResult ConnectionRuntime::poll(std::size_t& remaining_send_attempts,
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     Ag1EndFlush ag1_end_flush {*this};
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
+#endif
     std::lock_guard lock(mutex_);
     poll_send_budget_ = &remaining_send_attempts;
     DatagramChannel* const previous_channel =
@@ -6889,6 +7111,36 @@ RuntimePollResult ConnectionRuntime::poll(std::size_t& remaining_send_attempts,
         notify_readiness();
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     service_ag1_key_lifetime_locked(result);
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (!locally_closed_ && !broken_ && !peer_closed_) {
+        const auto clamp_deadline = [&](std::uint64_t due_us) noexcept {
+            const auto current = now_microseconds();
+            if (due_us <= current) {
+                result.immediate_work = true;
+                result.next_work_delay.reset();
+                result.next_work_deadline.reset();
+                result.quiet_receive_wait.reset();
+                return;
+            }
+            const auto delay = std::chrono::microseconds {due_us - current};
+            if (!result.next_work_delay || delay < *result.next_work_delay) {
+                result.next_work_delay = delay;
+                result.next_work_deadline.reset();
+            }
+            if (result.quiet_receive_wait
+                && delay < *result.quiet_receive_wait) {
+                result.quiet_receive_wait = delay;
+            }
+        };
+        if (commit_ack_pending_ && commit_ack_next_retry_us_ != 0U) {
+            clamp_deadline(commit_ack_next_retry_us_);
+        }
+        if (group_bound_peer_auth_ && group_bound_caller_ && !caller_committed_
+            && group_commit_deadline_us_ != 0U) {
+            clamp_deadline(group_commit_deadline_us_);
+        }
+    }
 #endif
     if (standby_rtt_ && standby_rtt_->live && !locally_closed_ && !broken_
         && !peer_closed_) {
@@ -6915,6 +7167,51 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
     if (locally_closed_ || peer_closed_ || broken_) {
         return {.receive_wait_safe = true};
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (prepared_group_member_ != nullptr && !listener_committed_) {
+        if (prepared_group_member_->is_committed()) {
+            apply_group_bound_commit_locked(
+                SequenceNumber {prepared_group_member_->committed_floor()},
+                now_microseconds());
+            if (locally_closed_ || peer_closed_ || broken_) {
+                return {};
+            }
+        } else {
+            if (*poll_send_budget_ == 0U) {
+                return {.immediate_work = true};
+            }
+            const std::uint64_t now = now_microseconds();
+            if (!flush_pending_datagrams(now)) {
+                return {};
+            }
+            if (pending_datagram_size_ != 0U) {
+                return pending_send_poll_result(now);
+            }
+            const std::uint64_t interval = std::clamp<std::uint64_t>(
+                peer_idle_budget_microseconds() / 4U, 10'000U, 1'000'000U);
+            if (group_precommit_next_keepalive_us_ == 0U) {
+                group_precommit_next_keepalive_us_ = now + interval;
+            }
+            if (now >= group_precommit_next_keepalive_us_) {
+                ReliabilityActions actions;
+                actions.push({.kind = ReliabilityActionKind::keepalive});
+                if (!send_actions(actions, now)) {
+                    return {};
+                }
+                group_precommit_next_keepalive_us_ = now + interval;
+            }
+            const std::uint64_t delay_us =
+                group_precommit_next_keepalive_us_ > now
+                ? group_precommit_next_keepalive_us_ - now
+                : 0U;
+            return {
+                .next_work_delay = std::chrono::microseconds {delay_us},
+                .receive_wait_safe = true,
+                .quiet_receive_wait = std::chrono::microseconds {delay_us},
+            };
+        }
+    }
+#endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     if (live_ag1_ && live_ag1_->member
         && live_ag1_->member->published_generation() == 0) {
@@ -6974,6 +7271,15 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
         return {};
     }
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (group_bound_peer_auth_ && group_bound_caller_ && !caller_committed_
+        && group_commit_deadline_us_ != 0U
+        && now >= group_commit_deadline_us_) {
+        notify_idle_expiry_locked(now);
+        break_locked(0);
+        return {};
+    }
+#endif
     if (now > last_peer_activity_microseconds_
         && now - last_peer_activity_microseconds_
             > peer_idle_expiry_microseconds()) {
@@ -7010,6 +7316,25 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
             && !send_actions(session_.drop_too_late_sender(now), now))) {
         return {};
     }
+    if (group_bound_peer_auth_ && crypto_ != nullptr && crypto_->enabled()
+        && !crypto_->has_shared_transmit_schedule()) {
+        const std::uint64_t next_pos =
+            session_.send_buffer().next_sequence_position();
+        const std::uint64_t first_pos =
+            next_pos - session_.send_buffer().sequence_span();
+        if (first_pos > crypto_->consumed_sequence_end()) {
+            observe_key_sequence_position(first_pos, now);
+            if (crypto_->note_idle_sequence_skip(first_pos) != Error::none) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                note_group_prepared_end_locked(
+                    ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT);
+#endif
+                notify_idle_expiry_locked(now);
+                break_locked(0);
+                return {};
+            }
+        }
+    }
     if (session_.send_buffer().size() < send_size_before_drop) {
         sample_sender_buffer_statistics(now);
     }
@@ -7024,6 +7349,25 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
     if (pending_datagram_size_ != 0U) {
         return pending_send_poll_result(now);
     }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (commit_ack_pending_ && now >= commit_ack_next_retry_us_) {
+        const SequenceNumber current_rx =
+            session_.receive_acknowledgement_sequence();
+        if (current_rx.distance_from(listener_committed_floor_) > 0) {
+            listener_committed_floor_ = current_rx;
+        }
+        ReliabilityActions commit_actions;
+        commit_actions.push(session_.make_group_commit_acknowledgement(
+            listener_committed_floor_, now));
+        if (!send_actions(commit_actions, now)) {
+            return {};
+        }
+        commit_ack_next_retry_us_ = now + 100'000U;
+        if (pending_datagram_size_ != 0U) {
+            return pending_send_poll_result(now);
+        }
+    }
+#endif
     const auto pending_naks = session_.service_pending_naks(now);
     if (pending_naks.sender_loss_packets != 0U)
         statistics_.note_sender_loss(
@@ -7207,6 +7551,13 @@ RuntimePollResult ConnectionRuntime::poll_locked() noexcept
                            candidate->header.sequence)
                         != Error::none
                     || !service_key_rotation(packet_time)) {
+                    if (group_bound_peer_auth_) {
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+                        note_group_prepared_end_locked(
+                            ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT);
+#endif
+                        notify_idle_expiry_locked(packet_time);
+                    }
                     break_locked(0);
                     return {};
                 }
@@ -7865,10 +8216,90 @@ void ConnectionRuntime::flush_ag1_end() noexcept
 }
 #endif
 
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+void ConnectionRuntime::notify_group_bound_committed(
+    SequenceNumber committed_floor) noexcept
+{
+    {
+        std::lock_guard lock(mutex_);
+        if (locally_closed_ || peer_closed_ || broken_
+            || !group_bound_peer_auth_ || group_bound_caller_) {
+            return;
+        }
+        apply_group_bound_commit_locked(committed_floor, now_microseconds());
+    }
+    notify_channel_send_work();
+    notify_readiness();
+}
+
+bool ConnectionRuntime::commit_ack_pending() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return commit_ack_pending_;
+}
+
+void ConnectionRuntime::apply_group_bound_commit_locked(
+    SequenceNumber committed_floor, std::uint64_t now) noexcept
+{
+    if (listener_committed_) {
+        return;
+    }
+    listener_committed_ = true;
+    listener_committed_floor_ = committed_floor;
+    last_peer_activity_microseconds_ =
+        std::max(last_peer_activity_microseconds_, now);
+    ReliabilityActions actions;
+    const auto commit_action =
+        session_.make_group_commit_acknowledgement(committed_floor, now);
+    commit_ack_pending_ = true;
+    commit_ack_first_number_ =
+        commit_action.acknowledgement.acknowledgement_number;
+    commit_ack_last_number_ = commit_ack_first_number_;
+    commit_ack_next_retry_us_ = now + 100'000U;
+    actions.push(commit_action);
+    (void)send_actions(actions, now);
+}
+
+void ConnectionRuntime::note_group_prepared_end_locked(
+    std::int32_t reason) noexcept
+{
+    if (prepared_group_member_ == nullptr
+        || reason == ROBOTWEAX_SRT_GROUP_MEMBER_END_NONE) {
+        return;
+    }
+    std::int32_t expected = ROBOTWEAX_SRT_GROUP_MEMBER_END_NONE;
+    if (group_end_reason_.compare_exchange_strong(
+            expected, reason, std::memory_order_acq_rel)) {
+        group_end_pending_.store(true, std::memory_order_release);
+    }
+}
+
+void ConnectionRuntime::flush_group_prepared_end() noexcept
+{
+    if (prepared_group_member_ == nullptr
+        || !group_end_pending_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    const auto reason = group_end_reason_.load(std::memory_order_acquire);
+    if (reason != ROBOTWEAX_SRT_GROUP_MEMBER_END_NONE) {
+        (void)prepared_group_member_->end(reason);
+    }
+}
+#endif
+
 void ConnectionRuntime::break_locked(int system_error) noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     note_ag1_terminal_locked(false);
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    if (prepared_group_member_ != nullptr) {
+        const auto reason =
+            (crypto_ != nullptr && crypto_->receive_key_exhausted())
+            ? ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT
+            : ROBOTWEAX_SRT_GROUP_MEMBER_END_ORDINARY;
+        note_group_prepared_end_locked(reason);
+    }
 #endif
     const std::uint64_t now = now_microseconds();
     statistics_.update_send_duration(
@@ -7934,6 +8365,9 @@ void ConnectionRuntime::mark_broken(int system_error) noexcept
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     Ag1EndFlush ag1_end_flush {*this};
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
+#endif
     std::lock_guard lock(mutex_);
     break_locked(system_error);
 }
@@ -7942,6 +8376,9 @@ void ConnectionRuntime::disconnect_peer() noexcept
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     Ag1EndFlush ag1_end_flush {*this};
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
 #endif
     std::lock_guard lock(mutex_);
     if (locally_closed_ || peer_closed_ || broken_)
@@ -7955,6 +8392,9 @@ bool ConnectionRuntime::report_peer_error(
 {
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     Ag1EndFlush ag1_end_flush {*this};
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
 #endif
     std::unique_lock lock(mutex_);
     if (locally_closed_ || peer_closed_ || broken_) {
@@ -7982,12 +8422,18 @@ bool ConnectionRuntime::begin_close() noexcept
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     Ag1EndFlush ag1_end_flush {*this};
 #endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    GroupEndFlush group_end_flush {*this};
+#endif
     std::lock_guard lock(mutex_);
     if (locally_closed_) {
         return false;
     }
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     note_ag1_terminal_locked(false);
+#endif
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    note_group_prepared_end_locked(ROBOTWEAX_SRT_GROUP_MEMBER_END_ORDINARY);
 #endif
     locally_closed_ = true;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_HYBRID_CONTROL

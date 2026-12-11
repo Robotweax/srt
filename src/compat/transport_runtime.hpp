@@ -49,6 +49,7 @@ class ConnectionBreakCallback;
 class ConnectionRuntime;
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
 class Ag1ChannelLease;
+class PreparedGroupMember;
 #endif
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
 namespace ag1 {
@@ -836,6 +837,15 @@ public:
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
         std::optional<LiveAg1> live_ag1 {};
 #endif
+        bool group_bound_peer_auth = false;
+        bool group_bound_caller = false;
+        std::int32_t group_commit_timeout_milliseconds = 30'000;
+        SRTSOCKET group_member_id = SRT_INVALID_SOCK;
+        std::uint64_t group_member_generation = 0;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        std::shared_ptr<PreparedGroupMember> prepared_group_member {};
+        KeyMaterialBuffer initial_peer_key_request {};
+#endif
     };
 
     explicit ConnectionRuntime(Configuration configuration);
@@ -1025,6 +1035,14 @@ public:
         const std::shared_ptr<GroupRecord>& group, SRTSOCKET member_id,
         std::uint64_t member_generation, bool caller_committed) noexcept;
     [[nodiscard]] bool caller_committed() const noexcept;
+    [[nodiscard]] std::size_t effective_maximum_payload_size() const noexcept
+    {
+        return effective_application_payload_size_;
+    }
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    void notify_group_bound_committed(SequenceNumber committed_floor) noexcept;
+    [[nodiscard]] bool commit_ack_pending() const noexcept;
+#endif
     [[nodiscard]] ROBOTWEAX_SRT_RTTDATA_V1 rtt_data() const noexcept;
     [[nodiscard]] ROBOTWEAX_SRT_STANDBY_RTTDATA_V1
     standby_rtt_data() const noexcept;
@@ -1457,6 +1475,32 @@ private:
     std::uint64_t backup_member_generation_ = 0;
     bool group_bound_peer_auth_ = false;
     bool caller_committed_ = false;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    std::shared_ptr<PreparedGroupMember> prepared_group_member_;
+    KeyMaterialBuffer initial_peer_key_request_ {};
+    std::atomic<bool> group_end_pending_ {false};
+    std::atomic<std::int32_t> group_end_reason_ {0};
+    bool group_bound_caller_ = false;
+    bool listener_committed_ = false;
+    SequenceNumber listener_committed_floor_ {};
+    bool commit_ack_pending_ = false;
+    std::uint32_t commit_ack_first_number_ = 0;
+    std::uint32_t commit_ack_last_number_ = 0;
+    std::uint64_t commit_ack_next_retry_us_ = 0;
+    std::uint64_t group_commit_deadline_us_ = 0;
+    std::uint64_t group_precommit_next_keepalive_us_ = 0;
+    struct GroupEndFlush {
+        ConnectionRuntime& runtime;
+        ~GroupEndFlush()
+        {
+            runtime.flush_group_prepared_end();
+        }
+    };
+    void note_group_prepared_end_locked(std::int32_t reason) noexcept;
+    void flush_group_prepared_end() noexcept;
+    void apply_group_bound_commit_locked(
+        SequenceNumber committed_floor, std::uint64_t now) noexcept;
+#endif
     [[nodiscard]] RuntimeResponseHealth response_health_locked() const noexcept;
     HandshakeAction handshake_replay_response_{};
     const SequenceNumber handshake_replay_peer_isn_;
@@ -1597,6 +1641,7 @@ private:
     FecPacketHook fec_packet_hook_for_testing_ = nullptr;
     void* fec_packet_context_for_testing_ = nullptr;
     const std::size_t peer_flow_window_ceiling_;
+    const std::size_t effective_application_payload_size_;
     std::size_t flow_window_packets_ = 1;
     int system_error_ = 0;
     bool locally_closed_ = false;

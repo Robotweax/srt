@@ -342,6 +342,12 @@ typedef enum SRT_SOCKOPT {
      * with a single pinned key and never inherited. Returns SRT_EINVOP when
      * built without ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH. */
     SRTO_ROBOTWEAX_PEERAUTH_COMPAT_NO_ACP1 = 0x01000028,
+    /** PRE int32_t, 1000..30000 ms (default 30000): caller-side pre-ACK commit
+     * deadline for GROUP_BOUND (0x04) Broadcast/Backup peer-auth members.
+     * Started upon completing M1..M3 and initial 0x7f05(KMREQ/KMRSP); expires
+     * fail-closed if no valid authenticated commit Full ACK arrives first.
+     * Returns SRT_EINVOP without ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH. */
+    SRTO_ROBOTWEAX_GROUP_COMMIT_TIMEOUT = 0x01000029,
 #ifdef ENABLE_AEAD_API_PREVIEW
     SRTO_CRYPTOMODE = 62,
 #endif
@@ -1712,6 +1718,194 @@ SRT_API int srt_connect_group(
 SRT_API int robotweax_srt_connect_group_acquire(SRTSOCKET group,
     SRT_SOCKGROUPCONFIG endpoints[], UDPSOCKET native_sockets[],
     int endpoint_count);
+
+/* Public deferred listener admission API for authenticated GROUP_BOUND
+ * Broadcast/Backup members (v1). Available when built with
+ * ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH; functions return
+ * ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED otherwise. */
+typedef struct ROBOTWEAX_SRT_GroupAdmissionWatchV1_
+    ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1;
+typedef struct ROBOTWEAX_SRT_GroupPreparedMemberV1_
+    ROBOTWEAX_SRT_GROUP_PREPARED_MEMBER_V1;
+
+enum {
+    ROBOTWEAX_SRT_GROUP_ADMISSION_OK = 0,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_EMPTY = 1,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_ALREADY_COMMITTED = 2,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_EXPIRED = -1,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_CLOSED = -2,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_STALE = -3,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_INVALID = -4,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_RESOURCE = -5,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED = -6,
+};
+
+enum {
+    ROBOTWEAX_SRT_GROUP_MEMBER_END_NONE = 0,
+    ROBOTWEAX_SRT_GROUP_MEMBER_END_ORDINARY = 1,
+    ROBOTWEAX_SRT_GROUP_MEMBER_END_CRYPTO_LIMIT = 2,
+};
+
+typedef struct ROBOTWEAX_SRT_GroupAdmissionSelectionV1_ {
+    uint64_t relay_ticket_id;
+    uint64_t relay_ticket_deadline_ns;
+    uint8_t defer;
+    uint8_t reserved[7];
+} ROBOTWEAX_SRT_GROUP_ADMISSION_SELECTION_V1;
+
+typedef struct ROBOTWEAX_SRT_GroupPreparedSnapshotV1_ {
+    uint64_t relay_ticket_id;
+    uint64_t attempt_id;
+    uint64_t member_generation;
+    uint64_t group_generation;
+    uint64_t remaining_ttl_ns;
+    SRTSOCKET member_socket;
+    SRTSOCKET listener_group_socket;
+    uint32_t caller_group_id;
+    uint32_t listener_group_id;
+    uint32_t group_type;
+    uint16_t weight;
+    uint8_t agreed_flags;
+    uint8_t first_member;
+    uint8_t verified_key_id[32];
+    uint8_t verified_peer_public_key[64];
+    uint8_t reserved[8];
+} ROBOTWEAX_SRT_GROUP_PREPARED_SNAPSHOT_V1;
+
+typedef struct ROBOTWEAX_SRT_GroupMemberEndedV1_ {
+    uint64_t relay_ticket_id;
+    uint64_t member_generation;
+    SRTSOCKET member_socket;
+    SRTSOCKET listener_group_socket;
+    int32_t reason;
+    uint8_t reserved[4];
+} ROBOTWEAX_SRT_GROUP_MEMBER_ENDED_V1;
+
+/**
+ * @brief Returns monotonic steady-clock nanoseconds for group-admission
+ * ticket deadlines.
+ */
+SRT_API uint64_t robotweax_srt_group_admission_now_ns_v1(void);
+
+/**
+ * @brief Opens a deferred group-admission watch on a listener socket before
+ * listen.
+ * @param listener Listener socket to observe.
+ * @param[out] out Caller-owned watch handle on success.
+ * @param[out] poll_fd Optional borrowed non-blocking readability descriptor.
+ * @return `ROBOTWEAX_SRT_GROUP_ADMISSION_OK`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication is
+ * compiled out, or a negative status code on failure.
+ */
+SRT_API int32_t robotweax_srt_group_admission_watch_open_v1(SRTSOCKET listener,
+    ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1** out, int32_t* poll_fd);
+
+/**
+ * @brief Selects deferred group admission for a provisional listener child
+ * inside `srt_listen_callback`.
+ * @param child Provisional child socket passed to the listener callback.
+ * @param selection Caller selection with ticket identifier and deadline.
+ * @param selection_size Size in bytes of `*selection`.
+ * @return `ROBOTWEAX_SRT_GROUP_ADMISSION_OK`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication is
+ * compiled out, or a negative status code on failure.
+ */
+SRT_API int32_t robotweax_srt_group_admission_select_v1(SRTSOCKET child,
+    const ROBOTWEAX_SRT_GROUP_ADMISSION_SELECTION_V1* selection,
+    uint32_t selection_size);
+
+/**
+ * @brief Dequeues one prepared authenticated group member from a watch.
+ * @param watch Open admission watch.
+ * @param[out] out Caller-owned prepared-member handle on success.
+ * @param[out] snapshot Snapshot describing the prepared member and verified
+ * peer identity.
+ * @param snapshot_size Size in bytes of `*snapshot`.
+ * @return `ROBOTWEAX_SRT_GROUP_ADMISSION_OK`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_EMPTY` when none are queued,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication is
+ * compiled out, or a negative status code on failure.
+ */
+SRT_API int32_t robotweax_srt_group_admission_take_prepared_v1(
+    ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1* watch,
+    ROBOTWEAX_SRT_GROUP_PREPARED_MEMBER_V1** out,
+    ROBOTWEAX_SRT_GROUP_PREPARED_SNAPSHOT_V1* snapshot, uint32_t snapshot_size);
+
+/**
+ * @brief Commits a prepared authenticated group member into its listener group
+ * and begins authenticated commit-ACK confirmation.
+ * @param member Borrowed prepared-member handle.
+ * @return `ROBOTWEAX_SRT_GROUP_ADMISSION_OK`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_ALREADY_COMMITTED`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_EXPIRED`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication is
+ * compiled out, or a negative status code on failure.
+ */
+SRT_API int32_t robotweax_srt_group_admission_commit_v1(
+    ROBOTWEAX_SRT_GROUP_PREPARED_MEMBER_V1* member);
+
+/**
+ * @brief Cancels a prepared authenticated group member before commit and
+ * retires its provisional socket.
+ * @param member Borrowed prepared-member handle.
+ * @return `ROBOTWEAX_SRT_GROUP_ADMISSION_OK`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_ALREADY_COMMITTED`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication is
+ * compiled out, or a negative status code on failure.
+ */
+SRT_API int32_t robotweax_srt_group_admission_cancel_v1(
+    ROBOTWEAX_SRT_GROUP_PREPARED_MEMBER_V1* member);
+
+/**
+ * @brief Releases a caller-owned prepared-member handle; null is allowed.
+ * Cancels an uncommitted handle before freeing it.
+ */
+SRT_API void robotweax_srt_group_admission_release_v1(
+    ROBOTWEAX_SRT_GROUP_PREPARED_MEMBER_V1* member);
+
+/**
+ * @brief Dequeues one ended-member notification for a previously committed
+ * group member.
+ * @param watch Open admission watch.
+ * @param[out] out Ended-member notification record.
+ * @param out_size Size in bytes of `*out`.
+ * @return `ROBOTWEAX_SRT_GROUP_ADMISSION_OK`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_EMPTY` when none are queued,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication is
+ * compiled out, or a negative status code on failure.
+ */
+SRT_API int32_t robotweax_srt_group_admission_take_ended_v1(
+    ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1* watch,
+    ROBOTWEAX_SRT_GROUP_MEMBER_ENDED_V1* out, uint32_t out_size);
+
+/**
+ * @brief Waits up to `timeout_ms` milliseconds for a prepared or ended event
+ * on an admission watch.
+ * @param watch Open admission watch.
+ * @param timeout_ms Wait timeout in milliseconds; negative waits until closed
+ * or ready.
+ * @return `ROBOTWEAX_SRT_GROUP_ADMISSION_OK`,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_EMPTY` on timeout,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_CLOSED` when closed,
+ * `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED` when peer authentication is
+ * compiled out, or a negative status code on failure.
+ */
+SRT_API int32_t robotweax_srt_group_admission_wait_v1(
+    ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1* watch, int32_t timeout_ms);
+
+/**
+ * @brief Closes a group-admission watch, waking any waiter and stopping
+ * further event delivery; null is allowed.
+ */
+SRT_API void robotweax_srt_group_admission_watch_close_v1(
+    ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1* watch);
+
+/**
+ * @brief Releases a caller-owned group-admission watch handle; null is
+ * allowed. Closes the watch if still open.
+ */
+SRT_API void robotweax_srt_group_admission_watch_release_v1(
+    ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1* watch);
 
 /** @} */
 

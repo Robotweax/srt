@@ -1252,6 +1252,11 @@ bool Exchange::passwordless() const noexcept
     return ready_for_key_exchange()
         && (schedule_.flags() & flag_passwordless) != 0;
 }
+bool Exchange::group_bound() const noexcept
+{
+    return ready_for_key_exchange()
+        && (schedule_.flags() & flag_group_bound) != 0;
+}
 
 } // namespace robotweax::srt::peer_authentication
 
@@ -1385,7 +1390,7 @@ Error SocketOptions::validate_peer_authentication_setup(
     }
     if (group_bound && peer_authentication_compat_no_acp1_)
         return Error::invalid_state;
-    if (!peer_authentication_wire_flags().has_value())
+    if (!peer_authentication_wire_flags(group_bound).has_value())
         return Error::invalid_state;
     if (peer_authentication_mode_ == PeerAuthenticationMode::passwordless) {
         if (passphrase_size_ != 0U || passphrase_forgotten_
@@ -1405,16 +1410,19 @@ Error SocketOptions::validate_peer_authentication_setup(
     return Error::none;
 }
 Error SocketOptions::configure_peer_authentication(
-    peer_authentication::Exchange& exchange) const noexcept
+    peer_authentication::Exchange& exchange, bool group_bound) const noexcept
 {
     if (!peer_authentication_required_)
         return Error::invalid_state;
     const bool ag1 = exchange.is_ag1();
+    if (ag1 && group_bound)
+        return Error::invalid_state;
     const bool listener_child = !exchange.is_caller() && !ag1;
-    const auto valid = validate_peer_authentication_setup(listener_child, ag1);
+    const auto valid =
+        validate_peer_authentication_setup(listener_child, ag1, group_bound);
     if (valid != Error::none)
         return valid;
-    const auto wire_flags = peer_authentication_wire_flags();
+    const auto wire_flags = peer_authentication_wire_flags(group_bound);
     if (!ag1 && !wire_flags)
         return Error::invalid_state;
     const auto flags = ag1 ? std::uint8_t {0} : *wire_flags;

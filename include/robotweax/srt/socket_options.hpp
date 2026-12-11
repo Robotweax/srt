@@ -187,11 +187,19 @@ public:
         return peer_authentication_required_
             && !peer_authentication_compat_no_acp1_;
     }
-    [[nodiscard]] std::optional<std::uint8_t>
-    peer_authentication_wire_flags() const noexcept
+    [[nodiscard]] std::optional<std::uint8_t> peer_authentication_wire_flags(
+        bool group_bound = false) const noexcept
     {
         if (!peer_authentication_required_)
             return std::nullopt;
+        if (group_bound) {
+            if (peer_authentication_compat_no_acp1_)
+                return std::nullopt; // 0x04 / 0x06 unconditionally forbidden
+            return peer_authentication_mode_
+                    == PeerAuthenticationMode::passwordless
+                ? std::uint8_t {0x07}
+                : std::uint8_t {0x05};
+        }
         if (peer_authentication_mode_ == PeerAuthenticationMode::passwordless) {
             if (peer_authentication_compat_no_acp1_)
                 return std::nullopt; // 0x02 unconditionally forbidden
@@ -228,7 +236,8 @@ public:
         return peer_authentication_credentials_.trusted();
     }
     [[nodiscard]] Error configure_peer_authentication(
-        peer_authentication::Exchange& exchange) const noexcept;
+        peer_authentication::Exchange& exchange,
+        bool group_bound = false) const noexcept;
     [[nodiscard]] bool peer_authentication_trusts(
         std::span<const std::byte, 32> identifier) const noexcept
     {

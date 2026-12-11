@@ -26,6 +26,9 @@ void Admission::abort() noexcept
     peer_.fill(std::byte {});
     agreed_flags_.reset();
     acp1_controls_ = false;
+    group_bound_ = false;
+    provider_.secure_erase(initial_peer_request_.bytes);
+    initial_peer_request_.size = 0;
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
     provider_.secure_erase(initial_request_.bytes);
     initial_request_.size = 0;
@@ -53,14 +56,15 @@ bool Admission::active(Time now) noexcept
         || state_ == State::ready;
 }
 Error Admission::configure(const SocketOptions& options, Time deadline,
-    Time now, const Ag1Binding* ag1, Ag1Mode mode) noexcept
+    Time now, const Ag1Binding* ag1, Ag1Mode mode, bool group_bound) noexcept
 {
     if (state_ != State::fresh)
         return Error::invalid_state;
     const bool listener_child = !caller_ && ag1 == nullptr;
     if (deadline <= now || options.passphrase().size() > passphrase_.size()
+        || (ag1 != nullptr && group_bound)
         || options.validate_peer_authentication_setup(
-               listener_child, ag1 != nullptr)
+               listener_child, ag1 != nullptr, group_bound)
             != Error::none) {
         abort();
         return Error::invalid_state;
@@ -79,13 +83,15 @@ Error Admission::configure(const SocketOptions& options, Time deadline,
 #endif
     }
     if (error == Error::none)
-        error = options.configure_peer_authentication(exchange_);
+        error = options.configure_peer_authentication(exchange_, group_bound);
     if (error != Error::none) {
         abort();
         return error;
     }
+    group_bound_ = group_bound;
     selected_local_identity_ = exchange_.selected_local_identity();
     configuration_ = options.crypto_configuration();
+    configuration_.peer_authentication_group_bound = group_bound_;
     if (!options.passphrase().empty()) {
         std::copy(options.passphrase().begin(), options.passphrase().end(),
             passphrase_.begin());
@@ -290,6 +296,13 @@ Error Admission::accept_key_control(bool response,
 #endif
     auto error = response ? crypto_->acknowledge_key_material(material, false)
                           : crypto_->accept_key_material(material, false);
+    if (error == Error::none && !response && group_bound_ && !caller_
+        && initial_peer_request_.size == 0
+        && material.size() <= initial_peer_request_.bytes.size()) {
+        std::copy(material.begin(), material.end(),
+            initial_peer_request_.bytes.begin());
+        initial_peer_request_.size = material.size();
+    }
     if (error == Error::none && !response)
         error = crypto_->session_authentication()->seal(
             true, crypto_->key_material_response(), output, written);

@@ -65,6 +65,9 @@ struct GroupMemberSnapshot {
     // Backup snapshot or explicit attachment so coordinates stay exact across
     // 31-bit sequence rollovers.
     std::optional<std::uint64_t> backup_join_group_position;
+    // Hidden from public group snapshots until deferred listener admission
+    // commits this GROUP_BOUND member.
+    bool deferred_pending = false;
     ROBOTWEAX_SRT_GROUP_PATHDATA_V1 path_data {};
 };
 
@@ -243,6 +246,12 @@ struct GroupRecord {
     std::uint64_t last_discarded_range_start = 0;
     std::uint64_t last_discarded_range_end = 0;
     bool group_bound_peer_auth = false;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    bool peer_auth_key_id_bound = false;
+    std::array<std::byte, 32> peer_auth_key_id {};
+    bool peer_auth_peer_known = false;
+    std::array<std::byte, 64> peer_auth_peer {};
+#endif
     // End of a prefix lost from replay storage before peer confirmation.
     // This remains separate until an actual ACK advances beyond it.
     std::optional<SequenceNumber> replay_abandoned_before;
@@ -381,6 +390,7 @@ public:
         SRT_GROUP_TYPE type = SRT_GTYPE_UNDEFINED;
         std::uint64_t generation = 0;
         std::uint32_t initial_sequence = 0;
+        std::uint64_t initial_group_position = 0;
         bool starts_backup_replay = false;
         srt_connect_callback_fn* connect_callback = nullptr;
         void* connect_callback_opaque = nullptr;
@@ -493,6 +503,10 @@ public:
     struct MirrorExtensions {
         bool path_identifier = false;
         bool standby_rtt = false;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        bool peer_auth_group_bound = false;
+        std::array<std::byte, 32> peer_auth_key_id {};
+#endif
     };
     // Finds or creates the dispatch sender group a Listener admits a
     // multicast Caller into. One record exists per (listener or bond,
@@ -544,7 +558,24 @@ public:
         const sockaddr_storage& peer, std::uint16_t weight, int token,
         std::uint64_t& group_generation, std::uint64_t& member_generation,
         bool* first_member = nullptr, const PathIdentifier& identifier = {},
-        bool local_offer = false) noexcept;
+        bool local_offer = false,
+        std::optional<std::uint64_t> backup_join_group_position = std::nullopt,
+        bool deferred_pending = false) noexcept;
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+    // Under GroupRecord::mutex: re-verify same-principal verified_key_id,
+    // compute committed_receive_floor per Gate 1 r5f §5.2.1 (failing cleanly
+    // when group_frontier - member_isn > 2^29), mark member committed/visible,
+    // and record the authenticated 64-byte peer public key.
+    [[nodiscard]] bool commit_group_bound_member(SRTSOCKET group,
+        std::uint64_t group_generation, SRTSOCKET member_socket,
+        std::uint64_t member_generation, std::uint32_t member_isn,
+        std::span<const std::byte, 32> verified_key_id,
+        std::span<const std::byte, 64> verified_peer_public_key,
+        std::uint32_t& committed_receive_floor) noexcept;
+    void record_caller_group_peer_key(SRTSOCKET group,
+        std::uint64_t group_generation,
+        std::span<const std::byte, 64> verified_peer_public_key) noexcept;
+#endif
     void mark_opened(SRTSOCKET group, std::uint64_t group_generation) noexcept;
     void update_member(SRTSOCKET group, std::uint64_t group_generation,
         SRTSOCKET socket, std::uint64_t member_generation, SRT_SOCKSTATUS state,

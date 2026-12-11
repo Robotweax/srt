@@ -985,7 +985,8 @@ void ListenerConnectionSetupActor::process_inbox() noexcept
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_LIVE
                 !peer_authentication_->live_ag1() &&
 #endif
-                packet.packet.data.destination_socket_id == local_socket_id_
+                !peer_authentication_->defer_publication()
+                && packet.packet.data.destination_socket_id == local_socket_id_
                 && early_data_.size() < 64) {
                 // Early DATA that finds no memory is lost like any datagram.
                 try {
@@ -1171,8 +1172,17 @@ void ListenerConnectionSetupActor::handle_peer_result(
         output.runtime.has_peer_stream_id = transport->has_peer_stream_id();
         if (output.runtime.has_peer_stream_id)
             output.runtime.peer_stream_id = transport->peer_stream_id();
+        output.runtime.has_peer_group_membership =
+            transport->has_peer_group_membership();
+        if (output.runtime.has_peer_group_membership) {
+            output.runtime.peer_group_membership =
+                transport->peer_group_membership();
+        }
+        output.runtime.standby_rtt_identity = transport->standby_rtt_identity();
         output.runtime.peer_identity = transport->peer_identity();
-        output.early_data = std::move(early_data_);
+        if (!peer_authentication_->defer_publication()) {
+            output.early_data = std::move(early_data_);
+        }
         finish_setup(std::move(output));
         return;
     }

@@ -21,7 +21,8 @@ PeerAuthenticationHandshake::transport_configuration(
 PeerAuthenticationHandshake::PeerAuthenticationHandshake(
     HandshakeMachine::Configuration configuration, const SocketOptions& options,
     CryptoProvider& provider, std::optional<Time> timestamp_origin,
-    std::optional<pa::Ag1Binding> ag1, pa::Admission::Ag1Mode mode) noexcept
+    std::optional<pa::Ag1Binding> ag1, pa::Admission::Ag1Mode mode,
+    bool group_bound, bool defer_publication) noexcept
     : configuration_(configuration)
     , options_(options)
     , transport_(transport_configuration(configuration, options))
@@ -29,6 +30,8 @@ PeerAuthenticationHandshake::PeerAuthenticationHandshake(
     , caller_(configuration.role == ConnectionRole::caller)
     , ag1_(ag1)
     , ag1_mode_(mode)
+    , group_bound_(group_bound)
+    , defer_publication_(defer_publication)
     , timestamp_origin_(timestamp_origin)
     , key_length_(
           static_cast<std::uint8_t>(options.configured_encryption_key_length()))
@@ -88,8 +91,8 @@ PacketTimestamp PeerAuthenticationHandshake::timestamp(Time now) const noexcept
 bool PeerAuthenticationHandshake::configure_admission(
     Result& result, Time now) noexcept
 {
-    const auto error = admission_.configure(
-        options_, deadline_, now, ag1_ ? &*ag1_ : nullptr, ag1_mode_);
+    const auto error = admission_.configure(options_, deadline_, now,
+        ag1_ ? &*ag1_ : nullptr, ag1_mode_, group_bound_);
     clear_credentials();
     if (error == Error::none)
         return true;
@@ -350,19 +353,33 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::start(
         result.error = Error::invalid_state;
         return finish(result);
     }
+    const bool valid_group_config = !group_bound_
+        || (!ag1_
+            && (caller_
+                    ? (configuration_.has_group_membership
+                          && (configuration_.group_membership.type
+                                  == GroupType::broadcast
+                              || configuration_.group_membership.type
+                                  == GroupType::backup))
+                    : (configuration_.group_membership_negotiator != nullptr)));
+    const bool invalid_unicast_group_fields = !group_bound_
+        && (configuration_.has_group_membership
+            || configuration_.group_membership_negotiator
+            || configuration_.path_identifier.size != 0
+            || configuration_.require_path_identifier
+            || configuration_.require_standby_rtt);
     if (deadline <= now || !options_.peer_authentication_required()
+        || (ag1_ && group_bound_)
+        || (defer_publication_ && (!group_bound_ || caller_))
+        || !valid_group_config || invalid_unicast_group_fields
         || options_.validate_peer_authentication_setup(
-               !caller_ && !ag1_, ag1_.has_value())
+               !caller_ && !ag1_, ag1_.has_value(), group_bound_)
             != Error::none
         || (ag1_ && caller_
             && ag1_mode_ == pa::Admission::Ag1Mode::proof_only_join)
         || configuration_.local_socket_id == 0
-        || configuration_.has_group_membership
-        || configuration_.group_membership_negotiator
         || configuration_.multicast_dispatch_provider
-        || configuration_.path_identifier.size != 0
-        || configuration_.require_path_identifier
-        || configuration_.require_standby_rtt
+        || configuration_.require_multicast_source
         || configuration_.key_material_request.size != 0) {
         fail(result, Error::invalid_state);
         return finish(result);
@@ -538,9 +555,14 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
         }
         return finish(result);
     }
+    const bool allow_group_conclusion_extensions =
+        group_bound_ && message.packet.request == HandshakeRequest::conclusion;
+    const bool expect_group_membership =
+        ag1_.has_value() || allow_group_conclusion_extensions;
     if (!message.has_peer_authentication
-        || message.has_group_membership != ag1_.has_value()
-        || message.has_path_identifier || message.has_standby_rtt
+        || message.has_group_membership != expect_group_membership
+        || (!allow_group_conclusion_extensions
+            && (message.has_path_identifier || message.has_standby_rtt))
         || message.has_multicast_dispatch || message.has_multicast_source
         || message.has_session_authentication
         || message.has_key_material_extension) {
@@ -562,6 +584,25 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
     const auto payload = message.peer_authentication_payload.view();
     if (!caller_ && state_ == State::discovery
         && message.packet.request == HandshakeRequest::conclusion) {
+        // Identifiers and flags are public: reject an unpinned or disallowed
+        // claim before invoking group admission, importing the identity key,
+        // or doing any P-256 work.
+        pa::Record offered;
+        const auto expected_flags = ag1_
+            ? std::optional<std::uint8_t> {std::uint8_t {0}}
+            : options_.peer_authentication_wire_flags(group_bound_);
+        const bool group_type_ok = !group_bound_
+            || (message.has_group_membership
+                && (message.group_membership.type == GroupType::broadcast
+                    || message.group_membership.type == GroupType::backup));
+        if (!expected_flags || !group_type_ok
+            || pa::decode_record(message.peer_authentication.view(), offered)
+                != Error::none
+            || offered.flags != *expected_flags
+            || !options_.peer_authentication_trusts(offered.key_identifier)) {
+            fail(result, Error::authentication_failure);
+            return finish(result);
+        }
         message.has_peer_authentication =
             false; // Transport validation only; retain original bytes for proof.
         if (ag1_)
@@ -571,20 +612,6 @@ PeerAuthenticationHandshake::Result PeerAuthenticationHandshake::receive(
             return finish(result);
         if (transport_.state() != HandshakeState::connected)
             return finish(result); // cookie/transport not admitted
-        // Identifiers and flags are public: reject an unpinned or disallowed
-        // claim before importing the identity key or doing any P-256 work.
-        pa::Record offered;
-        const auto expected_flags = ag1_
-            ? std::optional<std::uint8_t> {std::uint8_t {0}}
-            : options_.peer_authentication_wire_flags();
-        if (!expected_flags
-            || pa::decode_record(message.peer_authentication.view(), offered)
-                != Error::none
-            || offered.flags != *expected_flags
-            || !options_.peer_authentication_trusts(offered.key_identifier)) {
-            fail(result, Error::authentication_failure);
-            return finish(result);
-        }
         if (!configure_admission(result, now))
             return finish(result);
         pa::Record record;
