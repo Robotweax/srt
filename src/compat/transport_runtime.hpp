@@ -215,6 +215,45 @@ enum class MessageIoStatus : std::uint8_t {
     invalid_state,
 };
 
+struct ValidatedPeerAck {
+    SequenceNumber next_send_sequence {};
+    std::uint64_t next_send_position = 0;
+    std::uint64_t position = 0;
+
+    [[nodiscard]] SequenceNumber initial_sequence() const noexcept
+    {
+        return next_send_sequence.advanced(
+            0U - static_cast<std::uint32_t>(next_send_position));
+    }
+
+    [[nodiscard]] SequenceNumber next_sequence() const noexcept
+    {
+        return initial_sequence().advanced(
+            static_cast<std::uint32_t>(position));
+    }
+
+    [[nodiscard]] std::int32_t progress_from(
+        SequenceNumber boundary) const noexcept
+    {
+        const auto lag = next_send_sequence.distance_from(boundary);
+        if (lag <= 0 || !covers_start(boundary))
+            return 0;
+        // Compare positions in the member's current epoch so an ACK left
+        // behind across rollover cannot qualify as new progress.
+        const auto unacknowledged = next_send_position - position;
+        return static_cast<std::uint64_t>(lag) > unacknowledged
+            ? lag - static_cast<std::int32_t>(unacknowledged)
+            : 0;
+    }
+
+    [[nodiscard]] bool covers_start(SequenceNumber boundary) const noexcept
+    {
+        const auto distance = next_send_sequence.distance_from(boundary);
+        return distance <= 0
+            || static_cast<std::uint64_t>(distance) <= next_send_position;
+    }
+};
+
 struct RuntimeResponseHealth {
     std::uint64_t now_microseconds = 0;
     std::uint64_t last_response_microseconds = 0;
@@ -223,6 +262,7 @@ struct RuntimeResponseHealth {
     std::uint32_t rtt_variation_microseconds = 0;
     std::uint32_t peer_latency_microseconds = 0;
     SequenceNumber acknowledged_sequence{};
+    ValidatedPeerAck peer_ack {};
     SequenceNumber next_send_sequence{};
     bool send_buffer_empty = true;
     // Since when the oldest retained packet awaits ACK; empty when none does.

@@ -8397,6 +8397,7 @@ RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
 {
     std::lock_guard lock(mutex_);
     const auto& live_options = session_.live_options();
+    const auto& buffer = session_.send_buffer();
     return {
         .now_microseconds = now_microseconds(),
         .last_response_microseconds = last_peer_activity_microseconds_,
@@ -8407,9 +8408,11 @@ RuntimeResponseHealth ConnectionRuntime::response_health() const noexcept
             static_cast<std::uint32_t>(
                 live_options.peer_receive_delay_milliseconds)
             * 1'000U,
-        .acknowledged_sequence = session_.send_buffer().first_sequence(),
-        .next_send_sequence = session_.send_buffer().next_sequence(),
-        .send_buffer_empty = session_.send_buffer().sequence_span() == 0U,
+        .acknowledged_sequence = buffer.first_sequence(),
+        .peer_ack = {buffer.next_sequence(), buffer.next_sequence_position(),
+            session_.validated_peer_ack_position()},
+        .next_send_sequence = buffer.next_sequence(),
+        .send_buffer_empty = buffer.sequence_span() == 0U,
         .outstanding_since_microseconds =
             session_.send_buffer().oldest_outstanding_microseconds(),
     };

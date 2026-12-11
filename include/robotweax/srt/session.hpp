@@ -815,6 +815,12 @@ public:
         std::uint64_t now_microseconds) noexcept;
 
     [[nodiscard]] const SendBuffer& send_buffer() const noexcept { return send_buffer_; }
+    // Exclusive peer ACK position relative to the member's initial sequence.
+    // Only validated ACK packets move it.
+    [[nodiscard]] std::uint64_t validated_peer_ack_position() const noexcept
+    {
+        return validated_peer_ack_position_;
+    }
     [[nodiscard]] const ReceiveBuffer& receive_buffer() const noexcept { return receive_buffer_; }
     [[nodiscard]] const RttEstimator& rtt() const noexcept { return rtt_; }
     [[nodiscard]] const NegotiatedLiveOptions& live_options() const noexcept
@@ -932,9 +938,9 @@ private:
         std::uint64_t arrival_microseconds, bool advance_epoch = true) noexcept;
 
     SendBuffer send_buffer_;
-    // Exclusive cumulative peer ACK boundary. Local TTL/TLPKTDROP advancement
-    // of the send buffer is not evidence that the receiver has the sources.
+    // ACK floor for pending drop requests, including local epoch adjustments.
     SequenceNumber peer_acknowledged_sequence_;
+    std::uint64_t validated_peer_ack_position_ = 0;
     std::optional<SequenceNumber> last_peer_window_sequence_;
     std::optional<std::uint32_t> last_peer_window_ack_number_;
     bool peer_uses_32bit_ack_numbers_ = false;

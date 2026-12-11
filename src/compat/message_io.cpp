@@ -416,8 +416,7 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
         active_generation = group->active_send_generation;
         probe_id = group->probe_send_member;
         probe_generation = group->probe_send_generation;
-        acknowledged = SequenceNumber{
-            group->replay_acknowledged_sequence};
+        acknowledged = group->backup_replay_boundary();
     }
 
     const auto active = std::find_if(
@@ -429,10 +428,8 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
     if (active == members.end()) {
         return;
     }
-    const auto active_health = active->runtime->response_health();
-    std::int32_t common_progress = std::max(
-        0, active_health.acknowledged_sequence.distance_from(
-               acknowledged));
+    const auto active_ack = active->runtime->response_health().peer_ack;
+    auto common_progress = active_ack.progress_from(acknowledged);
 
     const auto probe = std::find_if(
         members.begin(), members.end(),
@@ -441,23 +438,44 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
                 && member.generation == probe_generation;
         });
     if (probe != members.end()) {
-        const auto probe_health = probe->runtime->response_health();
-        common_progress = std::min(common_progress,
-            std::max(0,
-                probe_health.acknowledged_sequence.distance_from(
-                    acknowledged)));
+        const auto probe_ack = probe->runtime->response_health().peer_ack;
+        common_progress =
+            std::min(common_progress, probe_ack.progress_from(acknowledged));
     }
-    if (common_progress == 0) {
-        return;
-    }
-
-    acknowledged = acknowledged.advanced(
-        static_cast<std::uint32_t>(common_progress));
-    group->replay_history.acknowledge_before(acknowledged);
-    const auto replay_first = group->replay_history.first_sequence();
     {
         std::lock_guard lock(group->mutex);
+        if (group->closed || group->active_send_member != active_id
+            || group->active_send_generation != active_generation
+            || group->probe_send_member != probe_id
+            || group->probe_send_generation != probe_generation) {
+            return;
+        }
+        // A sole surviving later joiner can confirm its own suffix. Record
+        // the unreachable prefix as loss before retiring the confirmed suffix.
+        const auto join = active_ack.initial_sequence();
+        if (common_progress == 0 && !active->terminal
+            && probe_id == SRT_INVALID_SOCK && group->members.size() == 1
+            && join.distance_from(acknowledged) > 0
+            && active_ack.progress_from(join) > 0) {
+            const auto prior_messages = group->replay_history.size();
+            const auto prior_bytes = group->replay_history.buffered_bytes();
+            group->replay_history.acknowledge_before(join);
+            group->note_backup_replay_abandonment(join,
+                prior_messages - group->replay_history.size(),
+                prior_bytes - group->replay_history.buffered_bytes());
+            acknowledged = join;
+            common_progress = active_ack.progress_from(join);
+        }
+        if (common_progress == 0) {
+            return;
+        }
+
+        acknowledged =
+            acknowledged.advanced(static_cast<std::uint32_t>(common_progress));
+        group->replay_history.acknowledge_before(acknowledged);
+        const auto replay_first = group->replay_history.first_sequence();
         group->replay_acknowledged_sequence = acknowledged.value();
+        group->replay_abandoned_before.reset();
         group->replay_first_sequence = replay_first
             ? std::optional<std::uint32_t> {replay_first->value()}
             : std::nullopt;
@@ -483,10 +501,12 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
     const RuntimeResponseHealth health =
         member.runtime->response_health();
     SequenceNumber acknowledged{};
+    std::optional<SequenceNumber> abandoned;
     {
         std::lock_guard lock(group->mutex);
         acknowledged = SequenceNumber{
             group->replay_acknowledged_sequence};
+        abandoned = group->replay_abandoned_before;
     }
 
     SequenceNumber cursor = health.next_send_sequence;
@@ -497,6 +517,8 @@ void acknowledge_backup_replay(std::span<const GroupIoMember> members,
         // replay. Established paths still fail if their history is missing.
         if (first && first->distance_from(acknowledged) > 0)
             acknowledged = *first;
+        if (abandoned)
+            acknowledged = *abandoned;
     }
     if (cursor.distance_from(acknowledged) < 0) {
         // Retire the acknowledged or evicted prefix before replay. The ordered
@@ -618,6 +640,7 @@ void set_backup_authority_locked(
     std::uint64_t probe_generation = 0;
     std::uint64_t probe_since = 0;
     SequenceNumber probe_start{};
+    SequenceNumber replay_boundary {};
     {
         std::lock_guard lock(group->mutex);
         active_id = group->active_send_member;
@@ -628,6 +651,7 @@ void set_backup_authority_locked(
         probe_since = group->probe_send_since_microseconds;
         probe_start = SequenceNumber{
             group->probe_send_start_sequence};
+        replay_boundary = group->backup_replay_boundary();
     }
     const auto active = std::find_if(
         members.begin(), members.end(),
@@ -679,10 +703,9 @@ void set_backup_authority_locked(
         const std::uint64_t probe_now = probe->response_health.now_microseconds;
         const bool elapsed =
             probe_now >= probe_since && probe_now - probe_since >= timeout;
-        const bool acknowledged =
-            probe->response_health.acknowledged_sequence.distance_from(
-                probe_start)
-            > 0;
+        const auto probe_ack = probe->response_health.peer_ack;
+        const bool acknowledged = probe_ack.progress_from(probe_start) > 0
+            && probe_ack.covers_start(replay_boundary);
         const bool response_recent =
             backup_member_responsive(probe->response_health, 0U, timeout);
         if (elapsed && acknowledged && response_recent) {
@@ -1756,6 +1779,10 @@ int send_group_message_implementation(
                         group->next_send_message = 1U;
                     }
                     if (group_type == SRT_GTYPE_BACKUP) {
+                        const auto prior_messages =
+                            group->replay_history.size();
+                        const auto prior_bytes =
+                            group->replay_history.buffered_bytes();
                         const auto appended =
                             group->replay_history.append(bytes,
                                 {
@@ -1774,6 +1801,17 @@ int send_group_message_implementation(
                             // normal delivery intact, but make future failover fail
                             // closed if this missing range is still required.
                             group->replay_history.clear();
+                            group->note_backup_replay_abandonment(next_sequence,
+                                prior_messages + 1U,
+                                prior_bytes + bytes.size());
+                        } else if (group->replay_history.size()
+                            <= prior_messages) {
+                            group->note_backup_replay_abandonment(
+                                *group->replay_history.first_sequence(),
+                                prior_messages + 1U
+                                    - group->replay_history.size(),
+                                prior_bytes + bytes.size()
+                                    - group->replay_history.buffered_bytes());
                         }
                         const auto replay_first =
                             group->replay_history.first_sequence();
