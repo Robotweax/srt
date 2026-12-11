@@ -11,8 +11,9 @@ The current private implementation provides the record codec, transcript hashing
 two-stage key schedule, secret cleanup and a complete three-message proof
 exchange using pinned P-256 identities. The OpenSSL and Windows BCrypt providers
 implement P-256 key generation/import, public-point validation, ECDH and ECDSA;
-Mbed TLS currently returns `Error::unsupported` for those operations. Private
-keys stay in provider-owned handles with no raw private-key export.
+Mbed TLS currently returns `Error::unsupported` for those operations. The
+`P256Key` interface exposes public keys and cryptographic operations and keeps
+private scalars internal to the provider.
 
 The native runtime can now import a completed exchange into a fresh
 `CryptoSession`: key 4 authenticates KM and FEC using the peer-authentication
@@ -327,9 +328,12 @@ public-API interoperability matrix (`interop/run_peer_authentication_compat.py`)
   signatures. Scalar import derives `(X, Y) = d * G` in constant time via
   `src/p256_math.hpp` to supply complete `BCRYPT_ECCPRIVATE_BLOB` inputs to
   `BCryptImportKeyPair`, and `agree()` reverses `BCRYPT_KDF_RAW_SECRET`'s
-  little-endian output to SEC 1 / RFC 5903 big-endian `Z`. Both algorithm and
-  key handles are owned per `P256Key` instance and destroyed in key-before-algorithm
-  order.
+  little-endian output to SEC 1 / RFC 5903 big-endian `Z`. When creating an
+  ephemeral key, BCrypt temporarily exports the generated ECDH private scalar
+  and public coordinates into a private key blob in process memory to import
+  the same key into the ECDSA handle. The provider erases the entire blob with
+  `SecureZeroMemory` on success and failure. Each `P256Key` owns its algorithm
+  and key handles and destroys the keys before the algorithms.
 - Mbed TLS 3.6 remains symmetric-only (`Error::unsupported` for P-256) and
   keeps its existing required-module list.
 - OpenSSL needs no newer version than the 3.0 already required, but it can be

@@ -36,6 +36,11 @@ inline void erase(std::span<std::byte> bytes) noexcept
 }
 
 struct ScopedErase {
+    explicit ScopedErase(std::span<std::byte> bytes) noexcept
+        : buffer(bytes)
+    {
+    }
+
     std::span<std::byte> buffer;
     ~ScopedErase() noexcept
     {
