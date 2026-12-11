@@ -3,7 +3,7 @@ DISTVERSIONPREFIX=	v
 DISTVERSION=	0.4.0
 CATEGORIES=	net
 
-MAINTAINER=	ports@FreeBSD.org
+MAINTAINER=	freebsd-ports@robotweax.ai
 COMMENT=	Robotweax Transport, an independent SRT implementation
 WWW=		https://github.com/Robotweax/transport
 

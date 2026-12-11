@@ -39,8 +39,8 @@ installs with `pkg add`.
 This is a prototype, not a port in the FreeBSD ports tree, and no FreeBSD
 package repository is published. Before submitting it to FreeBSD Bugzilla:
 
-- set `MAINTAINER` to the address that will answer port bug reports (it is
-  `ports@FreeBSD.org`, meaning unmaintained, until then);
+- keep `MAINTAINER` (`freebsd-ports@robotweax.ai`) pointed at a monitored
+  address: FreeBSD sends it port bug reports and update requests;
 - run `portlint -AC` and a clean `poudriere testport` on every supported release
   and architecture; CI covers amd64 only;
 - after each release, update `DISTVERSION`, `distinfo` (`make makesum`) and
@@ -48,7 +48,7 @@ package repository is published. Before submitting it to FreeBSD Bugzilla:
 
 ## Submitting to the ports tree
 
-1. Set `MAINTAINER` to the address that will answer port bug reports.
+1. Check that `MAINTAINER` is the address that will answer port bug reports.
 2. Let the FreeBSD jobs pass (`portlint -AC`, `stage-qa`, `check-plist`, install
    and coexistence tests on 14.5 and 15.1).
 3. Run `./make-ports-patch.sh OUTPUT_DIRECTORY`. It refuses the placeholder
