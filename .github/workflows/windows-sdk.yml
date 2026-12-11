@@ -190,7 +190,7 @@ jobs:
   installer:
     needs: [validate, build, arm64-runtime]
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -215,6 +215,13 @@ jobs:
           if (!(Test-Path $iscc)) { throw 'Inno Setup 6 is required' }
           & $iscc "/DSdkRoot=$PWD\sdk" "/DProductVersion=$version" "/DCryptoBackend=$env:SDK_BACKEND" packaging/windows/sdk.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+          $commitTime = [long](git show -s --format=%ct HEAD)
+          ./packaging/windows/package-portable.ps1 -SdkRoot sdk -Version $version -Backend $env:SDK_BACKEND -Destination portable -Timestamp $commitTime
+      - name: Test portable zip candidate
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(robotweax_srt VERSION ([0-9.]+)').Groups[1].Value
+          ./packaging/windows/test-portable.ps1 -Archives portable -Version $version -Backends $env:SDK_BACKEND
       - name: Smoke test silent install and uninstall
         shell: pwsh
         run: |
@@ -260,6 +267,12 @@ jobs:
         with:
           name: windows-sdk-installer-${{ matrix.backend }}
           path: packaging/windows/Output/*.exe
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-sdk-portable-${{ matrix.backend }}
+          path: portable/*.zip
           if-no-files-found: error
           retention-days: 7
   coexistence:
@@ -347,6 +360,8 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       arm64-runtime-artifact-id: ${{ steps.upload_arm64_probes.outputs.artifact-id }}
       installer-provenance: ${{ steps.provenance.outputs.json }}
+      portable-artifact-id: ${{ steps.upload_portable.outputs.artifact-id }}
+      portable-sha256: ${{ steps.portable.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -366,10 +381,22 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Rebuild requires a commit on main history' }
-          ./packaging/windows/rebuild-installers.ps1 -Revision $env:SOURCE_REVISION -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes"
+          ./packaging/windows/rebuild-installers.ps1 -Revision $env:SOURCE_REVISION -Version $env:SDK_VERSION -Destination "$PWD/rebuilt-installers" -WorkRoot "$env:RUNNER_TEMP/sdk-rebuild" -Arm64ProbeDestination "$PWD/rebuilt-arm64-probes" -PortableDestination "$PWD/rebuilt-portable"
       - name: Test the rebuilt unsigned pair
         shell: pwsh
         run: ./packaging/windows/test-installers.ps1 -Installers rebuilt-installers
+      - name: Test and record the rebuilt portable zips
+        id: portable
+        shell: pwsh
+        env:
+          SDK_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          ./packaging/windows/test-portable.ps1 -Archives rebuilt-portable -Version $env:SDK_VERSION
+          $zips = @(Get-ChildItem rebuilt-portable -File)
+          if ($zips.Count -ne 2) { throw 'Expected exactly two portable zips' }
+          $record = [ordered]@{}
+          foreach ($zip in ($zips | Sort-Object Name)) { $record[$zip.Name] = (Get-FileHash $zip.FullName).Hash.ToLowerInvariant() }
+          "sha256=$($record | ConvertTo-Json -Compress)" >> $env:GITHUB_OUTPUT
       - name: Record independently rebuilt installer bytes
         id: provenance
         shell: pwsh
@@ -392,6 +419,14 @@ jobs:
         with:
           name: windows-sdk-rebuilt-arm64-probes
           path: rebuilt-arm64-probes/
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload_portable
+        with:
+          name: windows-sdk-rebuilt-portable
+          path: rebuilt-portable/*.zip
           overwrite: false
           if-no-files-found: error
           retention-days: 7
@@ -520,8 +555,9 @@ jobs:
       !cancelled() &&
       needs.validate.result == 'success' &&
       needs.sign.result == 'success' &&
+      needs.rebuild.result == 'success' &&
       needs.validate.outputs.tag != ''
-    needs: [validate, sign]
+    needs: [validate, rebuild, sign]
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -564,6 +600,38 @@ jobs:
           fi
           python ../tools/verify_release_tag.py --repo "$GH_REPO" --tag "$RELEASE_TAG" --commit "$SOURCE_REVISION" --object "$TAG_OBJECT" > tag-provenance.json
           python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "$openssl" "$bcrypt" SHA256SUMS tag-provenance.json
+      - name: Require the rebuilt portable artifact identity
+        env:
+          PORTABLE_ARTIFACT_ID: ${{ needs.rebuild.outputs.portable-artifact-id }}
+        shell: bash
+        run: '[[ "$PORTABLE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Missing rebuilt portable artifact ID"; exit 1; }'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.rebuild.outputs.portable-artifact-id }}
+          path: portable
+          merge-multiple: true
+      - name: Attach both portable zips to the same draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          PORTABLE_SHA256: ${{ needs.rebuild.outputs.portable-sha256 }}
+        shell: bash
+        working-directory: portable
+        run: |
+          set -euo pipefail
+          # The zips hold static libraries, which Authenticode does not cover.
+          # Bind them to the protected rebuild by the digests it recorded.
+          openssl="robotweax-srt-${RELEASE_TAG#v}-windows-sdk-openssl-portable.zip"
+          bcrypt="robotweax-srt-${RELEASE_TAG#v}-windows-sdk-bcrypt-portable.zip"
+          test "$(find . -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')" = "$bcrypt $openssl "
+          for zip in "$bcrypt" "$openssl"; do
+            expected=$(jq -r --arg name "$zip" '.[$name]' <<< "$PORTABLE_SHA256")
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "No recorded digest for $zip"; exit 1; }
+            echo "$expected  $zip"
+          done > SHA256SUMS-portable
+          sha256sum --check SHA256SUMS-portable
+          python ../packaging/windows/upload_draft_assets.py --repo "$GH_REPO" --tag "$RELEASE_TAG" "$openssl" "$bcrypt" SHA256SUMS-portable
   rebuild-arm64-runtime:
     name: Native ARM64 rebuilt SDK consumers
     if: >-
