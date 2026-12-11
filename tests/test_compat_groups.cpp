@@ -36,6 +36,13 @@
 // that simulated submission explicit before feeding an ACK into the runtime.
 namespace robotweax::srt::compat {
 struct ConnectionRuntimeTestAccess {
+    static void expire_submitted_prefix(ConnectionRuntime& runtime)
+    {
+        std::lock_guard lock(runtime.mutex_);
+        const auto actions = runtime.session_.drop_too_late_sender(1'000, 500);
+        REQUIRE(actions.size != 0U);
+    }
+
     static void submit_group_data(
         ConnectionRuntime& runtime, SequenceNumber boundary)
     {
@@ -5298,6 +5305,15 @@ TEST(compat_backup_group_join_replays_suffix_after_eviction_during_handshake)
     const auto joining = f.describe();
     REQUIRE_EQ(joining.initial_sequence, 1000U);
     REQUIRE_EQ(srt_send(f.group, "c", 1), 1);
+    {
+        std::lock_guard lock(f.record->mutex);
+        REQUIRE_EQ(f.record->replay_acknowledged_sequence, 1000U);
+        REQUIRE_EQ(f.record->replay_abandoned_before,
+            std::optional {SequenceNumber {1001U}});
+    }
+    SRT_TRACEBSTATS statistics {};
+    REQUIRE_EQ(srt_bstats(f.group, &statistics, 0), 0);
+    REQUIRE_EQ(statistics.pktSndLossTotal, 1);
     REQUIRE_EQ(f.describe().initial_sequence, 1001U);
     REQUIRE_EQ(srt_close(f.first), 0);
     const auto replacement = f.attach(joining);
@@ -5305,6 +5321,113 @@ TEST(compat_backup_group_join_replays_suffix_after_eviction_during_handshake)
     REQUIRE_EQ(replacement->sender_buffer_status().packets, 3U);
     REQUIRE_EQ(replacement->response_health().next_send_sequence,
         SequenceNumber {1004U});
+}
+
+TEST(compat_backup_group_local_drop_preserves_failover_and_cold_join_replay)
+{
+    using robotweax::srt::compat::ConnectionRuntimeTestAccess;
+    BackupProbeDecisionFixture f;
+    f.send();
+    deliver_lite_ack(f.original_runtime, f.initial.next());
+    f.send();
+    f.send();
+    const auto acknowledged = f.initial.next();
+    const auto dropped_before = f.initial.advanced(3U);
+    ConnectionRuntimeTestAccess::submit_group_data(
+        *f.original_runtime, dropped_before);
+    ConnectionRuntimeTestAccess::expire_submitted_prefix(*f.original_runtime);
+    const auto health = f.original_runtime->response_health();
+    REQUIRE_EQ(health.acknowledged_sequence, dropped_before);
+    REQUIRE_EQ(health.peer_ack.next_sequence(), acknowledged);
+
+    GroupRegistry::ConnectDescription join;
+    REQUIRE(GroupRegistry::instance().describe_connect(f.group, join));
+    REQUIRE_EQ(join.initial_sequence, acknowledged.value());
+    REQUIRE(join.starts_backup_replay);
+    f.send();
+    {
+        std::lock_guard lock(f.record->mutex);
+        REQUIRE_EQ(
+            f.record->replay_acknowledged_sequence, acknowledged.value());
+        REQUIRE_EQ(f.record->replay_first_sequence,
+            std::optional {acknowledged.value()});
+        REQUIRE(!f.record->replay_abandoned_before);
+    }
+
+    REQUIRE_EQ(srt_close(f.original), 0);
+    f.send();
+    // Both locally dropped messages, the later retained message and the
+    // new send reach the covering standby's send queue.
+    REQUIRE_EQ(f.candidate_runtime->sender_buffer_status().packets, 4U);
+    deliver_lite_ack(f.candidate_runtime, dropped_before);
+    f.send();
+    std::lock_guard lock(f.record->mutex);
+    REQUIRE_EQ(f.record->replay_acknowledged_sequence, dropped_before.value());
+    REQUIRE_EQ(f.record->replay_first_sequence,
+        std::optional {dropped_before.value()});
+    REQUIRE_EQ(f.record->statistics.total.sender_loss.packets, 0U);
+}
+
+TEST(compat_backup_group_probe_local_drop_does_not_qualify_promotion)
+{
+    using robotweax::srt::compat::ConnectionRuntimeTestAccess;
+    BackupProbeDecisionFixture f(10, 20, false, 100);
+    f.send();
+    f.candidate_runtime = attach_group_runtime(
+        f.group, f.candidate, f.initial.value(), 20, &f.clock);
+    f.send();
+    f.expect(f.original, f.candidate);
+    const auto boundary = f.initial.advanced(f.messages);
+    ConnectionRuntimeTestAccess::submit_group_data(
+        *f.candidate_runtime, boundary);
+    ConnectionRuntimeTestAccess::expire_submitted_prefix(*f.candidate_runtime);
+    REQUIRE_EQ(
+        f.candidate_runtime->response_health().acknowledged_sequence, boundary);
+    REQUIRE_EQ(f.candidate_runtime->response_health().peer_ack.position, 0U);
+    f.clock.now_microseconds = 200'000;
+    f.respond(f.original_runtime);
+    f.respond(f.candidate_runtime);
+    f.send();
+    f.expect(f.original, f.candidate);
+    deliver_lite_ack(f.candidate_runtime, boundary);
+    REQUIRE_EQ(f.candidate_runtime->response_health().peer_ack.next_sequence(),
+        boundary);
+    f.send();
+    {
+        std::lock_guard lock(f.record->mutex);
+        REQUIRE_EQ(f.record->active_send_member, f.candidate);
+        REQUIRE_EQ(f.record->probe_send_member, SRT_INVALID_SOCK);
+    }
+}
+
+TEST(compat_backup_group_sole_later_joiner_reports_abandoned_prefix)
+{
+    BackupReplayJoinFixture f;
+    REQUIRE_EQ(srt_send(f.group, "a", 1), 1);
+    REQUIRE_EQ(srt_send(f.group, "b", 1), 1);
+    const auto later =
+        attach_group_runtime(f.group, srt_create_socket(), 1002U, 10, &f.clock);
+    REQUIRE_EQ(srt_close(f.first), 0);
+    REQUIRE_EQ(srt_send(f.group, "c", 1), 1);
+    deliver_lite_ack(later, SequenceNumber {1003U});
+    // The later member's ACK confirms its own message, but cannot move the
+    // cold-join ISN past the retained prefix before it is abandoned.
+    REQUIRE_EQ(f.describe().initial_sequence, 1000U);
+    {
+        std::lock_guard lock(f.record->mutex);
+        REQUIRE_EQ(f.record->replay_acknowledged_sequence, 1000U);
+        REQUIRE_EQ(f.record->statistics.total.sender_loss.packets, 0U);
+    }
+
+    REQUIRE_EQ(srt_send(f.group, "d", 1), 1);
+    {
+        std::lock_guard lock(f.record->mutex);
+        REQUIRE_EQ(f.record->replay_acknowledged_sequence, 1003U);
+        REQUIRE_EQ(f.record->replay_first_sequence, std::optional {1003U});
+    }
+    SRT_TRACEBSTATS statistics {};
+    REQUIRE_EQ(srt_bstats(f.group, &statistics, 0), 0);
+    REQUIRE_EQ(statistics.pktSndLossTotal, 2);
 }
 
 TEST(compat_backup_group_cold_join_replays_without_an_application_send)

@@ -1656,6 +1656,8 @@ ReliabilityProcessResult ReliabilitySession::receive(
             return result;
         }
         const auto first_before = send_buffer_.first_sequence();
+        const auto first_position_before = send_buffer_.next_sequence_position()
+            - send_buffer_.sequence_span();
         const auto buffered_before = send_buffer_.size();
 #ifdef ROBOTWEAX_SRT_EXPERIMENTAL_CONTROLLERS
         const auto bytes_before = experimental_controller_
@@ -1680,6 +1682,21 @@ ReliabilityProcessResult ReliabilitySession::receive(
             : send_buffer_.first_sequence();
         const auto acknowledgement_progress =
             acknowledged.distance_from(first_before);
+        // A peer ACK can be behind the reclaimed local head. Map the
+        // validated (possibly submission-clamped) ACK into the member epoch.
+        if (acknowledgement_progress >= 0) {
+            validated_peer_ack_position_ =
+                std::max(validated_peer_ack_position_,
+                    first_position_before
+                        + static_cast<std::uint32_t>(acknowledgement_progress));
+        } else {
+            const auto lag =
+                static_cast<std::uint32_t>(-acknowledgement_progress);
+            if (lag <= first_position_before) {
+                validated_peer_ack_position_ = std::max(
+                    validated_peer_ack_position_, first_position_before - lag);
+            }
+        }
         const bool acknowledgement_is_current = acknowledgement_progress >= 0;
         // A Full ACK can reopen a zero receive window while the peer is still
         // inside a locally retired File prefix. Order those updates by the

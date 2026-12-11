@@ -462,13 +462,17 @@ covering its old tail and
 the skipped gap. It then replays any outstanding group history before fresh
 DATA. Control-queue backpressure leaves its buffered data and cursor unchanged.
 This synchronization does not count as a member response or qualify promotion;
-ordinary probe qualification still requires buffer progress and the
+ordinary probe qualification still requires validated peer ACK progress and the
 responsiveness interval, subject to the hard-failure fallback above.
 
 The group retains a bounded plaintext history for unacknowledged logical
 messages. When a replacement becomes authoritative, replay preserves the
 original sequence, message, boundary, order, TTL, and absolute application
 source time, then encodes the timestamp and creates member-local ciphertext.
+Validated cumulative peer ACKs advance replay retirement. A local sender
+too-late drop leaves any unconfirmed group replay available. Replay history
+abandoned without confirmation is counted as group sender loss in
+`pktSndLoss` and `pktSndLossTotal`.
 
 Replay is limited to:
 

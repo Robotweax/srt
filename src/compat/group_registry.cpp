@@ -859,14 +859,14 @@ bool GroupRegistry::describe_connect(
     };
     const Path active = active_path();
     const Path probe = probe_path();
-    std::optional<SequenceNumber> active_ack;
-    std::optional<SequenceNumber> probe_ack;
+    std::optional<ValidatedPeerAck> active_ack;
+    std::optional<ValidatedPeerAck> probe_ack;
     if (!record->closed && record->type == SRT_GTYPE_BACKUP
         && record->replay_first_sequence && active.first != SRT_INVALID_SOCK) {
         const auto group_generation = record->generation;
         lock.unlock();
         const auto member_ack =
-            [&](Path path) -> std::optional<SequenceNumber> {
+            [&](Path path) -> std::optional<ValidatedPeerAck> {
             const auto socket = SocketRegistry::instance().find(path.first);
             if (!socket)
                 return std::nullopt;
@@ -879,8 +879,7 @@ bool GroupRegistry::describe_connect(
                     return std::nullopt;
                 runtime = socket->runtime;
             }
-            return runtime ? std::optional {runtime->response_health()
-                                     .acknowledged_sequence}
+            return runtime ? std::optional {runtime->response_health().peer_ack}
                            : std::nullopt;
         };
         active_ack = member_ack(active);
@@ -903,15 +902,15 @@ bool GroupRegistry::describe_connect(
     if (record->type == SRT_GTYPE_BACKUP
         && record->replay_first_sequence.has_value()) {
         const SequenceNumber first {*record->replay_first_sequence};
-        SequenceNumber acknowledged {record->replay_acknowledged_sequence};
+        auto acknowledged = record->backup_replay_boundary();
         // Sample without the group mutex. Use the same common ACK boundary
         // as the send path once the authority and probe identities revalidate.
         if (active_ack && active_path() == active && probe_path() == probe
             && (probe.first == SRT_INVALID_SOCK || probe_ack)) {
-            auto progress = active_ack->distance_from(acknowledged);
+            auto progress = active_ack->progress_from(acknowledged);
             if (probe_ack)
                 progress =
-                    std::min(progress, probe_ack->distance_from(acknowledged));
+                    std::min(progress, probe_ack->progress_from(acknowledged));
             if (progress > 0)
                 acknowledged =
                     acknowledged.advanced(static_cast<std::uint32_t>(progress));

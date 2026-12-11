@@ -225,6 +225,21 @@ struct GroupRecord {
     // `replay_history.first_sequence()` under `mutex` so `describe_connect()`
     // can choose a replayable Backup ISN without acquiring `send_mutex`.
     std::uint32_t replay_acknowledged_sequence = 0;
+    // End of a prefix lost from replay storage before peer confirmation.
+    // This remains separate until an actual ACK advances beyond it.
+    std::optional<SequenceNumber> replay_abandoned_before;
+    [[nodiscard]] SequenceNumber backup_replay_boundary() const noexcept
+    {
+        return replay_abandoned_before.value_or(
+            SequenceNumber {replay_acknowledged_sequence});
+    }
+    void note_backup_replay_abandonment(SequenceNumber boundary,
+        std::size_t messages, std::size_t bytes) noexcept
+    {
+        replay_abandoned_before = boundary;
+        statistics.total.sender_loss.add(messages, bytes);
+        statistics.interval.sender_loss.add(messages, bytes);
+    }
     std::optional<std::uint32_t> replay_first_sequence;
     GroupReplayBuffer replay_history;
     // Receive-only ownership detached from explicitly closed members.
