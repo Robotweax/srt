@@ -22,13 +22,22 @@ apt-get install -y --no-install-recommends mmdebstrap arch-test gnupg ca-certifi
 # gpgv. Trust is still limited to the single pinned key checked below.
 apt-get install -y --no-install-recommends gpgv
 dpkg --remove --force-depends sqv 2>/dev/null || true
-fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" { print $10; exit }')
-test "$fingerprint" = "$expected_fingerprint"
-gpg --dearmor < "$key" > /tmp/raspbian-archive.gpg
+key_dir=$(mktemp -d /tmp/raspbian-key.XXXXXXXX)
+trap 'rm -rf "$key_dir"' EXIT
+keyring="$key_dir/raspbian-archive.gpg"
+gpg --dearmor < "$key" > "$keyring"
+primary_fingerprints=$(gpg --show-keys --with-colons --with-fingerprint "$keyring" |
+  awk -F: '$1 == "pub" { primary = 1 }
+           $1 == "sub" { primary = 0 }
+           $1 == "fpr" && primary { print $10; primary = 0 }')
+if [[ "$primary_fingerprints" != "$expected_fingerprint" ]]; then
+  echo "Expected exactly one Raspbian archive primary key ($expected_fingerprint)" >&2
+  exit 1
+fi
 
-# The archive serves plain HTTP only; apt verifies every index against the
-# pinned key above.
+# Install the key before the bootstrap's first apt update. The source entry
+# scopes it to this archive during bootstrap and in the finished image.
 mmdebstrap --mode=root --variant=apt --architectures=armhf \
-  --keyring=/tmp/raspbian-archive.gpg \
-  --setup-hook='mkdir -p "$1/etc/apt/trusted.gpg.d" && cp /tmp/raspbian-archive.gpg "$1/etc/apt/trusted.gpg.d/raspbian-archive.gpg"' \
-  "$suite" "$output" "deb http://raspbian.raspberrypi.com/raspbian $suite main"
+  --setup-hook='mkdir -p "$1/usr/share/keyrings"' \
+  --setup-hook="copy-in $keyring /usr/share/keyrings" \
+  "$suite" "$output" "deb [signed-by=/usr/share/keyrings/raspbian-archive.gpg] http://raspbian.raspberrypi.com/raspbian $suite main"

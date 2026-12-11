@@ -22,9 +22,10 @@ guarantee, so `qualify-deb.sh` builds the Raspbian target for ARMv7
 newer (including Zero 2 W) on the 32-bit OS, not the Pi 1 or original Pi Zero.
 No official Raspbian container image exists, so `make-raspbian-rootfs.sh`
 bootstraps a minimal trixie root filesystem with `mmdebstrap` from
-`raspbian.raspberrypi.com`. It trusts only the archive key committed as
-`raspbian-archive-key.asc` (fingerprint
-`A0DA38D0D76E8B5D638872819165938D90FDDD2E`). That 2012 key has only SHA-1
+`raspbian.raspberrypi.com`. The bootstrap requires a single primary key in
+`raspbian-archive-key.asc` with fingerprint
+`A0DA38D0D76E8B5D638872819165938D90FDDD2E` and scopes it to the archive with
+APT's `Signed-By` option. That 2012 key has only SHA-1
 self-signatures, which Debian 13's `sqv` verifier rejects, so the bootstrap
 verifies with `gpgv`; Raspberry Pi OS itself trusts the same key. Binary Debian packages carry a per-release version,
 for example `0.4.0-1~ubuntu26.04` or `0.4.0-1~debian13`; the source upload keeps

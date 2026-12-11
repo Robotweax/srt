@@ -1434,7 +1434,9 @@ class CiChangeClassifierTests(unittest.TestCase):
         # Hosted runners stay on the Ubuntu 26.04 baseline. Package
         # qualification may also target older Ubuntu LTS releases, but only as
         # container images in the Linux package matrix.
-        runner_label = re.compile(r"\b(?:runs-on|runner|os):\s*['\"]?(ubuntu-[0-9a-z.]+(?:-arm)?)")
+        # Match complete runner labels in scalars and YAML lists. Matrix job
+        # names such as ubuntu-24.04-amd64 have a different suffix.
+        runner_label = re.compile(r"(?<![\w-])ubuntu-\d+\.\d+(?:-arm)?(?![\w.-])")
         for workflow in (root / ".github/workflows").glob("*.yml"):
             with self.subTest(workflow=workflow.name):
                 content = workflow.read_text()
