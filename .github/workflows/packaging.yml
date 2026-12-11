@@ -92,10 +92,17 @@ jobs:
       fail-fast: false
       matrix:
         # Containers run natively on x64 and arm64 hosts; the host release does
-        # not matter. Only the primary Ubuntu target builds the source upload.
+        # not matter. riscv64 and Raspberry Pi armhf have no hosted runners and
+        # run under QEMU user emulation (platform). Raspbian has no official
+        # container image, so the job builds one from the Raspbian archive.
+        # Only the primary Ubuntu target builds the source upload.
         include:
           - {name: ubuntu-26.04-amd64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-26.04, source_package: '1'}
           - {name: ubuntu-26.04-arm64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-26.04-arm}
+          - {name: ubuntu-26.04-riscv64, image: 'ubuntu:26.04', script: qualify-deb.sh, runner: ubuntu-26.04, platform: linux/riscv64, timeout: 90}
+          - {name: ubuntu-24.04-amd64, image: 'ubuntu:24.04', script: qualify-deb.sh, runner: ubuntu-26.04}
+          - {name: ubuntu-24.04-arm64, image: 'ubuntu:24.04', script: qualify-deb.sh, runner: ubuntu-26.04-arm}
+          - {name: raspbian-13-armhf, image: 'robotweax-local/raspbian:13', rootfs: raspbian, script: qualify-deb.sh, runner: ubuntu-26.04, platform: linux/arm/v6, timeout: 90}
           - {name: debian-13-amd64, image: 'debian:13', script: qualify-deb.sh, runner: ubuntu-26.04}
           - {name: debian-13-arm64, image: 'debian:13', script: qualify-deb.sh, runner: ubuntu-26.04-arm}
           - {name: fedora-44-amd64, image: 'fedora:44', script: qualify-rpm.sh, runner: ubuntu-26.04}
@@ -106,7 +113,7 @@ jobs:
           - {name: almalinux-10-arm64, image: 'almalinux:10', script: qualify-rpm.sh, runner: ubuntu-26.04-arm}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.timeout || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,12 +128,35 @@ jobs:
           set -euo pipefail
           curl -fL --retry 3 --output "$RUNNER_TEMP/source.tar.gz" "$SOURCE_URL"
           echo "$SOURCE_SHA256  $RUNNER_TEMP/source.tar.gz" | sha256sum --check -
-      - name: Build, install, test coexistence and removal
+      - name: Set up QEMU user emulation
+        if: matrix.platform
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+      - name: Build Raspbian root filesystem image
+        if: matrix.rootfs == 'raspbian'
         shell: bash
         run: |
           set -euo pipefail
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP:/out" \
+            docker.io/library/debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 \
+            bash /work/packaging/linux/make-raspbian-rootfs.sh \
+            /work/packaging/linux/raspbian-archive-key.asc /out/raspbian-rootfs.tar
+          docker import --platform "${{ matrix.platform }}" "$RUNNER_TEMP/raspbian-rootfs.tar" "${{ matrix.image }}"
+          rm "$RUNNER_TEMP/raspbian-rootfs.tar"
+      - name: Build, install, test coexistence and removal
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/package-output"
-          docker run --rm \
+          platform_args=()
+          if [[ -n "$PLATFORM" ]]; then
+            platform_args=(--platform "$PLATFORM")
+          fi
+          docker run --rm "${platform_args[@]}" \
             -e SOURCE_PACKAGE="${{ matrix.source_package || '0' }}" \
             -v "$GITHUB_WORKSPACE:/work:ro" \
             -v "$RUNNER_TEMP/source.tar.gz:/source.tar.gz:ro" \
@@ -309,7 +339,7 @@ jobs:
               test ! -e "release-assets/$name" || { echo "Duplicate release asset $name"; exit 1; }
               cp "$file" "release-assets/$name"
             done
-          test "$(find release-assets -name '*.deb' | wc -l)" -eq 8
+          test "$(find release-assets -name '*.deb' | wc -l)" -eq 16
           test "$(find release-assets -name '*.rpm' | wc -l)" -eq 12
           test "$(find release-assets -name '*.pkg' | wc -l)" -eq 2
           (cd release-assets && sha256sum -- * > ../SHA256SUMS-packages)
