@@ -1,0 +1,5 @@
+Robotweax Transport is an independent implementation of the Secure Reliable
+Transport (SRT) protocol, API-compatible with SRT 1.5.7. Its library, headers,
+CMake package and pkg-config metadata use Robotweax-specific names, so it
+installs alongside net/srt without replacing it. Applications select it
+explicitly at build time through RobotweaxSRT::srt or robotweax-srt.pc.

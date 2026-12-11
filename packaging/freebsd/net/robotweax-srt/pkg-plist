@@ -1,0 +1,16 @@
+include/robotweax-srt/robotweax_srt.h
+include/robotweax-srt/srt.h
+include/robotweax-srt/srt/access_control.h
+include/robotweax-srt/srt/logging_api.h
+include/robotweax-srt/srt/srt.h
+include/robotweax-srt/srt/version.h
+lib/cmake/RobotweaxSRT/RobotweaxSRTConfig.cmake
+lib/cmake/RobotweaxSRT/RobotweaxSRTConfigVersion.cmake
+lib/cmake/RobotweaxSRT/RobotweaxSRTTargets-%%CMAKE_BUILD_TYPE%%.cmake
+lib/cmake/RobotweaxSRT/RobotweaxSRTTargets.cmake
+lib/librobotweax-srt.so
+lib/librobotweax-srt.so.0.4
+lib/librobotweax-srt.so.0.4.0
+libdata/pkgconfig/robotweax-srt.pc
+%%DATADIR%%/abi/robotweax-srt-0.4.0.txt
+%%DATADIR%%/abi/robotweax-srt-development.txt
