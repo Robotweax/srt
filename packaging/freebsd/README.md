@@ -45,3 +45,20 @@ package repository is published. Before submitting it to FreeBSD Bugzilla:
   and architecture; CI covers amd64 only;
 - after each release, update `DISTVERSION`, `distinfo` (`make makesum`) and
   `pkg-plist` (the ABI file name changes with the version).
+
+## Submitting to the ports tree
+
+1. Set `MAINTAINER` to the address that will answer port bug reports.
+2. Let the FreeBSD jobs pass (`portlint -AC`, `stage-qa`, `check-plist`, install
+   and coexistence tests on 14.5 and 15.1).
+3. Run `./make-ports-patch.sh OUTPUT_DIRECTORY`. It refuses the placeholder
+   maintainer, adds the port and its `net/Makefile` entry to a sparse clone of
+   `freebsd-ports`, and writes `0001-net-robotweax-srt-New-port.patch`
+   authored with your git identity.
+4. On https://bugs.freebsd.org/bugzilla/ file a bug in **Ports & Packages /
+   Individual Port(s)** titled `[NEW PORT] net/robotweax-srt: Robotweax
+   Transport, an independent SRT implementation`, attach the patch, and say
+   which FreeBSD releases and architectures it was tested on (CI: 14.5 and
+   15.1 amd64). Set the `maintainer-approval` flag to `+` if you are the
+   maintainer.
+
