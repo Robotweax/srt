@@ -71,16 +71,27 @@ Robotweax backends, installed C/C++ consumers and separately linked public-API
 peers. Each peer loads its own adjacent Robotweax DLL. Existing harnesses test
 bidirectional CTR with rotation, GCM (including rendezvous), and the encrypted
 FileCC base profile. For experimental `PEERAUTH` (`ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`),
-the `windows_bcrypt` job also runs the `peer_auth_*` and `acp1_*` CTest suites
-natively on x64 BCrypt, differential OpenSSL/BCrypt P-256 comparisons and CNG
-P-256 fault-injection/handle-leak checks (`compare_providers` and
+the `windows_bcrypt` job also runs the `peer_auth_*` (including M2 Gate 1
+crypto/replay, M2 `GROUP_BOUND` handshake/deferred admission, and M4
+cookie-valid flood hardening), `parallel_listener_setup_*`, and `acp1_*` CTest
+suites natively on x64 BCrypt, differential OpenSSL/BCrypt P-256 comparisons
+and CNG P-256 fault-injection/handle-leak checks (`compare_providers` and
 `provider_failures`), and a `2x2` OpenSSL/BCrypt public-API interoperability
-matrix covering `HYBRID_PSK + ACP1`, `PASSWORDLESS + ACP1`, `COMPAT_NO_ACP1`,
-and mode-mismatch rejections. The Release job additionally builds the pinned Haivision
+matrix covering unicast (`HYBRID_PSK + ACP1`, `PASSWORDLESS + ACP1`,
+`COMPAT_NO_ACP1`), M2 public `GROUP_BOUND` Broadcast/Backup (`0x05`/`0x07`),
+mixed `GROUPCONNECT=1` listeners, and mode-mismatch rejections. The Release job additionally builds the pinned Haivision
 1.5.7 reference (`899348d8318eb9a3c5a5b6ec43c4a1114288773a`) locally and runs
 CTR interoperability. No reference binaries are uploaded.
 
-The above qualification jobs passed for commit
+The dedicated `robotweax_srt_peer_auth_flood_tests` process checks media
+delivery while the listener reports pending setups. It records unanswered
+attempts as inconclusive. A separate deterministic test verifies callback
+counts and admission decisions. On Windows the unicast case compares peak
+working set with the pre-workload working set, allowing 16 MiB of growth.
+Linux and macOS use peak resident memory. Sanitizer runs report the memory
+check as excluded because instrumentation changes allocation costs.
+
+The original BCrypt qualification jobs passed for commit
 `5c428c82f25e20f77806cd37fe448d9ef56e4ca2` in
 [PR #19](https://github.com/Robotweax/transport/pull/19), and their results were reviewed
 on 2026-09-10. The selected standard CI checks, including platform builds,

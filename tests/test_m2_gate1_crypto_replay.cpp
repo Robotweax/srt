@@ -1577,6 +1577,9 @@ TEST(m2_gate1_backup_acceptance_case_3_authorized_abandonment_and_clean_suffix)
             f.ack(joiner, 120U);
             robotweax::srt::compat::recheck_backup_group(f.record);
         }
+        // A scheduled recheck may own send_mutex when the explicit
+        // try-lock returns. Wait for that writer before reading its result.
+        std::lock_guard send_lock(f.record->send_mutex);
         std::lock_guard lock(f.record->mutex);
         REQUIRE_EQ(f.record->replay_acknowledged_sequence, 120U);
         REQUIRE_EQ(f.record->replay_confirmed_position, 20U);

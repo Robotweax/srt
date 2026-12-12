@@ -1513,8 +1513,11 @@ jobs:
         env:
           TSAN_OPTIONS: halt_on_error=1
         run: |
-          ./build/robotweax_srt_tests --include peer_auth_ --exclude peer_auth_public_ peer_auth_transport_ peer_auth_admission_ peer_auth_kmreq_
+          ./build/robotweax_srt_tests --include peer_auth_ --exclude peer_auth_public_ peer_auth_transport_ peer_auth_admission_ peer_auth_kmreq_ peer_auth_flood_
           ./build/robotweax_srt_tests --include peer_auth_public_
+          ./build/robotweax_srt_tests --include peer_auth_flood_
+          ./build/robotweax_srt_tests --include m2_gate1_
+          ./build/robotweax_srt_tests --include m2_group_bound_
           ./build/robotweax_srt_tests --include acp1_ --exclude acp1_rendezvous acp1_groups acp1_group_rendezvous acp1_kmreq_long_horizon
 
   fuzz_smoke:
@@ -3091,7 +3094,7 @@ jobs:
           fi
           cmake --build bcrypt-peerauth --config Release --parallel 4 --target robotweax_srt_tests
           ctest --test-dir bcrypt-peerauth -C Release --no-tests=error --output-on-failure \
-            -R "^robotweax_srt_(peer_auth_|acp1_)"
+            -R "^robotweax_srt_(peer_auth_|acp1_|parallel_listener_setup_)"
       - name: Static x64 BCrypt, differential comparison, and installed consumer
         if: matrix.mode == 'static'
         shell: pwsh

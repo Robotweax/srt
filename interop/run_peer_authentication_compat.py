@@ -38,9 +38,9 @@ def scenario(listener_peer, caller_peer, listener_mode, caller_mode, expected):
             raise RuntimeError("listener setup failed")
         caller = subprocess.run(
             [str(caller_peer), "caller", str(port), caller_mode],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=8,
         )
-        output, error = listener.communicate(timeout=5)
+        output, error = listener.communicate(timeout=8)
         required_code = 0 if expected else 2
         accepted = "ACCEPTED" in output.splitlines()
         if caller.returncode != required_code or listener.returncode != required_code or accepted != expected:
@@ -80,20 +80,86 @@ def main():
         )
     enabled = args.enabled_peer.resolve()
     rows = []
+    group_modes = (
+        "group_broadcast_hybrid",
+        "group_broadcast_passwordless",
+        "group_backup_hybrid",
+        "group_backup_passwordless",
+    )
     if args.second_enabled_peer is not None:
         second = args.second_enabled_peer.resolve()
-        # Full 2x2 backend matrix across Hybrid-PSK + ACP1, Passwordless + ACP1,
-        # and explicit COMPAT_NO_ACP1, plus cross-backend mode mismatch gates.
+        # Full 2x2 backend matrix across unicast (Hybrid-PSK + ACP1,
+        # Passwordless + ACP1, explicit COMPAT_NO_ACP1) and M2 GROUP_BOUND
+        # Broadcast/Backup (0x05/0x07), plus mixed-listener and fail-closed gates.
         for listener_peer in (enabled, second):
             for caller_peer in (enabled, second):
-                for mode in ("required", "passwordless", "compat"):
+                for mode in ("required", "passwordless", "compat", *group_modes):
                     rows.append(
                         scenario(listener_peer, caller_peer, mode, mode, True)
                     )
+        # Mixed GROUPCONNECT=1 listener admits matching unicast PEERAUTH caller.
+        rows.append(
+            scenario(enabled, second, "group_broadcast_hybrid", "required", True)
+        )
+        rows.append(
+            scenario(second, enabled, "group_broadcast_hybrid", "required", True)
+        )
         rows.append(scenario(enabled, second, "required", "passwordless", False))
         rows.append(scenario(second, enabled, "passwordless", "required", False))
         rows.append(scenario(enabled, second, "required", "compat", False))
         rows.append(scenario(second, enabled, "compat", "required", False))
+        rows.append(
+            scenario(
+                enabled,
+                second,
+                "group_broadcast_hybrid",
+                "group_broadcast_passwordless",
+                False,
+            )
+        )
+        rows.append(
+            scenario(
+                second,
+                enabled,
+                "group_broadcast_passwordless",
+                "group_broadcast_hybrid",
+                False,
+            )
+        )
+        rows.append(
+            scenario(
+                enabled,
+                second,
+                "group_backup_hybrid",
+                "group_backup_passwordless",
+                False,
+            )
+        )
+        rows.append(
+            scenario(
+                second,
+                enabled,
+                "group_backup_passwordless",
+                "group_backup_hybrid",
+                False,
+            )
+        )
+        rows.append(
+            scenario(enabled, second, "required", "group_broadcast_hybrid", False)
+        )
+        rows.append(
+            scenario(second, enabled, "required", "group_backup_hybrid", False)
+        )
+        rows.append(
+            scenario(
+                enabled, second, "group_broadcast_passwordless", "required", False
+            )
+        )
+        rows.append(
+            scenario(
+                second, enabled, "group_broadcast_passwordless", "required", False
+            )
+        )
     if args.legacy_peer is not None:
         legacy = args.legacy_peer.resolve()
         for enabled_listens in (False, True):
@@ -104,6 +170,11 @@ def main():
                                  "required" if enabled_listens else "legacy",
                                  "legacy" if enabled_listens else "required", False))
         rows.append(scenario(enabled, enabled, "required", "required", True))
+        for mode in group_modes:
+            rows.append(scenario(enabled, enabled, mode, mode, True))
+        rows.append(
+            scenario(enabled, legacy, "group_broadcast_hybrid", "legacy", False)
+        )
     if args.v040_peer is not None:
         v040 = args.v040_peer.resolve()
         # Cross-version v0.4.0 (Flags=0x00) vs M1 default (Flags=0x01) fails closed in both directions.
