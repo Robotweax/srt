@@ -443,6 +443,25 @@ socket still needs `SRT_EPOLL_ENABLE_EMPTY`. Headers that declare the call
 define `ROBOTWEAX_SRT_EPOLL_WAKE_VERSION`; Haivision and earlier Robotweax
 providers do not have it.
 
+## Optional deferred group admission
+
+The `robotweax_srt_group_admission_*_v1` functions in `include/srt/srt.h`
+(`now_ns`, `watch_open`, `select`, `take_prepared`, `commit`, `cancel`,
+`release`, `take_ended`, `wait`, `watch_close`, and `watch_release`) are an
+additive Robotweax extension for deferred listener admission of authenticated
+`GROUP_BOUND` Broadcast and Backup members.
+
+- In builds with `ROBOTWEAX_SRT_ENABLE_EXPERIMENTAL_PEERAUTH=ON`, a listener
+  opens a watch before `srt_listen()`, selects deferred admission inside
+  `srt_listen_callback()`, inspects the verified identity snapshot via
+  `take_prepared_v1`, and commits or cancels each member before its deadline
+  while receiving ended-member notifications via `take_ended_v1`.
+- In default builds where peer authentication is compiled out, the symbols are
+  still exported for ABI uniformity and fail explicitly with
+  `ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED`.
+- See [Peer authentication](peer-authentication.md#public-authenticated-connection-groups-group_bound)
+  for wire flags, same-principal `JOIN` rules, and commit-ACK semantics.
+
 ## Optional RTT observation metadata
 
 `robotweax_srt_rtt_data_v1` is an additive Robotweax extension, not part of

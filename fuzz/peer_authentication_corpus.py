@@ -44,14 +44,22 @@ def payload(kind, extensions=b"", flags=0):
             + struct.pack("!HH", 0x7F16, len(content) // 4) + content)
 
 
+def group_extension(kind):
+    """Standard SRT Group extension (0x0008) for public GROUP_BOUND profiles."""
+    if kind == 3:  # Public AGREEMENT carries only PEERAUTH.
+        return b""
+    return struct.pack("!HHII", 8, 2, 0x40000022 if kind == 2 else 0x40000011,
+                       2 << 24)
+
+
 def exchange_seeds():
     """Inputs for the two-sided exchange step: selector byte, then the body.
 
     The selector's low three bits pick the profile (ordinary, AG1 join, AG1
-    create, hybrid ACP1, passwordless) and the next bits the step. Steps 0 and
-    2 take the body as a whole M2 or M3; steps 1, 3 and 4 lay
-    (offset, offset, value) triples over a genuine M2, M3 or M1, so an empty
-    body is the unchanged exchange.
+    create, hybrid ACP1, passwordless, group hybrid, group passwordless) and
+    the next bits the step. Steps 0 and 2 take the body as a whole M2 or M3;
+    steps 1, 3 and 4 lay (offset, offset, value) triples over a genuine M2, M3
+    or M1, so an empty body is the unchanged exchange.
     """
     profiles = (
         (0, "ordinary", 0x00),
@@ -59,10 +67,16 @@ def exchange_seeds():
         (2, "create", 0x00),
         (3, "hybrid-acp1", 0x01),
         (4, "passwordless", 0x03),
+        (5, "group-hybrid", 0x05),
+        (6, "group-passwordless", 0x07),
     )
     for profile, name, flags in profiles:
-        extensions = lambda kind: (
-            binding(kind, profile == 2) if profile in (1, 2) else b"")
+        def extensions(kind, p=profile):
+            if p in (1, 2):
+                return binding(kind, p == 2)
+            if p in (5, 6):
+                return group_extension(kind)
+            return b""
         for step, kind in ((0, 2), (2, 3)):
             yield (f"exchange-{name}-m{kind}",
                    bytes([profile | (step << 3)])
@@ -82,16 +96,22 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     header = struct.pack("!4I", 0x80000000, 0, 77, 456)
     written = 0
-    for flags in (0x00, 0x01, 0x03):
+    for flags in (0x00, 0x01, 0x03, 0x05, 0x07):
         suffix = "" if flags == 0x00 else f"-f{flags:02x}"
         for kind in (1, 2, 3):
-            body = payload(kind, flags=flags)
+            group = group_extension(kind) if flags & 0x04 else b""
+            body = payload(kind, group, flags)
+            if flags & 0x04:
+                invalid = b"" if group else group_extension(1)
+                (args.output / f"datagram-wrong-membership-{kind}{suffix}").write_bytes(
+                    header + payload(kind, invalid, flags))
+                written += 1
             (args.output / f"record-{kind}{suffix}").write_bytes(record(kind, flags=flags))
             (args.output / f"datagram-{kind}{suffix}").write_bytes(header + body)
             (args.output / f"opaque-{kind}{suffix}").write_bytes(
                 header + body + struct.pack("!HHI", 0x7F99, 1, 0x12345678))
             written += 3
-    for bad_flags in (0x02, 0x04, 0x05, 0x07, 0xFF):
+    for bad_flags in (0x02, 0x04, 0x06, 0x08, 0xFF):
         (args.output / f"record-disallowed-f{bad_flags:02x}").write_bytes(
             record(1, flags=bad_flags))
         written += 1

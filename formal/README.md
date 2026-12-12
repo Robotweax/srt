@@ -87,6 +87,36 @@ profiles, together with negative regression mutants that check non-vacuity.
      ECDSA private key obtains **zero** offline dictionary / passphrase-guessing
      oracle from `M1`, `M2`, or rejected `M3` attempts in either `PEERAUTH` or
      `AG1`.
+10. **`peer_authentication_m2_group_join.pv`** (`4` allowlist, transcript-agreement, and same-principal `JOIN` queries):
+   - Runs unicast (`0x01`, `0x03`) and M2 public `GROUP_BOUND` (`0x05`, `0x07`)
+     modes concurrently under identical pinned P-256 ECDSA identities (`Alice`,
+     `Bob`, `Listener`) and shared passphrase.
+   - Proves allowlist enforcement (`{0x00, 0x01, 0x03, 0x05, 0x07}`, banning
+     `0x02`, `0x04`, `0x06`), exact injective `Flags`/transcript agreement
+     across `M1..M3` (unicast ↔ `GROUP_BOUND` cross-mode separation), and
+     same-principal `verified_key_id` enforcement on public `GROUP_BOUND` `JOIN`
+     in both `0x05` and `0x07`.
+11. **`peer_authentication_m2_group_bound.pv`** (`5` secrecy, commit-ACK, and control-authenticity queries):
+   - Models M2 public `GROUP_BOUND` hybrid mode `Flags = 0x05`
+     (`group_hybrid_psk`) with `0x7f05` runtime controls and deferred admission.
+   - Proves confidentiality of `0x05` `AES-GCM` group media, injective agreement
+     on `(Flags, group, th_C, committed_floor)` gated by the listener's
+     `key(8)`-authenticated `0x7f05` commit-ACK, and bidirectional `0x7f05`
+     control authenticity (`key(7)` vs `key(8)`).
+12. **`peer_authentication_m2_group_passwordless.pv`** (`5` secrecy, commit-ACK, and control-authenticity queries):
+   - Models M2 public `GROUP_BOUND` passwordless mode `Flags = 0x07`
+     (`group_passwordless`, zero-IKM `HKDF-Extract`) with `0x7f05` runtime
+     controls and deferred admission.
+   - Proves confidentiality of `0x07` `AES-GCM` group media without a shared
+     passphrase, injective agreement on `(Flags, group, th_C, committed_floor)`
+     gated by the listener's `key(8)`-authenticated `0x7f05` commit-ACK, and
+     bidirectional `0x7f05` control authenticity (`key(7)` vs `key(8)`).
+13. **`peer_authentication_m2_group_pfs.pv`** (`4` two-phase forward-secrecy queries):
+   - Models M2 `GROUP_BOUND` (`Flags = 0x05` and `Flags = 0x07`) sessions
+     established in `phase 0` followed by `phase 1` compromise of both peers'
+     long-term ECDSA signing keys and the shared passphrase.
+   - Proves `not attacker_p1(...)` for both caller-to-listener and
+     listener-to-caller `AES-GCM` group media in both modes.
 
 ## Non-Vacuity Regression Mutants
 
@@ -116,8 +146,33 @@ profiles, together with negative regression mutants that check non-vacuity.
    - Reuses `key(7)` for both control directions instead of separate
      `key(7)`/`key(8)`, allowing an attacker to reflect a Caller's own `0x7f05`
      control packet back to the Caller (`RESULT ... is false.`).
+7. **`mutants/m2_group_join_missing_key_id_mutant.pv`**:
+   - Omits `verified_key_id` equality on public `GROUP_BOUND` `JOIN`, letting
+     `Bob` join `Alice`'s committed group (`RESULT ... is false.`).
+8. **`mutants/m2_group_flag_04_admission_mutant.pv`**:
+   - Omits the allowlist ban on `Flags = 0x04` and `0x06` (`GROUP_BOUND`
+     without `ACP1_CONTROLS`), letting a listener admit `flag_04`
+     (`RESULT ... is false.`).
+9. **`mutants/m2_unauthenticated_commit_ack_mutant.pv`**:
+   - Omits `key(8)` `0x7f05` authentication on the commit-ACK, letting an
+     active attacker forge commit confirmation for a `Prepared` (uncommitted)
+     member (`RESULT ... is false.`).
+
+10. **`mutants/m2_premature_ackack_mutant.pv`** checks the reverse direction.
+    The caller sends an authenticated ACKACK before applying the floor. The
+    listener can then confirm commit before the caller commits.
 
 ## Scope and Assurance Boundary
+
+Both public group models check that listener confirmation implies prior
+caller commit for the same identities, flags, group, transcript and floor.
+They model one numbered Full ACK and its authenticated ACKACK. The member
+keys bind the group through the transcript. The fresh number represents one
+eligible ACK, abstracting away retries, modular arithmetic and replay windows.
+The runtime tests in `tests/test_m2_group_bound_handshake.cpp` exercise lost
+ACKs and ACKACK-only retry termination. The Gate 1 tests in
+`tests/test_m2_gate1_crypto_replay.cpp` cover floor validation, replay
+retirement, idle probe scheduling, freshness, removal and send-lock contention.
 
 The models follow the order of checks in the code. In `PEERAUTH` and `AG1` the
 Caller computes the ECDH secret and checks the Listener's confirmation tag
@@ -171,11 +226,19 @@ python3 tools/run_proverif.py \
   --model formal/peer_authentication_pfs.pv \
   --model formal/peer_authentication_passwordless_pfs.pv \
   --model formal/peer_authentication_weaksecret.pv \
+  --model formal/peer_authentication_m2_group_join.pv \
+  --model formal/peer_authentication_m2_group_bound.pv \
+  --model formal/peer_authentication_m2_group_passwordless.pv \
+  --model formal/peer_authentication_m2_group_pfs.pv \
   --mutant formal/mutants/acp1_unauthenticated_transcript_mutant.pv \
   --mutant formal/mutants/acp1_rendezvous_unauthenticated_transcript_mutant.pv \
   --mutant formal/mutants/ag1_join_missing_key_id_mutant.pv \
   --mutant formal/mutants/m1_flag_strip_mutant.pv \
   --mutant formal/mutants/m1_flag_02_admission_mutant.pv \
   --mutant formal/mutants/m1_shared_control_key_mutant.pv \
+  --mutant formal/mutants/m2_group_join_missing_key_id_mutant.pv \
+  --mutant formal/mutants/m2_group_flag_04_admission_mutant.pv \
+  --mutant formal/mutants/m2_unauthenticated_commit_ack_mutant.pv \
+  --mutant formal/mutants/m2_premature_ackack_mutant.pv \
   --output build-proverif/results.json
 ```

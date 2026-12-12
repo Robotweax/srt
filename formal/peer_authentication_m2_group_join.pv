@@ -1,0 +1,331 @@
+(* SPDX-License-Identifier: MIT *)
+(* Formal Dolev-Yao model of Robotweax Transport M2 public GROUP_BOUND         *)
+(* Flags allowlist, unicast/group cross-mode separation, and same-principal    *)
+(* verified_key_id JOIN enforcement across {0x01, 0x03, 0x05, 0x07} running    *)
+(* concurrently under identical pinned P-256 ECDSA keys (Alice, Bob, Listener) *)
+(* and shared passphrase.                                                      *)
+
+free io: channel.
+
+type scalar.
+type point.
+type skey.
+type vkey.
+type keyid.
+type key.
+type nonce.
+type label.
+type sigctx.
+type keynum.
+type flag.
+type groupid.
+
+const g: point [data].
+fun dh(point, scalar): point.
+equation forall a: scalar, b: scalar; dh(dh(g, a), b) = dh(dh(g, b), a).
+
+fun vk(skey): vkey.
+fun sha256_id(vkey): keyid.
+fun sign(skey, bitstring): bitstring.
+reduc forall sk: skey, m: bitstring; verify(vk(sk), m, sign(sk, m)) = true.
+
+const lbl_ordinary: label [data].
+const ctx_ord_caller: sigctx [data].
+const ctx_ord_listener: sigctx [data].
+
+const k_1: keynum [data].
+const k_2: keynum [data].
+const k_3: keynum [data].
+
+const flag_00: flag [data].
+const flag_01: flag [data].
+const flag_02: flag [data].
+const flag_03: flag [data].
+const flag_04: flag [data].
+const flag_05: flag [data].
+const flag_06: flag [data].
+const flag_07: flag [data].
+const zero_ikm: key [data].
+
+fun th_hash(label, bitstring): bitstring.
+fun hmac_extract_zero(point): key.
+fun hkdf_expand(key, label, keynum, bitstring): key.
+fun pbkdf2(bitstring, label, nonce, nonce): key.
+fun hmac_extract(key, key): key.
+fun confirm_tag(key, bitstring, bitstring): bitstring.
+
+table committed_public_groups(groupid, flag, keyid).
+
+event AllowedFlag(flag).
+event ListenerAdmittedFlag(keyid, keyid, flag).
+event ListenerChallengedM2(keyid, keyid, flag, bitstring).
+event CallerConfirmedM2(keyid, keyid, flag, bitstring, bitstring).
+event ListenerConfirmedM2(keyid, keyid, flag, bitstring, bitstring).
+event ListenerCommittedGroupCreate(groupid, flag, keyid).
+event ListenerCommittedGroupJoin(groupid, flag, keyid).
+
+(* 1. Only allowlisted Flags {0x00, 0x01, 0x03, 0x05, 0x07} are admitted *)
+query cid: keyid, lid: keyid, fl: flag;
+    event(ListenerAdmittedFlag(cid, lid, fl))
+        ==> event(AllowedFlag(fl)).
+
+(* 2. Caller M2 verification agrees injectively on exact Flags and th_L *)
+query cid: keyid, lid: keyid, fl: flag, thl: bitstring, thc: bitstring;
+    inj-event(CallerConfirmedM2(cid, lid, fl, thl, thc))
+        ==> inj-event(ListenerChallengedM2(cid, lid, fl, thl)).
+
+(* 3. Listener M3 verification agrees injectively on exact Flags, th_L, th_C *)
+query cid: keyid, lid: keyid, fl: flag, thl: bitstring, thc: bitstring;
+    inj-event(ListenerConfirmedM2(cid, lid, fl, thl, thc))
+        ==> inj-event(CallerConfirmedM2(cid, lid, fl, thl, thc)).
+
+(* 4. Same-principal verified_key_id enforcement on public GROUP_BOUND JOIN *)
+query l_grp: groupid, fl: flag, cid: keyid;
+    event(ListenerCommittedGroupJoin(l_grp, fl, cid))
+        ==> event(ListenerCommittedGroupCreate(l_grp, fl, cid)).
+
+(* Unicast 0x01 *)
+let Unicast01Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_01, nc, dh(g, x)) in
+    out(io, m1);
+    in(io, ((=expected_lid, =flag_01, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_01, nl, eph_l) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_01, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    event CallerConfirmedM2(cid, expected_lid, flag_01, th_l, th_c);
+    out(io, (m3_core, sig_c, confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c))).
+
+let Unicast01Listener(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_01, nc: nonce, eph_c: point));
+    event ListenerAdmittedFlag(expected_cid, lid, flag_01);
+    let m1 = (expected_cid, flag_01, nc, eph_c) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_01, nl, dh(g, y)) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    event ListenerChallengedM2(expected_cid, lid, flag_01, th_l);
+    out(io, m2_full);
+    in(io, ((=expected_cid, =lid, =flag_01, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_01, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerConfirmedM2(expected_cid, lid, flag_01, th_l, th_c).
+
+(* Unicast 0x03 *)
+let Unicast03Caller(sk_c: skey, pinned_vk_l: vkey) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_03, nc, dh(g, x)) in
+    out(io, m1);
+    in(io, ((=expected_lid, =flag_03, nl: nonce, eph_l: point), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_03, nl, eph_l) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_03, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, zero_ikm) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    event CallerConfirmedM2(cid, expected_lid, flag_03, th_l, th_c);
+    out(io, (m3_core, sig_c, confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c))).
+
+let Unicast03Listener(sk_l: skey, pinned_vk_c: vkey) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_03, nc: nonce, eph_c: point));
+    event ListenerAdmittedFlag(expected_cid, lid, flag_03);
+    let m1 = (expected_cid, flag_03, nc, eph_c) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_03, nl, dh(g, y)) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    event ListenerChallengedM2(expected_cid, lid, flag_03, th_l);
+    out(io, m2_full);
+    in(io, ((=expected_cid, =lid, =flag_03, =nc, =nl), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_03, nc, nl) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, zero_ikm) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerConfirmedM2(expected_cid, lid, flag_03, th_l, th_c).
+
+(* GROUP_BOUND 0x05 (hybrid_psk) *)
+let Group05Caller(sk_c: skey, pinned_vk_l: vkey, passphrase: bitstring, c_grp: groupid) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_05, nc, dh(g, x), c_grp) in
+    out(io, m1);
+    in(io, ((=expected_lid, =flag_05, nl: nonce, eph_l: point, l_grp: groupid), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_05, nl, eph_l, l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_05, nc, nl, c_grp, l_grp) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    event CallerConfirmedM2(cid, expected_lid, flag_05, th_l, th_c);
+    out(io, (m3_core, sig_c, confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c))).
+
+let Group05Listener(sk_l: skey, pinned_vk_c: vkey, passphrase: bitstring,
+                    l_grp: groupid, is_create: bool) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_05, nc: nonce, eph_c: point, c_grp: groupid));
+    event ListenerAdmittedFlag(expected_cid, lid, flag_05);
+    let m1 = (expected_cid, flag_05, nc, eph_c, c_grp) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_05, nl, dh(g, y), l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    event ListenerChallengedM2(expected_cid, lid, flag_05, th_l);
+    out(io, m2_full);
+    in(io, ((=expected_cid, =lid, =flag_05, =nc, =nl, =c_grp, =l_grp), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_05, nc, nl, c_grp, l_grp) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, pbkdf2(passphrase, lbl_ordinary, nc, nl)) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerConfirmedM2(expected_cid, lid, flag_05, th_l, th_c);
+    if is_create = true then (
+        event ListenerCommittedGroupCreate(l_grp, flag_05, expected_cid);
+        insert committed_public_groups(l_grp, flag_05, expected_cid)
+    ) else (
+        get committed_public_groups(=l_grp, =flag_05, =expected_cid) in
+        event ListenerCommittedGroupJoin(l_grp, flag_05, expected_cid)
+    ).
+
+(* GROUP_BOUND 0x07 (passwordless, zero-IKM) *)
+let Group07Caller(sk_c: skey, pinned_vk_l: vkey, c_grp: groupid) =
+    let cid = sha256_id(vk(sk_c)) in
+    let expected_lid = sha256_id(pinned_vk_l) in
+    new x: scalar;
+    new nc: nonce;
+    let m1 = (cid, flag_07, nc, dh(g, x), c_grp) in
+    out(io, m1);
+    in(io, ((=expected_lid, =flag_07, nl: nonce, eph_l: point, l_grp: groupid), sig_l: bitstring, tag_l: bitstring));
+    let m2_core = (expected_lid, flag_07, nl, eph_l, l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_l, x)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    if tag_l = confirm_tag(l_key, sig_l, th_l) then
+    if verify(pinned_vk_l, (ctx_ord_listener, th_l), sig_l) = true then
+    let m2_full = (m2_core, sig_l, tag_l) in
+    let m3_core = (cid, expected_lid, flag_07, nc, nl, c_grp, l_grp) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    let master = hmac_extract(chain, zero_ikm) in
+    let sig_c = sign(sk_c, (ctx_ord_caller, th_c)) in
+    event CallerConfirmedM2(cid, expected_lid, flag_07, th_l, th_c);
+    out(io, (m3_core, sig_c, confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c))).
+
+let Group07Listener(sk_l: skey, pinned_vk_c: vkey, l_grp: groupid, is_create: bool) =
+    let lid = sha256_id(vk(sk_l)) in
+    let expected_cid = sha256_id(pinned_vk_c) in
+    in(io, (=expected_cid, =flag_07, nc: nonce, eph_c: point, c_grp: groupid));
+    event ListenerAdmittedFlag(expected_cid, lid, flag_07);
+    let m1 = (expected_cid, flag_07, nc, eph_c, c_grp) in
+    new y: scalar;
+    new nl: nonce;
+    let m2_core = (lid, flag_07, nl, dh(g, y), l_grp) in
+    let th_l = th_hash(lbl_ordinary, (m1, m2_core)) in
+    let hs = hmac_extract_zero(dh(eph_c, y)) in
+    let l_key = hkdf_expand(hs, lbl_ordinary, k_1, th_l) in
+    let chain = hkdf_expand(hs, lbl_ordinary, k_2, th_l) in
+    let sig_l = sign(sk_l, (ctx_ord_listener, th_l)) in
+    let m2_full = (m2_core, sig_l, confirm_tag(l_key, sig_l, th_l)) in
+    event ListenerChallengedM2(expected_cid, lid, flag_07, th_l);
+    out(io, m2_full);
+    in(io, ((=expected_cid, =lid, =flag_07, =nc, =nl, =c_grp, =l_grp), sig_c: bitstring, tag_c: bitstring));
+    let m3_core = (expected_cid, lid, flag_07, nc, nl, c_grp, l_grp) in
+    let th_c = th_hash(lbl_ordinary, (m1, m2_full, m3_core)) in
+    if verify(pinned_vk_c, (ctx_ord_caller, th_c), sig_c) = true then
+    let master = hmac_extract(chain, zero_ikm) in
+    if tag_c = confirm_tag(hkdf_expand(master, lbl_ordinary, k_3, th_c), sig_c, th_c) then
+    event ListenerConfirmedM2(expected_cid, lid, flag_07, th_l, th_c);
+    if is_create = true then (
+        event ListenerCommittedGroupCreate(l_grp, flag_07, expected_cid);
+        insert committed_public_groups(l_grp, flag_07, expected_cid)
+    ) else (
+        get committed_public_groups(=l_grp, =flag_07, =expected_cid) in
+        event ListenerCommittedGroupJoin(l_grp, flag_07, expected_cid)
+    ).
+
+process
+    event AllowedFlag(flag_00);
+    event AllowedFlag(flag_01);
+    event AllowedFlag(flag_03);
+    event AllowedFlag(flag_05);
+    event AllowedFlag(flag_07);
+    new sk_alice: skey;
+    new sk_bob: skey;
+    new sk_listener: skey;
+    new shared_passphrase: bitstring;
+    new alice_c_grp: groupid;
+    new bob_c_grp: groupid;
+    new listener_grp_05: groupid;
+    new listener_grp_07: groupid;
+    let vk_alice = vk(sk_alice) in
+    let vk_bob = vk(sk_bob) in
+    let vk_listener = vk(sk_listener) in
+    out(io, (vk_alice, vk_bob, vk_listener, alice_c_grp, bob_c_grp, listener_grp_05, listener_grp_07));
+    (
+        (!Unicast01Caller(sk_alice, vk_listener, shared_passphrase))
+      | (!Unicast01Listener(sk_listener, vk_alice, shared_passphrase))
+      | (!Unicast03Caller(sk_alice, vk_listener))
+      | (!Unicast03Listener(sk_listener, vk_alice))
+      | (!Group05Caller(sk_alice, vk_listener, shared_passphrase, alice_c_grp))
+      | (!Group05Caller(sk_bob, vk_listener, shared_passphrase, bob_c_grp))
+      | (!Group05Listener(sk_listener, vk_alice, shared_passphrase, listener_grp_05, true))
+      | (!Group05Listener(sk_listener, vk_alice, shared_passphrase, listener_grp_05, false))
+      | (!Group05Listener(sk_listener, vk_bob, shared_passphrase, listener_grp_05, false))
+      | (!Group07Caller(sk_alice, vk_listener, alice_c_grp))
+      | (!Group07Caller(sk_bob, vk_listener, bob_c_grp))
+      | (!Group07Listener(sk_listener, vk_alice, listener_grp_07, true))
+      | (!Group07Listener(sk_listener, vk_alice, listener_grp_07, false))
+      | (!Group07Listener(sk_listener, vk_bob, listener_grp_07, false))
+    )

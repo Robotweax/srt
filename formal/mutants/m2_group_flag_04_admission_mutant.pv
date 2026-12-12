@@ -1,0 +1,44 @@
+(* SPDX-License-Identifier: MIT *)
+(* Negative mutant for M2 Flags allowlist: omits the ban on GROUP_BOUND        *)
+(* without ACP1_CONTROLS (Flags = 0x04 or 0x06), letting a listener admit      *)
+(* flag_04 outside {0x00, 0x01, 0x03, 0x05, 0x07} (RESULT ... is false.).      *)
+
+free io: channel.
+
+type keyid.
+type flag.
+type nonce.
+type point.
+
+const flag_00: flag [data].
+const flag_01: flag [data].
+const flag_03: flag [data].
+const flag_04: flag [data].
+const flag_05: flag [data].
+const flag_06: flag [data].
+const flag_07: flag [data].
+
+event AllowedFlag(flag).
+event ListenerAdmittedFlag(keyid, keyid, flag).
+
+(* Must evaluate to FALSE when listener omits the 0x04/0x06 allowlist ban *)
+query cid: keyid, lid: keyid, fl: flag;
+    event(ListenerAdmittedFlag(cid, lid, fl))
+        ==> event(AllowedFlag(fl)).
+
+let BuggyGroupFlagListener(lid: keyid, expected_cid: keyid) =
+    in(io, (=expected_cid, fl: flag, nc: nonce, eph_c: point));
+    (* BUG: admits GROUP_BOUND without ACP1_CONTROLS (flag_04 / flag_06) *)
+    if fl = flag_04 || fl = flag_05 || fl = flag_06 || fl = flag_07 then
+    event ListenerAdmittedFlag(expected_cid, lid, fl).
+
+process
+    event AllowedFlag(flag_00);
+    event AllowedFlag(flag_01);
+    event AllowedFlag(flag_03);
+    event AllowedFlag(flag_05);
+    event AllowedFlag(flag_07);
+    new cid: keyid;
+    new lid: keyid;
+    out(io, (cid, lid));
+    (!BuggyGroupFlagListener(lid, cid))

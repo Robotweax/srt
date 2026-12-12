@@ -501,17 +501,34 @@ TEST(peer_auth_m1_flags_transcript_and_key_schedule_vectors)
         std::vector<std::byte> body(pa::content_size(message));
         std::size_t written = 0;
         REQUIRE_EQ(pa::encode_record(rec, body, written), Error::none);
-        std::vector<std::byte> result(52 + body.size());
+        const bool group = (flags & pa::flag_group_bound) != 0
+            && message != pa::Message::confirmation;
+        constexpr auto group_size =
+            extension_header_size + group_membership_content_size;
+        std::vector<std::byte> result(handshake_size + extension_header_size
+            + body.size() + (group ? group_size : 0U));
         Handshake h;
         h.extension_field = handshake_extension_flag_config;
         h.request = message == pa::Message::confirmation
             ? HandshakeRequest::agreement
             : HandshakeRequest::conclusion;
         REQUIRE_EQ(encode_handshake(h, result), Error::none);
-        result[48] = std::byte {0x7f};
-        result[49] = std::byte {0x16};
-        result[51] = std::byte(body.size() / 4);
-        std::copy(body.begin(), body.end(), result.begin() + 52);
+        auto tail = std::span {result}.subspan(handshake_size);
+        if (group) {
+            const auto membership = encode_group_membership(
+                {.group_id = message == pa::Message::response ? 0x40000022U
+                                                              : 0x40000011U,
+                    .type = GroupType::backup,
+                    .flags = 0,
+                    .weight = 0},
+                tail);
+            REQUIRE(membership);
+            tail = tail.subspan(membership.bytes_written);
+        }
+        const auto extension = encode_extension(
+            HandshakeExtensionType::peer_authentication, body, tail);
+        REQUIRE(extension);
+        REQUIRE_EQ(extension.bytes_written, tail.size());
         return result;
     };
 
@@ -528,7 +545,7 @@ TEST(peer_auth_m1_flags_transcript_and_key_schedule_vectors)
         pa::Digest key7;
         pa::Digest key8;
     };
-    const std::array<Vector, 2> vectors {
+    const std::array<Vector, 4> vectors {
         Vector {
             .flags = pa::flag_acp1_controls,
             .passwordless = false,
@@ -574,6 +591,52 @@ TEST(peer_auth_m1_flags_transcript_and_key_schedule_vectors)
             .key8 = hex("4deee706b24723e54ed8d459faad80f397ee20bfa57a0a394d97"
                         "f3d9d9b79f33"),
         },
+        Vector {
+            .flags = static_cast<std::uint8_t>(
+                pa::flag_acp1_controls | pa::flag_group_bound),
+            .passwordless = false,
+            .th_l = hex("345c53f4c00d95ae49057986c3ae0ad75734155afe791d280aea71"
+                        "7668aacfef"),
+            .th_c = hex("90b17b2e7c6f61d66c314136c6d57fed5e5a7b0c8199356b3b3c11"
+                        "911eafcf5e"),
+            .confirm_l = hex("3596d393dcd52d7b59c1f5e2ca4c01c466c0ff4db533b1257"
+                             "f96502d37f71f73"),
+            .confirm_c = hex("b8e46a239b40224a286d5e55c181952e2b72f0dc7394a3202"
+                             "e76824237ac1c59"),
+            .key4 = hex("3e7154083ad8ccc1caafb6b3c2dd9dc19c93d5b5da00706f5e2473"
+                        "fbdae9c5b7"),
+            .key5 = hex("0e6546135e2e8eb399ec6d842cdf3459a3e9cfa63312778e66166a"
+                        "142151ca27"),
+            .key6 = hex("960bb0c2deb4915f7322ef9e3a96701918eaad1543bbd1c994623e"
+                        "f9a7bcfc09"),
+            .key7 = hex("e44cbd56d94c4f4cec4a9494ddf579c21ff3c4ef5ae463d0dfdb2c"
+                        "a721a9c81f"),
+            .key8 = hex("c4ecbe05e03efa8abebd961cf09505fa7e798a53923995b3a15304"
+                        "5b9434b449"),
+        },
+        Vector {
+            .flags = static_cast<std::uint8_t>(pa::flag_acp1_controls
+                | pa::flag_group_bound | pa::flag_passwordless),
+            .passwordless = true,
+            .th_l = hex("34a94924838ba725483fc7817cd563f67e995698ce479add0ed7b3"
+                        "bb9e605e4d"),
+            .th_c = hex("8657230717680f553a98a26fdb586aaf0da9f08f8e93bdd37ffa4e"
+                        "7b3c8687fb"),
+            .confirm_l = hex("43765ba3ce4ded2f55b18374ef8487441f0581d619d7aae70"
+                             "eaa66c791d870a8"),
+            .confirm_c = hex("3d21c6b7b0e0626a1431a8b0870f3090ec2488bc60ddcd1bc"
+                             "6c58a4feb913a89"),
+            .key4 = hex("5a8491b48fa10ac595a185ebddce9e13a34ce5021af8454440224a"
+                        "b7a14a35fd"),
+            .key5 = hex("7698e26038db873a0edfbce15295ae2427a8d8ee19bba179ebfc68"
+                        "71d8cfbd3f"),
+            .key6 = hex("0bd74b7d6bf1de20aa1b4733f75351f505253df7fd53880ef24d8b"
+                        "75f57f1e1f"),
+            .key7 = hex("12846d4931d3847c6c164a2e415c1c3ba66dc84f912bcb25f45497"
+                        "485351cdfa"),
+            .key8 = hex("d9a86a58bfb5a9cde3cbe636b8282cc48d499dc23075c77d29ef0b"
+                        "c1b7d1d5f0"),
+        },
     };
 
     auto& real = default_crypto_provider();
@@ -602,6 +665,25 @@ TEST(peer_auth_m1_flags_transcript_and_key_schedule_vectors)
         REQUIRE_EQ(
             pa::caller_transcript(real, m1, m2_mut, m3, mut_c), Error::none);
         REQUIRE(mut_c != vec.th_c);
+
+        if (vec.flags & pa::flag_group_bound) {
+            // Changing either group ID must change both transcript hashes.
+            for (const bool caller : {true, false}) {
+                auto offer = m1;
+                auto response = m2;
+                auto& flight = caller ? offer : response;
+                flight[handshake_size + extension_header_size + 3] ^=
+                    std::byte {1};
+                REQUIRE_EQ(
+                    pa::listener_transcript(real, offer, response, mut_l),
+                    Error::none);
+                REQUIRE_EQ(
+                    pa::caller_transcript(real, offer, response, m3, mut_c),
+                    Error::none);
+                REQUIRE(mut_l != vec.th_l);
+                REQUIRE(mut_c != vec.th_c);
+            }
+        }
 
         for (const unsigned size : {16U, 24U, 32U}) {
             ObservedProvider p;

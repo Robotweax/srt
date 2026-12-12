@@ -1,0 +1,34 @@
+(* SPDX-License-Identifier: MIT *)
+(* Post-KM member with fresh directional keys. The caller authenticates a
+   Full ACK but echoes its number before applying the floor. If validation
+   fails, the listener has already received a valid ACKACK. *)
+free io: channel.
+type key.
+const full_ack: bitstring [data].
+const ackack: bitstring [data].
+fun mac(key, bitstring): bitstring.
+
+event CallerCommittedMember(bitstring, bitstring).
+event ListenerConfirmedCommit(bitstring, bitstring).
+
+query n: bitstring, floor: bitstring;
+    inj-event(ListenerConfirmedCommit(n, floor))
+        ==> inj-event(CallerCommittedMember(n, floor)).
+
+process
+    new k7: key;
+    new k8: key;
+    new number: bitstring;
+    new floor: bitstring;
+    (
+        out(io, (number, floor, mac(k8, (full_ack, number, floor))));
+        in(io, (=number, echo: bitstring));
+        if echo = mac(k7, (ackack, number)) then
+        event ListenerConfirmedCommit(number, floor)
+    ) | (
+        in(io, (n: bitstring, f: bitstring, tag: bitstring));
+        if tag = mac(k8, (full_ack, n, f)) then
+        (* BUG: sends ACKACK before the local commit transition. *)
+        out(io, (n, mac(k7, (ackack, n))));
+        event CallerCommittedMember(n, f)
+    )

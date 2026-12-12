@@ -1042,4 +1042,6 @@ beyond retained replay history. Validate the intended network topology before
 deployment.
 
 See [Socket options](socket-options.md), [Protocol edge cases](protocol-edge-cases.md),
-and [Known limitations](limitations.md).
+[Peer authentication](peer-authentication.md#public-authenticated-connection-groups-group_bound)
+(experimental `GROUP_BOUND` `0x05`/`0x07` Broadcast and Backup groups and
+deferred listener admission), and [Known limitations](limitations.md).

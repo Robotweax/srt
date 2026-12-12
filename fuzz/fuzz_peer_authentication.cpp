@@ -150,12 +150,20 @@ enum class Profile : std::uint8_t {
     ag1,
     create,
     hybrid_acp1,
-    passwordless
+    passwordless,
+    group_hybrid,
+    group_passwordless
 };
 
 constexpr bool is_ag1_profile(Profile profile) noexcept
 {
     return profile == Profile::ag1 || profile == Profile::create;
+}
+
+constexpr bool is_group_bound_profile(Profile profile) noexcept
+{
+    return profile == Profile::group_hybrid
+        || profile == Profile::group_passwordless;
 }
 
 [[noreturn]] void broken(const char* what) noexcept
@@ -294,6 +302,14 @@ void build_flight(const xpa::Exchange& sender, const xpa::Record& record,
             std::ranges::copy(ids->incarnation, ag1.begin() + 28);
         }
         tail = tail.subspan(ag1_extension_size);
+    } else if (is_group_bound_profile(profile) && !confirmation) {
+        advance(xsrt::encode_group_membership(
+            {.group_id =
+                    response ? exchange_listener_group : exchange_caller_group,
+                .type = xsrt::GroupType::backup,
+                .flags = 0,
+                .weight = 0},
+            tail));
     }
     std::array<std::byte, 232> content {};
     std::size_t content_size = 0;
@@ -351,6 +367,14 @@ struct ExchangePair {
                 return side.configure(identity, pin, {},
                     static_cast<std::uint8_t>(
                         xpa::flag_acp1_controls | xpa::flag_passwordless));
+            case Profile::group_hybrid:
+                return side.configure(identity, pin, {},
+                    static_cast<std::uint8_t>(
+                        xpa::flag_acp1_controls | xpa::flag_group_bound));
+            case Profile::group_passwordless:
+                return side.configure(identity, pin, {},
+                    static_cast<std::uint8_t>(xpa::flag_acp1_controls
+                        | xpa::flag_passwordless | xpa::flag_group_bound));
             case Profile::ordinary:
                 break;
             }
@@ -407,7 +431,8 @@ struct ExchangePair {
 
     [[nodiscard]] std::span<const std::byte> active_passphrase() const noexcept
     {
-        if (profile == Profile::passwordless)
+        if (profile == Profile::passwordless
+            || profile == Profile::group_passwordless)
             return {};
         return exchange_passphrase();
     }
@@ -428,7 +453,7 @@ void fuzz_exchange(
     const auto selector = std::to_integer<std::uint8_t>(input[0]);
     const auto body = input.subspan(1);
     auto profile = Profile::ordinary;
-    switch ((selector & 7U) % 5U) {
+    switch ((selector & 7U) % 7U) {
     case 1U:
 #ifdef ROBOTWEAX_SRT_PRIVATE_AG1_P1
         profile = Profile::ag1;
@@ -448,6 +473,12 @@ void fuzz_exchange(
         break;
     case 4U:
         profile = Profile::passwordless;
+        break;
+    case 5U:
+        profile = Profile::group_hybrid;
+        break;
+    case 6U:
+        profile = Profile::group_passwordless;
         break;
     default:
         profile = Profile::ordinary;
@@ -485,7 +516,8 @@ void fuzz_exchange(
             broken("completed exchange is not ready");
         if (!changed
             && (profile == Profile::hybrid_acp1
-                || profile == Profile::passwordless)) {
+                || profile == Profile::passwordless
+                || is_group_bound_profile(profile))) {
             if (!pair.caller.acp1_controls_enabled()
                 || !pair.listener.acp1_controls_enabled()
                 || pair.caller.control_key(true).size() != 32U
@@ -495,6 +527,9 @@ void fuzz_exchange(
                 || !std::ranges::equal(pair.caller.control_key(false),
                     pair.listener.control_key(false)))
                 broken("completed ACP1 control keys mismatch");
+            if (is_group_bound_profile(profile)
+                && (!pair.caller.group_bound() || !pair.listener.group_bound()))
+                broken("completed GROUP_BOUND state mismatch");
         }
         break;
     }
