@@ -6192,6 +6192,11 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         std::lock_guard lock(mutex_);
         return crypto_budget_.admit(initial.peer, admitted_at);
     };
+    const bool early_crypto_gate = native_options.encryption_enabled()
+#ifdef ROBOTWEAX_SRT_EXPERIMENTAL_PEERAUTH
+        || native_options.peer_authentication_required()
+#endif
+        ;
 
     auto accept_reservation = accepts_.reserve();
     if (!accept_reservation) {
@@ -6217,7 +6222,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
             // any other cookie-valid conclusion. A known peer group is not
             // authentication either; callback domain checks still authorize
             // the join.
-            if (native_options.encryption_enabled()) {
+            if (early_crypto_gate) {
                 if (!charge_crypto_budget())
                     return fail_accept(SRT_EASYNCRCV);
                 crypto_budget_charged = true;
@@ -6236,7 +6241,7 @@ SRTSOCKET ListenerRuntime::start_admitted_socket(
         }
     }
 
-    if (native_options.encryption_enabled() && !crypto_budget_charged) {
+    if (early_crypto_gate && !crypto_budget_charged) {
         if (!charge_crypto_budget())
             return fail_accept(SRT_EASYNCRCV);
         crypto_budget_charged = true;

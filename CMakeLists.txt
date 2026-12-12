@@ -903,7 +903,8 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             tests/test_peer_authentication_p256.cpp
             tests/test_peer_authentication_exchange.cpp
             tests/test_m2_gate1_crypto_replay.cpp
-            tests/test_m2_group_bound_handshake.cpp)
+            tests/test_m2_group_bound_handshake.cpp
+            tests/test_m4_peerauth_flood_hardening.cpp)
         # These objects satisfy the test executable's references before the
         # linker looks in the static library. The installed archive always
         # uses the fixed refresh floor, even when built alongside the tests.
@@ -998,7 +999,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
             tsbpd_rtt multicast_dispatch hybrid_ hybrid_network_ hybrid_key_network_ hybrid_load_network_ hybrid_soak_network_ hybrid_harness_network_ compat_idle_readiness_ arq_transport_ npd_
             kmreq_long_horizon_
             compat_group_ platform_timing_report
-            peer_auth_ parallel_listener_setup_ g1_ g2_ ag1_)
+            peer_auth_ parallel_listener_setup_ g1_ g2_ ag1_ m2_gate1_ m2_group_bound_)
     # Reports sleep and timed-wait granularity of the host. Its own gate so a
     # workflow can print it with `ctest -V -R` without repeating other cases.
     add_test(NAME robotweax_srt_platform_timing_report
@@ -1017,7 +1018,7 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         COMMAND robotweax_srt_tests --include hybrid_ --exclude multicast_dispatch
             investigation_hybrid_ hybrid_network_ hybrid_key_network_
             hybrid_load_network_ hybrid_soak_network_ hybrid_harness_network_
-            hybrid_return_lag_network_ srt_compat_ compat_runtime_ acp1)
+            hybrid_return_lag_network_ srt_compat_ compat_runtime_ acp1 m2_group_bound_)
     set_tests_properties(robotweax_srt_hybrid_model_tests PROPERTIES LABELS "unit;hybrid")
     add_test(NAME robotweax_srt_hybrid_investigation_tests
         COMMAND robotweax_srt_tests --include investigation_hybrid_)
@@ -1188,8 +1189,20 @@ if(ROBOTWEAX_SRT_BUILD_TESTS)
         add_test(NAME robotweax_srt_peer_auth_unit_tests
             COMMAND robotweax_srt_tests --include peer_auth_
                 --exclude peer_auth_public_ peer_auth_transport_
-                peer_auth_admission_ peer_auth_kmreq_)
+                peer_auth_admission_ peer_auth_kmreq_ peer_auth_flood_)
         set_tests_properties(robotweax_srt_peer_auth_unit_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_flood_tests
+            COMMAND robotweax_srt_tests --include peer_auth_flood_)
+        set_tests_properties(robotweax_srt_peer_auth_flood_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_m2_gate1_tests
+            COMMAND robotweax_srt_tests --include m2_gate1_)
+        set_tests_properties(robotweax_srt_peer_auth_m2_gate1_tests
+            PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
+        add_test(NAME robotweax_srt_peer_auth_m2_group_tests
+            COMMAND robotweax_srt_tests --include m2_group_bound_)
+        set_tests_properties(robotweax_srt_peer_auth_m2_group_tests
             PROPERTIES TIMEOUT 60 LABELS "encryption;experimental;peerauth")
         add_test(NAME robotweax_srt_peer_auth_public_tests
             COMMAND robotweax_srt_tests --include peer_auth_public_)

@@ -32,6 +32,76 @@ bool authenticated_identity(SRTSOCKET socket)
         == 0
         && size == static_cast<int>(key.size()) && key == generator;
 }
+#ifndef PEERAUTH_REFERENCE
+bool acp1_active(SRTSOCKET socket)
+{
+    bool active = false;
+    int size = static_cast<int>(sizeof(active));
+    return srt_getsockflag(socket, SRTO_ROBOTWEAX_ACP1_ACTIVE, &active, &size)
+        == 0
+        && size == static_cast<int>(sizeof(active)) && active;
+}
+bool exchange_group_payload(SRTSOCKET handle, bool caller)
+{
+    const int rcv_timeout = 50;
+    if (srt_setsockflag(handle, SRTO_RCVTIMEO, &rcv_timeout,
+            static_cast<int>(sizeof(rcv_timeout)))
+        != 0)
+        return false;
+    constexpr std::string_view probe = "probe";
+    const auto recv_probe = [&]() -> bool {
+        std::array<char, 1500> received {};
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds {2500};
+        while (std::chrono::steady_clock::now() < deadline) {
+            SRT_MSGCTRL ctrl = srt_msgctrl_default;
+            const int n = srt_recvmsg2(handle, received.data(),
+                static_cast<int>(received.size()), &ctrl);
+            if (n > 0)
+                return n == static_cast<int>(probe.size())
+                    && std::string_view(received.data(), probe.size()) == probe;
+            const int err = srt_getlasterror(nullptr);
+            if (err != SRT_EASYNCRCV && err != SRT_ETIMEOUT)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        }
+        return false;
+    };
+    if (caller) {
+        SRT_MSGCTRL ctrl = srt_msgctrl_default;
+        if (srt_sendmsg2(
+                handle, probe.data(), static_cast<int>(probe.size()), &ctrl)
+            != static_cast<int>(probe.size()))
+            return false;
+        return recv_probe();
+    }
+    if (!recv_probe())
+        return false;
+    SRT_MSGCTRL ctrl = srt_msgctrl_default;
+    if (srt_sendmsg2(
+            handle, probe.data(), static_cast<int>(probe.size()), &ctrl)
+        != static_cast<int>(probe.size()))
+        return false;
+    // Keep the listener open until the caller receives the echo and closes.
+    std::array<char, 1500> drain {};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds {2000};
+    while (std::chrono::steady_clock::now() < deadline) {
+        SRT_MSGCTRL drain_ctrl = srt_msgctrl_default;
+        const int n = srt_recvmsg2(
+            handle, drain.data(), static_cast<int>(drain.size()), &drain_ctrl);
+        if (n == SRT_ERROR) {
+            const int err = srt_getlasterror(nullptr);
+            if (err == SRT_ECONNLOST || err == SRT_ENOCONN)
+                return true;
+            if (err != SRT_EASYNCRCV && err != SRT_ETIMEOUT)
+                return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds {5});
+    }
+    return false;
+}
+#endif
 bool exchange_payload(SRTSOCKET socket, bool caller)
 {
     const bool synchronous = true;
@@ -61,12 +131,29 @@ int main(int argc, char** argv)
         return 64;
     const bool listener = std::string_view(argv[1]) == "listener";
     const std::string_view mode = argv[3];
+#ifndef PEERAUTH_REFERENCE
+    const bool is_group = mode == "group_broadcast_hybrid"
+        || mode == "group_broadcast_passwordless"
+        || mode == "group_backup_hybrid" || mode == "group_backup_passwordless";
+    const bool is_backup_group =
+        mode == "group_backup_hybrid" || mode == "group_backup_passwordless";
+#else
+    constexpr bool is_group = false;
+#endif
     if (mode != "legacy" && mode != "required" && mode != "compat"
-        && mode != "passwordless" && mode != "session" && mode != "unavailable")
+        && mode != "passwordless" && mode != "session" && mode != "unavailable"
+        && !is_group)
         return 64;
     if (srt_startup() != 0)
         return 3;
+#ifndef PEERAUTH_REFERENCE
+    const auto socket = (!listener && is_group)
+        ? srt_create_group(
+              is_backup_group ? SRT_GTYPE_BACKUP : SRT_GTYPE_BROADCAST)
+        : srt_create_socket();
+#else
     const auto socket = srt_create_socket();
+#endif
     auto set = [&](SRT_SOCKOPT option, int value) {
         return srt_setsockflag(socket, option, &value, sizeof(value)) == 0;
     };
@@ -100,27 +187,46 @@ int main(int argc, char** argv)
                 || srt_getlasterror(nullptr) != SRT_EINVOP)
                 return finish(3);
         }
+#ifndef PEERAUTH_REFERENCE
+        ROBOTWEAX_SRT_GROUP_ADMISSION_WATCH_V1* watch = nullptr;
+        int32_t poll_fd = -1;
+        if (robotweax_srt_group_admission_watch_open_v1(
+                socket, &watch, &poll_fd)
+            != ROBOTWEAX_SRT_GROUP_ADMISSION_UNSUPPORTED)
+            return finish(3);
+#endif
         std::puts("UNAVAILABLE");
         return finish(0);
     }
+    const bool is_passwordless = mode == "passwordless"
+        || mode == "group_broadcast_passwordless"
+        || mode == "group_backup_passwordless";
     const bool uses_peer_auth =
-        mode == "required" || mode == "compat" || mode == "passwordless";
+        mode == "required" || mode == "compat" || is_passwordless || is_group;
     constexpr std::string_view password = "black-box qualification fixture";
     if (socket == SRT_INVALID_SOCK
-        || (mode != "passwordless"
+        || (!is_passwordless
             && srt_setsockflag(socket, SRTO_PASSPHRASE, password.data(),
                    static_cast<int>(password.size()))
                 != 0)
         || !set(static_cast<SRT_SOCKOPT>(62), 2) || !set(SRTO_PBKEYLEN, 16)
-        || !set(SRTO_CONNTIMEO, 1000) || !set(SRTO_RCVTIMEO, 1000))
+        || !set(SRTO_CONNTIMEO, is_group ? 1500 : 1000)
+        || !set(SRTO_RCVTIMEO, is_group ? 1500 : 1000))
         return finish(3);
-    if (mode != "legacy" && mode != "passwordless") {
+#ifndef PEERAUTH_REFERENCE
+    if (is_group) {
+        if (!set(SRTO_LATENCY, 20))
+            return finish(3);
+        if (listener && !set(SRTO_GROUPCONNECT, 1))
+            return finish(3);
+    }
+#endif
+    if (mode != "legacy" && !is_passwordless) {
         if (!set(static_cast<SRT_SOCKOPT>(0x01000003), 1))
             return finish(3);
     }
     if (uses_peer_auth) {
-        if (mode == "passwordless"
-            && !set(static_cast<SRT_SOCKOPT>(0x01000026), 1))
+        if (is_passwordless && !set(static_cast<SRT_SOCKOPT>(0x01000026), 1))
             return finish(3);
         std::array<unsigned char, 32> scalar {};
         scalar.back() = 1;
@@ -158,6 +264,22 @@ int main(int argc, char** argv)
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(static_cast<unsigned short>(std::atoi(argv[2])));
     if (!listener) {
+#ifndef PEERAUTH_REFERENCE
+        if (is_group) {
+            SRT_SOCKGROUPCONFIG endpoint = srt_prepare_endpoint(nullptr,
+                reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+            endpoint.weight = 100;
+            const auto result = srt_connect_group(socket, &endpoint, 1);
+            std::printf("CONNECT %d ERROR %d\n", result,
+                result != SRT_ERROR ? 0 : srt_getlasterror(nullptr));
+            if (result == SRT_ERROR)
+                return finish(2);
+            if (!authenticated_identity(socket) || !acp1_active(socket)
+                || !exchange_group_payload(socket, true))
+                return finish(3);
+            return finish(0);
+        }
+#endif
         const auto result = srt_connect(socket,
             reinterpret_cast<const sockaddr*>(&address), sizeof(address));
         std::printf("CONNECT %d ERROR %d\n", result,
@@ -185,9 +307,17 @@ int main(int argc, char** argv)
         const auto child = srt_accept(socket, nullptr, nullptr);
         if (child != SRT_INVALID_SOCK) {
             std::puts("ACCEPTED");
-            const bool passed =
-                (!uses_peer_auth || authenticated_identity(child))
-                && exchange_payload(child, false);
+            bool passed = !uses_peer_auth || authenticated_identity(child);
+#ifndef PEERAUTH_REFERENCE
+            if (is_group) {
+                passed = passed && acp1_active(child)
+                    && exchange_group_payload(child, false);
+            } else {
+                passed = passed && exchange_payload(child, false);
+            }
+#else
+            passed = passed && exchange_payload(child, false);
+#endif
             (void)srt_close(child);
             return finish(passed ? 0 : 3);
         }

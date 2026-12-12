@@ -343,6 +343,9 @@ class CiTestRegistrationTests(unittest.TestCase):
             "robotweax_srt_acp1_group_rendezvous_tests",
             "robotweax_srt_acp1_kmreq_long_horizon_tests",
             "robotweax_srt_peer_auth_unit_tests",
+            "robotweax_srt_peer_auth_flood_tests",
+            "robotweax_srt_peer_auth_m2_gate1_tests",
+            "robotweax_srt_peer_auth_m2_group_tests",
             "robotweax_srt_peer_auth_public_tests",
             "robotweax_srt_peer_auth_transport_tests",
             "robotweax_srt_peer_auth_admission_tests",
@@ -404,6 +407,7 @@ class CiTestRegistrationTests(unittest.TestCase):
             "kmreq_long_horizon_",
             "compat_group_", "platform_timing_report",
             "peer_auth_", "parallel_listener_setup_", "g1_", "g2_", "ag1_",
+            "m2_gate1_", "m2_group_bound_",
         ])
         self.assertEqual(commands["robotweax_srt_platform_timing_report"], [
             "--include", "platform_timing_report",
@@ -451,6 +455,7 @@ class CiTestRegistrationTests(unittest.TestCase):
             "investigation_hybrid_", "hybrid_network_", "hybrid_key_network_",
             "hybrid_load_network_", "hybrid_soak_network_", "hybrid_harness_network_",
             "hybrid_return_lag_network_", "srt_compat_", "compat_runtime_", "acp1",
+            "m2_group_bound_",
         ])
         self.assertEqual(commands["robotweax_srt_hybrid_return_lag_tests"], [
             "--include", "hybrid_return_lag_network_",
@@ -597,6 +602,9 @@ class CiTestRegistrationTests(unittest.TestCase):
         }
         peerauth_partitions = {
             "robotweax_srt_peer_auth_unit_tests",
+            "robotweax_srt_peer_auth_flood_tests",
+            "robotweax_srt_peer_auth_m2_gate1_tests",
+            "robotweax_srt_peer_auth_m2_group_tests",
             "robotweax_srt_peer_auth_public_tests",
             "robotweax_srt_peer_auth_transport_tests",
             "robotweax_srt_peer_auth_admission_tests",
@@ -695,6 +703,9 @@ class CiTestRegistrationTests(unittest.TestCase):
             "tests/test_peer_authentication.cpp",
             "tests/test_peer_authentication_p256.cpp",
             "tests/test_peer_authentication_exchange.cpp",
+            "tests/test_m2_gate1_crypto_replay.cpp",
+            "tests/test_m2_group_bound_handshake.cpp",
+            "tests/test_m4_peerauth_flood_hardening.cpp",
             "tests/test_ag1_live_prepared.cpp",
             "tests/test_ag1_live_member_api.cpp",
         ]
