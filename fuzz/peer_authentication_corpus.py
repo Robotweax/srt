@@ -46,6 +46,8 @@ def payload(kind, extensions=b"", flags=0):
 
 def group_extension(kind):
     """Standard SRT Group extension (0x0008) for public GROUP_BOUND profiles."""
+    if kind == 3:  # Public AGREEMENT carries only PEERAUTH.
+        return b""
     return struct.pack("!HHII", 8, 2, 0x40000022 if kind == 2 else 0x40000011,
                        2 << 24)
 
@@ -97,7 +99,13 @@ def main():
     for flags in (0x00, 0x01, 0x03, 0x05, 0x07):
         suffix = "" if flags == 0x00 else f"-f{flags:02x}"
         for kind in (1, 2, 3):
-            body = payload(kind, flags=flags)
+            group = group_extension(kind) if flags & 0x04 else b""
+            body = payload(kind, group, flags)
+            if flags & 0x04:
+                invalid = b"" if group else group_extension(1)
+                (args.output / f"datagram-wrong-membership-{kind}{suffix}").write_bytes(
+                    header + payload(kind, invalid, flags))
+                written += 1
             (args.output / f"record-{kind}{suffix}").write_bytes(record(kind, flags=flags))
             (args.output / f"datagram-{kind}{suffix}").write_bytes(header + body)
             (args.output / f"opaque-{kind}{suffix}").write_bytes(

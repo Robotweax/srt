@@ -302,7 +302,7 @@ void build_flight(const xpa::Exchange& sender, const xpa::Record& record,
             std::ranges::copy(ids->incarnation, ag1.begin() + 28);
         }
         tail = tail.subspan(ag1_extension_size);
-    } else if (is_group_bound_profile(profile)) {
+    } else if (is_group_bound_profile(profile) && !confirmation) {
         advance(xsrt::encode_group_membership(
             {.group_id =
                     response ? exchange_listener_group : exchange_caller_group,

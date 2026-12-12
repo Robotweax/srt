@@ -32,6 +32,10 @@ def message(kind: int, flags: int = 0) -> bytes:
         "!12I", 5, 4, 0, 1500, 25600,
         0xFFFFFFFE if kind == 3 else 0xFFFFFFFF, 0, 0, 0, 0, 0, 0,
     )
+    if flags & 0x04 and kind != 3:
+        # Backup membership belongs to CONCLUSION only, never AGREEMENT.
+        group_id = 0x40000011 if kind == 1 else 0x40000022
+        header += struct.pack("!HHIBBH", 8, 2, group_id, 2, 0, 0)
     return header + struct.pack("!HH", 0x7F16, size // 4) + content
 
 

@@ -2607,6 +2607,7 @@ jobs:
             --mutant formal/mutants/m2_group_join_missing_key_id_mutant.pv \
             --mutant formal/mutants/m2_group_flag_04_admission_mutant.pv \
             --mutant formal/mutants/m2_unauthenticated_commit_ack_mutant.pv \
+            --mutant formal/mutants/m2_premature_ackack_mutant.pv \
             --output "$RUNNER_TEMP/proverif-evidence/peerauth-proverif.json"
       - name: Preserve formal verification evidence
         if: always()

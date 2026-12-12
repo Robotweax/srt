@@ -96,14 +96,14 @@ profiles, together with negative regression mutants that check non-vacuity.
      across `M1..M3` (unicast ↔ `GROUP_BOUND` cross-mode separation), and
      same-principal `verified_key_id` enforcement on public `GROUP_BOUND` `JOIN`
      in both `0x05` and `0x07`.
-11. **`peer_authentication_m2_group_bound.pv`** (`4` secrecy, commit-ACK, and control-authenticity queries):
+11. **`peer_authentication_m2_group_bound.pv`** (`5` secrecy, commit-ACK, and control-authenticity queries):
    - Models M2 public `GROUP_BOUND` hybrid mode `Flags = 0x05`
      (`group_hybrid_psk`) with `0x7f05` runtime controls and deferred admission.
    - Proves confidentiality of `0x05` `AES-GCM` group media, injective agreement
      on `(Flags, group, th_C, committed_floor)` gated by the listener's
      `key(8)`-authenticated `0x7f05` commit-ACK, and bidirectional `0x7f05`
      control authenticity (`key(7)` vs `key(8)`).
-12. **`peer_authentication_m2_group_passwordless.pv`** (`4` secrecy, commit-ACK, and control-authenticity queries):
+12. **`peer_authentication_m2_group_passwordless.pv`** (`5` secrecy, commit-ACK, and control-authenticity queries):
    - Models M2 public `GROUP_BOUND` passwordless mode `Flags = 0x07`
      (`group_passwordless`, zero-IKM `HKDF-Extract`) with `0x7f05` runtime
      controls and deferred admission.
@@ -158,7 +158,21 @@ profiles, together with negative regression mutants that check non-vacuity.
      active attacker forge commit confirmation for a `Prepared` (uncommitted)
      member (`RESULT ... is false.`).
 
+10. **`mutants/m2_premature_ackack_mutant.pv`** checks the reverse direction.
+    The caller sends an authenticated ACKACK before applying the floor. The
+    listener can then confirm commit before the caller commits.
+
 ## Scope and Assurance Boundary
+
+Both public group models check that listener confirmation implies prior
+caller commit for the same identities, flags, group, transcript and floor.
+They model one numbered Full ACK and its authenticated ACKACK. The member
+keys bind the group through the transcript. The fresh number represents one
+eligible ACK, abstracting away retries, modular arithmetic and replay windows.
+The runtime tests in `tests/test_m2_group_bound_handshake.cpp` exercise lost
+ACKs and ACKACK-only retry termination. The Gate 1 tests in
+`tests/test_m2_gate1_crypto_replay.cpp` cover floor validation, replay
+retirement, idle probe scheduling, freshness, removal and send-lock contention.
 
 The models follow the order of checks in the code. In `PEERAUTH` and `AG1` the
 Caller computes the ECDH secret and checks the Listener's confirmation tag
@@ -225,5 +239,6 @@ python3 tools/run_proverif.py \
   --mutant formal/mutants/m2_group_join_missing_key_id_mutant.pv \
   --mutant formal/mutants/m2_group_flag_04_admission_mutant.pv \
   --mutant formal/mutants/m2_unauthenticated_commit_ack_mutant.pv \
+  --mutant formal/mutants/m2_premature_ackack_mutant.pv \
   --output build-proverif/results.json
 ```
