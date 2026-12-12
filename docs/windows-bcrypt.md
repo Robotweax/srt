@@ -83,7 +83,15 @@ mixed `GROUPCONNECT=1` listeners, and mode-mismatch rejections. The Release job 
 1.5.7 reference (`899348d8318eb9a3c5a5b6ec43c4a1114288773a`) locally and runs
 CTR interoperability. No reference binaries are uploaded.
 
-The above qualification jobs passed for commit
+The dedicated `robotweax_srt_peer_auth_flood_tests` process checks media
+delivery while the listener reports pending setups. It records unanswered
+attempts as inconclusive. A separate deterministic test verifies callback
+counts and admission decisions. On Windows the unicast case compares peak
+working set with the pre-workload working set, allowing 16 MiB of growth.
+Linux and macOS use peak resident memory. Sanitizer runs report the memory
+check as excluded because instrumentation changes allocation costs.
+
+The original BCrypt qualification jobs passed for commit
 `5c428c82f25e20f77806cd37fe448d9ef56e4ca2` in
 [PR #19](https://github.com/Robotweax/transport/pull/19), and their results were reviewed
 on 2026-09-10. The selected standard CI checks, including platform builds,

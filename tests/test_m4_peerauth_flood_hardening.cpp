@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -37,8 +38,11 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <psapi.h>
 #else
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #endif
 
@@ -103,8 +107,26 @@ KeyPair make_keypair(unsigned seed)
     return kp;
 }
 
-std::size_t current_rss_bytes()
+std::size_t resident_bytes(bool peak)
 {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters {};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters,
+            static_cast<DWORD>(sizeof(counters))))
+        return peak ? counters.PeakWorkingSetSize : counters.WorkingSetSize;
+#else
+    if (peak) {
+        struct rusage usage {};
+        if (getrusage(RUSAGE_SELF, &usage) != 0)
+            return 0;
+#if defined(__APPLE__)
+        return static_cast<std::size_t>(usage.ru_maxrss);
+#elif defined(__linux__)
+        return static_cast<std::size_t>(usage.ru_maxrss) * 1024U;
+#else
+        return 0;
+#endif
+    }
 #if defined(__APPLE__)
     mach_task_basic_info info {};
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
@@ -123,6 +145,7 @@ std::size_t current_rss_bytes()
             return resident_pages * static_cast<std::size_t>(page_size);
         }
     }
+#endif
 #endif
     return 0U;
 }
@@ -260,7 +283,7 @@ enum class FloodAction {
 enum class FloodOutcome {
     proof_withheld,
     rejected,
-    throttled_or_unanswered,
+    inconclusive,
 };
 
 // Runs one cookie-valid PEERAUTH attempt against destination: completes
@@ -279,7 +302,7 @@ FloodOutcome run_cookie_valid_flood_attempt(UdpSocket& udp,
     auto initial = caller.start(started, deadline);
     if (initial.size != 1U
         || !udp.send_to(initial.outgoing[0].view(), destination)) {
-        return FloodOutcome::throttled_or_unanswered;
+        return FloodOutcome::inconclusive;
     }
 
     std::array<std::byte, 1500> wire {};
@@ -296,7 +319,7 @@ FloodOutcome run_cookie_valid_flood_attempt(UdpSocket& udp,
             if (!sent_forged_m3) {
                 const auto retried = caller.retry(Clock::now());
                 if (retried.failed) {
-                    return FloodOutcome::rejected;
+                    return FloodOutcome::inconclusive;
                 }
                 for (std::size_t i = 0; i < retried.size; ++i) {
                     (void)udp.send_to(retried.outgoing[i].view(), destination);
@@ -311,15 +334,15 @@ FloodOutcome run_cookie_valid_flood_attempt(UdpSocket& udp,
         const auto step = caller.receive(
             std::span {wire}.first(received.bytes_transferred), Clock::now());
         if (step.failed) {
-            return FloodOutcome::rejected;
+            return sent_forged_m3 && step.rejection_reason >= 0
+                ? FloodOutcome::rejected
+                : FloodOutcome::inconclusive;
         }
         if (step.size == 2U && !sent_forged_m3) {
             if (action == FloodAction::silent_claim) {
                 return FloodOutcome::proof_withheld;
             }
-            // Corrupt the last byte of M3 (inside the 64-byte ECDSA signature
-            // / trailing proof field) so Stage-1 signature verification rejects
-            // before PBKDF2.
+            // The final byte belongs to the confirmation tag.
             auto forged = step.outgoing[0];
             if (forged.size > 0U) {
                 forged.bytes[forged.size - 1U] ^= std::byte {0x01};
@@ -334,19 +357,17 @@ FloodOutcome run_cookie_valid_flood_attempt(UdpSocket& udp,
             }
         }
     }
-    return FloodOutcome::throttled_or_unanswered;
+    return FloodOutcome::inconclusive;
 }
 
 struct BurstStats {
     unsigned withheld = 0;
     unsigned rejected = 0;
-    unsigned throttled = 0;
+    std::size_t inconclusive = 0;
 };
 
-// Fires count cookie-valid PEERAUTH offers in a tight pipelined burst so that
-// INDUCTION -> cookie -> CONCLUSION (M1) crosses the wire far faster than the
-// per-source token refill rate (16/s), exercising both ListenerAdmissionBudget
-// throttling and concurrent pending-setup slot caps deterministically.
+// Wire observations cannot distinguish admission decisions from packet loss.
+// The deterministic callback test below checks budget enforcement directly.
 BurstStats run_pipelined_silent_claim_burst(std::vector<UdpSocket>& sockets,
     IpEndpoint destination, const KeyPair& caller_kp,
     const KeyPair& listener_kp, bool passwordless, std::uint32_t socket_id_base,
@@ -444,7 +465,8 @@ BurstStats run_pipelined_silent_claim_burst(std::vector<UdpSocket>& sockets,
                 Clock::now());
             if (step.failed) {
                 done[i] = true;
-                ++stats.rejected;
+                if (step.rejection_reason >= 0)
+                    ++stats.rejected;
                 ++finished;
             } else if (step.size == 2U) {
                 done[i] = true;
@@ -459,11 +481,11 @@ BurstStats run_pipelined_silent_claim_burst(std::vector<UdpSocket>& sockets,
             std::this_thread::sleep_for(milliseconds {5});
         }
     }
-    for (std::size_t i = 0; i < count; ++i) {
-        if (!done[i]) {
-            ++stats.throttled;
-        }
-    }
+    // Include incomplete setup and missing responses in the denominator.
+    stats.inconclusive = count - stats.withheld - stats.rejected;
+    std::cout << "responses=" << stats.withheld
+              << " rejected=" << stats.rejected
+              << " inconclusive=" << stats.inconclusive << '\n';
     return stats;
 }
 
@@ -491,6 +513,76 @@ bool recv_expected_message(
     }
     return false;
 }
+
+// Keep media flowing until the observation window closes. Count progress
+// only while the listener reports pending setups, excluding warmup and drain.
+class MediaStream {
+    std::atomic<unsigned> sent_ {0};
+    std::atomic<unsigned> delivered_ {0};
+    std::atomic<unsigned> concurrent_ {0};
+    bool send_ok_ = false;
+    // On exception, stop the producer before draining the receiver.
+    std::jthread receiver_;
+    std::jthread sender_;
+
+public:
+    MediaStream(SRTSOCKET sender, SRTSOCKET receiver, ListenerRuntime& runtime,
+        std::string prefix, unsigned minimum)
+        : receiver_([this, receiver, &runtime, prefix](std::stop_token stop) {
+            for (unsigned i = 0;; ++i) {
+                while (i == sent_) {
+                    if (stop.stop_requested() && i == sent_)
+                        return;
+                    std::this_thread::sleep_for(milliseconds {1});
+                }
+                std::string received;
+                if (!recv_expected_message(
+                        receiver, received, milliseconds {4000})
+                    || received != prefix + std::to_string(i))
+                    return;
+                if (ListenerRuntimeTestAccess::active_setup_count(runtime) > 0)
+                    ++concurrent_;
+                ++delivered_;
+            }
+        })
+        , sender_([this, sender, prefix, minimum](std::stop_token stop) {
+            for (unsigned i = 0; i < minimum || !stop.stop_requested(); ++i) {
+                const auto payload = prefix + std::to_string(i);
+                const auto size = static_cast<int>(payload.size());
+                SRT_MSGCTRL ctrl = srt_msgctrl_default;
+                if (srt_sendmsg2(sender, payload.data(), size, &ctrl) != size)
+                    return;
+                ++sent_;
+                std::this_thread::sleep_for(milliseconds {15});
+            }
+            send_ok_ = true;
+        })
+    {
+        const auto deadline = Clock::now() + seconds {4};
+        while (delivered_ == 0 && Clock::now() < deadline)
+            std::this_thread::sleep_for(milliseconds {2});
+        REQUIRE(delivered_ > 0);
+    }
+
+    unsigned progress() const
+    {
+        return concurrent_.load();
+    }
+
+    void finish(unsigned before)
+    {
+        const auto during = progress() - before;
+        sender_.request_stop();
+        sender_.join();
+        receiver_.request_stop();
+        receiver_.join();
+        std::cout << "Media delivered=" << delivered_.load()
+                  << " during pending setups=" << during << '\n';
+        REQUIRE(send_ok_);
+        REQUIRE_EQ(delivered_.load(), sent_.load());
+        REQUIRE(during >= 2U);
+    }
+};
 
 void require_authenticated_acp1(SRTSOCKET handle, const KeyPair& expected_peer)
 {
@@ -556,10 +648,13 @@ TEST(
     require_authenticated_acp1(active_caller.handle, listener_kp);
     require_authenticated_acp1(active_accepted.handle, caller_kp);
 
-    const std::size_t rss_before = current_rss_bytes();
+    // Compare the kernel high-water mark with the current working set.
+    // The dedicated CTest process runs this case first. An earlier peak
+    // above the limit would make this measurement inconclusive.
+    const auto rss_before = resident_bytes(false);
+    const auto prior_peak = resident_bytes(true);
 
-    // Pre-bind storm sockets before launching media threads so no assertion
-    // can fire while media threads are joinable.
+    // Bind before starting the media measurement.
     std::vector<UdpSocket> forged_sockets(6);
     for (auto& udp : forged_sockets) {
         REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
@@ -569,40 +664,15 @@ TEST(
         REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
     }
 
-    // Pump live encrypted media continuously across the active stream while
-    // cookie-valid handshake storms hit the same listener port.
-    constexpr int total_messages = 40;
-    std::atomic_bool media_ok {true};
-    std::thread sender([&] {
-        for (int i = 0; i < total_messages; ++i) {
-            const std::string payload = "unicast-media-" + std::to_string(i);
-            SRT_MSGCTRL ctrl = srt_msgctrl_default;
-            if (srt_sendmsg2(active_caller.handle, payload.data(),
-                    static_cast<int>(payload.size()), &ctrl)
-                != static_cast<int>(payload.size())) {
-                media_ok.store(false, std::memory_order_relaxed);
-                return;
-            }
-            std::this_thread::sleep_for(milliseconds {15});
-        }
-    });
-    std::thread receiver([&] {
-        for (int i = 0; i < total_messages; ++i) {
-            std::string received;
-            const std::string expected = "unicast-media-" + std::to_string(i);
-            if (!recv_expected_message(
-                    active_accepted.handle, received, milliseconds {4000})
-                || received != expected) {
-                media_ok.store(false, std::memory_order_relaxed);
-                return;
-            }
-        }
-    });
+    const auto record = SocketRegistry::instance().find(listener.handle);
+    REQUIRE(record != nullptr);
+    const auto runtime = record->listener_runtime;
+    REQUIRE(runtime != nullptr);
+    constexpr unsigned total_messages = 40;
+    MediaStream media(active_caller.handle, active_accepted.handle, *runtime,
+        "unicast-media-", total_messages);
 
-    // First run forged-M3 rejections (verifying Stage-1 rejection under active
-    // media), then blast a pipelined burst of 44 cookie-valid silent claims so
-    // CONCLUSION (M1) arrives faster than the 16/s token refill and overflows
-    // the 32-token per-source burst deterministically.
+    // Require explicit peer rejection. Unanswered attempts are inconclusive.
     unsigned rejected_count = 0;
     for (std::size_t i = 0; i < forged_sockets.size(); ++i) {
         const auto outcome = run_cookie_valid_flood_attempt(forged_sockets[i],
@@ -614,25 +684,34 @@ TEST(
         }
     }
 
+    const auto before = media.progress();
     const auto burst =
         run_pipelined_silent_claim_burst(flood_sockets, destination, caller_kp,
             listener_kp, false, 0x2100U, milliseconds {350});
 
-    sender.join();
-    receiver.join();
-    REQUIRE(media_ok.load(std::memory_order_relaxed));
+    media.finish(before);
     REQUIRE_EQ(srt_getsockstate(active_caller.handle), SRTS_CONNECTED);
     REQUIRE_EQ(srt_getsockstate(active_accepted.handle), SRTS_CONNECTED);
-    // Confirm the storm actually exercised Stage-1 forged-M3 rejection,
-    // concurrent pending-slot admission, and ListenerAdmissionBudget throttling.
     REQUIRE(rejected_count > 0U);
-    REQUIRE(burst.withheld > 0U);
-    REQUIRE(burst.throttled > 0U);
+    REQUIRE(burst.withheld > 1U);
 
-    const std::size_t rss_after = current_rss_bytes();
-    if (!sanitizer_enabled() && rss_before != 0U && rss_after > rss_before) {
+    if (sanitizer_enabled()) {
+        std::cout << "RSS qualification excluded under sanitizers\n";
+    } else {
+        const auto peak = resident_bytes(true);
+        std::cout << "RSS baseline=" << rss_before
+                  << " prior peak=" << prior_peak << " peak=" << peak
+                  << " bytes\n";
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
         constexpr std::size_t budget_bytes = 16U * 1024U * 1024U;
-        REQUIRE(rss_after - rss_before <= budget_bytes);
+        REQUIRE(rss_before != 0U);
+        REQUIRE(prior_peak != 0U);
+        REQUIRE(peak != 0U);
+        REQUIRE(prior_peak <= rss_before + budget_bytes);
+        REQUIRE(peak <= rss_before + budget_bytes);
+#else
+        std::cout << "RSS qualification unavailable on this platform\n";
+#endif
     }
 
     // Release flood sockets and let token bucket + stale eviction recover;
@@ -721,45 +800,21 @@ TEST(peer_auth_flood_cookie_valid_storm_preserves_active_group_bound_media)
         REQUIRE_EQ(udp.bind(IpEndpoint::loopback(0)), Error::none);
     }
 
-    constexpr int total_messages = 30;
-    std::atomic_bool media_ok {true};
-    std::thread sender([&] {
-        for (int i = 0; i < total_messages; ++i) {
-            const std::string payload = "group-media-" + std::to_string(i);
-            SRT_MSGCTRL ctrl = srt_msgctrl_default;
-            if (srt_sendmsg2(active_group.handle, payload.data(),
-                    static_cast<int>(payload.size()), &ctrl)
-                != static_cast<int>(payload.size())) {
-                media_ok.store(false, std::memory_order_relaxed);
-                return;
-            }
-            std::this_thread::sleep_for(milliseconds {15});
-        }
-    });
-    std::thread receiver([&] {
-        for (int i = 0; i < total_messages; ++i) {
-            std::string received;
-            const std::string expected = "group-media-" + std::to_string(i);
-            if (!recv_expected_message(
-                    accepted_group.handle, received, milliseconds {4000})
-                || received != expected) {
-                media_ok.store(false, std::memory_order_relaxed);
-                return;
-            }
-        }
-    });
+    const auto record = SocketRegistry::instance().find(listener.handle);
+    REQUIRE(record != nullptr);
+    const auto runtime = record->listener_runtime;
+    REQUIRE(runtime != nullptr);
+    constexpr unsigned total_messages = 30;
+    MediaStream media(active_group.handle, accepted_group.handle, *runtime,
+        "group-media-", total_messages);
 
-    // Storm the GROUPCONNECT=1 listener with a pipelined burst of 12
-    // cookie-valid passwordless silent claims overflowing MAX_SETUP_PER_IP=4.
+    // Require positive evidence that all four configured slots were used.
+    const auto before = media.progress();
     const auto burst = run_pipelined_silent_claim_burst(flood_sockets,
         destination, caller_kp, listener_kp, true, 0x4000U, milliseconds {300});
 
-    sender.join();
-    receiver.join();
-    REQUIRE(media_ok.load(std::memory_order_relaxed));
-    REQUIRE(burst.withheld > 0U);
-    REQUIRE(burst.withheld <= 4U);
-    REQUIRE(burst.throttled + burst.rejected > 0U);
+    media.finish(before);
+    REQUIRE_EQ(burst.withheld, 4U);
 
     // Wait past stale eviction (1 s) and verify a fresh GROUP_BOUND caller
     // still connects and delivers media cleanly.
@@ -834,7 +889,7 @@ TEST(peer_auth_flood_budget_enforced_before_callback_on_passwordless_listener)
     REQUIRE(runtime != nullptr);
     const auto channel = record->channel;
     REQUIRE(channel != nullptr);
-    ListenerRuntimeTestAccess::pause_results(*runtime);
+    REQUIRE(ListenerRuntimeTestAccess::pause_results(*runtime));
     channel->set_send_hook_for_testing(
         [](std::span<const std::byte> bytes, IpEndpoint,
             void*) noexcept -> UdpIoResult {
